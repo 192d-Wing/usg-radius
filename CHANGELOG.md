@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **CHAP responses are compared in constant time (RFC 2865 §5.3).**
+  `verify_chap_response` compared the attacker-supplied 16-octet
+  CHAP-Password response with `==`, which can exit early; it now uses
+  `constant_time_eq`. The CHAP response computation is pinned by an
+  independently computed known-answer vector.
 - **CRL signatures are verified (RFC 5280 §6.3.3).** The revocation checker
   used to trust any CRL as delivered, so anyone on the path to a CRL
   Distribution Point could serve an empty CRL and un-revoke every certificate.
