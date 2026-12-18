@@ -3,7 +3,7 @@
 # (`docker compose build` uses context ../../.. relative to this file), on plain
 # Debian so it runs on amd64 and arm64 without any private registry. Not the
 # shipping image (see /Dockerfile for that); same features: observability + tls + revocation.
-ARG RUST_VERSION=1.92
+ARG RUST_VERSION=1.94
 FROM rust:${RUST_VERSION}-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake perl pkg-config libssl-dev ca-certificates \
