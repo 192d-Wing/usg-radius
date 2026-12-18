@@ -70,7 +70,6 @@ a MINOR advisory pointing at this table, never a BLOCKER or MAJOR.
 | CRL/OCSP HTTPS client, `crates/radius-proto/src/revocation/mod.rs` | aws-lc-rs default provider | RadSec baseline where the responder supports it |
 | OCSP CertID, `crates/radius-proto/src/revocation/ocsp.rs` | SHA-256 | SHA-384 where responders accept it |
 | Certificate verification (webpki) | Accepts RSA-2048 and P-256 certificates | Configurable floor at RSA-3072 / P-384, then ML-DSA-87 |
-| CHAP response check, `crates/radius-proto/src/chap.rs` (`verify_chap_response`) | `==` comparison, not constant time | Constant-time comparison |
 | Key material (secrets, MSK/EMSK, MPPE keys, TEAP IMSK/S-IMCK/CMK, PRF and exporter output) | Plain `&[u8]` / `Vec<u8>` / `String`, not zeroized | `Zeroizing` / `ZeroizeOnDrop` |
 
 When a change brings a row up to its target, the scribe removes or narrows
