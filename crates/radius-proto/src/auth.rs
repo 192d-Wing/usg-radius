@@ -129,15 +129,24 @@ pub fn verify_accounting_request_authenticator(packet: &Packet, secret: &[u8]) -
 
 /// Constant-time equality of two byte strings (false if lengths differ). Used
 /// wherever a keyed digest or MAC is compared against a value a peer sent.
+///
+/// The length check exits early, so the length of `b` is not hidden; that is
+/// harmless for digests and MACs, whose lengths the protocol fixes. The
+/// content comparison must not exit early, so each XOR and the
+/// accumulator pass through `core::hint::black_box`. That hides their values
+/// from the optimiser, which then cannot prove that the remaining iterations
+/// are redundant once a difference is seen and turn the loop into an
+/// early-exit compare (CWE-208). `black_box` is a best-effort hint, not a
+/// guarantee, but it is the barrier `std` offers.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= core::hint::black_box(x ^ y);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Encrypt User-Password attribute per RFC 2865 Section 5.2
@@ -294,5 +303,21 @@ mod tests {
         // They should match
         assert_eq!(client_auth, server_auth);
         assert_eq!(packet.authenticator, server_auth);
+    }
+
+    #[test]
+    fn test_constant_time_eq_rejects_any_difference() {
+        let a: Vec<u8> = (0u8..16).map(|b| b.wrapping_mul(37)).collect();
+        assert!(constant_time_eq(&a, &a.clone()));
+        assert!(constant_time_eq(&[], &[]));
+        for byte in 0..a.len() {
+            for bit in 0..8 {
+                let mut b = a.clone();
+                b[byte] ^= 1 << bit;
+                assert!(!constant_time_eq(&a, &b), "octet {byte} bit {bit}");
+            }
+        }
+        assert!(!constant_time_eq(&a, &a[..15]));
+        assert!(!constant_time_eq(&a[..15], &a));
     }
 }

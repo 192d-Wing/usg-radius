@@ -44,8 +44,32 @@ Only the files the change actually affects:
   relevant "Partial"/"Not Implemented" subsection with the code location.
 - Keep the README, the compliance matrix and the per-RFC sections consistent
   with each other; a change to one usually needs the others.
-- Edit only files under `docs/`, `tests/interop/README.md` and `README.md`.
+- Edit only files under `docs/`, `tests/interop/README.md` and `README.md`,
+  plus `<run>/docs-update.md` and `<run>/compliance-manifest.md`.
   Markdown must satisfy `.markdownlint.json`.
+
+## Compliance & Crypto Manifest
+
+After the docs, write `<run>/compliance-manifest.md` in the format from
+`.claude/skills/radius-workflow/references/report-format.md`, classifying
+against `references/compliance-policy.md` in the same directory:
+
+- every algorithm and construct the change uses or touches, with its class
+  (CNSA 2.0 or protocol-mandated, naming the RFC), the library that
+  implements it, and the test or vector that shows it;
+- key material the change holds and how it is zeroized;
+- the NIST SP 800-53 / SP 800-218 / SP 800-207 entries from `plan.md` §7 that
+  the final code actually satisfies, each with evidence (in `review` mode
+  there is no plan: write "no plan — derived from findings" and map from the
+  findings files);
+- new or changed dependencies and the `cargo audit` result, or "none";
+- residual risks, one row per protocol-mandated construct touched, plus any
+  open MINOR finding with security impact and every user-accepted gap;
+- if the change brought a row of the policy's pre-existing table up to its
+  target, update that table in the same change.
+
+Same evidence rule as the docs: no control or class without a pointer to code,
+a test, a vector or a findings file. Write "not shown" rather than guess.
 
 ## Output
 

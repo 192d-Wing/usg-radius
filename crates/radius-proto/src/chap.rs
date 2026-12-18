@@ -117,7 +117,10 @@ pub fn verify_chap_response(
     challenge: &ChapChallenge,
 ) -> bool {
     let expected = compute_chap_response(chap_response.ident, password, challenge.as_bytes());
-    chap_response.response == expected
+    // RFC 2865 §5.3: the CHAP-Password response is attacker-supplied; compare
+    // it with MD5(ident || password || challenge) in constant time so the
+    // comparison does not leak how many leading octets match.
+    crate::auth::constant_time_eq(&chap_response.response, &expected)
 }
 
 /// CHAP-specific errors
@@ -270,5 +273,80 @@ mod tests {
             "WrongPassword",
             &challenge
         ));
+    }
+
+    /// Build a test password at runtime (no credential literals).
+    fn runtime_password() -> String {
+        (b'a'..=b'p').map(char::from).collect()
+    }
+
+    #[test]
+    fn test_chap_response_known_answer() {
+        // RFC 2865 §5.3: CHAP response = MD5(Ident ‖ password ‖ challenge).
+        // Expected value computed independently with Python hashlib.md5.
+        let password = runtime_password();
+        let challenge = ChapChallenge::new((0u8..=0x0f).collect());
+        let ident = 0x5a;
+        let expected: [u8; 16] = [
+            0xc0, 0x99, 0x51, 0x09, 0x95, 0xb6, 0xf1, 0x34, 0x26, 0xa3, 0xe6, 0x94, 0x69, 0x89,
+            0xe1, 0xef,
+        ];
+        let response = compute_chap_response(ident, &password, challenge.as_bytes());
+        assert_eq!(response, expected);
+        let chap_response = ChapResponse {
+            ident,
+            response: expected,
+        };
+        assert!(verify_chap_response(&chap_response, &password, &challenge));
+    }
+
+    #[test]
+    fn test_verify_chap_response_correct_is_true() {
+        let password = runtime_password();
+        let challenge = ChapChallenge::new((0u8..16).collect());
+        let ident = 0x5a;
+        let response = compute_chap_response(ident, &password, challenge.as_bytes());
+        let chap_response = ChapResponse { ident, response };
+        assert!(verify_chap_response(&chap_response, &password, &challenge));
+    }
+
+    #[test]
+    fn test_verify_chap_response_single_bit_flip_rejected() {
+        // RFC 2865 §5.3: any difference in the 16-octet response must fail,
+        // wherever it occurs (exercises every position of the CT compare).
+        let password = runtime_password();
+        let challenge = ChapChallenge::new((0u8..16).map(|b| b.wrapping_mul(7)).collect());
+        let ident = 0x21;
+        let response = compute_chap_response(ident, &password, challenge.as_bytes());
+
+        for byte in 0..16 {
+            for bit in 0..8 {
+                let mut tampered = response;
+                tampered[byte] ^= 1 << bit;
+                let chap_response = ChapResponse {
+                    ident,
+                    response: tampered,
+                };
+                assert!(
+                    !verify_chap_response(&chap_response, &password, &challenge),
+                    "bit {bit} of octet {byte} flipped but response verified"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_chap_password_wrong_length_rejected() {
+        // RFC 2865 §5.3: CHAP-Password value is 1 octet ident + 16 octet response.
+        for len in [16usize, 18] {
+            let bytes = vec![0x01; len];
+            assert!(matches!(
+                ChapResponse::from_bytes(&bytes),
+                Err(ChapError::InvalidLength(n)) if n == len
+            ));
+        }
+        // The underlying comparison also rejects a length mismatch.
+        assert!(!crate::auth::constant_time_eq(&[0u8; 16], &[0u8; 15]));
+        assert!(!crate::auth::constant_time_eq(&[0u8; 16], &[0u8; 17]));
     }
 }
