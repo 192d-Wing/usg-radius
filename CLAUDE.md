@@ -10,7 +10,8 @@ codecs) and `crates/radius-server` (UDP and RadSec transports, proxy, CoA,
 PostgreSQL/LDAP backends, policy, management API with mTLS + ABAC). `ui/web`
 is a React/Vite UI and `ui/bff` its Rust backend. Deployment is Kubernetes via
 `deploy/`. The security posture is TLS 1.3 with ML-KEM through aws-lc-rs; no
-DTLS and no legacy EAP methods.
+DTLS, and no legacy EAP methods except EAP-MD5 (the default only in
+non-`tls` builds).
 
 ## Multi-Agent Workflow
 
@@ -24,6 +25,14 @@ conversation acts as orchestrator and delegates to the subagents in
 - `/radius-workflow <task>` — plan → build → test → parallel review → fix loop → docs → release gate
 - `/radius-workflow review [base-ref]` — review the current diff only
 - `/radius-workflow plan <task>` — plan only
+
+Every run is held to `.claude/skills/radius-workflow/references/compliance-policy.md`:
+CNSA 2.0 for every algorithm a change introduces (the policy lists the
+pre-existing settings that fall short), RADIUS/EAP legacy crypto (MD5,
+HMAC-MD5, the TEAP TLS 1.2 PRF) only on the protocol path that mandates it,
+a STRIDE threat model and NIST SP 800-53 / SP 800-218 / SP 800-207 mapping in
+the plan, an explicit `STATUS: APPROVED` from each reviewer before docs,
+and a Compliance & Crypto Manifest at the end.
 
 ## Commands
 

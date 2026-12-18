@@ -50,6 +50,23 @@ section. Reference material in the repo:
 - **Certificates and revocation**: path validation through rustls with the
   configured roots; CRL/OCSP checks (when configured) fail closed; no
   acceptance of expired or not-yet-valid certificates; name constraints respected.
+- **CNSA 2.0 / PQC**: check every algorithm the diff introduces or changes
+  against `.claude/skills/radius-workflow/references/compliance-policy.md`.
+  - BLOCKER: a blocked algorithm in a new choice, or a protocol-mandated
+    construct used outside its listed path.
+  - MAJOR: on the RadSec, proxy or management-API links, a diff that adds or
+    widens anything below the RadSec baseline (ML-KEM-1024,
+    `TLS13_AES_256_GCM_SHA384`); a classical-only key exchange or signature
+    with no transition note in `plan.md` §5.
+  - Not a finding: settings listed in the policy's protocol-mandated or
+    pre-existing tables that the diff leaves as they were. Touching nearby
+    code earns at most a MINOR pointer to the pre-existing table.
+  - Check `plan.md` §5's classification against the code. In `review` mode
+    there is no plan: classify the algorithms yourself in the findings file.
+- **Key material lifetime**: a key-holding variable, field or type the diff
+  introduces, or whose storage it changes, zeroizes on drop (MAJOR if not);
+  secret and MAC comparisons the diff introduces or changes are constant time.
+  Untouched pre-existing key types are MINOR at most.
 - **Known-answer coverage**: every construct above has vectors in `kat.rs` or
   the module's tests that were produced independently of the code under test;
   a change to any chain, padding or label needs a new vector.
