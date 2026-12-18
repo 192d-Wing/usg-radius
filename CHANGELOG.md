@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CHAP-Password response with `==`, which can exit early; it now uses
   `constant_time_eq`. The CHAP response computation is pinned by an
   independently computed known-answer vector.
+- **EAP-TEAP Basic-Password-Auth compares passwords independent of their
+  length (RFC 9930 §4.2.15, CWE-208).** The password comparison returned
+  early when the supplied and stored lengths differed, which revealed the
+  stored password's length through timing. Both sides are now hashed with
+  SHA-384 and the digests compared in constant time. The comparison runs once
+  on every path, the inner username is compared with `constant_time_eq`, and
+  the checks are combined without short-circuit (CWE-204). Fail closed is
+  unchanged.
 - **CRL signatures are verified (RFC 5280 §6.3.3).** The revocation checker
   used to trust any CRL as delivered, so anyone on the path to a CRL
   Distribution Point could serve an empty CRL and un-revoke every certificate.
