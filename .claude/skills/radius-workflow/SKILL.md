@@ -56,7 +56,7 @@ production code yourself, except for trivial merge glue between agent outputs.
 
 | Agent (`subagent_type`)    | Writes code? | Responsibility |
 |----------------------------|--------------|----------------|
-| `radius-architect`         | No           | Design, crate boundaries, wire-format and state-machine impact, threat sketch, test plan, RFC pre-mapping |
+| `radius-architect`         | No           | Design, crate boundaries, wire-format and state-machine impact, algorithm classification, STRIDE threat model, test plan, RFC and NIST pre-mapping |
 | `radius-coder`             | Yes          | Implements the plan and fixes findings; cites RFC sections in code comments |
 | `qa-engineer`              | Tests only   | Unit/integration/negative tests, known-answer vectors, runs the quality gates and the interop harness |
 | `security-reviewer`        | No           | AppSec review: shared secrets, authenticators, replay, proxy trust, mgmt API mTLS/ABAC, backends, UI |
@@ -72,6 +72,10 @@ Parse `$ARGUMENTS`:
 - `full <task>` (default when the first word is not a mode): all phases.
 - `review [base-ref]`: skip phases 1–2. Diff the working tree (or `base-ref...HEAD`,
   default `main`) and run phases 3, review, 4 (only if the user approves fixes), 5, 7.
+  There is no `plan.md`: reviewers classify algorithms themselves, and the
+  manifest's NIST section says "no plan — derived from findings". If any
+  reviewer ends `STATUS: REJECTED` and the user declines fixes, skip phase 5
+  and gate FAIL with the findings.
 - `plan <task>`: phase 0 and 1 only; present the plan and stop.
 
 If the task is ambiguous in a way that changes the design (which crate owns it,
@@ -99,6 +103,7 @@ Files in the run directory:
 | `findings-<role>.md`     | each reviewer       | coder (fix loop), gate |
 | `fixes-round-<n>.md`     | radius-coder        | re-verifying reviewers |
 | `docs-update.md`         | docs-scribe         | gate |
+| `compliance-manifest.md` | docs-scribe         | gate, user, PR description |
 | `release-notes.md`       | release-engineer    | gate |
 | `gate.md`                | orchestrator        | user |
 
@@ -121,8 +126,14 @@ short summary to you; the detail lives in the file.
 
 Delegate with the brief path. Expect `plan.md` containing: approach, files to
 touch, public API and config changes, wire-format or state-machine changes,
-threat sketch, test plan (including which interop assertions apply),
-pre-mapped RFC sections and FIPS/TLS obligations, and open questions.
+each algorithm classified as CNSA 2.0, protocol-mandated or blocked, a STRIDE
+threat model, test plan (including which interop assertions apply),
+pre-mapped RFC sections, FIPS/TLS obligations and NIST SP 800-53 / SP 800-218 /
+SP 800-207 controls, and open questions. The policy all of these are judged
+against is [references/compliance-policy.md](references/compliance-policy.md).
+
+- Any algorithm the plan classifies as **blocked**, or any ambiguity about a
+  cryptographic or access-control boundary, goes to the user before building.
 
 - If `plan.md` has open questions that change behaviour, put them to the user
   before building.
@@ -164,18 +175,28 @@ diff, and the instruction to write `findings-<role>.md` in the format from
 Do not paste your own opinion of the change into reviewer prompts; give them
 the diff location and the plan, and let them form an independent view.
 
+Every findings file ends with a `STATUS: APPROVED` or `STATUS: REJECTED — open:
+<IDs>` line ([references/report-format.md](references/report-format.md)). A
+`STATUS: REJECTED` is a veto that only the reviewer who wrote it can lift,
+except for IDs the user accepts as gaps (Phase 4 step 6).
+
 ## Phase 4 — Fix loop
 
 1. Collect all findings. De-duplicate across reviewers (same file+line+issue →
    keep the highest severity, credit both reviewers).
 2. Sort into **must-fix** (BLOCKER, MAJOR) and **advisory** (MINOR, NIT).
-3. Sanity-check each must-fix before sending it on: read the cited code. Drop
-   findings that are clearly wrong and note why in `gate.md`.
+3. Sanity-check each must-fix before sending it on: read the cited code. A
+   finding you think is clearly wrong is not dropped by you: send it back to
+   its reviewer with your reason in the next re-verify pass, and record the
+   outcome in `gate.md`. Only the reviewer can withdraw it. Hold disputed IDs
+   back from the coder until the reviewer rules; an upheld one goes to the
+   coder in the next round and counts toward the 3.
 4. Send must-fix findings to `radius-coder` (round *n*), who writes
    `fixes-round-<n>.md` mapping each finding ID → change or rebuttal.
 5. Re-run `qa-engineer` gates, then re-run **only the reviewers whose findings
-   were touched**, asking them to verify their specific IDs and to look for
-   regressions in the changed hunks.
+   were touched or disputed**, asking them to verify their specific IDs, rule
+   on disputed ones, look for regressions in the changed hunks, and rewrite
+   their `STATUS:` line.
 6. Stop after 3 rounds. Anything still open goes to the user as an explicit
    decision (accept as a documented gap in RFC-COMPLIANCE.md, change approach,
    or stop).
@@ -185,13 +206,22 @@ them in `gate.md`.
 
 ## Phase 5 — Document (`docs-scribe`)
 
-Mandatory for any code change. The scribe updates
+Mandatory for any code change. Start it only when every reviewer's findings
+file ends with `STATUS: APPROVED` (or the remaining IDs are user-accepted
+gaps). The scribe updates
 `docs/docs/protocol/RFC-COMPLIANCE.md` (status tables, gap sections, matrix
 rows, version history), `docs/docs/security/*.md`, `docs/docs/development/ROADMAP.md`
 and the README "Supported RFCs" list as the plan, impl notes, findings and QA
 report warrant, then writes `docs-update.md`. It must not claim a status the
 code and tests do not show; "Complete" needs a passing test, and interop
 claims need a passing harness assertion.
+
+The scribe also writes `compliance-manifest.md` in the format from
+[references/report-format.md](references/report-format.md#compliance--crypto-manifest):
+algorithms and libraries with their CNSA 2.0 / protocol-mandated class, key
+material handling, NIST controls, supply-chain result and residual risks. The
+manifest lives in the run directory; when the user asks for a PR, its body
+carries the manifest.
 
 ## Phase 6 — Release (`release-engineer`)
 
@@ -208,13 +238,17 @@ Write `gate.md` with the gate table from
 [references/report-format.md](references/report-format.md#gate-summary) and
 decide:
 
-- **PASS** — all gates green, no open BLOCKER/MAJOR, docs updated.
+- **PASS** — all gates green, no open BLOCKER/MAJOR from any role (QA and
+  REL findings in `qa-report.md` and `release-notes.md` included), every
+  `findings-*.md` ends with `STATUS: APPROVED`, docs updated, manifest written
+  (unless the triage matrix skipped it).
 - **PASS WITH GAPS** — only items the user explicitly accepted, each recorded
   in RFC-COMPLIANCE.md (or the security overview) and as `// TODO(gap):` in code.
 - **FAIL** — anything else. Say exactly what is open.
 
 Then tell the user: verdict, what changed (files), test results with the actual
-commands, open advisories, and any accepted gaps. Do **not** commit, push, or
+commands, each reviewer's `STATUS:` line, the manifest's residual risks, open
+advisories, and any accepted gaps. Do **not** commit, push, or
 open a PR unless the user asks; offer it as the next step.
 
 ## Orchestrator rules

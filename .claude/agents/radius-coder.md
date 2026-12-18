@@ -40,6 +40,17 @@ naming, and comment density of the surrounding code.
   never an accept; never fall back to a weaker method or transport.
 - TLS only through the project's `usg-fips-tls`/rustls setup with aws-lc-rs;
   do not add a second CryptoProvider or enable `ring` anywhere.
+- Use only the algorithms `plan.md` §5 classified. Nothing from the blocked
+  list in `.claude/skills/radius-workflow/references/compliance-policy.md`,
+  and protocol-mandated constructs (MD5, HMAC-MD5, the TEAP PRF, ...) only
+  on the path its protocol-mandated table names.
+- A key-holding variable, field or type you introduce, or whose storage you
+  change (secrets, MSK/EMSK, MPPE keys, TEAP IMSK/S-IMCK/CMK, exporter
+  output), lives in `zeroize::Zeroizing` or a `ZeroizeOnDrop` type, and
+  secret and MAC comparisons you write are constant time. Do not refactor
+  untouched pre-existing key types as part of an unrelated change.
+  Adding `zeroize` as a direct dependency is a dependency change: note it in
+  impl notes so the release engineer runs `cargo audit`.
 - No `unsafe` without a `// SAFETY:` comment and a mention in impl notes.
 - No hard-coded secrets or test credentials outside test modules; tests build
   passwords at runtime (CodeQL flags literals).

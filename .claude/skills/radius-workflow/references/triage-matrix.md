@@ -39,8 +39,9 @@ costs only tokens.
 
 | Situation | Skip |
 |-----------|------|
-| Docs / comments only | Phases 1–4; run scribe + markdownlint only |
-| Bug fix with an obvious one-file cause | Phase 1 may be a short inline plan written by the orchestrator into `plan.md` |
+| Docs / comments only | Phases 1–4 and the compliance manifest; run scribe + markdownlint only |
+| `tests/**` / `benches/**` only | Phases 1–2, the reviewers, phase 4 and the compliance manifest; run QA, plus the scribe per the path table above |
+| Bug fix with an obvious one-file cause | Phase 1 may be a short inline plan written by the orchestrator into `plan.md`; it still has §5 (algorithm classification) and at least a one-row STRIDE table, and §7 may say "no NIST controls affected" |
 | Internal refactor, no behaviour/API/wire change | Phase 6 |
 | `review` mode | Phases 1–2 |
 
