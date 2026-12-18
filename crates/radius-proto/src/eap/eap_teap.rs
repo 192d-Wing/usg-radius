@@ -1792,6 +1792,25 @@ pub trait InnerMethodHandler: Send + Sync {
     }
 }
 
+/// Compare a supplied Basic-Password-Auth password (RFC 9930 §4.2.15) with
+/// the stored one without leaking the stored password's length.
+///
+/// CWE-208: `constant_time_eq` returns early when the lengths differ, so
+/// comparing the raw passwords would reveal through response timing whether
+/// the supplied password has the stored password's length. Both sides are
+/// hashed with SHA-384 (CNSA 2.0) first; the two 48-octet digests always
+/// have equal length, so the comparison always runs over all 48 octets.
+/// SHA-384 is used here only to normalise the length before comparison,
+/// not for storage or key derivation. Residual: SHA-384 time grows per
+/// 128-octet block, so lengths leak only at that granularity (every
+/// password under 112 octets hashes in a single compression).
+fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
+    use sha2::Digest;
+    let supplied_digest = Sha384::digest(supplied);
+    let expected_digest = Sha384::digest(expected);
+    constant_time_eq(&supplied_digest, &expected_digest)
+}
+
 /// Basic Password Authentication Handler (RFC 9930 §3.6.3)
 ///
 /// Implements username/password authentication inside the TEAP tunnel with
@@ -1873,7 +1892,9 @@ impl BasicPasswordAuthHandler {
     /// ```
     ///
     /// Userlen and Passlen are one octet each; trailing octets are rejected.
-    /// The password comparison is constant-time.
+    /// The password comparison is constant-time, does not depend on whether
+    /// the supplied and stored password lengths match, and runs exactly once
+    /// whether or not the user has a stored password or the username matches.
     fn parse_password_response(&mut self, tlv: &TeapTlv) -> Result<(), EapError> {
         let value = &tlv.value;
         let Some(&username_len) = value.first() else {
@@ -1894,17 +1915,24 @@ impl BasicPasswordAuthHandler {
         }
         let password = &value[password_start..];
 
-        // Verify credentials. Fail closed before any comparison when either
-        // side has no password: an empty expected password (the backend
-        // knows no password for this user, or stores an empty one) or an
-        // empty supplied password never authenticates. The password
-        // comparison itself is constant-time.
-        let auth_success = match (&self.expected_username, &self.expected_password) {
-            (Some(exp_user), Some(exp_pass)) if !exp_pass.is_empty() && !password.is_empty() => {
-                &username == exp_user && constant_time_eq(password, exp_pass.as_bytes())
-            }
-            _ => false,
-        };
+        // Verify credentials. CWE-208/CWE-204: the work done must not reveal
+        // whether the user has a stored password or whether the inner
+        // username matched, so `password_matches` runs exactly once on every
+        // path (against an empty dummy when no password is stored) and the
+        // guards are plain bools combined with non-short-circuit `&`.
+        // Fail closed: no stored password, an empty stored password (never
+        // substituted for a missing one), an empty supplied password or a
+        // wrong username never authenticates. The username is the peer's own
+        // claimed identity, not a secret; it is compared with
+        // `constant_time_eq` so its content does not shape the timing.
+        let exp_user = self.expected_username.as_deref().unwrap_or("");
+        let exp_pass = self.expected_password.as_deref();
+        let stored = exp_pass.unwrap_or("").as_bytes();
+        let password_ok = password_matches(password, stored);
+        let username_ok = self.expected_username.is_some()
+            & constant_time_eq(username.as_bytes(), exp_user.as_bytes());
+        let passwords_present = exp_pass.is_some() & !stored.is_empty() & !password.is_empty();
+        let auth_success = password_ok & username_ok & passwords_present;
 
         self.username = Some(username);
         self.complete = true;
@@ -2573,6 +2601,22 @@ mod tests {
         }
     }
 
+    /// A handler with neither username nor password set fails closed, even
+    /// for an empty username (which equals the empty dummy compared against
+    /// when no username is configured) with or without a password.
+    #[test]
+    fn test_basic_password_auth_new_empty_rejects_everything() {
+        let empty = test_password()[..0].to_string();
+        for supplied in [empty.as_str(), test_password()] {
+            let mut handler = BasicPasswordAuthHandler::new_empty();
+            handler
+                .process_inner_request(&password_response(empty.as_bytes(), supplied.as_bytes()))
+                .unwrap();
+            assert!(handler.is_complete());
+            assert_eq!(handler.get_result(), TeapResult::Failure);
+        }
+    }
+
     /// Passwords of the right length but different content still fail.
     #[test]
     fn test_basic_password_auth_same_length_wrong_password_fails() {
@@ -2584,6 +2628,44 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(handler.get_result(), TeapResult::Failure);
+    }
+
+    /// Passwords whose length differs from the stored one fail: a strict
+    /// prefix, the password plus one octet, and a much longer string.
+    #[test]
+    fn test_basic_password_auth_different_length_password_fails() {
+        let stored = test_password();
+        let prefix = &stored[..stored.len() - 1];
+        let extended = format!("{stored}{}", &stored[..1]);
+        let much_longer = stored.repeat(10);
+        for supplied in [prefix, extended.as_str(), much_longer.as_str()] {
+            let mut handler = password_handler();
+            handler
+                .process_inner_request(&password_response(b"alice", supplied.as_bytes()))
+                .unwrap();
+            assert!(handler.is_complete());
+            assert_eq!(
+                handler.get_result(),
+                TeapResult::Failure,
+                "supplied length {} accepted",
+                supplied.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_password_matches() {
+        let stored = test_password().as_bytes();
+        assert!(password_matches(stored, stored));
+        // Different lengths.
+        assert!(!password_matches(&stored[..stored.len() - 1], stored));
+        let mut longer = stored.to_vec();
+        longer.push(stored[0]);
+        assert!(!password_matches(&longer, stored));
+        // Same length, different content.
+        let mut flipped = stored.to_vec();
+        flipped[0] ^= 0x01;
+        assert!(!password_matches(&flipped, stored));
     }
 
     #[test]
