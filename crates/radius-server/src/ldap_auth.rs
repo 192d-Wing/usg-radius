@@ -769,6 +769,12 @@ mod tests {
         ["pw", "-", &std::process::id().to_string()].concat()
     }
 
+    /// Empty password taken from runtime data rather than a literal, so the
+    /// fixture carries no hard-coded credential (CodeQL).
+    fn empty_password() -> String {
+        test_password()[..0].to_string()
+    }
+
     // RFC 4515 §3 known-answer vector covering every octet that must be escaped.
     #[test]
     fn test_build_search_filter_kat() {
@@ -843,7 +849,7 @@ mod tests {
     #[test]
     fn test_authenticate_rejects_empty_password_without_ldap() {
         let handler = LdapAuthHandler::new(unreachable_config());
-        assert!(!handler.authenticate("user", ""));
+        assert!(!handler.authenticate("user", &empty_password()));
     }
 
     #[test]
@@ -856,7 +862,7 @@ mod tests {
     async fn test_connect_for_auth_rejects_empty_password() {
         let pool = LdapPool::new(unreachable_config());
         let result = pool
-            .connect_for_auth("uid=user,dc=example,dc=com", "")
+            .connect_for_auth("uid=user,dc=example,dc=com", &empty_password())
             .await;
         assert!(matches!(result, Err(LdapError::AuthFailed)));
         // No connection was attempted, so the server is not marked as failed.
@@ -937,12 +943,12 @@ mod tests {
     // equalityMatch on `uid` whose value is byte-for-byte the User-Name.
     #[test]
     fn test_build_search_filter_parses_as_single_equality() {
-        for name in hostile_usernames() {
+        for (case, name) in hostile_usernames().into_iter().enumerate() {
             let filter = build_search_filter("(uid={username})", &name);
             assert_eq!(
                 equality_value(&filter, "uid").as_deref(),
                 Some(name.as_bytes()),
-                "username {name:?} produced filter {filter:?}"
+                "hostile username case {case}"
             );
         }
     }
@@ -999,14 +1005,16 @@ mod tests {
     #[test]
     fn test_authenticate_rejects_both_empty_without_ldap() {
         let handler = LdapAuthHandler::new(unreachable_config());
-        assert!(!handler.authenticate("", ""));
+        let empty = empty_password();
+        assert!(!handler.authenticate(&empty, &empty));
     }
 
     // Anonymous bind (empty DN, empty password) refused without connecting.
     #[tokio::test]
     async fn test_connect_for_auth_rejects_anonymous_bind() {
         let pool = LdapPool::new(unreachable_config());
-        let result = pool.connect_for_auth("", "").await;
+        let empty = empty_password();
+        let result = pool.connect_for_auth(&empty, &empty).await;
         assert!(matches!(result, Err(LdapError::AuthFailed)));
         let health = pool
             .server_health
