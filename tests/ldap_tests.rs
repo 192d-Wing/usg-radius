@@ -136,6 +136,31 @@ fn test_ldap_config_environment_variable_support() {
     assert!(!format!("{config:?}").contains("LDAP_PASSWORD"));
 }
 
+// QA: the whole server Config (which nests LdapConfig) never shows the LDAP
+// bind password in Debug, before or after a serde round trip (to_file /
+// from_file go through serde_json).
+#[test]
+fn server_config_debug_redacts_ldap_bind_password() {
+    let pw = test_password();
+    let config = radius_server::Config {
+        ldap: Some(LdapConfig {
+            bind_dn: Some("cn=svc,dc=example,dc=com".to_string()),
+            bind_password: Some(pw.clone().into()),
+            ..Default::default()
+        }),
+        ..radius_server::Config::default()
+    };
+    let json = serde_json::to_string(&config).expect("serialize");
+    let back: radius_server::Config = serde_json::from_str(&json).expect("deserialize");
+    for c in [&config, &back] {
+        let shown = format!("{c:?}");
+        assert!(!shown.contains(&pw));
+        assert!(shown.contains("BindPassword(<redacted>)"));
+        let shown = format!("{c:#?}");
+        assert!(!shown.contains(&pw));
+    }
+}
+
 #[test]
 fn test_active_directory_config() {
     use serde_json;

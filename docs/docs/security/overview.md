@@ -608,9 +608,17 @@ The LDAP/Active Directory handler (`LdapAuthHandler`, a library API; the `radius
 - ✅ **Filter injection (CWE-90)**: User-Name is escaped per RFC 4515 §3 (`*` `(` `)` `\` NUL become `\2a` `\28` `\29` `\5c` `\00`) before it replaces `{username}`, so it can only ever be an assertion value, never a wildcard or a new filter branch (unreleased).
 - ✅ **No unauthenticated bind**: an empty User-Name or password is rejected before any LDAP traffic; RFC 4513 §5.1.2 lets a server answer a bind with a name and an empty password as success (unreleased).
 - ✅ **No ambiguous identity**: a search that matches more than one entry is rejected rather than binding as the first one; the bind DN always comes from the search result, never from User-Name (unreleased).
-- ⚠️ These properties are shown by unit tests only; no test runs against a real directory server.
-- ⚠️ `verify_tls` is not applied and StartTLS is not supported. A simple bind over `ldap://` (the default URL is `ldap://localhost:389`) sends every user's password in cleartext: use `ldaps://`.
-- ⚠️ The per-user attribute cache is unbounded and keyed by the raw User-Name, and the authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see). `LdapConfig` derives `Debug` including `bind_password`; never debug-format the config.
+- ✅ **Transport**: `ldaps://`, or `ldap://` upgraded with StartTLS (`starttls = true`, RFC 4511 §4.14) before any other operation. TLS uses the RadSec profile through `usg-fips-tls` (rustls + aws-lc-rs): TLS 1.3, `TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only, resumption disabled. A refused StartTLS or a failed handshake closes the connection without a Bind; there is no cleartext fallback (unreleased).
+- ✅ **Directory authentication**: the certificate must chain to the `ca_path` bundle (required for TLS; no OS or public roots) and match the URL host in a subjectAltName (RFC 4513 §3.1.3). `verify_tls = false` is rejected, and a build without the `tls` feature rejects every TLS URL (unreleased).
+- ✅ **Cleartext refused by default**: a simple Bind over `ldap://` without StartTLS fails construction unless `allow_cleartext_bind = true` (RFC 4513 §5.1.3, §6.3.3). With the opt-in, a warning is logged at construction and on every cleartext Bind. A server list that mixes TLS and cleartext endpoints is always rejected, so breaking the TLS connection cannot force failover to a cleartext Bind (unreleased).
+- ✅ **Credential handling**: `bind_password` is held in `Zeroizing` memory and prints as `<redacted>` in `Debug`, including inside the server `Config`; no error or log line carries a password. User-Name, DNs and directory error text are escaped in log fields, so CR/LF cannot forge lines (unreleased).
+- ✅ **Attribute cache**: filled only after the user's Bind succeeds, capped by `attribute_cache_max_entries` and expired after `attribute_cache_ttl_secs` (unreleased).
+- ⚠️ These properties are shown by unit tests and an in-process fake directory only; no test runs against a real directory server.
+- ⚠️ **Active Directory (SChannel) is not supported over `ldaps://` or StartTLS**: it cannot negotiate TLS 1.3 with ML-KEM-1024, and there is no compatibility mode. A TLS-terminating proxy in front of the domain controllers leaves the proxy-to-DC hop outside the CNSA 2.0 profile.
+- ⚠️ Residual risks: the directory certificate is not checked for revocation; the negotiated TLS parameters are not checked after the handshake (ldap3 owns the stream; the offered-only parameter set is the control); directory certificates are classical (RSA/ECDSA).
+- ⚠️ `allow_cleartext_bind` accepts any host, not only loopback; user Binds open a connection and TLS handshake each, outside `max_connections`.
+- ⚠️ The attribute cache is keyed by the raw User-Name and read on any Accept for that name, and the authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see).
+- ⚠️ serde and ldap3 buffers holding the bind password are not zeroized; `Config::to_file` writes `bind_password` in plaintext, and `${VAR}` placeholders in it are not expanded. Supply it from a mounted secret.
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) for the full list.
 
@@ -622,7 +630,7 @@ Remaining security work:
 2. **EAP**: EAP-TEAP inner methods with real IMSK
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
-5. **LDAP**: apply `verify_tls`, refuse user binds over cleartext `ldap://`, bound the attribute cache, redact `bind_password` from `Debug`, and run the integration tests against a real directory
+5. **LDAP**: build the handler from the `ldap` config block in the binary, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
 
 ## Security Checklist
 
@@ -630,7 +638,7 @@ Before deploying to production:
 
 - [ ] RadSec transport enabled (`transport: "radsec"`) with a NAS client CA; `udp-insecure` only where unavoidable
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
-- [ ] LDAP backend (if used) reached over `ldaps://`, with a `search_filter` that matches exactly one entry per user
+- [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client

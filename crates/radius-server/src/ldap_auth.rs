@@ -5,7 +5,7 @@
 //! # Transport security
 //!
 //! A user's password reaches the directory in an LDAP simple Bind, so the
-//! connection must be protected (RFC 4513 §5.1.3, §6.3.1). Each server URL
+//! connection must be protected (RFC 4513 §5.1.3, §6.3.3). Each server URL
 //! is classified once, when the handler is built, and an insecure or
 //! ambiguous combination fails construction:
 //!
@@ -393,9 +393,25 @@ impl LdapConfig {
             });
         }
 
-        if endpoints.iter().any(|e| e.transport.is_tls())
-            && self.ca_path.as_deref().is_none_or(str::is_empty)
-        {
+        // RFC 4513 §5.1.3 / §6.3.3: failover moves on when a TLS connection
+        // fails, and an active attacker can make it fail. With a cleartext
+        // endpoint in the same list that turns `allow_cleartext_bind` into an
+        // attacker-triggered downgrade, so the transports must not mix. The
+        // message names no URL (a URL can carry a mis-pasted credential).
+        let any_tls = endpoints.iter().any(|e| e.transport.is_tls());
+        let any_cleartext = endpoints
+            .iter()
+            .any(|e| e.transport == LdapTransport::Cleartext);
+        if any_tls && any_cleartext {
+            return cfg_err(
+                "server URLs mix TLS (ldaps:// or StartTLS) and cleartext ldap:// endpoints; a \
+                 TLS failure would fail over to a cleartext bind. allow_cleartext_bind cannot be \
+                 combined with TLS endpoints: use TLS for every URL"
+                    .into(),
+            );
+        }
+
+        if any_tls && self.ca_path.as_deref().is_none_or(str::is_empty) {
             return cfg_err(
                 "ca_path is required for ldaps:// and StartTLS (the directory's issuing CA bundle)"
                     .into(),
@@ -432,7 +448,7 @@ impl LdapConfig {
             }
             ("ldap", true) => LdapTransport::StartTls,
             ("ldap", false) if self.allow_cleartext_bind => LdapTransport::Cleartext,
-            // RFC 4513 §5.1.3 / §6.3.1: simple Bind passwords must not cross
+            // RFC 4513 §5.1.3 / §6.3.3: simple Bind passwords must not cross
             // an unprotected connection without an explicit operator decision.
             ("ldap", false) => {
                 return Err(LdapError::Config(format!(
@@ -769,10 +785,20 @@ impl LdapPool {
         dn: &str,
         password: &str,
     ) -> Result<ldap3::LdapResult, LdapError> {
-        if endpoint.transport == LdapTransport::Cleartext && !self.config.allow_cleartext_bind {
-            return Err(LdapError::Config(
-                "refusing a simple bind over cleartext ldap://".into(),
-            ));
+        if endpoint.transport == LdapTransport::Cleartext {
+            if !self.config.allow_cleartext_bind {
+                return Err(LdapError::Config(
+                    "refusing a simple bind over cleartext ldap://".into(),
+                ));
+            }
+            // NIST SP 800-53 SC-8 exception: keep the exposure visible for
+            // the life of the process, not only at construction. The DN is
+            // escaped; the password is never logged.
+            warn!(
+                url = %LogEscaped(&endpoint.url),
+                dn = %LogEscaped(dn),
+                "LDAP simple bind sent over cleartext ldap:// (allow_cleartext_bind)"
+            );
         }
         ldap.with_timeout(self.op_timeout())
             .simple_bind(dn, password)
@@ -949,7 +975,7 @@ type UserAttrs = HashMap<String, Vec<String>>;
 ///
 /// Filled only after the user's own Bind succeeded, so growth needs valid
 /// credentials; capped at `max` entries and `ttl` age. When full, expired
-/// entries are evicted first, then one arbitrary entry. Concurrent inserts
+/// entries are evicted first, then the oldest live entry. Concurrent inserts
 /// can overshoot `max` by at most the number of inserts in flight.
 struct AttrCache {
     map: DashMap<String, (Instant, UserAttrs)>,
@@ -974,7 +1000,14 @@ impl AttrCache {
         if !self.map.contains_key(user) && self.map.len() >= self.max {
             self.map.retain(|_, (stored, _)| self.is_live(*stored, now));
             if self.map.len() >= self.max {
-                let victim = self.map.iter().next().map(|e| e.key().clone());
+                // Evict the oldest entry by insertion time, so an entry just
+                // inserted (and not yet read by `get_accept_attributes`) is
+                // never the victim while older ones remain.
+                let victim = self
+                    .map
+                    .iter()
+                    .min_by_key(|e| e.value().0)
+                    .map(|e| e.key().clone());
                 if let Some(key) = victim {
                     self.map.remove(&key);
                 }
@@ -1261,6 +1294,29 @@ mod fake_ldap {
         pub starttls_requests: AtomicUsize,
         pub starttls_kat_mismatches: AtomicUsize,
         pub searches: AtomicUsize,
+        /// (version, cipher suite, key-exchange group) of every completed
+        /// server-side handshake, as rustls reports them.
+        #[cfg(feature = "tls")]
+        pub negotiated: std::sync::Mutex<Vec<Negotiated>>,
+    }
+
+    /// What one TLS handshake negotiated.
+    #[cfg(feature = "tls")]
+    pub(super) type Negotiated = (
+        Option<rustls::ProtocolVersion>,
+        Option<rustls::CipherSuite>,
+        Option<rustls::NamedGroup>,
+    );
+
+    /// Record what the handshake on `conn` negotiated.
+    #[cfg(feature = "tls")]
+    fn record_negotiated(c: &Counters, conn: &rustls::ServerConnection) {
+        let negotiated = (
+            conn.protocol_version(),
+            conn.negotiated_cipher_suite().map(|s| s.suite()),
+            conn.negotiated_key_exchange_group().map(|g| g.name()),
+        );
+        c.negotiated.lock().unwrap().push(negotiated);
     }
 
     impl Counters {
@@ -1337,6 +1393,7 @@ mod fake_ldap {
                     .await
                 {
                     Ok(tls) => {
+                        record_negotiated(c, tls.get_ref().1);
                         let _ = serve(tls, script, c, true, None).await;
                     }
                     Err(_) => {
@@ -1353,6 +1410,7 @@ mod fake_ldap {
                         .await
                     {
                         Ok(tls) => {
+                            record_negotiated(c, tls.get_ref().1);
                             let _ = serve(tls, script, c, true, None).await;
                         }
                         Err(_) => {
@@ -1576,7 +1634,8 @@ mod tests {
                 assert!(msg.contains("ambiguous"), "unexpected message: {msg}");
                 assert!(msg.contains('2'), "unexpected message: {msg}");
             }
-            other => panic!("expected ambiguous Search error, got {other:?}"),
+            // No `{other:?}`: a UserNotFound would carry the username.
+            _ => panic!("expected ambiguous Search error"),
         }
     }
 
@@ -1917,7 +1976,7 @@ mod tests {
 
     // --- Construction-time validation (fails closed, no I/O) ---------------
 
-    // RFC 4513 §5.1.3 / §6.3.1: ldap:// without StartTLS is refused unless
+    // RFC 4513 §5.1.3 / §6.3.3: ldap:// without StartTLS is refused unless
     // the operator opts in, and the refusal happens before any connection.
     #[test]
     fn cleartext_ldap_refused_without_opt_in_and_never_connects() {
@@ -1951,6 +2010,97 @@ mod tests {
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].transport, LdapTransport::Cleartext);
         assert!(LdapAuthHandler::new(config).is_ok());
+    }
+
+    // SEC-001 / CRYPTO-002 (RFC 4513 §5.1.3 / §6.3.3): a list mixing TLS and
+    // cleartext endpoints is refused in either order even with the opt-in,
+    // because failover would let an attacker who breaks the TLS connection
+    // receive the Bind in cleartext. The error never echoes the URLs.
+    #[test]
+    fn mixed_tls_and_cleartext_urls_are_rejected_in_either_order() {
+        let secret = test_password();
+        let tls = "ldaps://dc1.example.com:636".to_string();
+        let clear = "ldap://dc2.example.com:389".to_string();
+        for urls in [
+            vec![tls.clone(), clear.clone()],
+            vec![clear.clone(), tls.clone()],
+        ] {
+            let config = LdapConfig {
+                url: String::new(),
+                urls,
+                allow_cleartext_bind: true,
+                ca_path: Some("/nonexistent/ca.pem".to_string()),
+                bind_dn: Some("cn=svc,dc=example,dc=com".to_string()),
+                bind_password: Some(secret.clone().into()),
+                ..LdapConfig::default()
+            };
+            let err = config.validate().unwrap_err();
+            assert!(matches!(err, LdapError::Config(_)));
+            let msg = err.to_string();
+            assert!(!msg.contains(&secret));
+            assert!(!format!("{err:?}").contains(&secret));
+            // A build without `tls` refuses the ldaps:// URL itself first.
+            #[cfg(feature = "tls")]
+            {
+                assert!(msg.contains("mix"));
+                assert!(!msg.contains("dc1.example.com") && !msg.contains("dc2.example.com"));
+            }
+            assert!(matches!(
+                LdapPool::new(config.clone()),
+                Err(LdapError::Config(_))
+            ));
+            assert!(matches!(
+                LdapAuthHandler::new(config),
+                Err(LdapError::Config(_))
+            ));
+        }
+        // `url` + a cleartext `urls` entry: `urls` replaces `url`, so only a
+        // mix inside the effective list matters; ldaps + ldap there is refused.
+        let config = LdapConfig {
+            url: tls.clone(),
+            urls: vec![clear, tls],
+            allow_cleartext_bind: true,
+            ca_path: Some("/nonexistent/ca.pem".to_string()),
+            ..LdapConfig::default()
+        };
+        assert!(matches!(config.validate(), Err(LdapError::Config(_))));
+    }
+
+    // Positive control: an all-cleartext list with the explicit opt-in is
+    // still accepted (lab use), and an all-TLS list needs no opt-in.
+    #[test]
+    fn uniform_cleartext_or_tls_url_lists_are_accepted() {
+        let config = LdapConfig {
+            url: String::new(),
+            urls: vec![
+                "ldap://127.0.0.1:1".to_string(),
+                "ldap://127.0.0.2:1".to_string(),
+            ],
+            allow_cleartext_bind: true,
+            ..LdapConfig::default()
+        };
+        let endpoints = config.endpoints().unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert!(
+            endpoints
+                .iter()
+                .all(|e| e.transport == LdapTransport::Cleartext)
+        );
+        assert!(LdapAuthHandler::new(config).is_ok());
+
+        #[cfg(feature = "tls")]
+        let config = LdapConfig {
+            url: String::new(),
+            urls: vec![
+                "ldaps://dc1.example.com:636".to_string(),
+                "ldaps://dc2.example.com:636".to_string(),
+            ],
+            allow_cleartext_bind: true,
+            ca_path: Some("/nonexistent/ca.pem".to_string()),
+            ..LdapConfig::default()
+        };
+        #[cfg(feature = "tls")]
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -2250,7 +2400,8 @@ mod tests {
             assert!(matches!(result, Err(LdapError::UserNotFound(_))));
         });
         let out = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
-        assert_eq!(out.matches('\n').count(), 1, "log output:\n{out}");
+        // No log dump in the message: it would carry the username.
+        assert_eq!(out.matches('\n').count(), 1);
         assert!(out.ends_with('\n'));
         assert!(out.contains("u\\nFORGED line"));
     }
@@ -2297,6 +2448,31 @@ mod tests {
         assert!(cache.get("live", t1).is_some());
         assert!(cache.get("new", t1).is_some());
         assert_eq!(cache.len(), 2);
+    }
+
+    // SEC-002: when full of live entries, the oldest insert is evicted, so
+    // the entry just written for an Access-Accept is never the victim. Enough
+    // keys that DashMap's hash order cannot coincide with insertion order.
+    #[test]
+    fn attr_cache_evicts_the_oldest_live_entry() {
+        const MAX: usize = 32;
+        let cache = AttrCache::new(Duration::from_secs(60), MAX);
+        let t0 = Instant::now();
+        let at = |i: usize| t0 + Duration::from_millis(u64::try_from(i).unwrap());
+        for i in 0..MAX {
+            cache.insert(&format!("user{i}"), attrs("g"), at(i));
+        }
+        // Each further insert evicts exactly the oldest remaining entry.
+        for i in MAX..MAX * 2 {
+            let now = at(i);
+            cache.insert(&format!("user{i}"), attrs("g"), now);
+            assert_eq!(cache.len(), MAX);
+            let oldest = i - MAX;
+            assert!(cache.get(&format!("user{oldest}"), now).is_none(), "{i}");
+            for kept in oldest + 1..=i {
+                assert!(cache.get(&format!("user{kept}"), now).is_some(), "{kept}");
+            }
+        }
     }
 
     // --- Against the fake directory (cleartext, explicit opt-in) ---------------
@@ -2395,6 +2571,175 @@ mod tests {
         assert!(matches!(result, Err(LdapError::Config(_))));
         assert_eq!(Counters::get(&counters.cleartext_binds), 0);
     }
+
+    // QA: the configuration as an operator loads it (JSON), and again after a
+    // serde round trip, never shows the bind password in any Debug form,
+    // while the value itself survives the round trip.
+    #[test]
+    fn deserialised_config_debug_is_redacted_after_round_trip() {
+        let pw = test_password();
+        let json = serde_json::json!({
+            "url": "ldaps://ldap.example.com:636",
+            "base_dn": "dc=example,dc=com",
+            "bind_dn": "cn=svc,dc=example,dc=com",
+            "bind_password": pw,
+        });
+        let loaded: LdapConfig = serde_json::from_value(json).unwrap();
+        let again: LdapConfig =
+            serde_json::from_str(&serde_json::to_string(&loaded).unwrap()).unwrap();
+        for config in [&loaded, &again] {
+            let forms = [
+                format!("{config:?}"),
+                format!("{config:#?}"),
+                format!("{:?}", Some(config.clone())),
+                format!("{:?}", config.bind_password),
+            ];
+            for shown in forms {
+                assert!(!shown.contains(&pw));
+                assert!(shown.contains("BindPassword(<redacted>)"));
+            }
+            assert_eq!(
+                config.bind_password.as_ref().map(BindPassword::expose),
+                Some(pw.as_str())
+            );
+        }
+    }
+
+    // QA: the handler wires attribute_cache_max_entries / _ttl_secs into its
+    // cache, and the bound holds through authenticate() (every search here
+    // resolves to the same entry, so each distinct name binds).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handler_attribute_cache_uses_configured_bound_and_ttl() {
+        let pw = test_password();
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.accounts = vec![(ALICE_DN.to_string(), pw.clone())];
+        let (port, counters) = fake_ldap::spawn(script).await;
+        let config = LdapConfig {
+            attribute_cache_max_entries: 1,
+            attribute_cache_ttl_secs: 7,
+            ..cleartext_config(port)
+        };
+        let handler = LdapAuthHandler::new(config).unwrap();
+        assert_eq!(handler.user_attrs_cache.max, 1);
+        assert_eq!(handler.user_attrs_cache.ttl, Duration::from_secs(7));
+
+        for name in ["alice", "bob", "carol"] {
+            assert!(handler.authenticate(name, &pw));
+            assert_eq!(handler.user_attrs_cache.len(), 1);
+        }
+        assert_eq!(Counters::get(&counters.searches), 3);
+        let now = Instant::now();
+        assert!(handler.user_attrs_cache.get("carol", now).is_some());
+        assert!(handler.user_attrs_cache.get("alice", now).is_none());
+
+        // A failed bind for a new name evicts nothing and adds nothing.
+        let wrong = [pw.as_str(), "x"].concat();
+        assert!(!handler.authenticate("dave", &wrong));
+        assert_eq!(handler.user_attrs_cache.len(), 1);
+        assert!(handler.user_attrs_cache.get("carol", now).is_some());
+    }
+
+    // QA: CR/LF in the User-Name (and in the directory's DN) cannot forge a
+    // log line on the real authenticate() path (search filter, DN, bind
+    // result and failure lines), and the password is never logged.
+    // RFC 4515 escaping leaves CR/LF in the filter, so only LogEscaped
+    // protects the `filter` field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crlf_username_through_handler_never_forges_a_log_line() {
+        let pw = test_password();
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.entry_dn = "uid=x\r\nFORGED-DN,dc=example,dc=com".to_string();
+        script.accounts = vec![(script.entry_dn.clone(), pw.clone())];
+        let (port, counters) = fake_ldap::spawn(script).await;
+        let handler = LdapAuthHandler::new(cleartext_config(port)).unwrap();
+
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer_sink = Arc::clone(&sink);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&writer_sink)))
+            .finish();
+        let _second_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let user = "u\r\nFORGED-USER";
+        let wrong = [pw.as_str(), "x"].concat();
+        let (denied, accepted) = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            (
+                handler.authenticate(user, &wrong),
+                handler.authenticate(user, &pw),
+            )
+        });
+        assert!(!denied);
+        assert!(accepted);
+        assert_eq!(Counters::get(&counters.searches), 2);
+
+        let out = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(!out.is_empty());
+        assert!(!out.contains('\r'));
+        assert!(!out.lines().any(|l| l.starts_with("FORGED")));
+        assert!(out.contains("u\\r\\nFORGED-USER"));
+        assert!(out.contains("x\\r\\nFORGED-DN"));
+        assert!(!out.contains(&pw));
+    }
+
+    // SEC-004 (NIST SP 800-53 SC-8 exception): with allow_cleartext_bind,
+    // every Bind sent over cleartext ldap:// (service and user) logs a
+    // warning, not only the construction-time one; the password never
+    // appears in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_cleartext_bind_logs_a_warning_without_the_password() {
+        let pw = test_password();
+        let svc_pw = [pw.as_str(), "-svc"].concat();
+        let svc_dn = "cn=svc,dc=example,dc=com";
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.accounts = vec![
+            (ALICE_DN.to_string(), pw.clone()),
+            (svc_dn.to_string(), svc_pw.clone()),
+        ];
+        let (port, counters) = fake_ldap::spawn(script).await;
+        let config = LdapConfig {
+            bind_dn: Some(svc_dn.to_string()),
+            bind_password: Some(svc_pw.clone().into()),
+            ..cleartext_config(port)
+        };
+        let handler = LdapAuthHandler::new(config).unwrap();
+
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer_sink = Arc::clone(&sink);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&writer_sink)))
+            .finish();
+        let _second_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let accepted = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            handler.authenticate("alice", &pw)
+        });
+        assert!(accepted);
+        // Service bind + user bind.
+        assert_eq!(Counters::get(&counters.cleartext_binds), 2);
+
+        let out = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("over cleartext ldap://"))
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|l| l.contains(svc_dn)));
+        assert!(warnings.iter().any(|l| l.contains(ALICE_DN)));
+        assert!(!out.contains(&pw));
+        assert!(!out.contains(&svc_pw));
+    }
 }
 
 /// TLS (ldaps:// and StartTLS) against the fake directory: verification,
@@ -2457,6 +2802,56 @@ mod tls_tests {
         let mut script = Script::new(mode);
         script.accounts = vec![(ALICE_DN.to_string(), pw.to_string())];
         script
+    }
+
+    /// CRYPTO-001: every handshake the fake directory completed negotiated
+    /// exactly the CNSA 2.0 profile (RFC 8446 §4.1.3 version and suite,
+    /// §4.2.8 group): TLS 1.3, TLS_AES_256_GCM_SHA384, ML-KEM-1024.
+    fn assert_negotiated_cnsa(counters: &Counters, handshakes: usize) {
+        let negotiated = counters.negotiated.lock().unwrap().clone();
+        assert_eq!(negotiated.len(), handshakes);
+        for n in negotiated {
+            assert_eq!(
+                n,
+                (
+                    Some(rustls::ProtocolVersion::TLSv1_3),
+                    Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384),
+                    Some(rustls::NamedGroup::MLKEM1024),
+                )
+            );
+        }
+    }
+
+    // CRYPTO-001: the client offer is the only CNSA 2.0 control on this link
+    // (ldap3 owns the stream, so there is no post-handshake gate), so pin it
+    // exactly, as RadSec's `client_config_offers_only_tls13_aes256_mlkem1024`
+    // does: TLS 1.3 only, TLS_AES_256_GCM_SHA384 only, ML-KEM-1024 only, no
+    // resumption, no 0-RTT, no ALPN, no client certificate, no key log.
+    #[test]
+    fn tls_config_offers_only_tls13_aes256_mlkem1024() {
+        let chain = gen_chain();
+        let paths = chain.write_to_tempdir();
+        let config = build_tls_config(&paths.ca).unwrap();
+        let provider = config.crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::MLKEM1024]);
+        let suites: Vec<_> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(suites, vec![rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        // The only suite is a TLS 1.3 suite, so TLS 1.2 cannot be offered.
+        assert!(provider.cipher_suites.iter().all(|s| s.version() == &TLS13));
+        assert!(!config.enable_early_data);
+        assert_eq!(
+            format!("{:?}", config.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+        assert!(config.alpn_protocols.is_empty());
+        assert!(!config.client_auth_cert_resolver.has_certs());
+        assert_eq!(
+            format!("{:?}", config.key_log),
+            format!("{:?}", rustls::NoKeyLog)
+        );
+        assert!(!config.enable_secret_extraction);
+        assert!(config.enable_sni);
     }
 
     /// The user bind fails for a reason other than bad credentials, records
@@ -2573,6 +2968,7 @@ mod tls_tests {
         assert!(pool.connect_for_auth(ALICE_DN, &pw).await.is_ok());
         assert_eq!(Counters::get(&counters.tls_binds), 1);
         assert_eq!(Counters::get(&counters.cleartext_binds), 0);
+        assert_negotiated_cnsa(&counters, 1);
         // A wrong password over TLS is an authentication failure, not a
         // transport failure.
         let wrong = [pw.as_str(), "x"].concat();
@@ -2580,6 +2976,7 @@ mod tls_tests {
             pool.connect_for_auth(ALICE_DN, &wrong).await,
             Err(LdapError::AuthFailed)
         ));
+        assert_negotiated_cnsa(&counters, 2);
     }
 
     // Plan test 18 (RFC 4513 §3.1.3): trusted CA but the certificate names
@@ -2593,6 +2990,72 @@ mod tls_tests {
         let (port, counters) = fake_ldap::spawn(script).await;
         let config = tls_config(format!("ldaps://localhost:{port}"), false, &paths);
         assert_tls_bind_fails_closed(config, &counters).await;
+    }
+
+    // QA: RFC 4513 §3.1.3 for StartTLS: the upgrade succeeds at the LDAP
+    // layer, the certificate chains to ca_path but names another host, so no
+    // Bind is sent in cleartext or TLS.
+    #[tokio::test]
+    async fn starttls_wrong_hostname_fails_closed() {
+        let pw = test_password();
+        let chain = gen_chain_with(&["other.example"], false);
+        let paths = chain.write_to_tempdir();
+        let script = alice_script(Mode::StartTls(fips_server(&chain)), &pw);
+        let (port, counters) = fake_ldap::spawn(script).await;
+        let config = tls_config(format!("ldap://localhost:{port}"), true, &paths);
+        assert!(config.verify_tls);
+        assert_tls_bind_fails_closed(config, &counters).await;
+        assert_eq!(Counters::get(&counters.starttls_requests), 1);
+        assert_eq!(Counters::get(&counters.starttls_kat_mismatches), 0);
+    }
+
+    // QA: through the full handler with a service account (pool acquire ->
+    // service bind -> search -> user bind), every TLS failure denies, and no
+    // service or user Bind and no Search ever reaches the directory, in
+    // cleartext or TLS. Nothing is cached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handler_with_service_bind_fails_closed_on_every_tls_failure() {
+        let pw = test_password();
+        let svc_pw = [pw.as_str(), "-svc"].concat();
+        let svc_dn = "cn=svc,dc=example,dc=com";
+        let trusted = gen_chain();
+        let trusted_paths = trusted.write_to_tempdir();
+        let untrusted = gen_chain();
+        let misnamed = gen_chain_with(&["other.example"], false);
+        let misnamed_paths = misnamed.write_to_tempdir();
+        let cases = [
+            (Mode::Ldaps(fips_server(&untrusted)), false, &trusted_paths),
+            (
+                Mode::StartTls(fips_server(&untrusted)),
+                true,
+                &trusted_paths,
+            ),
+            (Mode::Ldaps(fips_server(&misnamed)), false, &misnamed_paths),
+            (
+                Mode::StartTls(fips_server(&misnamed)),
+                true,
+                &misnamed_paths,
+            ),
+            (Mode::StartTlsRefused(2), true, &trusted_paths),
+        ];
+        for (case, (mode, starttls, paths)) in cases.into_iter().enumerate() {
+            let mut script = alice_script(mode, &pw);
+            script.accounts.push((svc_dn.to_string(), svc_pw.clone()));
+            let (port, counters) = fake_ldap::spawn(script).await;
+            let scheme = if starttls { "ldap" } else { "ldaps" };
+            let config = LdapConfig {
+                bind_dn: Some(svc_dn.to_string()),
+                bind_password: Some(svc_pw.clone().into()),
+                ..tls_config(format!("{scheme}://localhost:{port}"), starttls, paths)
+            };
+            let handler = LdapAuthHandler::new(config).unwrap();
+            assert!(!handler.authenticate("alice", &pw), "case {case}");
+            assert_eq!(Counters::get(&counters.tls_binds), 0, "case {case}");
+            assert_eq!(Counters::get(&counters.cleartext_binds), 0, "case {case}");
+            assert_eq!(Counters::get(&counters.searches), 0, "case {case}");
+            assert!(Counters::get(&counters.accepts) >= 1, "case {case}");
+            assert!(handler.user_attrs_cache.is_empty(), "case {case}");
+        }
     }
 
     // Plan test 19: StartTLS succeeds at the LDAP layer, then the server
@@ -2644,6 +3107,7 @@ mod tls_tests {
         assert_eq!(Counters::get(&counters.cleartext_binds), 0);
         assert_eq!(Counters::get(&counters.starttls_requests), 1);
         assert_eq!(Counters::get(&counters.starttls_kat_mismatches), 0);
+        assert_negotiated_cnsa(&counters, 1);
     }
 
     // End to end through the handler over StartTLS: service bind, search and
@@ -2670,11 +3134,13 @@ mod tls_tests {
         assert_eq!(Counters::get(&counters.cleartext_binds), 0);
         assert_eq!(Counters::get(&counters.searches), 1);
         assert_eq!(Counters::get(&counters.starttls_requests), 2);
+        assert_negotiated_cnsa(&counters, 2);
     }
 
     // Plan test 22: CNSA 2.0 downgrade negatives. The client offers only
-    // TLS 1.3 / ML-KEM-1024, so a TLS 1.2-only server and servers limited
-    // to X25519 or P-384 key exchange all fail, with no Bind sent.
+    // TLS 1.3 / AES-256-GCM / ML-KEM-1024, so a TLS 1.2-only server, servers
+    // limited to X25519, P-384 or X25519MLKEM768 key exchange, and a server
+    // limited to AES-128-GCM all fail, with no Bind sent.
     #[tokio::test]
     async fn non_cnsa_servers_fail_closed() {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -2696,6 +3162,27 @@ mod tls_tests {
                 &chain,
                 CryptoProvider {
                     kx_groups: vec![kx_group::SECP384R1],
+                    ..default_provider()
+                },
+                &[&TLS13],
+            ),
+            // CRYPTO-001: groups and suites a widened client offer would
+            // accept; the pinned offer shares none of them.
+            server_config(
+                &chain,
+                CryptoProvider {
+                    kx_groups: vec![kx_group::X25519MLKEM768],
+                    ..default_provider()
+                },
+                &[&TLS13],
+            ),
+            server_config(
+                &chain,
+                CryptoProvider {
+                    cipher_suites: vec![
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                    ],
+                    kx_groups: vec![kx_group::MLKEM1024],
                     ..default_provider()
                 },
                 &[&TLS13],
