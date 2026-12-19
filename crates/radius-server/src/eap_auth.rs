@@ -658,11 +658,12 @@ impl EapAuthHandler {
         }
     }
 
-    /// Start EAP-MD5 Challenge authentication
+    /// Start EAP-MD5 Challenge authentication.
+    ///
+    /// Outer EAP-MD5 is not implemented in the server; this deliberately
+    /// fails closed and rejects every attempt.
     #[allow(dead_code)]
     fn start_eap_md5(&self, _username: &str, _session_id: &str) -> AuthResult {
-        // EAP-MD5 implementation would go here
-        // For now, not implemented
         AuthResult::Reject
     }
 
