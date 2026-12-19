@@ -21,7 +21,7 @@ ARG IB_ALPINE=registry1.dso.mil/ironbank/opensource/alpinelinux/alpine:3.22
 # *-unknown-linux-musl host toolchain automatically (per build platform under buildx).
 FROM ${IB_ALPINE} AS chef
 USER root
-ARG RUST_VERSION=1.92.0
+ARG RUST_VERSION=1.94.0
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN apk add --no-cache \
         build-base musl-dev pkgconfig curl ca-certificates \

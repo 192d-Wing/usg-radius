@@ -241,6 +241,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Minimum supported Rust is now 1.94** (was 1.92), because sqlx 0.9
+  requires it. CI's test matrix, the server `Dockerfile` (`RUST_VERSION`)
+  and the interop image are bumped to match.
+- **sqlx 0.8 → 0.9.** sqlx 0.9 only accepts `'static` SQL text without an
+  explicit assertion. The PostgreSQL credential and attribute queries come
+  from the config file and bind the username as `$1`, so they are now
+  passed as `sqlx::AssertSqlSafe`. Usernames are never substituted into the
+  SQL text; the `query` doc comment that said otherwise is corrected.
 - `radius_proto::revocation`: `RevocationError::InvalidSignature` now carries a
   reason, `RevocationError::StaleCrl` and `RevocationError::PathBudgetExceeded`
   are new, `RevocationError::kind()` names the variant without its message, `CrlInfo` gains `issuer_raw` and

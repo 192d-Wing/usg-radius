@@ -78,7 +78,9 @@ pub struct PostgresConfig {
 
     /// SQL query to retrieve user credentials
     /// Must return columns: username, password_hash
-    /// The {username} placeholder will be replaced with the actual username
+    /// The username is passed as bind parameter `$1`; it is never substituted
+    /// into the SQL text, which is why the query is executed as operator-trusted
+    /// SQL (`sqlx::AssertSqlSafe`). Do not add string substitution here.
     ///
     /// Example for bcrypt: "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true"
     #[serde(default = "default_query")]
@@ -352,7 +354,10 @@ impl PostgresAuthHandler {
     async fn get_user_credentials(&self, username: &str) -> Result<String, PostgresError> {
         debug!(username = %username, "Querying database for user credentials");
 
-        let row = sqlx::query(&self.config.query)
+        // The SQL text comes from operator configuration, never from a request;
+        // the username is a bind parameter. sqlx 0.9 requires that assertion to
+        // be explicit for any non-'static query string.
+        let row = sqlx::query(sqlx::AssertSqlSafe(self.config.query.as_str()))
             .bind(username)
             .fetch_optional(&*self.pool)
             .await
@@ -379,7 +384,8 @@ impl PostgresAuthHandler {
         if let Some(query) = &self.config.attributes_query {
             debug!(username = %username, "Querying database for user attributes");
 
-            match sqlx::query(query)
+            // Operator-configured SQL; the username is bound, never interpolated.
+            match sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .bind(username)
                 .fetch_all(&*self.pool)
                 .await
