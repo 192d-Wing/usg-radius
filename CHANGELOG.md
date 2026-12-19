@@ -120,6 +120,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   §3.2, "Blast-RADIUS"). Access-Requests and Status-Server are now
   authenticated before anything else, so a packet failing the check also
   leaves the duplicate cache untouched (RFC 5080 §2.2.2).
+- **The LDAP backend escapes User-Name in the search filter (RFC 4515 §3,
+  CWE-90).** `LdapAuthHandler` substituted the User-Name into `search_filter`
+  unescaped, so a name such as `*` or `admin)(|(uid=*` rewrote the filter and
+  could select, and then bind as, a different directory entry. `*`, `(`, `)`,
+  `\` and NUL are now escaped as `\2a`, `\28`, `\29`, `\5c` and `\00` before
+  substitution, so the User-Name is always matched as a literal value.
+  Filter templates in the config are unchanged. The user DN is still taken
+  from the search result and never built from User-Name.
+- **The LDAP backend rejects an empty username or password before any bind
+  (RFC 4513 §5.1.2).** A PAP User-Password of all-zero octets decrypts to an
+  empty string, and a simple bind with a DN and an empty password is an
+  unauthenticated bind, which some directories report as success. That
+  allowed an Access-Accept without a password. An empty User-Name or password
+  now gets an Access-Reject without contacting the directory, and the user
+  bind path itself refuses an empty DN or password.
+- **An LDAP search that matches more than one entry is now rejected.** It
+  used to bind as whichever entry the directory returned first. See
+  *Changed* below.
 
 ### Added
 
@@ -249,6 +267,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the config file and bind the username as `$1`, so they are now
   passed as `sqlx::AssertSqlSafe`. Usernames are never substituted into the
   SQL text; the `query` doc comment that said otherwise is corrected.
+- **LDAP authentication fails when `search_filter` matches more than one
+  entry.** Before, the first entry returned was used, so a broad filter such
+  as `(|(uid={username})(mail={username}))` could authenticate a user as
+  someone else. Now the request gets an Access-Reject and a warning
+  (`ambiguous search result: N entries matched`) is logged. Operators whose
+  directory has duplicate values for the search attribute must narrow
+  `search_filter` or `base_dn` so that each User-Name matches exactly one
+  entry. LDAP referrals do not count as entries.
 - `radius_proto::revocation`: `RevocationError::InvalidSignature` now carries a
   reason, `RevocationError::StaleCrl` and `RevocationError::PathBudgetExceeded`
   are new, `RevocationError::kind()` names the variant without its message, `CrlInfo` gains `issuer_raw` and
