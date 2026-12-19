@@ -84,8 +84,16 @@ hyper-util = { version = "0.1", features = [
 # CLI
 clap = { version = "4.6", features = ["derive", "cargo"] }
 
-# LDAP
-ldap3 = "0.12"
+# LDAP. Default features off: the default `tls` feature is `tls-native`
+# (native-tls/OpenSSL), a second TLS stack. radius-server's `tls` feature turns
+# on `tls-rustls-aws-lc-rs` so LDAPS/StartTLS run on the same rustls +
+# aws-lc-rs stack as RadSec, with the usg-fips-tls provider supplied per
+# connection. The `sync` API is not used.
+ldap3 = { version = "0.12", default-features = false }
+
+# Zeroize-on-drop storage for configured secrets (`serde` for Zeroizing<String>
+# fields in deserialised config).
+zeroize = { version = "1.8", features = ["serde"] }
 
 # Database. The `macros` feature is intentionally omitted: the code uses only the
 # runtime `sqlx::query(...)` API (no compile-time `query!`/`FromRow`). Omitting it

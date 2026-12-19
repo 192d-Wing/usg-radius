@@ -97,10 +97,11 @@ Authenticate against LDAP or Active Directory servers. Best for:
     "url": "ldaps://ldap.example.com:636",
     "base_dn": "dc=example,dc=com",
     "bind_dn": "cn=radius-service,ou=service-accounts,dc=example,dc=com",
-    "bind_password": "${LDAP_BIND_PASSWORD}",
+    "bind_password": "REPLACE-ME-not-a-real-password",
     "search_filter": "(uid={username})",
     "attributes": ["dn", "cn", "uid", "memberOf"],
     "timeout": 10,
+    "ca_path": "/etc/radius/ldap-ca.pem",
     "verify_tls": true
   }
 }
@@ -114,14 +115,17 @@ Authenticate against LDAP or Active Directory servers. Best for:
     "url": "ldaps://dc1.corp.example.com:636",
     "base_dn": "dc=corp,dc=example,dc=com",
     "bind_dn": "CN=RADIUS Service,OU=Service Accounts,DC=corp,DC=example,DC=com",
-    "bind_password": "${AD_BIND_PASSWORD}",
+    "bind_password": "REPLACE-ME-not-a-real-password",
     "search_filter": "(sAMAccountName={username})",
     "attributes": ["dn", "cn", "sAMAccountName", "memberOf"],
     "timeout": 15,
+    "ca_path": "/etc/radius/ldap-ca.pem",
     "verify_tls": true
   }
 }
 ```
+
+`bind_password` is not expanded from `${VAR}` placeholders (only RADIUS shared secrets are). Replace the placeholder above by supplying the real password from a mounted secret when you build `LdapConfig`; see [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
 
 ### Features
 

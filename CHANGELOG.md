@@ -138,6 +138,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An LDAP search that matches more than one entry is now rejected.** It
   used to bind as whichever entry the directory returned first. See
   *Changed* below.
+- **The LDAP backend speaks LDAPS and StartTLS, and refuses cleartext
+  passwords by default (RFC 4513 §3.1.1, §5.1.3, §6.3.3).** Before, only
+  `ldap://` worked and every service and user bind sent its password in
+  cleartext. `ldaps://` URLs and `"starttls": true` now run on the same
+  rustls + aws-lc-rs stack as RadSec, through the `usg-fips-tls` provider:
+  TLS 1.3 only, TLS_AES_256_GCM_SHA384 only, ML-KEM-1024 only, no resumption
+  or early data. The server certificate is verified against the new `ca_path`
+  bundle, including the hostname (RFC 4513 §3.1.3). An untrusted certificate,
+  a wrong hostname or a server that refuses StartTLS fails the connection
+  before any Bind is sent, with no fallback to cleartext. A directory that
+  cannot negotiate this profile cannot be reached over TLS, and this includes
+  Active Directory (SChannel) and OpenSSL older than 3.5. See *Changed* for
+  what operators must set.
+- **`verify_tls` is enforced.** The key was accepted but never read, so
+  setting it to `true` checked nothing. `verify_tls: false` is now a
+  configuration error. Certificate verification cannot be turned off.
+- **A cleartext simple bind needs explicit opt-in.** An `ldap://` URL without
+  StartTLS is refused at construction unless `"allow_cleartext_bind": true`
+  is set. When it is set, every cleartext bind logs a warning (never the
+  password). A URL list that mixes TLS and cleartext endpoints is refused
+  even with the opt-in, so a failover cannot silently downgrade to
+  cleartext.
+- **The LDAP bind password is zeroized and redacted.** `bind_password` is
+  now a `BindPassword` (a `Zeroizing<String>`, serde-transparent). It is
+  wiped on drop and prints as `BindPassword(<redacted>)` in `Debug` output,
+  so `{:?}` of `LdapConfig` or of the whole server `Config` no longer prints
+  it. Configuration errors never carry it either. URLs with userinfo
+  (`ldap://user:pw@host`) are rejected without echoing the URL.
+- **The LDAP attribute cache is bounded and fills only after a successful
+  bind.** The per-user attribute cache had no size limit and was written at
+  search time, before the password was checked, so unauthenticated requests
+  could grow it without bound and an attacker could seed it for a name.
+  Entries are now cached only after the user bind succeeds, expire after
+  `attribute_cache_ttl_secs` (default 60), and are capped at
+  `attribute_cache_max_entries` (default 10000). When the cache is full,
+  expired entries are evicted first, then the oldest live entry.
+- **LDAP log lines and errors escape peer-controlled text (CWE-117).** The
+  User-Name, DNs, filters, group and mapping values, and directory error
+  text are escaped before they reach a log field or an `LdapError` message.
+  A `\r\n` in a User-Name can no longer forge a log line. This is separate
+  from the RFC 4515 filter escaping above, which does not cover CR or LF.
 
 ### Added
 
@@ -275,6 +316,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory has duplicate values for the search attribute must narrow
   `search_filter` or `base_dn` so that each User-Name matches exactly one
   entry. LDAP referrals do not count as entries.
+- **LDAP configuration is stricter (breaking for existing `ldap` configs).**
+  `LdapConfig` is validated before any connection. These are now errors:
+  an `ldap://` URL without `allow_cleartext_bind: true`, `ldaps://` combined
+  with `starttls`, a mix of TLS and cleartext URLs, TLS without a usable
+  `ca_path`, `verify_tls: false`, `ldapi://` or another scheme, a URL with no
+  host or with userinfo, an IPv6 literal host for TLS, a `bind_dn` without a
+  `bind_password` (or the reverse, or either one empty), an empty URL list,
+  and a zero `timeout`, `acquire_timeout`, `max_connections` or cache limit.
+  The default `url` is now `ldaps://localhost:636`. New keys are `starttls`,
+  `allow_cleartext_bind`, `ca_path`, `attribute_cache_ttl_secs` and
+  `attribute_cache_max_entries`. `examples/configs/ldap.json` and
+  `active-directory.json` set `ca_path` and `allow_cleartext_bind: false`.
+  Builds without the `tls` feature refuse `ldaps://` and StartTLS with an
+  error that names the feature. Note that `bind_password` is not expanded
+  from `${VAR}`, so supply it from a mounted secret. The `radius-server`
+  binary does not build an LDAP handler from its config file, so this
+  affects library users only.
+- **`LdapAuthHandler::new` and `LdapPool::new` return `Result`** (breaking
+  for library users). They used to return the value directly. They now
+  return `Err(LdapError::Config(_))` for an invalid configuration, so callers
+  need `?` or explicit handling. `LdapError` has the new `Config` variant,
+  and `BindPassword` is re-exported from `radius_server`.
+- **ldap3 is built without native-tls/OpenSSL.** The workspace's `ldap3`
+  used default features, which pulled in `native-tls`, `openssl` and
+  `openssl-sys` as a second TLS stack. It now uses `default-features = false`
+  and gets `tls-rustls-aws-lc-rs` through radius-server's `tls` feature.
+  `native-tls`, `tokio-native-tls`, `openssl`, `openssl-sys`,
+  `openssl-macros` and `foreign-types` are gone from `Cargo.lock`, and the
+  build has one rustls with aws-lc-rs as its only CryptoProvider. `zeroize`
+  (with `serde`) and `url` are new direct dependencies of radius-server.
 - `radius_proto::revocation`: `RevocationError::InvalidSignature` now carries a
   reason, `RevocationError::StaleCrl` and `RevocationError::PathBudgetExceeded`
   are new, `RevocationError::kind()` names the variant without its message, `CrlInfo` gains `issuer_raw` and

@@ -33,11 +33,14 @@
     "url": "ldaps://dc1.corp.example.com:636",
     "base_dn": "dc=corp,dc=example,dc=com",
     "bind_dn": "CN=RADIUS Service,OU=Service Accounts,DC=corp,DC=example,DC=com",
-    "bind_password": "${AD_BIND_PASSWORD}",
+    "_bind_password_note": "Not expanded: ${VAR} placeholders work only in RADIUS secrets. Supply the real password from a mounted secret when building LdapConfig; see docs/docs/backends/LDAP_INTEGRATION.md.",
+    "bind_password": "REPLACE-ME-not-a-real-password",
     "search_filter": "(sAMAccountName={username})",
     "attributes": ["dn", "cn", "sAMAccountName", "memberOf", "userPrincipalName"],
     "timeout": 15,
     "starttls": false,
+    "allow_cleartext_bind": false,
+    "ca_path": "/etc/radius/ldap-ca.pem",
     "verify_tls": true
   },
 

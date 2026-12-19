@@ -98,7 +98,7 @@ hop secret, Status-Server watchdog, home-server certificate revocation).
 
 - ✅ PostgreSQL authentication backend with connection pooling
 - ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256)
-- ✅ LDAP/Active Directory authentication with LDAPS
+- ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
 - ✅ Group membership queries and RADIUS attribute mapping
 - ✅ HTTP health checks (liveness/readiness probes)
@@ -688,8 +688,10 @@ The following legacy methods will **not** be implemented due to modern alternati
 ### LDAP/Active Directory ✅ COMPLETED
 
 - ✅ LDAP authentication backend
-- ✅ Active Directory integration
+- ⚠️ Active Directory integration: AD DS (SChannel) cannot negotiate TLS 1.3 with ML-KEM-1024, so it needs a conformant TLS-terminating proxy (see [LDAP_INTEGRATION.md](../backends/LDAP_INTEGRATION.md#directory-server-requirements))
 - ✅ LDAPS (LDAP over SSL/TLS) support
+- ✅ **Transport hardening** (unreleased): StartTLS (RFC 4511 §4.14), TLS through `usg-fips-tls` (TLS 1.3, AES-256-GCM-SHA384, ML-KEM-1024 only; native-tls removed), `ca_path` trust anchors with host-name check, `verify_tls = false` rejected, cleartext Bind only with `allow_cleartext_bind`, redacted and zeroized `bind_password`, bounded attribute cache filled after a successful Bind, escaped log fields
+  - Open: revocation check of the directory certificate, `allow_cleartext_bind` limited to loopback, user Binds bounded by `max_connections`, group attributes returned with the Accept instead of a User-Name-keyed cache, username canonicalization, building the handler from the `ldap` config block in the binary, live-directory tests
 - ✅ Flexible search filters and attribute retrieval
 - ✅ Service account binding
 - ✅ Anonymous bind support
