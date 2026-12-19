@@ -601,6 +601,19 @@ See [Management API Authentication](mgmt-api-auth.md) for the policy schema, con
 - ❌ EAP-TTLS and PEAP are not planned; use EAP-TLS or EAP-TEAP.
 - ✅ **MS-MPPE-Send-Key / MS-MPPE-Recv-Key** (RFC 2548 §2.4) are attached to the EAP Access-Accept, salt-encrypted under the client secret, so the NAS receives the PMK for the 802.11i 4-way handshake (since v0.11.0). The proxy re-encrypts them (and Tunnel-Password) for the NAS and re-keys User-Password / Message-Authenticator for the home server.
 
+## LDAP Backend
+
+The LDAP/Active Directory handler (`LdapAuthHandler`, a library API; the `radius-server` binary does not build one from the `ldap` config block) searches for the user with the operator's `search_filter`, then binds as the entry it found with the user's password:
+
+- ✅ **Filter injection (CWE-90)**: User-Name is escaped per RFC 4515 §3 (`*` `(` `)` `\` NUL become `\2a` `\28` `\29` `\5c` `\00`) before it replaces `{username}`, so it can only ever be an assertion value, never a wildcard or a new filter branch (unreleased).
+- ✅ **No unauthenticated bind**: an empty User-Name or password is rejected before any LDAP traffic; RFC 4513 §5.1.2 lets a server answer a bind with a name and an empty password as success (unreleased).
+- ✅ **No ambiguous identity**: a search that matches more than one entry is rejected rather than binding as the first one; the bind DN always comes from the search result, never from User-Name (unreleased).
+- ⚠️ These properties are shown by unit tests only; no test runs against a real directory server.
+- ⚠️ `verify_tls` is not applied and StartTLS is not supported. A simple bind over `ldap://` (the default URL is `ldap://localhost:389`) sends every user's password in cleartext: use `ldaps://`.
+- ⚠️ The per-user attribute cache is unbounded and keyed by the raw User-Name, and the authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see). `LdapConfig` derives `Debug` including `bind_password`; never debug-format the config.
+
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) for the full list.
+
 ## Future Enhancements
 
 Remaining security work:
@@ -609,6 +622,7 @@ Remaining security work:
 2. **EAP**: EAP-TEAP inner methods with real IMSK
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
+5. **LDAP**: apply `verify_tls`, refuse user binds over cleartext `ldap://`, bound the attribute cache, redact `bind_password` from `Debug`, and run the integration tests against a real directory
 
 ## Security Checklist
 
@@ -616,6 +630,7 @@ Before deploying to production:
 
 - [ ] RadSec transport enabled (`transport: "radsec"`) with a NAS client CA; `udp-insecure` only where unavoidable
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
+- [ ] LDAP backend (if used) reached over `ldaps://`, with a `search_filter` that matches exactly one entry per user
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client
