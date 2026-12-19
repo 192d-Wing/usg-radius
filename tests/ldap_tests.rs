@@ -4,27 +4,36 @@
 //! Note: Most tests are unit tests that don't require a real LDAP server.
 //! Integration tests with a real LDAP server would require Docker or similar setup.
 
-use radius_server::{LdapAuthHandler, LdapConfig};
+use radius_server::{BindPassword, LdapAuthHandler, LdapConfig, LdapError};
+
+/// Runtime-built password so no credential literal appears in source.
+fn test_password() -> String {
+    ["pw", "-", &std::process::id().to_string()].concat()
+}
+
+/// A committed test CA certificate, used as the `ca_path` trust anchor.
+fn test_ca_path() -> String {
+    format!("{}/tests/pki/ca/root-ca.crt", env!("CARGO_MANIFEST_DIR"))
+}
 
 #[test]
 fn test_ldap_handler_creation() {
     let config = LdapConfig {
-        url: "ldap://localhost:389".to_string(),
+        url: "ldaps://localhost:636".to_string(),
         base_dn: "dc=example,dc=com".to_string(),
         bind_dn: Some("cn=admin,dc=example,dc=com".to_string()),
-        bind_password: Some("admin_password".to_string()),
+        bind_password: Some(test_password().into()),
         search_filter: "(uid={username})".to_string(),
         attributes: vec!["dn".to_string(), "cn".to_string()],
         timeout: 10,
         verify_tls: true,
+        ca_path: Some(test_ca_path()),
         ..Default::default()
     };
 
-    let _handler = LdapAuthHandler::new(config.clone());
-
-    // Handler should be created successfully
-    // We can't test much without a real LDAP server, but we can verify creation
-    // Test passes if we reach this point without panicking
+    // Construction validates the configuration and loads the CA bundle;
+    // nothing is sent to the directory.
+    assert!(LdapAuthHandler::new(config).is_ok());
 }
 
 #[test]
@@ -35,7 +44,7 @@ fn test_ldap_config_serialization() {
         url: "ldaps://ldap.example.com:636".to_string(),
         base_dn: "dc=corp,dc=example,dc=com".to_string(),
         bind_dn: Some("cn=service,dc=corp,dc=example,dc=com".to_string()),
-        bind_password: Some("secret".to_string()),
+        bind_password: Some(test_password().into()),
         search_filter: "(sAMAccountName={username})".to_string(),
         attributes: vec!["dn".to_string(), "memberOf".to_string()],
         timeout: 15,
@@ -119,8 +128,12 @@ fn test_ldap_config_environment_variable_support() {
 
     let config: LdapConfig = serde_json::from_str(json).expect("Failed to parse");
 
-    // Password should contain the placeholder (expansion happens in Config, not LdapConfig)
-    assert_eq!(config.bind_password.as_ref().unwrap(), "${LDAP_PASSWORD}");
+    // The placeholder is kept verbatim: `${VAR}` is not expanded for
+    // bind_password (Config::from_file expands only RADIUS secrets).
+    let value = serde_json::to_value(&config).expect("Failed to serialize");
+    assert_eq!(value["bind_password"], "${LDAP_PASSWORD}");
+    // Debug output never shows it.
+    assert!(!format!("{config:?}").contains("LDAP_PASSWORD"));
 }
 
 #[test]
@@ -131,7 +144,7 @@ fn test_active_directory_config() {
         "url": "ldaps://dc1.corp.example.com:636",
         "base_dn": "dc=corp,dc=example,dc=com",
         "bind_dn": "CN=RADIUS Service,OU=Service Accounts,DC=corp,DC=example,DC=com",
-        "bind_password": "service_password",
+        "bind_password": "${AD_BIND_PASSWORD}",
         "search_filter": "(sAMAccountName={username})",
         "attributes": ["dn", "cn", "sAMAccountName", "memberOf", "userPrincipalName"],
         "timeout": 15,
@@ -155,7 +168,7 @@ fn test_openldap_config() {
         "url": "ldaps://ldap.example.com:636",
         "base_dn": "dc=example,dc=com",
         "bind_dn": "cn=radius-service,ou=service-accounts,dc=example,dc=com",
-        "bind_password": "service_password",
+        "bind_password": "${LDAP_BIND_PASSWORD}",
         "search_filter": "(uid={username})",
         "attributes": ["dn", "cn", "uid", "memberOf"],
         "timeout": 10,
@@ -247,8 +260,18 @@ async fn test_active_directory_authentication() {
 fn test_ldap_handler_implements_auth_handler() {
     use radius_server::AuthHandler;
 
-    let config = LdapConfig::default();
-    let handler = LdapAuthHandler::new(config);
+    // The default (ldaps:// with no ca_path) is refused at construction.
+    assert!(matches!(
+        LdapAuthHandler::new(LdapConfig::default()),
+        Err(LdapError::Config(_))
+    ));
+
+    let config = LdapConfig {
+        url: "ldap://127.0.0.1:1".to_string(),
+        allow_cleartext_bind: true,
+        ..Default::default()
+    };
+    let handler = LdapAuthHandler::new(config).expect("cleartext opt-in is accepted");
 
     // Verify the handler implements AuthHandler trait
     // This is a compile-time check, but we can call the methods
@@ -272,7 +295,7 @@ fn test_ldap_failover_config_multiple_urls() {
         ],
         "base_dn": "dc=example,dc=com",
         "bind_dn": "cn=admin,dc=example,dc=com",
-        "bind_password": "secret",
+        "bind_password": "${LDAP_BIND_PASSWORD}",
         "search_filter": "(uid={username})"
     }"#;
 
@@ -348,7 +371,7 @@ fn test_ldap_failover_active_directory_config() {
         ],
         "base_dn": "dc=corp,dc=example,dc=com",
         "bind_dn": "CN=RADIUS Service,OU=Service Accounts,DC=corp,DC=example,DC=com",
-        "bind_password": "service_password",
+        "bind_password": "${AD_BIND_PASSWORD}",
         "search_filter": "(sAMAccountName={username})",
         "attributes": ["dn", "cn", "sAMAccountName", "memberOf"],
         "timeout": 15,
@@ -375,19 +398,59 @@ fn test_ldap_failover_handler_creation() {
         ],
         base_dn: "dc=example,dc=com".to_string(),
         bind_dn: Some("cn=admin,dc=example,dc=com".to_string()),
-        bind_password: Some("admin_password".to_string()),
+        bind_password: Some(BindPassword::from(test_password())),
         search_filter: "(uid={username})".to_string(),
         attributes: vec!["dn".to_string(), "cn".to_string()],
         timeout: 10,
+        starttls: true,
+        allow_cleartext_bind: false,
+        ca_path: Some(test_ca_path()),
         verify_tls: true,
         max_connections: 10,
         acquire_timeout: 10,
         group_attribute: "memberOf".to_string(),
         group_attribute_mapping: std::collections::HashMap::new(),
+        attribute_cache_ttl_secs: 60,
+        attribute_cache_max_entries: 10_000,
     };
 
-    let _handler = LdapAuthHandler::new(config.clone());
+    // Both ldap:// servers are upgraded with StartTLS.
+    assert!(LdapAuthHandler::new(config).is_ok());
+}
 
-    // Handler should be created successfully with multiple servers
-    // Test passes if we reach this point without panicking
+/// The `ldap` block of a shipped example configuration.
+fn example_ldap_block(file: &str) -> serde_json::Value {
+    let path = format!("{}/examples/configs/{file}", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).expect("example config");
+    let mut root: serde_json::Value = serde_json::from_str(&text).expect("example JSON");
+    root["ldap"].take()
+}
+
+#[test]
+fn test_example_configs_build_handler_and_cleartext_is_refused() {
+    for file in ["ldap.json", "active-directory.json"] {
+        let mut block = example_ldap_block(file);
+        // The shipped ca_path points at a deployment location; use a test CA.
+        block["ca_path"] = serde_json::json!(test_ca_path());
+        let config: LdapConfig = serde_json::from_value(block.clone()).expect("ldap block");
+        assert!(config.validate().is_ok(), "{file}");
+        assert!(LdapAuthHandler::new(config).is_ok(), "{file}");
+
+        // Plain ldap:// without StartTLS or the opt-in fails closed.
+        block["url"] = serde_json::json!("ldap://ldap.example.com:389");
+        let config: LdapConfig = serde_json::from_value(block.clone()).expect("ldap block");
+        assert!(
+            matches!(LdapAuthHandler::new(config), Err(LdapError::Config(_))),
+            "{file}"
+        );
+
+        // verify_tls = false is rejected rather than honoured.
+        block["url"] = serde_json::json!("ldaps://ldap.example.com:636");
+        block["verify_tls"] = serde_json::json!(false);
+        let config: LdapConfig = serde_json::from_value(block).expect("ldap block");
+        assert!(
+            matches!(LdapAuthHandler::new(config), Err(LdapError::Config(_))),
+            "{file}"
+        );
+    }
 }

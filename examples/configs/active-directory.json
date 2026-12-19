@@ -38,6 +38,8 @@
     "attributes": ["dn", "cn", "sAMAccountName", "memberOf", "userPrincipalName"],
     "timeout": 15,
     "starttls": false,
+    "allow_cleartext_bind": false,
+    "ca_path": "/etc/radius/ldap-ca.pem",
     "verify_tls": true
   },
 

@@ -83,7 +83,7 @@ pub use audit::{AuditEntry, AuditEventType, AuditLogger};
 pub use cache::{Admission, RequestCache, RequestFingerprint};
 pub use config::{AccountingPort, AccountingPortMode, Client, Config, ConfigError, User};
 pub use eap_auth::EapAuthHandler;
-pub use ldap_auth::{LdapAuthHandler, LdapConfig, LdapError};
+pub use ldap_auth::{BindPassword, LdapAuthHandler, LdapConfig, LdapError};
 pub use policy::{
     AuthzProfile, Condition, Decision, Dictionary, Effect, Operator, PolicyConfig, PolicySet,
     ReplyAttribute, RequestContext, Rule, dictionary,
