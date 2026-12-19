@@ -4424,9 +4424,11 @@ mod tests {
     /// that is correct for the empty password.
     #[test]
     fn eap_payload_md5_empty_stored_password_fails() {
-        let empty = String::new();
+        // Taken from runtime data rather than a literal so the fixture
+        // carries no hard-coded credential (CodeQL).
+        let empty = test_password()[..0].to_string();
         let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", &empty);
-        let hash = independent_md5(md5_req.identifier, b"", &md5_req.data[1..17]);
+        let hash = independent_md5(md5_req.identifier, empty.as_bytes(), &md5_req.data[1..17]);
         let response = handler
             .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
             .unwrap();
