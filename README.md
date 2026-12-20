@@ -22,7 +22,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 ### Accounting Features (v0.4.0)
 
 - **Session Lifecycle Management**: Start, interim-update, and stop session tracking
-- **PostgreSQL Backend**: Production-ready async backend with connection pooling
+- **PostgreSQL Backend**: Async backend with connection pooling (library API; the binary keeps accounting in memory), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
 - **Comprehensive Attributes**: All RFC 2866 accounting attributes including gigaword counters
 - **Data Export**: CSV and JSON export functionality with automatic unit conversion
   - User usage aggregation (bandwidth and session statistics)

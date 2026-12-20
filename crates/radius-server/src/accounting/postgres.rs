@@ -4,6 +4,7 @@
 //! that stores accounting records and active sessions in a PostgreSQL database.
 
 use super::{AccountingHandler, AccountingResult, Session};
+use crate::pg_transport::{self, AccountingDatabaseConfig, PgConnectError, PgTransportPool};
 use radius_proto::{AccountingError, AttributeType, Packet};
 use sqlx::{PgPool, Row};
 use std::future::Future;
@@ -16,25 +17,60 @@ use std::pin::Pin;
 /// - `radius_sessions`: Active and completed sessions
 /// - `radius_accounting_events`: All accounting events for audit trail
 pub struct PostgresAccountingHandler {
+    /// Declared before `transport` so this handle drops first.
     pool: PgPool,
+    /// The verified transport that owns `pool` when built by [`Self::connect`].
+    transport: Option<PgTransportPool>,
 }
 
 impl PostgresAccountingHandler {
-    /// Create a new PostgreSQL accounting handler
+    /// Create a handler around a caller-supplied pool.
+    ///
+    /// Transport security is then the caller's responsibility: this crate
+    /// enables no sqlx TLS feature. Use [`Self::connect`] for the verified
+    /// TLS 1.3 / ML-KEM-1024 transport.
     ///
     /// # Arguments
     /// * `pool` - PostgreSQL connection pool
     pub fn new(pool: PgPool) -> Self {
-        PostgresAccountingHandler { pool }
+        PostgresAccountingHandler {
+            pool,
+            transport: None,
+        }
     }
 
-    /// Create a new handler from a database URL
-    ///
-    /// # Arguments
-    /// * `database_url` - PostgreSQL connection URL (e.g., "postgresql://user:pass@localhost/radius")
-    pub async fn from_url(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPool::connect(database_url).await?;
-        Ok(Self::new(pool))
+    /// Validate `config` and connect through [`pg_transport::connect_pool`]
+    /// (TLS to a server verified against `ca_path`, or the `allow_cleartext`
+    /// lab opt-in). One connection is opened here, so TLS, CA, host name and
+    /// authentication failures surface at construction. Must be called inside
+    /// a Tokio runtime.
+    pub async fn connect(config: &AccountingDatabaseConfig) -> Result<Self, PgConnectError> {
+        config.validate()?;
+        let transport = pg_transport::connect_pool(
+            &config.connection,
+            config.max_connections,
+            std::time::Duration::from_secs(config.acquire_timeout_secs),
+        )
+        .await?;
+        Ok(PostgresAccountingHandler {
+            pool: transport.pool().clone(),
+            transport: Some(transport),
+        })
+    }
+
+    /// TLS parameters of the most recent bridged connection (`None` for a
+    /// caller-supplied pool or the cleartext path).
+    #[cfg(feature = "tls")]
+    pub fn last_negotiated(&self) -> Option<pg_transport::Negotiated> {
+        self.transport.as_ref().and_then(|t| t.last_negotiated())
+    }
+
+    /// Close the pool, then stop the TLS bridge (if any).
+    pub async fn close(self) {
+        self.pool.close().await;
+        if let Some(transport) = self.transport {
+            transport.close().await;
+        }
     }
 
     /// Run database migrations to create the required schema
@@ -69,8 +105,10 @@ impl PostgresAccountingHandler {
         .execute(&self.pool)
         .await?;
 
-        // Create indexes for sessions table
-        sqlx::query(
+        // Create indexes for sessions table. Several statements in one string
+        // need the simple-query protocol (`raw_sql`): PostgreSQL refuses
+        // multiple commands in a prepared statement, which `query` would use.
+        sqlx::raw_sql(
             r#"
             CREATE INDEX IF NOT EXISTS idx_sessions_username ON radius_sessions(username);
             CREATE INDEX IF NOT EXISTS idx_sessions_nas_ip ON radius_sessions(nas_ip);
@@ -106,7 +144,7 @@ impl PostgresAccountingHandler {
         .await?;
 
         // Create indexes for events table
-        sqlx::query(
+        sqlx::raw_sql(
             r#"
             CREATE INDEX IF NOT EXISTS idx_events_session_id ON radius_accounting_events(session_id);
             CREATE INDEX IF NOT EXISTS idx_events_username ON radius_accounting_events(username);
@@ -1393,14 +1431,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_postgres_handler_basic() {
-        // This test requires a running PostgreSQL instance
-        // Set DATABASE_URL environment variable to test:
-        // DATABASE_URL=postgresql://user:pass@localhost/test_radius cargo test --package radius-server -- --ignored
+        // This test requires a running PostgreSQL instance. Set PGTEST_HOST,
+        // PGTEST_PORT, PGTEST_USER, PGTEST_PASSWORD, PGTEST_DB and (for TLS)
+        // PGTEST_CA, then: cargo test -p radius-server -- --ignored
 
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1427,10 +1462,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_postgres_aggregation_queries() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1606,10 +1638,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_postgres_cleanup_old_data() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1725,10 +1754,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_export_user_usage_csv() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1795,10 +1821,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_export_sessions_csv() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1890,10 +1913,7 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_generate_usage_report_json() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost/test_radius".to_string());
-
-        let handler = PostgresAccountingHandler::from_url(&database_url)
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
             .expect("Failed to connect to database");
 
@@ -1963,5 +1983,134 @@ mod tests {
             .execute(&handler.pool)
             .await
             .expect("Failed to clean up test data");
+    }
+
+    // ---------------------------------------------------------------------
+    // QA additions (plan §8 gap analysis): `connect` without a database.
+    // ---------------------------------------------------------------------
+
+    fn qa_sentinel() -> String {
+        ["acct-sentinel-", &std::process::id().to_string()].concat()
+    }
+
+    fn qa_config(conn: pg_transport::PgConnectionConfig) -> AccountingDatabaseConfig {
+        AccountingDatabaseConfig {
+            connection: conn,
+            max_connections: 2,
+            acquire_timeout_secs: 3,
+        }
+    }
+
+    fn qa_cleartext() -> pg_transport::PgConnectionConfig {
+        pg_transport::PgConnectionConfig {
+            host: "127.0.0.1".into(),
+            password: qa_sentinel().into(),
+            allow_cleartext: true,
+            connect_timeout_secs: 2,
+            ..Default::default()
+        }
+    }
+
+    fn qa_closed_port() -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    async fn qa_connect_err(config: &AccountingDatabaseConfig) -> PgConnectError {
+        match PostgresAccountingHandler::connect(config).await {
+            Err(e) => {
+                assert!(!e.to_string().contains(&qa_sentinel()), "{e}");
+                assert!(!format!("{e:?}").contains(&qa_sentinel()), "{e:?}");
+                e
+            }
+            Ok(_) => panic!("expected an error, got a handler"),
+        }
+    }
+
+    // Invalid blocks are refused before any I/O: no CA without the opt-in,
+    // CA together with the opt-in, zero pool bounds.
+    #[tokio::test]
+    async fn connect_refuses_invalid_config_before_io() {
+        let no_ca = pg_transport::PgConnectionConfig {
+            allow_cleartext: false,
+            ..qa_cleartext()
+        };
+        let both = pg_transport::PgConnectionConfig {
+            ca_path: Some("/nonexistent/ca.pem".into()),
+            ..qa_cleartext()
+        };
+        for (config, want) in [
+            (
+                qa_config(no_ca),
+                "accounting_database.connection.ca_path is required",
+            ),
+            (qa_config(both), "mutually exclusive"),
+            (
+                AccountingDatabaseConfig {
+                    max_connections: 0,
+                    ..qa_config(qa_cleartext())
+                },
+                "accounting_database.max_connections",
+            ),
+            (
+                AccountingDatabaseConfig {
+                    acquire_timeout_secs: 0,
+                    ..qa_config(qa_cleartext())
+                },
+                "accounting_database.acquire_timeout_secs",
+            ),
+        ] {
+            let e = qa_connect_err(&config).await;
+            assert!(
+                matches!(&e, PgConnectError::Config(m) if m.contains(want)),
+                "{e}"
+            );
+        }
+    }
+
+    // Cleartext opt-in to a closed port: Connect error, no handler.
+    #[tokio::test]
+    async fn connect_cleartext_unreachable_fails_closed() {
+        let config = qa_config(pg_transport::PgConnectionConfig {
+            port: qa_closed_port(),
+            ..qa_cleartext()
+        });
+        let e = qa_connect_err(&config).await;
+        assert!(matches!(e, PgConnectError::Connect(_)), "{e}");
+    }
+
+    // TLS to a closed port: the bridge's TCP failure is reported as a TLS
+    // failure (not a generic sqlx error), with no handler.
+    #[cfg(all(feature = "tls", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_tls_unreachable_fails_closed() {
+        let chain = crate::test_pki::gen_chain();
+        let paths = chain.write_to_tempdir();
+        let config = qa_config(pg_transport::PgConnectionConfig {
+            port: qa_closed_port(),
+            allow_cleartext: false,
+            ca_path: Some(paths.ca.clone()),
+            ..qa_cleartext()
+        });
+        let e = qa_connect_err(&config).await;
+        assert!(
+            matches!(
+                e,
+                PgConnectError::Tls(pg_transport::PgTlsFailure::Connect(_))
+            ),
+            "{e}"
+        );
+    }
+
+    // A caller-supplied pool reports no negotiated TLS parameters.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn caller_supplied_pool_has_no_negotiated_tls() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let handler = PostgresAccountingHandler::new(pool);
+        assert!(handler.last_negotiated().is_none());
+        handler.close().await;
     }
 }

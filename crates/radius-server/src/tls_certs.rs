@@ -47,3 +47,58 @@ pub enum RootStoreError {
     #[error("CA certificate rejected: {0}")]
     Cert(#[from] rustls::Error),
 }
+
+/// Build the CNSA 2.0 TLS client configuration shared by the outbound backend
+/// connections (LDAP, PostgreSQL): the usg-fips-tls aws-lc-rs provider
+/// (`TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only), TLS 1.3 only, webpki
+/// server verification anchored at the `ca_path` bundle alone (no OS or web
+/// PKI roots; SAN match on the server name, no CN fallback, RFC 9525), no
+/// client certificate and no resumption, so every connection re-verifies the
+/// certificate. rustls aborts a handshake in which the server selects a
+/// parameter that was not offered (RFC 8446 §4.1.3, §4.2.8), so nothing weaker
+/// can be negotiated. Callers that own the TLS stream also run
+/// `usg_fips_tls::params::enforce_fips_parameters` after the handshake.
+///
+/// # Errors
+/// [`CnsaClientConfigError`] if the CA bundle cannot be read, is empty or holds
+/// a rejected certificate, or if rustls refuses the protocol set.
+pub fn cnsa_client_config(ca_path: &str) -> Result<rustls::ClientConfig, CnsaClientConfigError> {
+    use rustls::client::{Resumption, WebPkiServerVerifier};
+    use rustls::version::TLS13;
+    use std::sync::Arc;
+
+    let provider = usg_fips_tls::provider::fips_provider_arc();
+    let roots = load_root_store(ca_path)?;
+    // `build()` fails on an empty root store, so an empty bundle is caught here.
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()?;
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(CnsaClientConfigError::Tls)?
+        .with_webpki_verifier(verifier)
+        .with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+/// Error building the CNSA client configuration ([`cnsa_client_config`]).
+#[derive(Debug, thiserror::Error)]
+pub enum CnsaClientConfigError {
+    /// The CA bundle could not be loaded.
+    #[error("{0}")]
+    RootStore(#[from] RootStoreError),
+    /// The verifier refused the trust anchors (for example, none were loaded).
+    #[error("{0}")]
+    Verifier(#[from] rustls::client::VerifierBuilderError),
+    /// rustls refused the protocol versions for the provider.
+    #[error("{0}")]
+    Tls(rustls::Error),
+}
+
+impl CnsaClientConfigError {
+    /// Whether the error is about the CA bundle (as opposed to the TLS stack).
+    pub fn is_ca_error(&self) -> bool {
+        !matches!(self, CnsaClientConfigError::Tls(_))
+    }
+}

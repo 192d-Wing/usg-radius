@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Interop test driver. Generates the test PKI, builds the three images, starts
+# Interop test driver. Generates the test PKI, builds the images, starts
 # FreeRADIUS and the usg-radius instances (proxy, home, home with a forged CRL), runs the checks in the `nas`
-# container (eapol_test + radclient) and tears everything down.
+# container (eapol_test + radclient), starts the two PostgreSQL 18 servers and
+# runs the PostgreSQL TLS bridge checks in the `pg-probe` container (scenario
+# 18), and tears everything down.
 #
 #   tests/interop/run.sh            # build, run, tear down; exit 0 iff all checks pass
+#   INTEROP_SUITE=pg tests/interop/run.sh   # only the PostgreSQL TLS scenario (no FreeRADIUS/eapol_test)
 #   KEEP=1 tests/interop/run.sh     # leave the servers running afterwards
 #   LOGS=1 tests/interop/run.sh     # always print the servers' logs
 #   DOCKER="limactl shell myvm docker" tests/interop/run.sh   # explicit docker CLI
@@ -45,21 +48,44 @@ if [[ -z "${DOCKER:-}" ]]; then
     fi
 fi
 
+# all: the RADIUS/EAP scenarios and the PostgreSQL TLS scenario; pg: the latter only.
+INTEROP_SUITE=${INTEROP_SUITE:-all}
+case $INTEROP_SUITE in
+    all | pg) ;;
+    *) echo "run.sh: INTEROP_SUITE must be 'all' or 'pg' (got '$INTEROP_SUITE')" >&2; exit 2 ;;
+esac
+suite_has_radius() { [[ $INTEROP_SUITE == all ]]; }
+suite_has_pg() { [[ $INTEROP_SUITE == all || $INTEROP_SUITE == pg ]]; }
+
 INTEROP_PROJECT=${INTEROP_PROJECT:-usg-radius-interop-$(printf '%08x' "$(printf %s "$PWD" | cksum | cut -d' ' -f1)")-$$}
 RUN_DIR=$PWD/.runs/$INTEROP_PROJECT
 # Compose reads the per-run values from an env file rather than the
 # environment, which `limactl shell` does not forward into the VM. Files the VM
 # reads are written once and never rewritten: Lima's virtiofs mount can serve
 # the old size of a file rewritten a moment earlier, which truncates it.
+# The PostgreSQL role passwords (scenario 18) are made here, per run, so none
+# is written in the repository; the env file is all that carries them, to the
+# postgres containers (init.sh) and the pg-probe container.
+pg_password() { openssl rand -hex 18; }
+PG_SUPERUSER_PASSWORD=$(pg_password) PG_RADIUS_PASSWORD=$(pg_password) PG_ACCT_PASSWORD=$(pg_password)
+PG_CLEAR_PASSWORD=$(pg_password) PG_MD5_PASSWORD=$(pg_password)
 write_env() { # write_env <file>
     ENV_FILE=$1
     mkdir -p "$(dirname "$ENV_FILE")"
-    printf 'INTEROP_PROJECT=%s\nINTEROP_CERTS=%s\nINTEROP_CONF=%s\nINTEROP_NET=%s\n' \
-        "$INTEROP_PROJECT" "$RUN_DIR/certs" "${NET_DIR:-.}" "${INTEROP_NET:-10.77.0}" > "$ENV_FILE"
+    (
+        umask 077
+        printf 'INTEROP_PROJECT=%s\nINTEROP_CERTS=%s\nINTEROP_CONF=%s\nINTEROP_NET=%s\n' \
+            "$INTEROP_PROJECT" "$RUN_DIR/certs" "${NET_DIR:-.}" "${INTEROP_NET:-10.77.0}"
+        printf 'PG_SUPERUSER_PASSWORD=%s\nPG_RADIUS_PASSWORD=%s\nPG_ACCT_PASSWORD=%s\nPG_CLEAR_PASSWORD=%s\nPG_MD5_PASSWORD=%s\n' \
+            "$PG_SUPERUSER_PASSWORD" "$PG_RADIUS_PASSWORD" "$PG_ACCT_PASSWORD" "$PG_CLEAR_PASSWORD" "$PG_MD5_PASSWORD"
+    ) > "$ENV_FILE"
 }
 write_env "$RUN_DIR/build.env"
 compose() { ${DOCKER} compose -p "$INTEROP_PROJECT" --env-file "$ENV_FILE" -f "$PWD/compose.yaml" "$@"; }
-echo "run.sh: compose project $INTEROP_PROJECT, run directory $RUN_DIR"
+echo "run.sh: compose project $INTEROP_PROJECT, suite $INTEROP_SUITE, run directory $RUN_DIR"
+SERVICES=()
+suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl)
+suite_has_pg && SERVICES+=(postgres postgres-classic)
 
 ./gen-certs.sh "$RUN_DIR/certs"
 
@@ -67,12 +93,12 @@ cleanup() {
     status=$?
     trap '' INT TERM HUP # a second ^C must not cut the teardown short
     mkdir -p "$RUN_DIR/logs"
-    for service in freeradius usg-proxy usg-home usg-home-badcrl; do
+    for service in "${SERVICES[@]}"; do
         compose logs --no-color --timestamps "$service" > "$RUN_DIR/logs/$service.log" 2>&1 || true
     done
     if [[ $status -ne 0 || -n "${LOGS:-}" ]]; then
-        echo; echo "===== server logs (freeradius, usg-proxy, usg-home, usg-home-badcrl) ====="
-        compose logs --no-color --tail="${LOG_TAIL:-400}" freeradius usg-proxy usg-home usg-home-badcrl || true
+        echo; echo "===== server logs (${SERVICES[*]}) ====="
+        compose logs --no-color --tail="${LOG_TAIL:-400}" "${SERVICES[@]}" || true
     fi
     if [[ -z "${KEEP:-}" ]]; then
         compose --profile test down --remove-orphans --volumes --rmi all --timeout 2 >/dev/null 2>&1 || true
@@ -92,8 +118,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 echo "== building images"
-compose --profile test build
-echo "== starting FreeRADIUS, usg-radius proxy, usg-radius home (and home with a forged CRL)"
+if suite_has_radius; then
+    compose --profile test build
+else
+    # pg-probe and usg-proxy share the usg-radius image; postgres-classic uses postgres's.
+    compose build postgres usg-proxy
+fi
+echo "== starting ${SERVICES[*]}"
 # The servers' configs hold the addresses, so they are rendered for the /24
 # this run gets, into a new directory per attempt (net-<prefix>-<pid>/, with
 # its compose.env). Docker refuses a subnet that overlaps an existing network,
@@ -127,7 +158,7 @@ for INTEROP_NET in ${candidates[@]+"${candidates[@]}"}; do
     write_env "$NET_DIR/compose.env"
     # --force-recreate: a fresh container per run even with a reused
     # INTEROP_PROJECT, so the probe check below reads this run's proxy log.
-    if out=$(compose up -d --force-recreate freeradius usg-proxy usg-home usg-home-badcrl 2>&1); then
+    if out=$(compose up -d --force-recreate "${SERVICES[@]}" 2>&1); then
         echo "$out"; started=1; break
     fi
     if ! grep -qi 'overlaps' <<<"$out"; then echo "$out" >&2; exit 1; fi
@@ -136,6 +167,9 @@ for INTEROP_NET in ${candidates[@]+"${candidates[@]}"}; do
 done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
+
+# Scenarios 1-17 (body left unindented to keep it diffable against history).
+radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
 
@@ -244,3 +278,60 @@ host_check "usg-proxy logged the RadSec link to freeradius-radsec as established
     link_established "$proxy_log"
 host_check "usg-proxy negotiated ML-KEM-1024 on that link (group=Some(MLKEM1024), FIPS 203)" \
     link_negotiated_mlkem1024 "$proxy_log"
+}
+
+# Scenario 18: radius-server's PostgreSQL TLS bridge (pg_tls_probe in the
+# pg-probe container) against postgres (CNSA profile) and postgres-classic.
+pg_checks() {
+echo "== waiting for postgres and postgres-classic to accept TCP connections"
+compose up -d --wait --wait-timeout 180 postgres postgres-classic
+echo "== running PostgreSQL TLS checks in the pg-probe container"
+compose run --rm --no-deps pg-probe
+
+# The server's own record of the sessions (log_connections), which the probe
+# cannot see: every role that authenticated did so inside a TLS 1.3 /
+# TLS_AES_256_GCM_SHA384 session, and the roles the bridge's gate refused
+# (cleartext and MD5 password requests) never authenticated at all.
+echo "== checking the PostgreSQL servers' connection logs"
+local pg_log classic_log
+pg_log=$(compose logs --no-color postgres 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
+classic_log=$(compose logs --no-color postgres-classic 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
+pg_check() { # <description> <command...>: PASS, or FAIL and exit 1
+    local desc=$1; shift
+    if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; else echo "FAIL  $desc" >&2; exit 1; fi
+}
+authorized_tls13() { # <role>: a connection authorized for it over TLS 1.3 + AES-256-GCM-SHA384
+    grep -E "connection authorized: user=$1 database=radius .*SSL enabled \(protocol=TLSv1\.3, cipher=TLS_AES_256_GCM_SHA384" <<<"$pg_log"
+}
+only_tls() { # <role>: every connection authorized for it says "SSL enabled"
+    # Captured, then grepped (no pipe): see probe_answered for the pipefail reason.
+    local lines
+    lines=$(grep -E "connection authorized: user=$1 " <<<"$pg_log") || return 0
+    ! grep -qv "SSL enabled" <<<"$lines"
+}
+never_authorized() { # <role> <log>
+    ! grep -qE "connection authorized: user=$1 " <<<"$2"
+}
+pg_check "postgres authorized radius over TLSv1.3 / TLS_AES_256_GCM_SHA384 (server log)" authorized_tls13 radius
+pg_check "postgres authorized radius_acct over TLSv1.3 / TLS_AES_256_GCM_SHA384 (server log)" authorized_tls13 radius_acct
+pg_check "postgres authorized radius only inside TLS" only_tls radius
+pg_check "postgres authorized radius_acct only inside TLS" only_tls radius_acct
+pg_check "postgres never authorized radius_clear (the bridge dropped the cleartext-password request, code 3)" \
+    never_authorized radius_clear "$pg_log"
+pg_check "postgres never authorized radius_md5 (the bridge dropped the MD5 request, code 5)" \
+    never_authorized radius_md5 "$pg_log"
+pg_check "postgres-classic never authorized radius (no ML-KEM-1024, so no TLS session and no fallback)" \
+    never_authorized radius "$classic_log"
+# The TLS alerts the bridge sent, as the server's OpenSSL saw them: N1 aborted
+# with unknown_ca, N2 with bad_certificate (rustls's alert for a name
+# mismatch), and the classic server found no key share it could use (N3).
+pg_check "postgres saw the bridge abort with an unknown_ca alert (N1, server side)" \
+    grep -q 'could not accept SSL connection: tlsv1 alert unknown ca' <<<"$pg_log"
+pg_check "postgres saw the bridge abort with a bad_certificate alert (N2, server side)" \
+    grep -q 'could not accept SSL connection: ssl/tls alert bad certificate' <<<"$pg_log"
+pg_check "postgres-classic found no usable key share in the bridge's ClientHello (N3, server side)" \
+    grep -q 'could not accept SSL connection: no suitable key share' <<<"$classic_log"
+}
+
+if suite_has_radius; then radius_checks; fi
+if suite_has_pg; then pg_checks; fi

@@ -125,7 +125,7 @@ Authenticate against LDAP or Active Directory servers. Best for:
 }
 ```
 
-`bind_password` is not expanded from `${VAR}` placeholders (only RADIUS shared secrets are). Replace the placeholder above by supplying the real password from a mounted secret when you build `LdapConfig`; see [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
+`bind_password` is not expanded from `${VAR}` placeholders (only the RADIUS shared secrets and the PostgreSQL `password` fields are). Replace the placeholder above by supplying the real password from a mounted secret when you build `LdapConfig`; see [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
 
 ### Features
 
@@ -169,7 +169,14 @@ Store user credentials in a PostgreSQL database. Best for:
 ```json
 {
   "postgres": {
-    "url": "postgresql://radius:${DB_PASSWORD}@localhost:5432/radius",
+    "connection": {
+      "host": "db.example.mil",
+      "port": 5432,
+      "database": "radius",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
@@ -178,6 +185,8 @@ Store user credentials in a PostgreSQL database. Best for:
   }
 }
 ```
+
+The `usg-radius` binary validates this block but does not yet build a PostgreSQL handler from it; applications that embed the library construct `PostgresAuthHandler::new(config)`. Every connection uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and ML-KEM-1024, verified against `ca_path` only with a host-name check, so the database server must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with SCRAM-SHA-256 passwords; MD5 and cleartext password authentication are refused. The URL form (`url`) is no longer accepted, and cleartext needs an explicit `allow_cleartext: true`. `${DB_PASSWORD}` is expanded from the environment. See [POSTGRES_INTEGRATION.md](POSTGRES_INTEGRATION.md) for the server requirements, migration from the URL form and Kubernetes guidance.
 
 ### Features
 
@@ -188,6 +197,7 @@ Store user credentials in a PostgreSQL database. Best for:
 ✅ Connection pooling
 ✅ Bcrypt password hashing
 ✅ Audit logging support
+✅ TLS 1.3 / ML-KEM-1024 transport, CA-only trust, fail closed (unreleased)
 
 ### Use Cases
 
@@ -348,7 +358,7 @@ Consider if you need to migrate or can keep LDAP. If migrating:
 | Security Feature | File-Based | LDAP/AD | PostgreSQL |
 |-----------------|------------|---------|------------|
 | **Password Hashing** | ❌ Plain | ✅ LDAP | ✅ bcrypt |
-| **Encrypted Transport** | N/A | ✅ LDAPS | ✅ SSL/TLS |
+| **Encrypted Transport** | N/A | ✅ LDAPS / StartTLS (TLS 1.3, ML-KEM-1024) | ✅ TLS 1.3, ML-KEM-1024 (PostgreSQL ≥ 18) |
 | **Account Lockout** | ❌ | ✅ | ✅ (custom) |
 | **Password Expiry** | ❌ | ✅ | ✅ (custom) |
 | **2FA Support** | ❌ | ✅ (via AD) | ⚠️ (external) |

@@ -19,26 +19,51 @@ pub enum ConfigError {
     EnvVarNotFound(String),
 }
 
-/// Expand environment variables in a string
-///
-/// Supports syntax: ${VAR_NAME} or $VAR_NAME
-/// Returns error if variable is not found
-fn expand_env_vars(s: &str) -> Result<String, ConfigError> {
-    let mut result = s.to_string();
+/// Whether `name` is a variable name `${...}` may reference:
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
-    // Match ${VAR_NAME} pattern
-    while let Some(start) = result.find("${") {
-        if let Some(end) = result[start..].find('}') {
-            let var_name = &result[start + 2..start + end];
-            let value = env::var(var_name)
-                .map_err(|_| ConfigError::EnvVarNotFound(var_name.to_string()))?;
-            result.replace_range(start..start + end + 1, &value);
-        } else {
-            break;
+/// Expand `${VAR_NAME}` references from the environment.
+///
+/// Single pass, left to right: a substituted value is appended to the output
+/// and never scanned again, so a value that itself contains `${...}` is kept
+/// verbatim (no second expansion, no self-reference loop, and no fragment of
+/// a secret supplied through the environment can end up in an error). Only
+/// `${NAME}` with `NAME` matching `[A-Za-z_][A-Za-z0-9_]*` is a reference;
+/// any other `${...}` (or an unterminated `${`) is literal text.
+///
+/// Returns `EnvVarNotFound(NAME)` if a referenced variable is unset; `NAME`
+/// is text from the configuration file, never from the environment.
+pub(crate) fn expand_env_vars(s: &str) -> Result<String, ConfigError> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        let (before, from_marker) = rest.split_at(start);
+        out.push_str(before);
+        let inner = from_marker.get(2..).unwrap_or_default();
+        match inner.find('}') {
+            Some(end) if is_env_var_name(inner.get(..end).unwrap_or_default()) => {
+                let name = inner.get(..end).unwrap_or_default();
+                let value =
+                    env::var(name).map_err(|_| ConfigError::EnvVarNotFound(name.to_string()))?;
+                out.push_str(&value);
+                rest = inner.get(end + 1..).unwrap_or_default();
+            }
+            _ => {
+                // Not a reference: keep the `${` and continue after it.
+                out.push_str("${");
+                rest = inner;
+            }
         }
     }
-
-    Ok(result)
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// User configuration
@@ -209,11 +234,16 @@ pub struct Config {
     #[serde(default)]
     pub accounting_log_path: Option<String>,
 
-    /// PostgreSQL database URL for accounting (optional)
-    /// When specified, enables PostgreSQL-based accounting storage.
-    /// Example: "postgresql://user:password@localhost/radius"
+    /// PostgreSQL database for accounting storage (optional): a `connection`
+    /// block (TLS with `ca_path`, or the `allow_cleartext` lab opt-in) plus
+    /// pool bounds. Validated at load; `${VAR}` is expanded in its password.
     #[serde(default)]
-    pub accounting_database_url: Option<String>,
+    pub accounting_database: Option<crate::pg_transport::AccountingDatabaseConfig>,
+
+    /// Removed: the URL form. Kept only so an old configuration fails to
+    /// load with a migration message; never serialised or shown.
+    #[serde(default, skip_serializing)]
+    pub accounting_database_url: Option<crate::pg_transport::LegacyDbUrl>,
 
     /// Accounting data retention period in days (optional)
     /// When specified, accounting records older than this will be deleted.
@@ -733,6 +763,7 @@ impl Default for Config {
             log_level: None,
             audit_log_path: None,
             accounting_log_path: None,
+            accounting_database: None,
             accounting_database_url: None,
             accounting_retention_days: None,
             strict_rfc_compliance: true,
@@ -774,6 +805,12 @@ impl Config {
         config.secret = expand_env_vars(&config.secret)?;
         for client in &mut config.clients {
             client.secret = expand_env_vars(&client.secret)?;
+        }
+        if let Some(pg) = &mut config.postgres {
+            pg.connection.password.expand_env()?;
+        }
+        if let Some(acct) = &mut config.accounting_database {
+            acct.connection.password.expand_env()?;
         }
 
         config.validate()?;
@@ -961,6 +998,26 @@ impl Config {
             rev.validate("radsec.revocation")?;
         }
 
+        // PostgreSQL (auth backend and accounting store): the URL keys are
+        // refused with a migration message; the structured blocks are checked
+        // without I/O (the CA bundle is read when the pool is built).
+        if self.accounting_database_url.is_some() {
+            return Err(ConfigError::Invalid(
+                "accounting_database_url is no longer supported: use accounting_database \
+                 { connection { host, port, database, username, password, ca_path } } (see \
+                 CHANGELOG)"
+                    .to_string(),
+            ));
+        }
+        if let Some(pg) = &self.postgres {
+            pg.validate()
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+        if let Some(acct) = &self.accounting_database {
+            acct.validate()
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+
         // Proxy: pools, realms and every home server (address, secret,
         // transport, RadSec tls block) are checked here so a bad home server
         // fails at config load rather than at `RadiusServer::new`.
@@ -1066,9 +1123,11 @@ impl Config {
             log_level: Some("info".to_string()),
             audit_log_path: Some("/var/log/radius/audit.log".to_string()),
             accounting_log_path: Some("/var/log/radius/accounting.jsonl".to_string()),
-            accounting_database_url: Some(
-                "postgresql://radius:password@localhost/radius".to_string(),
-            ),
+            // Not set: an `accounting_database` block needs a reachable server,
+            // a CA bundle and `${VAR}` password expansion, so a generated
+            // example would no longer load as-is. See config.example.json.
+            accounting_database: None,
+            accounting_database_url: None,
             accounting_retention_days: Some(90),
             strict_rfc_compliance: true,
             request_cache_ttl: Some(60),
@@ -1263,7 +1322,22 @@ mod tests {
             // Likewise a `transport = "radsec"` *home server* (its `tls` block
             // is the only place `server_name` appears) needs the `tls` feature.
             let needs_tls_feature = contents.contains("\"server_name\"") && !cfg!(feature = "tls");
-            if !shell_template && !needs_revocation_feature && !needs_tls_feature {
+            // A PostgreSQL block without `allow_cleartext` needs the TLS
+            // bridge (`tls` feature on Unix); other builds refuse it.
+            let pg_tls = config
+                .postgres
+                .as_ref()
+                .is_some_and(|p| !p.connection.allow_cleartext)
+                || config
+                    .accounting_database
+                    .as_ref()
+                    .is_some_and(|a| !a.connection.allow_cleartext);
+            let needs_pg_tls_bridge = pg_tls && !cfg!(all(feature = "tls", unix));
+            if !shell_template
+                && !needs_revocation_feature
+                && !needs_tls_feature
+                && !needs_pg_tls_bridge
+            {
                 config
                     .validate()
                     .unwrap_or_else(|e| panic!("{name}: does not validate: {e}"));
@@ -1562,6 +1636,67 @@ mod tests {
             assert_eq!(prop["type"], "integer", "{key}");
             assert_eq!(prop["minimum"], 1, "{key}");
             assert_eq!(prop["default"], default, "{key}");
+        }
+    }
+
+    /// `config.schema.json` describes the PostgreSQL blocks with exactly the
+    /// serde field names, refuses the removed URL keys, and knows every
+    /// top-level key of the two examples that carry those blocks.
+    #[test]
+    fn schema_matches_postgres_serde_types() {
+        use crate::pg_transport::{AccountingDatabaseConfig, PgConnectionConfig};
+        use std::collections::BTreeSet;
+
+        let read = |rel: &str| -> serde_json::Value {
+            let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let keys = |v: &serde_json::Value| -> BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        let schema = read("config.schema.json");
+        let props = &schema["properties"];
+
+        // Serialising a value lists every serde field (`url` is
+        // skip_serializing, so it is absent as it should be).
+        let conn = PgConnectionConfig::default();
+        let acct = AccountingDatabaseConfig {
+            connection: conn.clone(),
+            max_connections: 10,
+            acquire_timeout_secs: 30,
+        };
+        let pg = crate::postgres_auth::PostgresConfig::default();
+        let conn_schema = &schema["definitions"]["pgConnection"];
+        for (name, value, block) in [
+            (
+                "connection",
+                serde_json::to_value(&conn).unwrap(),
+                conn_schema,
+            ),
+            (
+                "accounting_database",
+                serde_json::to_value(&acct).unwrap(),
+                &props["accounting_database"],
+            ),
+            (
+                "postgres",
+                serde_json::to_value(&pg).unwrap(),
+                &props["postgres"],
+            ),
+        ] {
+            assert_eq!(keys(&block["properties"]), keys(&value), "{name}");
+        }
+        // deny_unknown_fields on both connection and accounting_database.
+        assert_eq!(conn_schema["additionalProperties"], false);
+        assert_eq!(props["accounting_database"]["additionalProperties"], false);
+        assert_eq!(props["postgres"]["not"]["required"][0], "url");
+        assert!(props.get("accounting_database_url").is_none());
+        assert_eq!(schema["additionalProperties"], false);
+
+        for example in ["config.example.json", "examples/configs/postgres.json"] {
+            for key in keys(&read(example)) {
+                assert!(props.get(&key).is_some(), "{example}: {key} not in schema");
+            }
         }
     }
 
@@ -2211,5 +2346,318 @@ mod tests {
 
         let result = expand_env_vars("no_vars_here").unwrap();
         assert_eq!(result, "no_vars_here");
+    }
+
+    /// Runtime-built password so no credential literal appears in source.
+    fn pg_sentinel() -> String {
+        ["cfg-pg-sentinel-", &std::process::id().to_string()].concat()
+    }
+
+    fn cleartext_pg(password: &str) -> crate::pg_transport::PgConnectionConfig {
+        crate::pg_transport::PgConnectionConfig {
+            host: "db.example.test".into(),
+            password: password.into(),
+            allow_cleartext: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn accounting_database_url_is_refused_without_echoing_it() {
+        let pw = pg_sentinel();
+        let json = format!(
+            r#"{{"secret": "s3cret-for-test", "transport": "udp-insecure",
+                "accounting_database_url": "postgresql://radius:{pw}@db/radius"}}"#
+        );
+        let config: Config = serde_json::from_str(&json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("accounting_database_url is no longer supported"),
+            "{err}"
+        );
+        assert!(err.contains("accounting_database {"), "{err}");
+        assert!(!err.contains(&pw), "{err}");
+        assert!(!format!("{config:?}").contains(&pw));
+        // Never written back out by `to_file`.
+        let out = serde_json::to_string(&config).unwrap();
+        assert!(!out.contains("accounting_database_url"), "{out}");
+    }
+
+    #[test]
+    fn postgres_blocks_are_validated_at_load() {
+        let pw = pg_sentinel();
+        let ok = Config {
+            postgres: Some(crate::postgres_auth::PostgresConfig {
+                connection: cleartext_pg(&pw),
+                ..Default::default()
+            }),
+            accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                connection: cleartext_pg(&pw),
+                max_connections: 10,
+                acquire_timeout_secs: 30,
+            }),
+            ..Config::default()
+        };
+        assert!(ok.validate().is_ok());
+
+        // TLS without ca_path, in either block.
+        let mut bad = ok.clone();
+        if let Some(pg) = bad.postgres.as_mut() {
+            pg.connection.allow_cleartext = false;
+        }
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("postgres.connection.ca_path is required"),
+            "{err}"
+        );
+        assert!(!err.contains(&pw));
+
+        let mut bad = ok.clone();
+        if let Some(acct) = bad.accounting_database.as_mut() {
+            acct.max_connections = 0;
+        }
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("accounting_database.max_connections"), "{err}");
+
+        let mut bad = ok;
+        if let Some(pg) = bad.postgres.as_mut() {
+            pg.timeout = 0;
+        }
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn from_file_expands_postgres_passwords() {
+        let pid = std::process::id();
+        let auth_var = format!("USG_RADIUS_CFG_PG_AUTH_{pid}");
+        let acct_var = format!("USG_RADIUS_CFG_PG_ACCT_{pid}");
+        let auth_pw = pg_sentinel();
+        let acct_pw = [auth_pw.as_str(), "-acct"].concat();
+        let config = Config {
+            postgres: Some(crate::postgres_auth::PostgresConfig {
+                connection: cleartext_pg(&format!("${{{auth_var}}}")),
+                ..Default::default()
+            }),
+            accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                connection: cleartext_pg(&format!("${{{acct_var}}}")),
+                max_connections: 10,
+                acquire_timeout_secs: 30,
+            }),
+            ..Config::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        config.to_file(&path).unwrap();
+
+        // SAFETY: variable names unique to this test and process; removed below.
+        unsafe {
+            env::set_var(&auth_var, &auth_pw);
+            env::set_var(&acct_var, &acct_pw);
+        }
+        let loaded = Config::from_file(&path);
+        // SAFETY: as above.
+        unsafe {
+            env::remove_var(&auth_var);
+            env::remove_var(&acct_var);
+        }
+        let loaded = loaded.unwrap();
+        let pg = loaded.postgres.as_ref().unwrap();
+        assert_eq!(pg.connection.password.expose(), auth_pw);
+        let acct = loaded.accounting_database.as_ref().unwrap();
+        assert_eq!(acct.connection.password.expose(), acct_pw);
+        assert!(!format!("{loaded:?}").contains(&auth_pw));
+
+        // An unset variable fails the load.
+        assert!(matches!(
+            Config::from_file(&path),
+            Err(ConfigError::EnvVarNotFound(_))
+        ));
+    }
+
+    // ---------------------------------------------------------------------
+    // QA additions (plan §8 gap analysis).
+    // ---------------------------------------------------------------------
+
+    fn qa_write(dir: &tempfile::TempDir, json: &str) -> std::path::PathBuf {
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    // An old file with both URL keys fails to load (from_file runs validate)
+    // with a migration message that never contains either URL.
+    #[test]
+    fn from_file_refuses_legacy_url_keys() {
+        let pw = pg_sentinel();
+        let dir = tempfile::tempdir().unwrap();
+        for json in [
+            format!(
+                r#"{{"secret": "s3cret-for-test", "transport": "udp-insecure",
+                    "postgres": {{"url": "postgresql://radius:{pw}@db/radius"}}}}"#
+            ),
+            format!(
+                r#"{{"secret": "s3cret-for-test", "transport": "udp-insecure",
+                    "accounting_database_url": "postgresql://acct:{pw}@db/radius"}}"#
+            ),
+        ] {
+            let path = qa_write(&dir, &json);
+            let err = Config::from_file(&path).unwrap_err();
+            let shown = err.to_string();
+            assert!(shown.contains("no longer supported"), "{shown}");
+            assert!(!shown.contains(&pw), "{shown}");
+            assert!(!format!("{err:?}").contains(&pw));
+        }
+    }
+
+    // `allow_cleartext` + `ca_path` in the accounting block, and a TLS
+    // accounting block without `ca_path`, are refused by Config::validate.
+    #[test]
+    fn accounting_block_fail_closed_rules() {
+        let pw = pg_sentinel();
+        let mut both = cleartext_pg(&pw);
+        both.ca_path = Some("/etc/radius/pg-ca.pem".into());
+        let mut no_ca = cleartext_pg(&pw);
+        no_ca.allow_cleartext = false;
+        for (conn, want) in [
+            (both, "mutually exclusive"),
+            (no_ca, "accounting_database.connection.ca_path is required"),
+        ] {
+            let config = Config {
+                accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                    connection: conn,
+                    max_connections: 10,
+                    acquire_timeout_secs: 30,
+                }),
+                ..Config::default()
+            };
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+            assert!(!err.contains(&pw), "{err}");
+        }
+    }
+
+    // Builds without the TLS bridge refuse a TLS PostgreSQL block at load,
+    // in both places, rather than downgrading.
+    #[cfg(not(all(feature = "tls", unix)))]
+    #[test]
+    fn non_tls_build_refuses_tls_postgres_blocks() {
+        let pw = pg_sentinel();
+        let mut tls = cleartext_pg(&pw);
+        tls.allow_cleartext = false;
+        tls.ca_path = Some("/etc/radius/pg-ca.pem".into());
+        let auth = Config {
+            postgres: Some(crate::postgres_auth::PostgresConfig {
+                connection: tls.clone(),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let acct = Config {
+            accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                connection: tls,
+                max_connections: 10,
+                acquire_timeout_secs: 30,
+            }),
+            ..Config::default()
+        };
+        for config in [auth, acct] {
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("requires the `tls` feature"), "{err}");
+        }
+    }
+
+    // QA-1: a password supplied through `${VAR}` is not scanned again after
+    // substitution, so an environment value that itself contains `${...}`
+    // is kept verbatim (and cannot fail the load naming a fragment of it).
+    #[test]
+    fn qa1_env_supplied_password_is_not_re_expanded() {
+        let pid = std::process::id();
+        let var = format!("USG_RADIUS_QA1_PW_{pid}");
+        let inner = format!("QA1FRAG{pid}");
+        let value = format!("pre${{{inner}}}post");
+        // SAFETY: variable name unique to this test and process; removed below.
+        unsafe { env::set_var(&var, &value) };
+        let mut pw = crate::pg_transport::DbPassword::from(format!("${{{var}}}"));
+        let r = pw.expand_env();
+        // SAFETY: as above.
+        unsafe { env::remove_var(&var) };
+        match r {
+            Ok(()) => assert_eq!(pw.expose(), value),
+            Err(e) => panic!("password from the environment re-expanded: {e}"),
+        }
+    }
+
+    // QA-1/QA-2: a literal password whose `${...}` content is not a variable
+    // name (typical generated-password characters) is kept verbatim. A
+    // `${NAME}` with an identifier name is the documented reference syntax;
+    // when NAME is unset the error names only NAME, never the text around it.
+    #[test]
+    fn qa1_expansion_error_does_not_echo_password_fragment() {
+        let pid = std::process::id();
+        // Not identifiers: kept literally, no error.
+        for literal in [
+            format!("ab${{x+{pid}/=}}cd"),
+            format!("ab${{9{pid}}}cd"),
+            format!("ab${{}}cd{pid}"),
+            format!("ab${{unterminated{pid}"),
+            format!("ab${{a-b{pid}}}cd"),
+        ] {
+            let mut pw = crate::pg_transport::DbPassword::from(literal.clone());
+            pw.expand_env().unwrap();
+            assert_eq!(pw.expose(), literal);
+        }
+        // An identifier reference that is unset: only the name is reported.
+        let before = format!("QA1PRE{pid}");
+        let after = format!("QA1SUF{pid}");
+        let name = format!("QA1LIT{pid}");
+        let mut pw = crate::pg_transport::DbPassword::from(format!("{before}${{{name}}}{after}"));
+        let e = pw.expand_env().unwrap_err();
+        let shown = e.to_string();
+        assert!(
+            matches!(&e, ConfigError::EnvVarNotFound(v) if *v == name),
+            "{e}"
+        );
+        for frag in [&before, &after] {
+            assert!(!shown.contains(frag.as_str()), "{shown}");
+            assert!(!format!("{e:?}").contains(frag.as_str()), "{e:?}");
+        }
+    }
+
+    // A self-referential or growing value terminates and is kept verbatim;
+    // other secrets that use the helper (client secrets) behave the same.
+    #[test]
+    fn expand_env_vars_is_single_pass() {
+        let pid = std::process::id();
+        let selfref = format!("USG_RADIUS_SELFREF_{pid}");
+        let grow = format!("USG_RADIUS_GROW_{pid}");
+        let other = format!("USG_RADIUS_OTHER_{pid}");
+        // SAFETY: variable names unique to this test and process; removed below.
+        unsafe {
+            env::set_var(&selfref, format!("${{{selfref}}}"));
+            env::set_var(&grow, format!("a${{{grow}}}"));
+            env::set_var(&other, "v$1${}x");
+        }
+        let r1 = expand_env_vars(&format!("${{{selfref}}}"));
+        let r2 = expand_env_vars(&format!("${{{grow}}}-${{{grow}}}"));
+        let r3 = expand_env_vars(&format!("p${{{other}}}${{{other}}}s"));
+        // SAFETY: as above.
+        unsafe {
+            env::remove_var(&selfref);
+            env::remove_var(&grow);
+            env::remove_var(&other);
+        }
+        assert_eq!(r1.unwrap(), format!("${{{selfref}}}"));
+        assert_eq!(r2.unwrap(), format!("a${{{grow}}}-a${{{grow}}}"));
+        assert_eq!(r3.unwrap(), "pv$1${}xv$1${}xs");
+        // `$NAME` without braces was never a reference.
+        assert_eq!(expand_env_vars("$HOME").unwrap(), "$HOME");
+        // Identifier rules.
+        assert!(is_env_var_name("_A1"));
+        assert!(is_env_var_name("a"));
+        assert!(!is_env_var_name(""));
+        assert!(!is_env_var_name("1A"));
+        assert!(!is_env_var_name("A-B"));
+        assert!(!is_env_var_name("A B"));
+        assert!(!is_env_var_name("\u{e9}"));
     }
 }

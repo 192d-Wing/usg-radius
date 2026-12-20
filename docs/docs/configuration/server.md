@@ -970,12 +970,21 @@ would be no supplicant certificate to check.
 
 ## Environment Variables
 
-Environment variable expansion is supported for all secret fields using `${VAR_NAME}` syntax.
+Environment variable expansion is supported in the fields below using `${VAR_NAME}` syntax.
 
 **Supported Fields:**
 
 - `secret` (default shared secret)
 - `clients[].secret` (per-client secrets)
+- `postgres.connection.password` and `accounting_database.connection.password` (PostgreSQL role passwords; see [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) *(unreleased)*
+
+`users[].password` and `ldap.bind_password` are **not** expanded.
+
+**Rules** *(unreleased)*:
+
+- Only `${NAME}` with `NAME` matching `[A-Za-z_][A-Za-z0-9_]*` is a reference. Any other `${…}` (for example `${1x}` or `${a-b}`), an unterminated `${`, and `$NAME` without braces are kept as literal text.
+- Expansion is a single pass from left to right: the value of a variable is inserted as is and never expanded again, so a secret supplied through the environment may contain any characters, including `${…}`.
+- In these fields `${NAME}` is **always** an environment reference; there is no escape syntax. A secret that must literally contain text of the form `${NAME}` has to be supplied through an environment variable (write `"secret": "${RADIUS_SECRET}"` and put the real value in `RADIUS_SECRET`), not written into the file.
 
 **Syntax:**
 
@@ -1005,7 +1014,7 @@ usg_radius
 
 **Error Handling:**
 
-If an environment variable is referenced but not set, the server will fail to start:
+If an environment variable is referenced but not set, the server will fail to start. The error names the variable only, never the surrounding secret text:
 
 ```plain
 Error: Environment variable not found: RADIUS_SECRET

@@ -1,11 +1,14 @@
 # Interop test: usg-radius as proxy and as EAP-TLS / EAP-TEAP home server
 # against FreeRADIUS 3.2 and eapol_test (wpa_supplicant 2.12), driven by
 # tests/interop/run.sh. Eighty-nine assertions in the nas container plus thirteen
-# host-side checks (forged-CRL log, proxy probes, RadSec hop); the job fails if any one fails.
+# host-side checks (forged-CRL log, proxy probes, RadSec hop); then scenario 18,
+# radius-server's PostgreSQL TLS bridge against PostgreSQL 18 (TLS 1.3,
+# ML-KEM-1024): thirty assertions in the pg-probe container plus ten host-side
+# checks of the PostgreSQL servers' logs. 142 in all; the job fails if any one fails.
 # See docs/docs/development/INTEROP_TESTING.md.
 #
-# Base images: the three harness images build from public Debian and rust
-# images (tests/interop/*/Dockerfile), not from the Iron Bank Alpine base the
+# Base images: the four harness images build from public Debian, rust and
+# postgres images (tests/interop/*/Dockerfile), not from the Iron Bank Alpine base the
 # shipping Dockerfile uses, so there is no registry1.dso.mil login here and no
 # IB_ALPINE fallback: Dependabot and fork PRs run the exact same build.
 name: Interop
@@ -103,7 +106,7 @@ jobs:
       - name: Expose GitHub runtime for the buildx gha cache
         uses: crazy-max/ghaction-github-runtime@v3
 
-      # Pre-build the three images with the compose file as the bake definition
+      # Pre-build the four images with the compose file as the bake definition
       # (same contexts, Dockerfiles and build args run.sh uses), reading and
       # writing the layer cache. run.sh's own `compose build` then hits this
       # builder's local cache and only exports the images to the daemon.
@@ -121,7 +124,7 @@ jobs:
         run: |
           set -x
           args=()
-          for target in freeradius nas usg-proxy; do
+          for target in freeradius nas usg-proxy postgres; do
             args+=(--set "$target.cache-from=type=gha,scope=interop-$target")
             args+=(--set "$target.cache-to=type=gha,scope=interop-$target,mode=max,ignore-error=true")
           done
@@ -143,7 +146,7 @@ jobs:
         if: always()
         working-directory: tests/interop
         run: |
-          for service in freeradius usg-proxy usg-home usg-home-badcrl; do
+          for service in freeradius usg-proxy usg-home usg-home-badcrl postgres postgres-classic; do
             docker compose -p "$INTEROP_PROJECT" -f compose.yaml logs --no-color --timestamps "$service" \
               > "$RUNNER_TEMP/interop-logs/$service.log" 2>&1 || true
           done
@@ -152,7 +155,9 @@ jobs:
 
       # run.log holds run.sh's output: the PASS/FAIL line per assertion, the
       # eapol_test / radclient summaries and the per-check log tails. The
-      # <service>.log files are the complete FreeRADIUS -X and usg-radius logs.
+      # <service>.log files are the complete FreeRADIUS -X and usg-radius logs,
+      # and postgres*.log the PostgreSQL servers' logs (log_connections) from
+      # the PostgreSQL TLS scenario.
       - name: Upload harness logs
         if: failure()
         uses: actions/upload-artifact@v4

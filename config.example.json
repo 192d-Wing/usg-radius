@@ -46,7 +46,18 @@
   "log_level": "info",
   "audit_log_path": "/var/log/radius/audit.log",
   "accounting_log_path": "/var/log/radius/accounting.jsonl",
-  "accounting_database_url": "postgresql://radius:password@localhost/radius",
+  "accounting_database": {
+    "connection": {
+      "host": "db.example.mil",
+      "port": 5432,
+      "database": "radius",
+      "username": "radius_acct",
+      "password": "${ACCT_DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
+    "max_connections": 10,
+    "acquire_timeout_secs": 30
+  },
   "accounting_retention_days": 90,
   "strict_rfc_compliance": true,
   "request_cache_ttl": 60,

@@ -1,4 +1,4 @@
-# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test
+# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test, PostgreSQL TLS against PostgreSQL 18
 
 Everything in `crates/radius-server/src/proxy` and `radius_proto::mppe` is
 unit-tested against this codebase's own encoder and decoder. This test closes
@@ -18,6 +18,10 @@ asserts outcomes those implementations compute on their own.
   mismatch: 0` / `SUCCESS`). 2.12 is the first release whose EAP-TEAP follows
   RFC 9930; see scenario 10 for why 2.11 cannot be used for TEAP.
 - **radclient** (FreeRADIUS utils) for the PAP checks.
+- **PostgreSQL 18.7** (`postgres:18-trixie`, OpenSSL 3.5.10) for scenario 18:
+  radius-server's PostgreSQL TLS bridge (TLS 1.3, ML-KEM-1024,
+  `TLS_AES_256_GCM_SHA384`, SCRAM-SHA-256) as seen by the server's own
+  `pg_stat_ssl` and connection log.
 
 The shared secret differs on every hop, so nothing passes by accident:
 
@@ -64,6 +68,7 @@ tail of each eapol_test / radclient log and the three servers' logs.
 | `INTEROP_PROJECT=name` | compose project name (default `usg-radius-interop-<path hash>-<pid>`, unique per run) |
 | `INTEROP_NET=10.77.5` | the /24 for the compose network (default: the first free `10.77.N`) |
 | `INTEROP_REGEN_CERTS=1` | regenerate the certificates of a reused `INTEROP_PROJECT` |
+| `INTEROP_SUITE=pg` | run only scenario 18 (PostgreSQL TLS): builds only the `postgres` and usg-radius images and starts no FreeRADIUS, eapol_test or RADIUS server. The default, `all`, runs every scenario |
 
 ### Concurrent runs
 
@@ -105,7 +110,12 @@ Files are under `tests/interop/`: `compose.yaml`, `gen-certs.sh`, the
 FreeRADIUS configuration (`freeradius/`), the two usg-radius configurations
 (`usg-radius/proxy.json`, `usg-radius/home.json`), the eapol_test build and
 supplicant configs (`eapol_test/`), and `eapol_test/run-tests.sh`, which runs
-inside the `nas` container and holds every assertion.
+inside the `nas` container and holds every RADIUS assertion. Scenario 18 uses
+`postgres/` (the PostgreSQL 18 image: `Dockerfile`, `entrypoint.sh` with the
+TLS settings, `pg_hba.conf`, and `init.sh`, which creates the roles with
+passwords `run.sh` generates per run) and `pg-probe/pg-tls-tests.sh`, which
+runs inside the `pg-probe` container and drives
+`crates/radius-server/examples/pg_tls_probe.rs`.
 
 ## In CI
 
@@ -121,11 +131,11 @@ The job fails when any assertion fails (`run.sh` exits non-zero as soon as one
 check does). On failure it uploads an `interop-logs` artifact holding
 `run.log` (the full `run.sh` output: the PASS/FAIL line per assertion, the
 eapol_test and radclient summaries and the per-check log tails) and the
-complete `freeradius.log`, `usg-proxy.log`, `usg-home.log` and
-`usg-home-badcrl.log`.
+complete `freeradius.log`, `usg-proxy.log`, `usg-home.log`,
+`usg-home-badcrl.log`, `postgres.log` and `postgres-classic.log`.
 
-The three harness images build from public Debian and `rust:*-slim-bookworm`
-images, not from the Iron Bank base the shipping `Dockerfile` uses, so the job
+The four harness images build from public Debian, `rust:*-slim-bookworm` and
+`postgres:18-trixie` images, not from the Iron Bank base the shipping `Dockerfile` uses, so the job
 needs no registry login and has no public-image fallback: Dependabot and fork
 pull requests run the same build as everything else.
 
@@ -143,7 +153,11 @@ image build (default 2).
 Eighty-nine assertions across seventeen scenarios inside the `nas` container,
 plus thirteen host-side checks in `run.sh` (the proxy's probes to its three
 home servers, §14; usg-home-badcrl's CRL signature failure, §16; and the RadSec
-hop, §17). All pass on the current tree (run `tests/interop/run.sh`).
+hop, §17). Scenario 18 adds thirty assertions inside the `pg-probe` container
+and ten host-side checks of the PostgreSQL servers' logs: 142 in all.
+`tests/interop/run.sh` passed 142/0 with scenario 18 in place; after the
+last change to the PostgreSQL bridge, `INTEROP_SUITE=pg` passed 40/0 (the
+RADIUS scenarios exercise no code that change touched).
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -460,6 +474,78 @@ idle close and the reconnect that follows (the 5 s probes keep the connection
 inside FreeRADIUS's 30 s `idle_timeout`; reconnect is covered by the unit tests
 against an in-tree TLS home server), and `tls.revocation` on the RadSec hop
 (proven with rcgen-generated CRLs in the unit tests only).
+
+### 18 — PostgreSQL TLS from the authentication and accounting backends (ML-KEM-1024)
+
+radius-server's PostgreSQL backends cannot hand sqlx a TLS configuration, so
+an in-process bridge sends the `SSLRequest` and runs TLS itself (see
+[POSTGRES_INTEGRATION.md](../backends/POSTGRES_INTEGRATION.md#transport-security)).
+This scenario checks the bridge against an independent TLS stack: PostgreSQL
+18.7 on OpenSSL 3.5.10. Topology (same /24 as the RADIUS scenarios):
+
+```
+pg-probe .52 ──[TLS 1.3, ML-KEM-1024, AES-256-GCM, SCRAM-SHA-256]──▶ postgres         .50:5432  (pg.interop.test)
+             ──[must fail: classical groups only]────────────────────▶ postgres-classic .51:5432  (pg-classic.interop.test)
+```
+
+- `postgres` runs with `ssl_groups=MLKEM1024`, `ssl_min_protocol_version=TLSv1.3`,
+  `ssl_tls13_ciphers=TLS_AES_256_GCM_SHA384`, `password_encryption=scram-sha-256`
+  and `log_connections=on`. Its pg_hba admits `radius` and `radius_acct` only
+  with `hostssl … scram-sha-256`, `radius_clear` with `password` and
+  `radius_md5` (an MD5 verifier) with `md5`, and rejects everything else,
+  including every `hostnossl` connection. No port is published to the host.
+- `postgres-classic` is the same image with `ssl_groups=X25519:prime256v1` and
+  TLS 1.2 allowed: a typical non-CNSA server.
+- Both present `pg-server.crt` (ECDSA P-384, SHA-384, SAN
+  `pg.interop.test` and `pg-classic.interop.test`, no IP SAN) issued by
+  `pg-ca`; `gen-certs.sh` also makes `pg-other-ca`, an unrelated P-384 CA.
+- The role passwords are generated per run (`openssl rand -hex 18`) and reach
+  the containers only through the run's compose env file.
+- `pg-probe` runs `pg-tls-tests.sh` in the usg-radius image, which drives
+  `pg_tls_probe` (built from `crates/radius-server/examples/pg_tls_probe.rs`
+  with the `tls` feature) through the public library API only.
+
+Thirty assertions inside `pg-probe`:
+
+- **P1–P3** (`connect_pool` with `ca_path` = `pg-ca`): the probe exits 0, the
+  bridge reports `version=Some(TLSv1_3)`, `suite=Some(TLS13_AES_256_GCM_SHA384)`
+  and `group=Some(MLKEM1024)`; the server's `pg_stat_ssl` for the probe's own
+  backend reports `ssl=t`, `TLSv1.3` and `TLS_AES_256_GCM_SHA384`; and
+  `current_setting('ssl_groups')` is `MLKEM1024`, so there was no classical
+  group to fall back to.
+- **P4** (`PostgresAuthHandler`): the probe seeds a user with a bcrypt hash of
+  a random password, then authenticates with the right password
+  (`auth_ok=true`) and a wrong one (`auth_bad=false`), over SCRAM-SHA-256
+  inside TLS.
+- **P5** (`PostgresAccountingHandler::connect`): the accounting pool negotiated
+  the same three parameters, and `migrate()` plus an active-session query
+  succeed.
+- **N1–N5**, each refused at pool construction (probe exit 2) with the named
+  reason and no session line printed: N1 `ca_path` = `pg-other-ca` →
+  `invalid peer certificate: UnknownIssuer`; N2 connecting by IP (no IP SAN) →
+  `not valid for name`; N3 `postgres-classic` → `TLS handshake failed` with a
+  `HandshakeFailure` alert, no fallback to a classical group or TLS 1.2; N4
+  `radius_clear` → the bridge refused `cleartext password authentication (code 3)`
+  before sqlx sent the password; N5 `radius_md5` → it refused
+  `MD5 password authentication (code 5)` before sqlx sent the hash.
+
+Ten host-side checks in `run.sh`, from the servers' own logs: `radius` and
+`radius_acct` were authorized over `TLSv1.3` / `TLS_AES_256_GCM_SHA384` and
+only inside TLS; `radius_clear` and `radius_md5` were never authorized on
+`postgres`, nor `radius` on `postgres-classic`; and the server's OpenSSL saw
+the bridge abort N1 with `tlsv1 alert unknown ca`, N2 with
+`ssl/tls alert bad certificate`, and N3 with `no suitable key share`.
+
+The bridge sends close_notify on every connection it ends, including the N4/N5
+refusals: the server log for those backends has no `unexpected eof`. That was
+checked by hand on a `KEEP=1` run, not by an assertion.
+
+Not exercised here: certificate revocation of the database certificate (not
+implemented), SCRAM channel binding (sqlx does not support it), a local peer
+of another uid on the bridge socket (unit-tested on the pure check only), and
+the `allow_cleartext` lab path.
+
+`INTEROP_SUITE=pg tests/interop/run.sh` runs this scenario alone.
 
 ### Server fixes this test drove out
 

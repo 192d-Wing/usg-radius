@@ -11,7 +11,7 @@
       "description": "IP address the server binds to. Use :: for dual-stack (IPv4+IPv6), 0.0.0.0 for IPv4-only, or specific IP for single interface",
       "default": "::",
       "examples": ["::", "0.0.0.0", "127.0.0.1", "192.168.1.10", "::1", "fe80::1"],
-      "oneOf": [
+      "anyOf": [
         {
           "format": "ipv4"
         },
@@ -27,6 +27,22 @@
       "minimum": 1,
       "maximum": 65535,
       "examples": [1812, 1813, 1645]
+    },
+    "accounting_port": {
+      "description": "UDP accounting port (RFC 2866 section 2). An integer binds a dedicated socket on listen_address:<port> and must differ from listen_port; 'shared' accepts Accounting-Request on the authentication socket instead; 'disabled' turns UDP accounting off. Ignored when transport is 'radsec'",
+      "default": 1813,
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        {
+          "type": "string",
+          "enum": ["shared", "disabled"]
+        }
+      ],
+      "examples": [1813, "shared", "disabled"]
     },
     "secret": {
       "type": "string",
@@ -130,6 +146,44 @@
       "description": "Path to JSON audit log file for compliance and forensics. Leave null to disable audit logging",
       "default": null,
       "examples": ["/var/log/radius/audit.log", "/var/log/usg-radius/audit.json"]
+    },
+    "accounting_log_path": {
+      "type": ["string", "null"],
+      "description": "Path to a JSON Lines accounting log (one record per line). Leave null to disable file-based accounting",
+      "default": null,
+      "examples": ["/var/log/radius/accounting.jsonl"]
+    },
+    "accounting_database": {
+      "type": "object",
+      "description": "PostgreSQL database for accounting storage (optional). Replaces the removed accounting_database_url key, which is refused at load",
+      "required": ["connection"],
+      "properties": {
+        "connection": {
+          "$ref": "#/definitions/pgConnection"
+        },
+        "max_connections": {
+          "type": "integer",
+          "description": "Pool size",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "acquire_timeout_secs": {
+          "type": "integer",
+          "description": "Seconds to wait for a pooled connection, including opening one",
+          "default": 30,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "accounting_retention_days": {
+      "type": ["integer", "null"],
+      "description": "Accounting retention in days; older records are deleted (file-based and database accounting). Leave null to keep records indefinitely",
+      "default": null,
+      "minimum": 0,
+      "maximum": 4294967295,
+      "examples": [90, 365]
     },
     "strict_rfc_compliance": {
       "type": "boolean",
@@ -265,6 +319,150 @@
         }
       },
       "additionalProperties": false
+    },
+    "postgres": {
+      "type": "object",
+      "description": "PostgreSQL authentication backend. The removed url key is refused at load; use the connection block",
+      "required": ["connection"],
+      "not": {
+        "required": ["url"]
+      },
+      "properties": {
+        "connection": {
+          "$ref": "#/definitions/pgConnection"
+        },
+        "max_connections": {
+          "type": "integer",
+          "description": "Maximum number of connections in the pool",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Connection timeout in seconds",
+          "default": 10,
+          "minimum": 1
+        },
+        "query": {
+          "type": "string",
+          "description": "SQL query returning columns username, password_hash. The username is passed as bind parameter $1 and is never substituted into the SQL text",
+          "default": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true"
+        },
+        "password_hash": {
+          "type": "string",
+          "description": "Password hashing algorithm of the stored hashes. 'plain' is NOT recommended for production",
+          "default": "bcrypt",
+          "enum": ["bcrypt", "argon2", "pbkdf2", "plain"]
+        },
+        "attributes_query": {
+          "type": ["string", "null"],
+          "description": "Optional query returning columns attribute_type, attribute_value for accepted users; the username is bind parameter $1",
+          "default": null,
+          "examples": ["SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"]
+        },
+        "enable_password_cache": {
+          "type": "boolean",
+          "description": "Cache successful password verifications (reduces hashing CPU)",
+          "default": true
+        },
+        "password_cache_ttl": {
+          "type": "integer",
+          "description": "Password cache TTL in seconds",
+          "default": 300,
+          "minimum": 0
+        },
+        "password_cache_size": {
+          "type": "integer",
+          "description": "Maximum password cache entries",
+          "default": 1000,
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "definitions": {
+    "pgConnection": {
+      "type": "object",
+      "description": "Connection to one PostgreSQL server. TLS is the default: ca_path is required unless allow_cleartext is true, and the two are mutually exclusive",
+      "required": ["host", "database", "username", "password"],
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "DNS name or IP literal of the server; also the TLS identity (must match a subjectAltName of the server certificate). Unix-socket paths are not supported",
+          "minLength": 1,
+          "examples": ["db.example.mil", "10.0.0.5"]
+        },
+        "port": {
+          "type": "integer",
+          "description": "TCP port",
+          "default": 5432,
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "description": "Database name",
+          "minLength": 1
+        },
+        "username": {
+          "type": "string",
+          "description": "Role to log in as",
+          "minLength": 1
+        },
+        "password": {
+          "type": "string",
+          "description": "Role password (SCRAM-SHA-256). Supply it as ${VAR}; references are expanded from the environment at load",
+          "minLength": 1,
+          "examples": ["${DB_PASSWORD}"]
+        },
+        "ca_path": {
+          "type": ["string", "null"],
+          "description": "PEM bundle of the CA(s) that issue the server certificate; the only trust anchors. Required unless allow_cleartext is true; must be absent or null when it is",
+          "examples": ["/etc/radius/pg-ca.pem"]
+        },
+        "allow_cleartext": {
+          "type": "boolean",
+          "description": "LAB USE ONLY: connect without TLS, so credentials and query data cross the network unencrypted and the server is not authenticated. Mutually exclusive with ca_path",
+          "default": false
+        },
+        "connect_timeout_secs": {
+          "type": "integer",
+          "description": "Bound in seconds on each of the TCP connect, the SSLRequest answer and the TLS handshake",
+          "default": 10,
+          "minimum": 1
+        },
+        "socket_dir": {
+          "type": ["string", "null"],
+          "description": "Parent directory for the TLS bridge's private socket directory (default: the system temporary directory). Must be owned by root or the server's uid and not writable by group or others unless the sticky bit is set",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "required": ["allow_cleartext"],
+        "properties": {
+          "allow_cleartext": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ca_path": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "required": ["ca_path"],
+        "properties": {
+          "ca_path": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   },
   "additionalProperties": false,

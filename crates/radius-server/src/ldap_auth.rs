@@ -413,7 +413,8 @@ impl LdapConfig {
 
         if any_tls && self.ca_path.as_deref().is_none_or(str::is_empty) {
             return cfg_err(
-                "ca_path is required for ldaps:// and StartTLS (the directory's issuing CA bundle)"
+                "ca_path is required for ldaps:// and StartTLS (the CA bundle that issued the \
+                 directory certificate)"
                     .into(),
             );
         }
@@ -496,7 +497,8 @@ fn check_tls_host(raw: &str, _host: &str) -> Result<(), LdapError> {
 
 /// Build the one TLS client configuration every directory connection uses.
 ///
-/// Same construction as the RadSec client (`proxy::radsec_client`): the
+/// Built by [`crate::tls_certs::cnsa_client_config`], shared with the
+/// PostgreSQL TLS bridge. Same construction as the RadSec client (`proxy::radsec_client`): the
 /// usg-fips-tls aws-lc-rs provider (TLS13_AES_256_GCM_SHA384, ML-KEM-1024
 /// only), TLS 1.3 only, webpki verification against the `ca_path` anchors
 /// alone (RFC 4513 §3.1.3 server identity: the URL host must match a SAN;
@@ -507,23 +509,13 @@ fn check_tls_host(raw: &str, _host: &str) -> Result<(), LdapError> {
 /// always supplied, and `set_no_tls_verify` is never called.
 #[cfg(feature = "tls")]
 fn build_tls_config(ca_path: &str) -> Result<Arc<rustls::ClientConfig>, LdapError> {
-    use rustls::client::{Resumption, WebPkiServerVerifier};
-    use rustls::version::TLS13;
-
-    let provider = usg_fips_tls::provider::fips_provider_arc();
-    let roots = crate::tls_certs::load_root_store(ca_path)
-        .map_err(|e| LdapError::Config(format!("ca_path {ca_path}: {e}")))?;
-    // `build()` fails on an empty root store, so an empty bundle is caught here.
-    let verifier =
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-            .build()
-            .map_err(|e| LdapError::Config(format!("ca_path {ca_path}: {e}")))?;
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])
-        .map_err(|e| LdapError::Config(format!("TLS configuration: {e}")))?
-        .with_webpki_verifier(verifier)
-        .with_no_client_auth();
-    config.resumption = Resumption::disabled();
+    let config = crate::tls_certs::cnsa_client_config(ca_path).map_err(|e| {
+        if e.is_ca_error() {
+            LdapError::Config(format!("ca_path {ca_path}: {e}"))
+        } else {
+            LdapError::Config(format!("TLS configuration: {e}"))
+        }
+    })?;
     // TODO(gap): the directory certificate is not checked for revocation
     // (CRL/OCSP); `server_verifier::build_server_verifier` could be wired in.
     // TODO(gap): no post-handshake `usg_fips_tls::params::enforce_fips_parameters`
