@@ -547,10 +547,13 @@ under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
     - ✅ 13 unit tests for TLV layer
   - ✅ **Phase 3: Inner Authentication Methods** (Complete)
     - ✅ BasicPasswordAuthHandler (username/password)
-    - ✅ EapPayloadHandler (tunneled inner EAP)
+    - ✅ EapPayloadHandler (tunneled inner EAP; library only, the server
+      builds Basic-Password-Auth only)
     - ✅ InnerMethodHandler trait for extensibility
     - ✅ EAP-Identity support
-    - ✅ EAP-MD5-Challenge inner method
+    - ✅ EAP-MD5-Challenge inner method (response verified per RFC 3748 §5.4
+      since an unreleased fix; until then any response was accepted for a
+      matching identity; unit KATs only, not interop-tested)
     - ✅ 13 tests for inner method handlers
   - ✅ **Phase 4: Cryptographic Binding** (Complete)
     - ✅ IMCK (Intermediate Compound Key) derivation

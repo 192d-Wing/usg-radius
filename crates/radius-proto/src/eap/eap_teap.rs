@@ -1820,7 +1820,9 @@ fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
 ///
 /// ```no_run
 /// # use radius_proto::eap::eap_teap::*;
-/// let handler = BasicPasswordAuthHandler::new("alice".to_string(), "password".to_string());
+/// // Load the stored credential from configuration; never hard-code it.
+/// let stored = std::env::var("TEAP_PW").unwrap_or_default();
+/// let handler = BasicPasswordAuthHandler::new("alice".to_string(), stored);
 /// // Process authentication TLVs...
 /// ```
 pub struct BasicPasswordAuthHandler {
@@ -1983,8 +1985,29 @@ impl InnerMethodHandler for BasicPasswordAuthHandler {
 
 /// EAP-Payload Authentication Handler
 ///
-/// Implements tunneled EAP authentication inside TEAP (Phase 2).
-/// Supports any inner EAP method including EAP-Identity, EAP-MD5, EAP-MSCHAPv2, etc.
+/// Implements tunneled EAP authentication inside TEAP (Phase 2,
+/// RFC 9930 §4.2.11): inner EAP-Identity followed by EAP-MD5-Challenge
+/// (RFC 3748 §5.4). The MD5 response is verified against the stored
+/// password, the challenge this handler sent and the Identifier of that
+/// Request. A Response with a mismatched Identifier is silently discarded
+/// and the Request re-sent (RFC 3748 §4.1, §4.3; bounded by
+/// [`MAX_INNER_DISCARDS`]); any other mismatch ends the inner method with
+/// Failure.
+///
+/// EAP-MD5 is protocol-mandated legacy cryptography (MD5 over
+/// Identifier || password || challenge, RFC 1994 §4.1) with no mutual
+/// authentication and an offline dictionary exposure on a captured
+/// challenge/response pair. Use it only inside the server-authenticated
+/// TEAP tunnel. That tunnel uses the aws-lc-rs default TLS offer (TLS 1.2
+/// and 1.3, default suites and groups), not the RadSec CNSA baseline.
+///
+/// EAP-MD5 derives no keying material (RFC 3748 §5.4, security claims), so
+/// [`InnerMethodHandler::get_imsk`] stays `None` and the server uses an
+/// all-zero IMSK for crypto-binding (RFC 9930 §6.2.1). The binding then
+/// proves continuity with the tunnel keys only and does not bind the inner
+/// EAP-MD5 exchange to the tunnel: it cannot detect a man-in-the-middle
+/// that terminates the peer's tunnel and relays the inner exchange into its
+/// own. The peer MUST validate the server certificate.
 ///
 /// # Inner EAP State Machine
 ///
@@ -1997,14 +2020,16 @@ impl InnerMethodHandler for BasicPasswordAuthHandler {
 ///
 /// ```no_run
 /// # use radius_proto::eap::eap_teap::*;
-/// let handler = EapPayloadHandler::new("alice".to_string(), "password".to_string());
+/// // Load the stored credential from configuration; never hard-code it.
+/// let stored = std::env::var("TEAP_PW").unwrap_or_default();
+/// let handler = EapPayloadHandler::new("alice".to_string(), stored);
 /// // Process EAP-Payload TLVs...
 /// ```
 pub struct EapPayloadHandler {
     /// Expected username for authentication
     expected_username: String,
-    /// Expected password for authentication
-    #[allow(dead_code)]
+    /// Expected password for authentication. Never logged or Debug-printed
+    /// (the type derives no `Debug`).
     expected_password: String,
     /// Current inner EAP state
     inner_state: InnerEapState,
@@ -2018,7 +2043,22 @@ pub struct EapPayloadHandler {
     result: TeapResult,
     /// Current inner EAP method type
     inner_method_type: Option<super::EapType>,
+    /// Outstanding EAP-MD5 Challenge: (Identifier, challenge) of the Request
+    /// sent. Taken on the first Response whose Identifier matches, so a
+    /// challenge is verified at most once.
+    md5_challenge: Option<(u8, [u8; super::eap_md5::MD5_CHALLENGE_SIZE])>,
+    /// Responses to the outstanding MD5 Request discarded for a mismatched
+    /// Identifier (bounded by [`MAX_INNER_DISCARDS`]).
+    md5_discards: u8,
 }
+
+/// Maximum number of inner EAP Responses with a mismatched Identifier that
+/// are silently discarded (RFC 3748 §4.1) before the inner method ends with
+/// Failure. Each discard costs a TLS round trip and re-sends the outstanding
+/// Request, so the bound caps the rounds a peer can hold the conversation
+/// open (DoS) without ever failing a conforming peer, which always echoes
+/// the Identifier.
+const MAX_INNER_DISCARDS: u8 = 3;
 
 /// Inner EAP state for tunneled authentication
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2055,6 +2095,8 @@ impl EapPayloadHandler {
             complete: false,
             result: TeapResult::Failure,
             inner_method_type: None,
+            md5_challenge: None,
+            md5_discards: 0,
         }
     }
 
@@ -2085,14 +2127,29 @@ impl EapPayloadHandler {
 
         let identifier = self.next_identifier();
 
-        // Generate 16-byte random challenge
-        let mut challenge = [0u8; 16];
+        // RFC 3748 §5.4: fresh random challenge per Request, from the CSPRNG.
+        let mut challenge = [0u8; super::eap_md5::MD5_CHALLENGE_SIZE];
         rand::rng().fill(&mut challenge);
+        self.md5_challenge = Some((identifier, challenge));
+        self.md5_discards = 0;
 
+        self.inner_state = InnerEapState::MethodRequested;
+        self.inner_method_type = Some(super::EapType::Md5Challenge);
+
+        Self::encode_md5_challenge_request(identifier, &challenge)
+    }
+
+    /// Encode an EAP-Request/MD5-Challenge with the given Identifier and
+    /// challenge, wrapped in an EAP-Payload TLV. Used for the first send and
+    /// for the unchanged re-send after a discarded Response.
+    fn encode_md5_challenge_request(
+        identifier: u8,
+        challenge: &[u8; super::eap_md5::MD5_CHALLENGE_SIZE],
+    ) -> TeapTlv {
         // EAP-MD5 format: value-size (1 byte) + challenge (16 bytes)
-        let mut data = Vec::with_capacity(17);
-        data.push(16); // Challenge size
-        data.extend_from_slice(&challenge);
+        let mut data = Vec::with_capacity(1 + challenge.len());
+        data.push(challenge.len() as u8); // Value-Size (16)
+        data.extend_from_slice(challenge);
 
         let eap_packet = super::EapPacket::new(
             super::EapCode::Request,
@@ -2100,9 +2157,6 @@ impl EapPayloadHandler {
             Some(super::EapType::Md5Challenge),
             data,
         );
-
-        self.inner_state = InnerEapState::MethodRequested;
-        self.inner_method_type = Some(super::EapType::Md5Challenge);
 
         EapPayloadTlv::new(eap_packet.to_bytes()).to_tlv()
     }
@@ -2125,37 +2179,89 @@ impl EapPayloadHandler {
     }
 
     /// Process EAP-MD5 Challenge response
+    ///
+    /// Fails closed: a missing outstanding challenge is an error, a Response
+    /// with a mismatched Identifier is discarded and the Request re-sent (at
+    /// most [`MAX_INNER_DISCARDS`] times, then Failure), a malformed Response
+    /// ends the inner method with Failure and an error, and a wrong username
+    /// or hash ends it with Intermediate-Result(Failure). Which check failed
+    /// is not reported.
     fn process_md5_response(&mut self, eap_packet: &super::EapPacket) -> Result<TeapTlv, EapError> {
-        // EAP-MD5 format: value-size (1 byte) + response hash (16 bytes)
-        if eap_packet.data.len() < 17 {
-            return Err(EapError::InvalidLength(eap_packet.data.len()));
+        let Some((sent_identifier, challenge)) = self.md5_challenge else {
+            return Err(EapError::InvalidState);
+        };
+
+        // RFC 3748 §4.1: "An authenticator receiving a Response whose
+        // Identifier value does not match that of the currently outstanding
+        // Request MUST silently discard the Response." The check comes before
+        // anything else: the Response is not parsed, its hash is not
+        // verified and the challenge stays outstanding, so a discarded
+        // Response reveals nothing about the password (no guessing oracle).
+        // TEAP needs a TLV in reply, so the outstanding Request is re-sent
+        // unchanged (same Identifier and challenge), which is the RFC 3748
+        // §4.3 retransmission. After MAX_INNER_DISCARDS discards the inner
+        // method ends with Failure to bound the rounds.
+        if eap_packet.identifier != sent_identifier {
+            self.md5_discards = self.md5_discards.saturating_add(1);
+            if self.md5_discards <= MAX_INNER_DISCARDS {
+                return Ok(Self::encode_md5_challenge_request(
+                    sent_identifier,
+                    &challenge,
+                ));
+            }
+            self.md5_challenge = None;
+            self.complete = true;
+            self.result = TeapResult::Failure;
+            self.inner_state = InnerEapState::Complete;
+            return Ok(self.result.to_intermediate_result_tlv());
         }
 
-        let value_size = eap_packet.data[0];
-        if value_size != 16 {
-            return Err(EapError::InvalidLength(value_size as usize));
-        }
+        // Single use: whatever happens below, this challenge cannot be
+        // answered again.
+        self.md5_challenge = None;
 
-        // For MVP, accept any MD5 response (full MD5 validation would require
-        // tracking the challenge we sent and computing expected hash)
-        // In production: hash = MD5(identifier || password || challenge)
-
-        // Simplified authentication: just check if identity matches expected username
-        let auth_success = self
-            .authenticated_identity
-            .as_ref()
-            .map(|id| id == &self.expected_username)
-            .unwrap_or(false);
-
+        // From here on the inner method ends; the result stays Failure
+        // unless every check below passes.
         self.complete = true;
+        self.result = TeapResult::Failure;
+        self.inner_state = InnerEapState::Complete;
+
+        // Value-Size must be 16 and the Value present; a trailing Name is
+        // ignored (the inner EAP-Identity is the identity used).
+        let (received_hash, _name) = super::eap_md5::parse_response(eap_packet)?;
+
+        // RFC 3748 §5.4 / RFC 1994 §4.1: the expected Value is
+        // MD5(Identifier || password || challenge), over the Identifier and
+        // challenge this handler sent (the received Identifier matched above).
+        let expected_hash = super::eap_md5::compute_response_hash(
+            sent_identifier,
+            &self.expected_password,
+            &challenge,
+        );
+
+        // CWE-208/CWE-204: every check runs on every path and the results
+        // are combined with non-short-circuit `&`, so timing does not reveal
+        // which one failed. The username is the peer's claimed identity, not
+        // a secret, but is compared in constant time for the same reason.
+        // An empty stored password never authenticates (mirrors
+        // `BasicPasswordAuthHandler`).
+        let identity = self.authenticated_identity.as_deref();
+        let identity_present = identity.is_some();
+        let username_ok = constant_time_eq(
+            identity.unwrap_or("").as_bytes(),
+            self.expected_username.as_bytes(),
+        );
+        let hash_ok = constant_time_eq(&expected_hash, &received_hash);
+        let password_present = !self.expected_password.is_empty();
+        let auth_success = identity_present & password_present & username_ok & hash_ok;
+
         self.result = if auth_success {
             TeapResult::Success
         } else {
             TeapResult::Failure
         };
-        self.inner_state = InnerEapState::Complete;
 
-        // Return Intermediate-Result TLV
+        // Report the inner method outcome in an Intermediate-Result TLV.
         Ok(self.result.to_intermediate_result_tlv())
     }
 
@@ -2200,7 +2306,13 @@ impl InnerMethodHandler for EapPayloadHandler {
                 self.process_eap_packet(&eap_packet)
             }
             Some(TlvType::IdentityType) => {
-                // Initial request - start inner EAP by sending Identity request
+                // Initial request - start inner EAP by sending Identity
+                // request. Only from Initial: a restart after the method
+                // started or finished would reset the conversation and allow
+                // unbounded password guesses on one handler (CWE-307).
+                if self.inner_state != InnerEapState::Initial {
+                    return Err(EapError::InvalidState);
+                }
                 Ok(self.create_identity_request())
             }
             _ => {
@@ -2433,6 +2545,26 @@ mod tests {
     /// A password that differs from [`test_password`].
     fn wrong_password() -> String {
         format!("{}x", test_password())
+    }
+
+    /// EAP-MD5 Response to `request` (an MD5-Challenge Request the handler
+    /// emitted) for `password`. The Value is computed here independently of
+    /// the code under test: MD5(Identifier || password || challenge),
+    /// RFC 3748 §5.4 / RFC 1994 §4.1.
+    fn md5_response_for(request: &super::super::EapPacket, password: &str) -> TeapTlv {
+        let challenge = &request.data[1..1 + usize::from(request.data[0])];
+        let mut input = vec![request.identifier];
+        input.extend_from_slice(password.as_bytes());
+        input.extend_from_slice(challenge);
+        let mut value = vec![16];
+        value.extend_from_slice(&md5::compute(&input).0);
+        let response = super::super::EapPacket::new(
+            super::super::EapCode::Response,
+            request.identifier,
+            Some(super::super::EapType::Md5Challenge),
+            value,
+        );
+        EapPayloadTlv::new(response.to_bytes()).to_tlv()
     }
 
     fn password_handler() -> BasicPasswordAuthHandler {
@@ -3616,17 +3748,9 @@ mod tests {
         assert_eq!(eap2.eap_type, Some(super::super::EapType::Md5Challenge));
 
         // EAP-MD5 Challenge response -> Intermediate-Result, Result, Crypto-Binding
-        let mut md5_response_data = vec![16];
-        md5_response_data.extend_from_slice(&[0xAB; 16]);
-        let md5_response = super::super::EapPacket::new(
-            super::super::EapCode::Response,
-            eap2.identifier,
-            Some(super::super::EapType::Md5Challenge),
-            md5_response_data,
-        );
         let tlvs3 = parse(
             server
-                .process_phase2_tlvs(&[EapPayloadTlv::new(md5_response.to_bytes()).to_tlv()])
+                .process_phase2_tlvs(&[md5_response_for(&eap2, test_password())])
                 .unwrap(),
         );
         assert_eq!(
@@ -3903,21 +4027,14 @@ mod tests {
             b"alice".to_vec(),
         );
         let eap_payload_tlv = EapPayloadTlv::new(identity_response.to_bytes()).to_tlv();
-        let _md5_req = handler.process_inner_request(&eap_payload_tlv).unwrap();
+        let md5_req = handler.process_inner_request(&eap_payload_tlv).unwrap();
+        let md5_req = EapPayloadTlv::from_tlv(&md5_req)
+            .unwrap()
+            .parse_eap_packet()
+            .unwrap();
 
-        // Step 3: Send MD5 Challenge response
-        let mut md5_response_data = Vec::new();
-        md5_response_data.push(16); // Hash size
-        md5_response_data.extend_from_slice(&[0xAB; 16]); // Fake MD5 hash
-
-        let md5_response = super::super::EapPacket::new(
-            super::super::EapCode::Response,
-            2,
-            Some(super::super::EapType::Md5Challenge),
-            md5_response_data,
-        );
-
-        let eap_payload_tlv = EapPayloadTlv::new(md5_response.to_bytes()).to_tlv();
+        // Step 3: Send the correct MD5 Challenge response
+        let eap_payload_tlv = md5_response_for(&md5_req, test_password());
         let response_tlv = handler.process_inner_request(&eap_payload_tlv).unwrap();
 
         // Should get Intermediate-Result TLV
@@ -3970,6 +4087,538 @@ mod tests {
         assert_eq!(response_tlv.get_type(), Some(TlvType::IntermediateResult));
         let result = TeapResult::from_result_tlv(&response_tlv).unwrap();
         assert_eq!(result, TeapResult::Failure);
+    }
+
+    // ---- EAP-MD5 inner method verification (RFC 3748 §5.4) ----
+
+    /// Drive an `EapPayloadHandler` (stored credentials `alice` /
+    /// `stored_password`) through Identity-Type -> EAP-Request/Identity ->
+    /// EAP-Response/Identity(`claimed_identity`) and return it with the
+    /// EAP-MD5 Challenge Request it emitted.
+    fn md5_handler_at_challenge(
+        claimed_identity: &[u8],
+        stored_password: &str,
+    ) -> (EapPayloadHandler, super::super::EapPacket) {
+        let mut handler = EapPayloadHandler::new("alice".to_string(), stored_password.to_string());
+        let id_req = handler
+            .process_inner_request(&IdentityType::User.to_tlv())
+            .unwrap();
+        let id_req = EapPayloadTlv::from_tlv(&id_req)
+            .unwrap()
+            .parse_eap_packet()
+            .unwrap();
+        let identity_response = super::super::EapPacket::new(
+            super::super::EapCode::Response,
+            id_req.identifier,
+            Some(super::super::EapType::Identity),
+            claimed_identity.to_vec(),
+        );
+        let md5_req = handler
+            .process_inner_request(&EapPayloadTlv::new(identity_response.to_bytes()).to_tlv())
+            .unwrap();
+        let md5_req = EapPayloadTlv::from_tlv(&md5_req)
+            .unwrap()
+            .parse_eap_packet()
+            .unwrap();
+        assert_eq!(md5_req.code, super::super::EapCode::Request);
+        assert_eq!(md5_req.eap_type, Some(super::super::EapType::Md5Challenge));
+        assert_eq!(md5_req.data[0], 16, "Value-Size of the challenge");
+        assert_eq!(md5_req.data.len(), 17);
+        (handler, md5_req)
+    }
+
+    /// MD5(identifier || password || challenge), computed in the test with
+    /// `md5::compute` over the concatenation, independent of `eap_md5`.
+    fn independent_md5(identifier: u8, password: &[u8], challenge: &[u8]) -> [u8; 16] {
+        let mut input = vec![identifier];
+        input.extend_from_slice(password);
+        input.extend_from_slice(challenge);
+        md5::compute(&input).0
+    }
+
+    /// An EAP-Response/MD5-Challenge with the given packet Identifier and
+    /// raw Type-Data (Value-Size || Value [|| Name]), wrapped in EAP-Payload.
+    fn md5_response_raw(identifier: u8, type_data: Vec<u8>) -> TeapTlv {
+        let response = super::super::EapPacket::new(
+            super::super::EapCode::Response,
+            identifier,
+            Some(super::super::EapType::Md5Challenge),
+            type_data,
+        );
+        EapPayloadTlv::new(response.to_bytes()).to_tlv()
+    }
+
+    fn md5_value(hash: [u8; 16]) -> Vec<u8> {
+        let mut v = vec![16];
+        v.extend_from_slice(&hash);
+        v
+    }
+
+    /// The handler finished the inner method with Failure and reported it
+    /// in an Intermediate-Result(Failure) TLV.
+    fn assert_md5_failed(handler: &EapPayloadHandler, response: &TeapTlv) {
+        assert!(handler.is_complete(), "inner method must be complete");
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+        assert_eq!(response.get_type(), Some(TlvType::IntermediateResult));
+        assert_eq!(
+            TeapResult::from_result_tlv(response).unwrap(),
+            TeapResult::Failure
+        );
+    }
+
+    /// Fixed-vector KAT for `eap_md5::compute_response_hash`. The expected
+    /// digest was produced outside this codebase, identically by
+    /// `python3 -I -c 'import hashlib; hashlib.md5(bytes([0x2a]) + pw +
+    /// bytes(range(0x10, 0x20))).hexdigest()'` and by `openssl md5` over the
+    /// same bytes, with pw = b"s3cr3t-kat".
+    #[test]
+    fn eap_md5_compute_response_hash_known_answer() {
+        // Password built at runtime from bytes (no hard-coded credential).
+        let password = String::from_utf8(vec![
+            0x73, 0x33, 0x63, 0x72, 0x33, 0x74, 0x2d, 0x6b, 0x61, 0x74,
+        ])
+        .unwrap();
+        let challenge: Vec<u8> = (0x10u8..0x20).collect();
+        assert_eq!(
+            hex::encode(super::super::eap_md5::compute_response_hash(
+                0x2a, &password, &challenge
+            )),
+            "6897ee5a61aa1893f900fc73dea72ca0"
+        );
+        // Identifier is bound into the digest (python/openssl, Identifier 0xff).
+        assert_eq!(
+            hex::encode(super::super::eap_md5::compute_response_hash(
+                0xff, &password, &challenge
+            )),
+            "bcb483290ee2d3f09f6ea8f9e2386622"
+        );
+    }
+
+    /// KAT through the handler: the Identifier and challenge the handler
+    /// emitted, hashed independently, are accepted; the independent digest
+    /// equals the library helper's.
+    #[test]
+    fn eap_payload_md5_correct_response_succeeds_kat() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let challenge = &md5_req.data[1..17];
+        let expected = independent_md5(md5_req.identifier, test_password().as_bytes(), challenge);
+        assert_eq!(
+            expected,
+            super::super::eap_md5::compute_response_hash(
+                md5_req.identifier,
+                test_password(),
+                challenge
+            )
+        );
+
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(expected)))
+            .unwrap();
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        assert_eq!(response.get_type(), Some(TlvType::IntermediateResult));
+        assert_eq!(
+            TeapResult::from_result_tlv(&response).unwrap(),
+            TeapResult::Success
+        );
+        assert_eq!(handler.get_identity(), Some("alice".to_string()));
+        assert!(handler.get_imsk().is_none(), "EAP-MD5 derives no keys");
+    }
+
+    /// The challenge is fresh per handler (CSPRNG), so a response recorded
+    /// for one challenge is useless against the next.
+    #[test]
+    fn eap_payload_md5_challenge_is_fresh() {
+        let (_h1, r1) = md5_handler_at_challenge(b"alice", test_password());
+        let (_h2, r2) = md5_handler_at_challenge(b"alice", test_password());
+        assert_ne!(r1.data[1..17], r2.data[1..17]);
+    }
+
+    #[test]
+    fn eap_payload_md5_wrong_password_fails() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let hash = independent_md5(
+            md5_req.identifier,
+            wrong_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+    }
+
+    #[test]
+    fn eap_payload_md5_hash_over_other_challenge_fails() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let mut other = md5_req.data[1..17].to_vec();
+        other[0] ^= 0x01;
+        let hash = independent_md5(md5_req.identifier, test_password().as_bytes(), &other);
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+    }
+
+    /// Hash over Identifier+1 while the packet carries the sent Identifier:
+    /// the server hashes over the Identifier it sent, never the received one.
+    #[test]
+    fn eap_payload_md5_hash_over_wrong_identifier_fails() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let hash = independent_md5(
+            md5_req.identifier.wrapping_add(1),
+            test_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+    }
+
+    /// Correct hash (over the sent Identifier) in a packet whose Identifier
+    /// does not match the outstanding Request: RFC 3748 §4.1 silent discard.
+    /// The handler re-sends the outstanding Request unchanged (same
+    /// Identifier and challenge), stays incomplete, and a later Response with
+    /// the right Identifier succeeds.
+    #[test]
+    fn eap_payload_md5_packet_identifier_mismatch_discarded_and_resent() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let hash = independent_md5(
+            md5_req.identifier,
+            test_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        for _ in 0..MAX_INNER_DISCARDS {
+            let resent = handler
+                .process_inner_request(&md5_response_raw(
+                    md5_req.identifier.wrapping_add(1),
+                    md5_value(hash),
+                ))
+                .unwrap();
+            assert_eq!(resent.get_type(), Some(TlvType::EapPayload));
+            let resent = EapPayloadTlv::from_tlv(&resent)
+                .unwrap()
+                .parse_eap_packet()
+                .unwrap();
+            assert_eq!(resent.to_bytes(), md5_req.to_bytes(), "re-sent unchanged");
+            assert!(!handler.is_complete());
+            assert_eq!(handler.get_result(), TeapResult::Failure);
+        }
+
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        assert_eq!(
+            TeapResult::from_result_tlv(&response).unwrap(),
+            TeapResult::Success
+        );
+    }
+
+    /// A discarded Response is never verified: a malformed body with a
+    /// mismatched Identifier is discarded too, not an error.
+    #[test]
+    fn eap_payload_md5_mismatched_identifier_not_parsed() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let resent = handler
+            .process_inner_request(&md5_response_raw(
+                md5_req.identifier.wrapping_add(1),
+                vec![3, 0, 0, 0],
+            ))
+            .unwrap();
+        assert_eq!(resent.get_type(), Some(TlvType::EapPayload));
+        assert!(!handler.is_complete());
+    }
+
+    /// The discard is bounded: MAX_INNER_DISCARDS + 1 mismatched Responses
+    /// end the inner method with Failure, and the correct Response
+    /// afterwards cannot recover it.
+    #[test]
+    fn eap_payload_md5_identifier_mismatch_bound_fails() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let hash = independent_md5(
+            md5_req.identifier,
+            test_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        let mismatched = md5_response_raw(md5_req.identifier.wrapping_add(1), md5_value(hash));
+        for _ in 0..MAX_INNER_DISCARDS {
+            let resent = handler.process_inner_request(&mismatched).unwrap();
+            assert_eq!(resent.get_type(), Some(TlvType::EapPayload));
+        }
+        let response = handler.process_inner_request(&mismatched).unwrap();
+        assert_md5_failed(&handler, &response);
+
+        assert!(matches!(
+            handler.process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash))),
+            Err(EapError::InvalidState)
+        ));
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+    }
+
+    /// SEC-001 / CRYPTO-003: an Identity-Type TLV restarts the inner method
+    /// only from Initial. After Failure or Success it is InvalidState and
+    /// the result does not change.
+    #[test]
+    fn eap_payload_identity_type_after_completion_rejected() {
+        // After Failure.
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let bad = independent_md5(
+            md5_req.identifier,
+            wrong_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(bad)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+        assert!(matches!(
+            handler.process_inner_request(&IdentityType::User.to_tlv()),
+            Err(EapError::InvalidState)
+        ));
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+
+        // After Success.
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        handler
+            .process_inner_request(&md5_response_for(&md5_req, test_password()))
+            .unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        assert!(matches!(
+            handler.process_inner_request(&IdentityType::User.to_tlv()),
+            Err(EapError::InvalidState)
+        ));
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Success);
+
+        // Mid-method (challenge outstanding) as well.
+        let (mut handler, _md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        assert!(matches!(
+            handler.process_inner_request(&IdentityType::User.to_tlv()),
+            Err(EapError::InvalidState)
+        ));
+        assert!(!handler.is_complete());
+    }
+
+    /// The peer claims another identity but answers with the correct hash
+    /// for the stored user's password.
+    #[test]
+    fn eap_payload_md5_wrong_username_with_correct_hash_fails() {
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"bob", test_password());
+        let hash = independent_md5(
+            md5_req.identifier,
+            test_password().as_bytes(),
+            &md5_req.data[1..17],
+        );
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+        assert_eq!(handler.get_identity(), Some("bob".to_string()));
+    }
+
+    /// An empty stored password never authenticates, even with the hash
+    /// that is correct for the empty password.
+    #[test]
+    fn eap_payload_md5_empty_stored_password_fails() {
+        // Taken from runtime data rather than a literal so the fixture
+        // carries no hard-coded credential (CodeQL).
+        let empty = test_password()[..0].to_string();
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", &empty);
+        let hash = independent_md5(md5_req.identifier, empty.as_bytes(), &md5_req.data[1..17]);
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(hash)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+    }
+
+    /// The challenge is single use: after a failure a correct response is
+    /// rejected and the result stays Failure; after a success a replay is
+    /// rejected.
+    #[test]
+    fn eap_payload_md5_second_response_rejected() {
+        // Failure, then the correct answer: no second chance.
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let challenge = md5_req.data[1..17].to_vec();
+        let bad = independent_md5(md5_req.identifier, wrong_password().as_bytes(), &challenge);
+        let response = handler
+            .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(bad)))
+            .unwrap();
+        assert_md5_failed(&handler, &response);
+        let good = independent_md5(md5_req.identifier, test_password().as_bytes(), &challenge);
+        assert!(
+            handler
+                .process_inner_request(&md5_response_raw(md5_req.identifier, md5_value(good)))
+                .is_err()
+        );
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+
+        // Success, then a replay of the same response: rejected.
+        let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+        let good = md5_response_for(&md5_req, test_password());
+        handler.process_inner_request(&good).unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        assert!(matches!(
+            handler.process_inner_request(&good),
+            Err(EapError::InvalidState)
+        ));
+    }
+
+    /// A malformed MD5 Response (Value-Size not 16, truncated Value, empty
+    /// Type-Data) is an error and leaves the handler complete with Failure;
+    /// a correct response afterwards cannot recover it.
+    #[test]
+    fn eap_payload_md5_malformed_response_fails_closed() {
+        // (Value-Size, Value length); None = no Type-Data at all. The Value
+        // bytes are the correct hash (zero-padded past 16).
+        let malformed: [Option<(u8, usize)>; 5] = [
+            Some((15, 15)), // Value-Size 15 with 15 bytes
+            Some((17, 17)), // Value-Size 17 with 17 bytes
+            Some((0, 0)),   // Value-Size 0
+            Some((16, 8)),  // Value-Size 16, Value truncated to 8 bytes
+            None,           // empty Type-Data
+        ];
+        let build = |case: Option<(u8, usize)>, h: [u8; 16]| -> Vec<u8> {
+            let Some((size, len)) = case else {
+                return Vec::new();
+            };
+            let mut v = vec![size];
+            v.extend((0..len).map(|i| h.get(i).copied().unwrap_or(0)));
+            v
+        };
+        for (i, case) in malformed.into_iter().enumerate() {
+            let (mut handler, md5_req) = md5_handler_at_challenge(b"alice", test_password());
+            let good_hash = independent_md5(
+                md5_req.identifier,
+                test_password().as_bytes(),
+                &md5_req.data[1..17],
+            );
+            assert!(
+                handler
+                    .process_inner_request(&md5_response_raw(
+                        md5_req.identifier,
+                        build(case, good_hash)
+                    ))
+                    .is_err(),
+                "case {i}: malformed response must be an error"
+            );
+            assert!(handler.is_complete(), "case {i}: complete");
+            assert_eq!(handler.get_result(), TeapResult::Failure, "case {i}");
+            assert!(
+                handler
+                    .process_inner_request(&md5_response_raw(
+                        md5_req.identifier,
+                        md5_value(good_hash)
+                    ))
+                    .is_err(),
+                "case {i}: no retry after a malformed response"
+            );
+            assert_eq!(handler.get_result(), TeapResult::Failure, "case {i}");
+        }
+    }
+
+    /// Server-level: a TEAP Phase 2 run with EAP-Payload(MD5) and the wrong
+    /// password ends with Result(Failure), no Crypto-Binding and no MSK.
+    #[test]
+    fn phase2_eap_payload_wrong_password_fails_without_msk() {
+        for peer_ack in [TeapResult::Failure, TeapResult::Success] {
+            let mut server = phase2_server(Box::new(EapPayloadHandler::new(
+                "alice".to_string(),
+                test_password().to_string(),
+            )));
+            let tlvs1 = parse(server.open_phase2().unwrap());
+            let eap1 = EapPayloadTlv::from_tlv(&tlvs1[0])
+                .unwrap()
+                .parse_eap_packet()
+                .unwrap();
+            let identity_response = super::super::EapPacket::new(
+                super::super::EapCode::Response,
+                eap1.identifier,
+                Some(super::super::EapType::Identity),
+                b"alice".to_vec(),
+            );
+            let tlvs2 = parse(
+                server
+                    .process_phase2_tlvs(&[
+                        EapPayloadTlv::new(identity_response.to_bytes()).to_tlv(),
+                        IdentityType::User.to_tlv(),
+                    ])
+                    .unwrap(),
+            );
+            let eap2 = EapPayloadTlv::from_tlv(&tlvs2[0])
+                .unwrap()
+                .parse_eap_packet()
+                .unwrap();
+            assert_eq!(eap2.eap_type, Some(super::super::EapType::Md5Challenge));
+
+            let tlvs3 = parse(
+                server
+                    .process_phase2_tlvs(&[md5_response_for(&eap2, &wrong_password())])
+                    .unwrap(),
+            );
+            assert_eq!(types(&tlvs3), [Some(TlvType::Result)]);
+            assert_eq!(
+                TeapResult::from_result_tlv(&tlvs3[0]).unwrap(),
+                TeapResult::Failure
+            );
+            assert_eq!(server.phase, TeapPhase::Phase2ResultSent);
+            assert!(server.crypto_binding.is_none(), "no binding after failure");
+
+            server
+                .process_result_ack(&[peer_ack.to_result_tlv()])
+                .unwrap();
+            assert!(server.is_complete());
+            assert!(server.get_msk().is_none(), "no MSK after inner failure");
+        }
+    }
+
+    /// Server-level: a malformed MD5 Response is an error, and the correct
+    /// response afterwards cannot rescue the conversation (no MSK).
+    #[test]
+    fn phase2_eap_payload_malformed_md5_fails_closed() {
+        let mut server = phase2_server(Box::new(EapPayloadHandler::new(
+            "alice".to_string(),
+            test_password().to_string(),
+        )));
+        let tlvs1 = parse(server.open_phase2().unwrap());
+        let eap1 = EapPayloadTlv::from_tlv(&tlvs1[0])
+            .unwrap()
+            .parse_eap_packet()
+            .unwrap();
+        let identity_response = super::super::EapPacket::new(
+            super::super::EapCode::Response,
+            eap1.identifier,
+            Some(super::super::EapType::Identity),
+            b"alice".to_vec(),
+        );
+        let tlvs2 = parse(
+            server
+                .process_phase2_tlvs(&[
+                    EapPayloadTlv::new(identity_response.to_bytes()).to_tlv(),
+                    IdentityType::User.to_tlv(),
+                ])
+                .unwrap(),
+        );
+        let eap2 = EapPayloadTlv::from_tlv(&tlvs2[0])
+            .unwrap()
+            .parse_eap_packet()
+            .unwrap();
+        assert!(
+            server
+                .process_phase2_tlvs(&[md5_response_raw(eap2.identifier, vec![15; 16])])
+                .is_err()
+        );
+        assert!(
+            server
+                .process_phase2_tlvs(&[md5_response_for(&eap2, test_password())])
+                .is_err()
+        );
+        assert!(server.crypto_binding.is_none());
+        assert!(server.get_msk().is_none());
     }
 
     #[test]

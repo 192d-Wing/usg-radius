@@ -179,6 +179,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text are escaped before they reach a log field or an `LdapError` message.
   A `\r\n` in a User-Name can no longer forge a log line. This is separate
   from the RFC 4515 filter escaping above, which does not cover CR or LF.
+- **EAP-TEAP inner EAP-MD5 verifies the response (RFC 3748 §5.4,
+  CWE-287).** The library handler
+  `radius_proto::eap::eap_teap::EapPayloadHandler` never checked the inner
+  EAP-MD5 Response: once the inner EAP-Identity matched the expected
+  username, any password authenticated. It now accepts only
+  MD5(Identifier ‖ password ‖ challenge) computed over the Identifier and
+  challenge it actually sent, compared in constant time. Each challenge can
+  be used once, and an empty stored password never authenticates. A Response
+  whose Identifier does not match is silently discarded (RFC 3748 §4.1) and
+  the outstanding Request is sent again; after three such discards the method
+  ends in Failure. An Identity-Type TLV that tries to restart the inner method
+  after it has started is rejected with `InvalidState`. The shipped
+  `radius-server` binary is not affected, because its TEAP Phase 2 uses only
+  Basic-Password-Auth. Embedders that use `EapPayloadHandler` will see
+  wrong-password exchanges that used to succeed now fail, with no API
+  signature change.
 
 - **The rate limiter's per-source state is bounded (NIST SP 800-53 SC-5).**
   The per-source token buckets were keyed by source IP and never evicted,
