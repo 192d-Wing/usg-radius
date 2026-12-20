@@ -23,7 +23,7 @@ LOGDIR=${LOGDIR:-/tmp/pg-interop}
 mkdir -p "$LOGDIR"
 for v in PG_RADIUS_PASSWORD PG_ACCT_PASSWORD PG_CLEAR_PASSWORD PG_MD5_PASSWORD; do
     eval "val=\${$v:-}"
-    [ -n "$val" ] || { echo "ERROR: $v is not set"; exit 2; }
+    [ -n "$val" ] || { echo "ERROR: $v is not set" >&2; exit 2; }
 done
 
 failures=0
@@ -34,7 +34,10 @@ check() { # check <description> <command...>: run quietly, PASS/FAIL on exit sta
     if "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
 }
 section() { printf '\n== %s ==\n' "$*"; }
-has() { grep -qF -- "$2" "$1"; } # has <log> <fixed string>
+has() { # has <log> <fixed string>
+    has_log=$1 has_text=$2
+    grep -qF -- "$has_text" "$has_log"
+}
 
 probe() { # probe <log> <password> <args...>: run pg_tls_probe, keep its output, echo it indented
     log=$1 pw=$2; shift 2
@@ -52,7 +55,8 @@ until PG_PROBE_PASSWORD=$PG_RADIUS_PASSWORD pg_tls_probe raw --host "$PG_HOST" -
     >"$LOGDIR/ready.log" 2>&1; do
     i=$((i + 1))
     if [ $i -ge 30 ]; then
-        echo "ERROR: $PG_HOST did not accept a TLS session within 30 s:"; sed 's/^/    /' "$LOGDIR/ready.log"
+        echo "ERROR: $PG_HOST did not accept a TLS session within 30 s:" >&2
+        sed 's/^/    /' "$LOGDIR/ready.log" >&2
         exit 2
     fi
     sleep 1

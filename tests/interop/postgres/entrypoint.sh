@@ -5,9 +5,10 @@
 # these: postgres-classic uses that to offer classical groups and TLS 1.2.
 set -eu
 # PostgreSQL refuses a private key that is group- or world-readable, and the
-# mounted test PKI is 0644, so the key is copied with owner postgres, 0600.
-install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/tls
-install -o postgres -g postgres -m 0600 /certs/pg-server.key /var/lib/postgresql/tls/server.key
+# mounted test PKI is 0644, so the key is copied 0600. The image runs as the
+# postgres user (Dockerfile USER), so the copy is owned by postgres.
+install -d -m 0700 /var/lib/postgresql/tls
+install -m 0600 /certs/pg-server.key /var/lib/postgresql/tls/server.key
 exec docker-entrypoint.sh postgres \
     -c ssl=on \
     -c ssl_cert_file=/certs/pg-server.crt \

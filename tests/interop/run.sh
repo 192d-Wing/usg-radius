@@ -82,6 +82,8 @@ write_env() { # write_env <file>
 }
 write_env "$RUN_DIR/build.env"
 compose() { ${DOCKER} compose -p "$INTEROP_PROJECT" --env-file "$ENV_FILE" -f "$PWD/compose.yaml" "$@"; }
+# Drops the ANSI colour codes compose adds to service logs.
+strip_ansi() { perl -pe 's/\e\[[0-9;]*m//g'; }
 echo "run.sh: compose project $INTEROP_PROJECT, suite $INTEROP_SUITE, run directory $RUN_DIR"
 SERVICES=()
 suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl)
@@ -178,7 +180,7 @@ compose run --rm --no-deps nas
 # for some other reason (unreadable file, bad ca_path) that also ends in an
 # EAP-Failure. Scraped from its log, which the nas container cannot see.
 echo "== checking usg-home-badcrl rejected the CRL for its signature"
-badcrl_log=$(compose logs --no-color usg-home-badcrl 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
+badcrl_log=$(compose logs --no-color usg-home-badcrl 2>/dev/null | strip_ansi) || true
 if grep -q "ca-wrongkey.crl: CRL from .*: signature does not verify with the issuer's key" <<<"$badcrl_log"; then
     echo "PASS  usg-home-badcrl logged the CRL signature failure (RFC 5280 6.3.3)"
 else
@@ -198,7 +200,7 @@ probe_answered() { # <home server name>: the proxy logged a verified reply from 
     # Captured first, then grepped: with pipefail a grep -q that exits early would
     # SIGPIPE the compose/ssh pipeline and turn a match into a failure.
     local log
-    log=$(compose logs --no-color usg-proxy 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
+    log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
     grep -q "Status-Server check successful.*server=$1" <<<"$log"
 }
 for home in freeradius freeradius-radsec usg-home; do
@@ -218,7 +220,6 @@ done
 # RadSec hop proof (scenario 17 ran through it, but the nas container only sees
 # UDP). Both logs are captured first, then grepped, for the pipefail reason above.
 echo "== checking the RadSec hop from the FreeRADIUS and proxy logs"
-strip_ansi() { perl -pe 's/\e\[[0-9;]*m//g'; }
 fr_log=$(compose logs --no-color freeradius 2>/dev/null | strip_ansi) || true
 proxy_log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
 host_check() { # <description> <command...>: PASS, or FAIL and exit 1
@@ -294,14 +295,15 @@ compose run --rm --no-deps pg-probe
 # (cleartext and MD5 password requests) never authenticated at all.
 echo "== checking the PostgreSQL servers' connection logs"
 local pg_log classic_log
-pg_log=$(compose logs --no-color postgres 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
-classic_log=$(compose logs --no-color postgres-classic 2>/dev/null | perl -pe 's/\e\[[0-9;]*m//g') || true
+pg_log=$(compose logs --no-color postgres 2>/dev/null | strip_ansi) || true
+classic_log=$(compose logs --no-color postgres-classic 2>/dev/null | strip_ansi) || true
 pg_check() { # <description> <command...>: PASS, or FAIL and exit 1
     local desc=$1; shift
     if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; else echo "FAIL  $desc" >&2; exit 1; fi
 }
 authorized_tls13() { # <role>: a connection authorized for it over TLS 1.3 + AES-256-GCM-SHA384
-    grep -E "connection authorized: user=$1 database=radius .*SSL enabled \(protocol=TLSv1\.3, cipher=TLS_AES_256_GCM_SHA384" <<<"$pg_log"
+    local role=$1
+    grep -E "connection authorized: user=$role database=radius .*SSL enabled \(protocol=TLSv1\.3, cipher=TLS_AES_256_GCM_SHA384" <<<"$pg_log"
 }
 only_tls() { # <role>: every connection authorized for it says "SSL enabled"
     # Captured, then grepped (no pipe): see probe_answered for the pipefail reason.
@@ -310,7 +312,8 @@ only_tls() { # <role>: every connection authorized for it says "SSL enabled"
     ! grep -qv "SSL enabled" <<<"$lines"
 }
 never_authorized() { # <role> <log>
-    ! grep -qE "connection authorized: user=$1 " <<<"$2"
+    local role=$1 log=$2
+    ! grep -qE "connection authorized: user=$role " <<<"$log"
 }
 pg_check "postgres authorized radius over TLSv1.3 / TLS_AES_256_GCM_SHA384 (server log)" authorized_tls13 radius
 pg_check "postgres authorized radius_acct over TLSv1.3 / TLS_AES_256_GCM_SHA384 (server log)" authorized_tls13 radius_acct

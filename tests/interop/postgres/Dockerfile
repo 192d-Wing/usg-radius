@@ -17,4 +17,8 @@ COPY init.sh /docker-entrypoint-initdb.d/10-radius-interop.sh
 COPY entrypoint.sh /usr/local/bin/pg-interop-entrypoint.sh
 RUN chmod 0644 /etc/postgresql/pg_hba.conf \
     && chmod 0755 /usr/local/bin/pg-interop-entrypoint.sh /docker-entrypoint-initdb.d/10-radius-interop.sh
+# Run as the image's unprivileged postgres user rather than root: the official
+# entrypoint supports a non-root start when PGDATA and /var/run/postgresql are
+# writable by that user, which they are in this image.
+USER postgres
 ENTRYPOINT ["/usr/local/bin/pg-interop-entrypoint.sh"]
