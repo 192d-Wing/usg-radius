@@ -142,6 +142,9 @@ impl MetricsState {
         // Retransmissions answered from the reply cache
         Self::collect_retransmission_metrics(&mut metrics);
 
+        // Admission drops (rate limits, concurrency caps, unknown clients)
+        Self::collect_rate_limit_metrics(&mut metrics);
+
         metrics
     }
 
@@ -169,6 +172,112 @@ impl MetricsState {
             "radius_retransmissions_replayed_total",
             crate::cache::RETRANSMISSIONS_REPLAYED.load(Ordering::Relaxed),
             "Retransmitted Access-Requests answered with the cached reply",
+        );
+    }
+
+    /// Requests and connections dropped at admission, and the rate limiter's
+    /// source map. Process-wide counters kept by `ratelimit` and `server`.
+    /// No per-IP labels (cardinality, and source addresses stay out of the
+    /// metrics endpoint).
+    fn collect_rate_limit_metrics(metrics: &mut PrometheusMetrics) {
+        use crate::ratelimit as rl;
+        use std::sync::atomic::Ordering;
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        metrics.add_counter_with_labels(
+            "radius_requests_dropped_total",
+            &[
+                (
+                    &[("reason", "per_source_rate")],
+                    load(&rl::REQUESTS_DROPPED_PER_SOURCE_RATE),
+                ),
+                (
+                    &[("reason", "global_rate")],
+                    load(&rl::REQUESTS_DROPPED_GLOBAL_RATE),
+                ),
+                (
+                    &[("reason", "tracker_full")],
+                    load(&rl::REQUESTS_DROPPED_TRACKER_FULL),
+                ),
+                (
+                    &[("reason", "inflight")],
+                    load(&rl::REQUESTS_DROPPED_INFLIGHT),
+                ),
+                (
+                    &[("reason", "unauthorized_client")],
+                    load(&crate::server::UNAUTHORIZED_CLIENT_DROPS),
+                ),
+            ],
+            "Requests silently discarded before processing, by reason",
+        );
+        metrics.add_counter_with_labels(
+            "radius_radsec_connections_refused_total",
+            &[
+                (
+                    &[("reason", "connection_limit")],
+                    load(&rl::RADSEC_CONNECTIONS_REFUSED),
+                ),
+                (
+                    &[("reason", "global_connection_limit")],
+                    load(&rl::RADSEC_CONNECTIONS_REFUSED_GLOBAL),
+                ),
+            ],
+            "RadSec TCP connections refused at accept by a connection cap, by reason",
+        );
+        metrics.add_counter_with_labels(
+            "radius_radsec_handshake_failures_total",
+            &[
+                (
+                    &[("reason", "timeout")],
+                    load(&rl::RADSEC_HANDSHAKE_TIMEOUTS),
+                ),
+                (
+                    &[("reason", "tls_error")],
+                    load(&rl::RADSEC_HANDSHAKE_TLS_ERRORS),
+                ),
+                (
+                    &[("reason", "fips_params")],
+                    load(&rl::RADSEC_HANDSHAKE_FIPS_PARAMS),
+                ),
+                (
+                    &[("reason", "no_client_cert")],
+                    load(&rl::RADSEC_HANDSHAKE_NO_CLIENT_CERT),
+                ),
+            ],
+            "Accepted RadSec connections closed because the TLS handshake failed, by reason",
+        );
+        metrics.add_counter_with_labels(
+            "radius_radsec_connections_closed_total",
+            &[
+                (
+                    &[("reason", "rate_limit_timeout")],
+                    load(&rl::RADSEC_CLOSED_RATE_LIMIT),
+                ),
+                (
+                    &[("reason", "tracker_full")],
+                    load(&rl::RADSEC_CLOSED_TRACKER_FULL),
+                ),
+                (&[("reason", "idle_timeout")], load(&rl::RADSEC_CLOSED_IDLE)),
+                (
+                    &[("reason", "write_timeout")],
+                    load(&rl::RADSEC_CLOSED_WRITE_TIMEOUT),
+                ),
+            ],
+            "Established RadSec connections closed by the server's limits, by reason",
+        );
+        metrics.add_counter(
+            "radius_radsec_frames_delayed_total",
+            load(&rl::RADSEC_FRAMES_DELAYED),
+            "RadSec request frames admitted after waiting for a rate-limit token (TCP backpressure)",
+        );
+        metrics.add_counter(
+            "radius_rate_limit_inline_sweeps_total",
+            load(&rl::RATE_LIMIT_INLINE_SWEEPS),
+            "Idle-bucket sweeps run because the rate limiter's source map was at its cap",
+        );
+        metrics.add_metric(
+            "radius_rate_limit_tracked_sources",
+            rl::RATE_LIMIT_TRACKED_SOURCES.load(Ordering::Relaxed),
+            "Source IPs tracked by the request rate limiter, as of the last sweep",
         );
     }
 
@@ -286,6 +395,58 @@ mod tests {
                 .content
                 .contains("radius_eap_sessions_evicted_total{reason=\"capacity\"} ")
         );
+    }
+
+    #[test]
+    fn rate_limit_counters_are_exported_by_reason() {
+        let mut metrics = PrometheusMetrics::new();
+        MetricsState::collect_rate_limit_metrics(&mut metrics);
+        let c = &metrics.content;
+        assert!(c.contains("# TYPE radius_requests_dropped_total counter"));
+        for reason in [
+            "per_source_rate",
+            "global_rate",
+            "tracker_full",
+            "inflight",
+            "unauthorized_client",
+        ] {
+            assert!(
+                c.contains(&format!(
+                    "radius_requests_dropped_total{{reason=\"{reason}\"}} "
+                )),
+                "missing reason {reason}:\n{c}"
+            );
+        }
+        assert!(c.contains("# TYPE radius_radsec_connections_refused_total counter"));
+        for reason in ["connection_limit", "global_connection_limit"] {
+            assert!(c.contains(&format!(
+                "radius_radsec_connections_refused_total{{reason=\"{reason}\"}} "
+            )));
+        }
+        // A handshake that fails or times out was accepted, not refused.
+        assert!(!c.contains("reason=\"handshake_timeout\""));
+        assert!(c.contains("# TYPE radius_radsec_handshake_failures_total counter"));
+        for reason in ["timeout", "tls_error", "fips_params", "no_client_cert"] {
+            assert!(c.contains(&format!(
+                "radius_radsec_handshake_failures_total{{reason=\"{reason}\"}} "
+            )));
+        }
+        assert!(c.contains("# TYPE radius_radsec_connections_closed_total counter"));
+        for reason in [
+            "rate_limit_timeout",
+            "tracker_full",
+            "idle_timeout",
+            "write_timeout",
+        ] {
+            assert!(c.contains(&format!(
+                "radius_radsec_connections_closed_total{{reason=\"{reason}\"}} "
+            )));
+        }
+        assert!(c.contains("# TYPE radius_radsec_frames_delayed_total counter"));
+        assert!(c.contains("# TYPE radius_rate_limit_inline_sweeps_total counter"));
+        assert!(c.contains("# TYPE radius_rate_limit_tracked_sources gauge"));
+        // No per-source labels.
+        assert!(!c.contains("client_ip"));
     }
 
     #[test]

@@ -265,9 +265,14 @@ Path to JSON audit log file for compliance and forensics.
 When enabled, logs all security events in JSON format:
 
 - Authentication attempts, successes, failures
-- Rate limit violations
+- Rate limit violations and connection-limit refusals (`connection_limit_exceeded`)
 - Unauthorized client attempts
 - Duplicate request detection
+
+Rate-limit, connection-limit and unauthorized-client records for dropped
+requests are sampled: at most one per event type per 10 s, each carrying the
+number of events suppressed since the previous one. The Prometheus counters
+count every event.
 
 !!! tip
     Use `logrotate` to manage audit log rotation and retention.
@@ -345,7 +350,10 @@ entry.
 
 ### rate_limit_per_client_rps
 
-Maximum requests per second per client IP.
+Maximum requests per second per source IP. Applies to every request code
+(Status-Server and accounting included) on both transports: UDP datagrams
+and RadSec request frames. See [Rate limits and connection caps](#rate-limits-and-connection-caps)
+for what happens when it is exceeded.
 
 - **Type**: Integer
 - **Default**: `100`
@@ -361,7 +369,8 @@ Maximum requests per second per client IP.
 
 ### rate_limit_per_client_burst
 
-Burst capacity for per-client rate limiting.
+Burst capacity for per-client rate limiting. `0` admits nothing from any
+source (fail closed); it does not mean unlimited.
 
 - **Type**: Integer
 - **Default**: `200`
@@ -406,6 +415,155 @@ Burst capacity for global rate limiting.
   "rate_limit_global_burst": 2000
 }
 ```
+
+### max_concurrent_connections
+
+Concurrent units of work per source IP, enforced on both transports:
+
+- **UDP**: requests from one source IP being processed at the same time
+  (in flight). A request over the cap is silently discarded.
+- **RadSec**: open TCP/TLS connections from one peer IP, counted from TCP
+  accept (before the TLS handshake). A connection over the cap is closed at
+  accept with nothing sent.
+
+- **Type**: Integer
+- **Default**: `100`
+- **Valid range**: 0 (unlimited) and up
+
+A library embedder that runs both listeners on one `ServerConfig` shares one
+count per IP between them; the `radius-server` binary runs one transport per
+process.
+
+```json
+{
+  "max_concurrent_connections": 100
+}
+```
+
+### rate_limit_max_tracked_sources
+
+Maximum number of source IPs the request rate limiter tracks at once. A
+source whose bucket has refilled is swept (every 30 s, and at most once per
+second when the map is full) and costs nothing to forget. A new source that
+finds the map full after a sweep is dropped as `tracker_full` until space is
+freed: the limiter fails closed rather than admitting an untracked source.
+Each entry is about 100 octets, so the default bounds the map at roughly
+6.5 MiB. On UDP only sources that pass client authorization are tracked.
+
+- **Type**: Integer
+- **Default**: `65536`
+- **Valid range**: 1 and up (`0` is rejected at load)
+
+```json
+{
+  "rate_limit_max_tracked_sources": 65536
+}
+```
+
+### radsec_max_connections
+
+RadSec only. Maximum concurrent TCP connections across all peers, counted
+from accept (before the TLS handshake). A connection over the cap is closed
+at accept with nothing sent. The per-peer-IP cap is
+`max_concurrent_connections`.
+
+- **Type**: Integer
+- **Default**: `4096`
+- **Valid range**: 1 and up (`0` is rejected at load)
+
+Connections that have not yet completed the handshake hold a slot too, so
+unauthenticated peers that open TCP connections and send nothing can fill it
+for up to `radsec_handshake_timeout_secs`. Expose the RadSec listener only to
+NAS networks.
+
+### radsec_handshake_timeout_secs
+
+RadSec only. Seconds from TCP accept to a completed TLS handshake; a slower
+handshake is closed and its slots released. CRL/OCSP revocation fetches for
+the NAS certificate (`radsec.revocation`) run inside the handshake, so keep
+this above their worst-case total. Without revocation fetching it can be
+lowered to shorten how long a silent peer holds a slot.
+
+- **Type**: Integer (seconds)
+- **Default**: `30`
+- **Valid range**: 1 and up (`0` is rejected at load)
+
+### radsec_idle_timeout_secs
+
+RadSec only. Seconds an established connection may go without a complete
+inbound RADIUS frame before it is closed and its slots released (RFC 6613
+§2.6.7). Partial frames and the server's own writes do not reset it. While a
+server-originated CoA/Disconnect awaits its ACK/NAK, the close is held until
+that request's timeout plus 1 s.
+
+- **Type**: Integer (seconds)
+- **Default**: `300`
+- **Valid range**: 1 and up (`0` is rejected at load)
+
+Keep it well above the NAS's Status-Server watchdog interval (RFC 3539: 30 s
+by default). Values below about 60 s are accepted but close conformant NASes
+whose only traffic in quiet periods is their watchdog. A very large value
+effectively disables the reclamation of connections whose peer vanished.
+
+```json
+{
+  "radsec_max_connections": 4096,
+  "radsec_handshake_timeout_secs": 30,
+  "radsec_idle_timeout_secs": 300
+}
+```
+
+### max_bandwidth_bps (deprecated)
+
+Accepted so existing configuration files still load, **ignored**, and
+reported with a warning at load. Bandwidth throttling is not implemented: the
+per-client request rate already bounds a client's traffic (at most
+`rate_limit_per_client_rps` requests of at most 4096 octets each per second,
+after an initial burst). Remove the key.
+
+### Rate limits and connection caps
+
+**Order of checks on UDP**, all before the packet is decoded or any
+authenticator is checked:
+
+1. Client authorization. A source that is not a configured client is
+   silently discarded and creates no rate-limiter state.
+2. Request rate: the source's own bucket, then the global bucket (or
+   `tracker_full`). Silently discarded.
+3. In-flight cap (`max_concurrent_connections`). Silently discarded.
+
+No reply is ever sent for a dropped UDP request, so the NAS retransmits or
+fails over by its own rules.
+
+**On RadSec**:
+
+| Limit | Behaviour on a hit |
+|-------|--------------------|
+| `radsec_max_connections`, then `max_concurrent_connections` per peer IP | TCP connection closed at accept, before any TLS byte |
+| `radsec_handshake_timeout_secs` | Connection closed, slots released |
+| Request rate (per peer IP, then global) | The frame waits for a token while the connection is not read (TCP backpressure), up to 5 s per frame. If it still cannot be admitted, or the source map is full, the frame is discarded and the connection closed; the NAS resends on a new connection (RFC 6613 §2.6.1, §2.6.4). CoA/Disconnect-ACK/NAK replies are exempt |
+| `radsec_idle_timeout_secs` | Connection closed |
+| A write to the peer taking more than 30 s (fixed) | Connection closed |
+
+**Logging and metrics.** Every drop is counted in Prometheus
+(`radius_requests_dropped_total{reason}`,
+`radius_radsec_connections_refused_total{reason}`,
+`radius_radsec_connections_closed_total{reason}`,
+`radius_radsec_handshake_failures_total{reason}`,
+`radius_radsec_frames_delayed_total`). The `warn!` line and the audit record
+(`rate_limit_exceeded`, `unauthorized_client`, `connection_limit_exceeded`)
+are sampled to one per event type per 10 s, with the number suppressed since
+the previous one.
+
+!!! warning "Upgrading"
+    RadSec peers were not rate limited before, and `max_concurrent_connections`
+    was not enforced. A peer that carries many NASes over one address (a proxy
+    or a wireless controller) is now held to 100 requests/s with a burst of 200
+    and to 100 connections; NASes behind one NAT address share one budget.
+    Raise `rate_limit_per_client_rps`, `rate_limit_per_client_burst` and
+    `max_concurrent_connections` for such peers and watch
+    `radius_requests_dropped_total` and
+    `radius_radsec_connections_closed_total` after the upgrade.
 
 ## EAP Settings
 

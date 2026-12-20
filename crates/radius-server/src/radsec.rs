@@ -19,6 +19,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use radius_proto::{
     Code, Packet, calculate_accounting_request_authenticator, verify_response_authenticator,
@@ -27,17 +29,123 @@ use rustls::pki_types::CertificateDer;
 use rustls::version::TLS13;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::audit::{EventSampler, Sample};
 use crate::coa::{CoaJob, NasRegistry};
-use crate::config::RadSecConfig;
+use crate::config::{Config, RadSecConfig};
 use crate::radsec_frame::{FrameError, RADIUS_MAX_LEN, take_frame};
-use crate::server::{PortRole, RadiusServer, ServerConfig};
+use crate::ratelimit::{
+    RADSEC_CLOSED_IDLE, RADSEC_CLOSED_WRITE_TIMEOUT, RADSEC_FRAMES_DELAYED,
+    RADSEC_HANDSHAKE_FIPS_PARAMS, RADSEC_HANDSHAKE_NO_CLIENT_CERT, RADSEC_HANDSHAKE_TIMEOUTS,
+    RADSEC_HANDSHAKE_TLS_ERRORS, RateLimitDecision, RateLimiter, SWEEP_INTERVAL,
+};
+use crate::server::{DropReason, PortRole, RadiusServer, ServerConfig, record_drop};
 
 /// RFC 6614 §2.3 fixed secret, shared with the outbound proxy link.
 pub(crate) use crate::radsec_frame::RADSEC_SECRET;
+
+/// Default time a peer has from TCP accept to a completed TLS handshake
+/// (`radsec_handshake_timeout_secs`). Without it a peer could hold its
+/// connection slots in half-open handshakes indefinitely. CRL/OCSP fetches
+/// for the NAS certificate run inside the handshake (5 s each by default),
+/// so the default leaves room for several.
+pub const RADSEC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default post-handshake idle timeout (`radsec_idle_timeout_secs`): a
+/// connection with no inbound frame for this long is closed, so a peer that
+/// vanished without FIN/RST does not hold its slots for ever. RFC 6613
+/// §2.6.7: implementations SHOULD implement configurable idle timeouts. It is
+/// well above RFC 3539's watchdog interval (Twinit, 30 s), so a live NAS
+/// running the RFC 6613 §2.6 Status-Server watchdog is never closed by it.
+pub const RADSEC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default cap on concurrent RadSec connections across all peers
+/// (`radsec_max_connections`), counted from accept.
+pub const RADSEC_MAX_CONNECTIONS: usize = 4096;
+
+/// Longest one request frame waits for a rate-limit token before the
+/// connection is closed. While a frame waits the connection is not read, so
+/// TCP flow control slows the peer instead of a request being lost.
+pub const RADSEC_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Longest one write to the peer (a response, or a server-originated
+/// CoA/Disconnect request) may take, including the flush, before the
+/// connection is closed. A peer that stops reading (a zero TCP window) would
+/// otherwise block the write for ever: zero-window probes keep the socket
+/// alive, and the idle timeout is not polled while a write is pending. A
+/// reading peer drains one RADIUS frame (at most 4096 octets) far faster.
+pub const RADSEC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Extra time a connection is held open past a CoA/Disconnect caller's own
+/// timeout, so the caller sees `CoaError::Timeout` (not `ConnectionClosed`)
+/// when the NAS stays silent.
+const COA_REPLY_GRACE: Duration = Duration::from_secs(1);
+
+/// Shortest backpressure sleep, so a contended token cannot make the wait
+/// loop spin.
+const MIN_BACKPRESSURE_SLEEP: Duration = Duration::from_millis(1);
+
+/// Back-off after a failed `accept()` (for example `EMFILE`).
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Samplers for log lines a peer or the OS could otherwise repeat without
+/// bound: one line per window, carrying the number suppressed.
+static ACCEPT_ERROR_LOG: EventSampler = EventSampler::new();
+static COA_REPLY_INVALID_LOG: EventSampler = EventSampler::new();
+static COA_REPLY_UNSOLICITED_LOG: EventSampler = EventSampler::new();
+static WRITE_TIMEOUT_LOG: EventSampler = EventSampler::new();
+
+/// Connection bounds of the RadSec listener, from the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RadSecLimits {
+    /// TCP accept to completed TLS handshake.
+    pub(crate) handshake_timeout: Duration,
+    /// Longest gap between inbound frames on an established connection.
+    pub(crate) idle_timeout: Duration,
+    /// Concurrent connections across all peers.
+    pub(crate) max_connections: usize,
+    /// Longest wait for a rate-limit token for one frame.
+    pub(crate) backpressure_max_wait: Duration,
+    /// Longest time one write (and flush) to the peer may take.
+    pub(crate) write_timeout: Duration,
+}
+
+impl RadSecLimits {
+    /// The configured bounds, or the defaults for keys that are absent (or
+    /// for a library caller with no `Config`). Zero is raised to the minimum
+    /// (config load already rejects it).
+    pub(crate) fn from_config(config: Option<&Config>) -> Self {
+        let secs = |v: Option<u64>, default: Duration| {
+            v.map_or(default, |s| Duration::from_secs(s.max(1)))
+        };
+        RadSecLimits {
+            handshake_timeout: secs(
+                config.and_then(|c| c.radsec_handshake_timeout_secs),
+                RADSEC_HANDSHAKE_TIMEOUT,
+            ),
+            idle_timeout: secs(
+                config.and_then(|c| c.radsec_idle_timeout_secs),
+                RADSEC_IDLE_TIMEOUT,
+            ),
+            max_connections: config
+                .and_then(|c| c.radsec_max_connections)
+                .unwrap_or(RADSEC_MAX_CONNECTIONS)
+                .clamp(1, Semaphore::MAX_PERMITS),
+            backpressure_max_wait: RADSEC_BACKPRESSURE_MAX_WAIT,
+            write_timeout: RADSEC_WRITE_TIMEOUT,
+        }
+    }
+}
+
+/// `now + d`, saturating far in the future instead of overflowing.
+fn deadline_after(d: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(d)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365))
+}
 
 /// Errors from the RadSec listener.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +169,14 @@ pub enum RadSecError {
     DisallowedParameters(usg_fips_tls::error::FipsError),
     #[error("peer presented no client certificate (mTLS required)")]
     NoClientCert,
+    #[error("TLS handshake did not complete within {0:?}")]
+    HandshakeTimeout(Duration),
+    #[error("no inbound frame within the idle timeout {0:?}; connection closed")]
+    IdleTimeout(Duration),
+    #[error("a write to the peer did not complete within {0:?}; connection closed")]
+    WriteTimeout(Duration),
+    #[error("request not admitted by the rate limiter ({0}); connection closed")]
+    RateLimitClose(&'static str),
     #[error("{0}")]
     Frame(#[from] FrameError),
 }
@@ -126,13 +242,75 @@ pub(crate) async fn serve(
     server_config: Arc<ServerConfig>,
     registry: Arc<NasRegistry>,
 ) -> Result<(), RadSecError> {
+    let limits = RadSecLimits::from_config(server_config.config.as_deref());
+    serve_with(listener, acceptor, server_config, registry, limits).await
+}
+
+/// [`serve`] with explicit connection bounds (tests shorten them).
+async fn serve_with(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    server_config: Arc<ServerConfig>,
+    registry: Arc<NasRegistry>,
+    limits: RadSecLimits,
+) -> Result<(), RadSecError> {
+    let _sweeper = server_config.rate_limiter.spawn_sweeper(SWEEP_INTERVAL);
+    let connections = Arc::new(Semaphore::new(limits.max_connections));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Transient (EMFILE/ENFILE, ECONNABORTED, ...): ending the
+                // listener would take RADIUS down for every NAS. Back off so
+                // a persistent error cannot spin.
+                if let Sample::Emit { suppressed } = ACCEPT_ERROR_LOG.sample() {
+                    warn!(suppressed, "RadSec accept failed: {e}; retrying");
+                }
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        let peer_ip = peer.ip().to_canonical();
+
+        // Connection caps, both taken before any TLS byte is read: the
+        // global `radsec_max_connections`, then the per-peer-IP
+        // `max_concurrent_connections` (RFC 6613 §2.6.7: configurable
+        // connection limits). Refusal is a plain TCP close: no RADIUS has
+        // been exchanged, so RFC 6614 / RFC 6613 place no obligation on it.
+        let Ok(global_slot) = Arc::clone(&connections).try_acquire_owned() else {
+            record_drop(
+                &server_config,
+                DropReason::RadSecGlobalConnectionLimit,
+                peer_ip,
+                None,
+            )
+            .await;
+            drop(stream);
+            continue;
+        };
+        let Some(conn_slot) = server_config.rate_limiter.try_acquire_connection(peer_ip) else {
+            record_drop(
+                &server_config,
+                DropReason::RadSecConnectionLimit,
+                peer_ip,
+                None,
+            )
+            .await;
+            drop(stream);
+            continue;
+        };
+
         let acceptor = acceptor.clone();
         let server_config = Arc::clone(&server_config);
         let registry = Arc::clone(&registry);
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, peer, acceptor, server_config, registry).await
+            // Held through the handshake and the whole connection; released
+            // on every exit (EOF, I/O or TLS error, timeout, FIPS-parameter
+            // rejection, rate-limit or idle close, panic).
+            let _global_slot = global_slot;
+            let _conn_slot = conn_slot;
+            if let Err(e) =
+                handle_connection(stream, peer, acceptor, server_config, registry, limits).await
             {
                 debug!("RadSec connection from {peer} ended: {e}");
             }
@@ -150,8 +328,19 @@ async fn handle_connection(
     acceptor: TlsAcceptor,
     server_config: Arc<ServerConfig>,
     registry: Arc<NasRegistry>,
+    limits: RadSecLimits,
 ) -> Result<(), RadSecError> {
-    let tls = acceptor.accept(stream).await?;
+    let tls = match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => {
+            RADSEC_HANDSHAKE_TLS_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Err(e.into());
+        }
+        Err(_) => {
+            RADSEC_HANDSHAKE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            return Err(RadSecError::HandshakeTimeout(limits.handshake_timeout));
+        }
+    };
 
     // Fail closed on anything outside the allow-list, and require the client cert.
     // The cert CN is this NAS's authenticated identity — the CoA registry key.
@@ -162,19 +351,27 @@ async fn handle_connection(
             conn.negotiated_cipher_suite().map(|s| s.suite()),
             conn.negotiated_key_exchange_group().map(|g| g.name()),
         )
-        .map_err(RadSecError::DisallowedParameters)?;
+        .map_err(|e| {
+            RADSEC_HANDSHAKE_FIPS_PARAMS.fetch_add(1, Ordering::Relaxed);
+            RadSecError::DisallowedParameters(e)
+        })?;
 
-        let leaf = conn
-            .peer_certificates()
-            .and_then(<[_]>::first)
-            .ok_or(RadSecError::NoClientCert)?;
+        let Some(leaf) = conn.peer_certificates().and_then(<[_]>::first) else {
+            RADSEC_HANDSHAKE_NO_CLIENT_CERT.fetch_add(1, Ordering::Relaxed);
+            return Err(RadSecError::NoClientCert);
+        };
         nas_identity(leaf, peer)
     };
 
     debug!("RadSec connection from {peer} established as NAS '{nas_id}' (mTLS verified)");
 
-    // NOTE: unlike the UDP path, RadSec does not apply per-source rate limiting —
-    // admission is gated by the mTLS handshake (a valid NAS client cert).
+    // Admission is the mTLS handshake (a valid NAS client cert) plus the
+    // global and per-peer-IP connection slots taken at accept. Inside the
+    // tunnel every request frame is also rate limited per peer IP and
+    // globally, with TCP backpressure (see `dispatch_inbound`), so an
+    // authenticated but misbehaving NAS cannot flood the pipeline. TCP peer
+    // addresses cannot be blind-spoofed once the handshake has completed.
+    let peer_ip = peer.ip().to_canonical();
 
     let (mut rd, mut wr) = tokio::io::split(tls);
 
@@ -192,10 +389,44 @@ async fn handle_connection(
     // `read_exact`), so a CoA job firing mid-read never corrupts the stream.
     let mut buf: Vec<u8> = Vec::with_capacity(RADIUS_MAX_LEN);
 
+    // RFC 6613 §2.6.7 idle timeout: reset by every complete inbound frame
+    // (requests, watchdogs and CoA replies alike), not by partial bytes, so
+    // a peer cannot keep a slot by trickling one octet at a time. On expiry
+    // the function returns: `pending` and `coa_rx` are dropped with it, so
+    // every outstanding or queued server-originated request resolves to
+    // `CoaError::ConnectionClosed`.
+    //
+    // A connection is not idle while a CoA/Disconnect we wrote may still be
+    // answered: `coa_hold` is the latest caller deadline (plus a grace) of
+    // any written request, and the idle deadline never falls before it.
+    // RFC 5176 §2.3: the ACK/NAK reports the outcome of a request the NAS
+    // may already have executed, and over RadSec only the NAS can reopen
+    // the connection (RFC 6614 §2.1), so closing early loses that outcome.
+    // The hold is bounded by the caller's own timeout, which the peer
+    // cannot extend, so the idle close still fires.
+    let idle = tokio::time::sleep(limits.idle_timeout);
+    tokio::pin!(idle);
+    let mut coa_hold = tokio::time::Instant::now();
+
     loop {
         // Drain every complete frame already buffered before awaiting more I/O.
+        let mut got_frame = false;
         while let Some(frame) = take_frame(&mut buf)? {
-            dispatch_inbound(&frame, peer, &server_config, &mut wr, &mut pending).await?;
+            got_frame = true;
+            dispatch_inbound(
+                &frame,
+                peer,
+                peer_ip,
+                &server_config,
+                &mut wr,
+                &mut pending,
+                &limits,
+            )
+            .await?;
+        }
+        if got_frame {
+            idle.as_mut()
+                .reset(deadline_after(limits.idle_timeout).max(coa_hold));
         }
 
         tokio::select! {
@@ -205,7 +436,18 @@ async fn handle_connection(
                 }
             }
             Some(job) = coa_rx.recv() => {
-                send_coa(job, &mut wr, &mut pending, &mut next_id).await?;
+                let caller_timeout = job.timeout;
+                if send_coa(job, &mut wr, &mut pending, &mut next_id, limits.write_timeout).await? {
+                    coa_hold = coa_hold
+                        .max(deadline_after(caller_timeout.saturating_add(COA_REPLY_GRACE)));
+                    if coa_hold > idle.deadline() {
+                        idle.as_mut().reset(coa_hold);
+                    }
+                }
+            }
+            () = &mut idle => {
+                RADSEC_CLOSED_IDLE.fetch_add(1, Ordering::Relaxed);
+                return Err(RadSecError::IdleTimeout(limits.idle_timeout));
             }
         }
     }
@@ -221,14 +463,20 @@ struct Pending {
 }
 
 /// Route one inbound frame: a CoA/Disconnect ACK/NAK with a valid Response
-/// Authenticator resolves the matching pending request; anything else goes through
-/// the normal request pipeline and its response (if any) is written back.
+/// Authenticator resolves the matching pending request; anything else is
+/// admitted by the rate limiter (waiting up to `limits.backpressure_max_wait`)
+/// and goes through the normal request pipeline, and its response (if any)
+/// is written back within `limits.write_timeout`. Returns an error, which
+/// closes the connection, when a request cannot be admitted or the response
+/// cannot be written in time.
 async fn dispatch_inbound(
     frame: &[u8],
     peer: SocketAddr,
+    peer_ip: IpAddr,
     server_config: &Arc<ServerConfig>,
     wr: &mut (impl AsyncWriteExt + Unpin),
     pending: &mut HashMap<u8, Pending>,
+    limits: &RadSecLimits,
 ) -> Result<(), RadSecError> {
     let code = frame.first().copied().and_then(Code::from_u8);
     if matches!(
@@ -250,47 +498,164 @@ async fn dispatch_inbound(
                             let _ = p.reply.send(packet);
                         }
                     }
-                    Some(false) => warn!(
-                        "RadSec: {code:?} (id {id}) failed the Response Authenticator; ignoring"
-                    ),
+                    // Both log lines are sampled: these codes bypass the
+                    // rate limit, so an authenticated peer could otherwise
+                    // flood the log with them.
+                    Some(false) => {
+                        if let Sample::Emit { suppressed } = COA_REPLY_INVALID_LOG.sample() {
+                            warn!(
+                                suppressed,
+                                "RadSec: {code:?} (id {id}) failed the Response Authenticator; ignoring"
+                            );
+                        }
+                    }
                     None => {
-                        debug!("RadSec: unsolicited {code:?} (id {id}) with no pending request");
+                        if let Sample::Emit { suppressed } = COA_REPLY_UNSOLICITED_LOG.sample() {
+                            debug!(
+                                suppressed,
+                                "RadSec: unsolicited {code:?} (id {id}) with no pending request"
+                            );
+                        }
                     }
                 }
             }
-            Err(e) => warn!("RadSec: failed to decode {code:?}: {e}"),
+            Err(e) => {
+                if let Sample::Emit { suppressed } = COA_REPLY_INVALID_LOG.sample() {
+                    warn!(suppressed, "RadSec: failed to decode {code:?}: {e}");
+                }
+            }
         }
         return Ok(());
     }
 
-    // RFC 6614 §2.5: one TLS connection carries authentication, accounting and
-    // Status-Server alike, so every code is admitted here.
+    // Request rate limit, per peer IP then global. CoA/Disconnect ACK/NAKs
+    // above answer our own requests (at most 256 pending) and are exempt;
+    // every request code, Status-Server included, is limited (RFC 6614 §2.1:
+    // one port and connection carry every code, so no code is a bypass).
+    //
+    // An over-limit frame is not discarded on an open connection. RFC 6613
+    // §2.6.1: a client MUST NOT retransmit a request over the same TCP
+    // connection, nor on another one while the first is OKAY, so a request
+    // silently discarded there is lost for good (and replies to admitted
+    // requests keep the RFC 3539 watchdog from ever declaring the
+    // connection down). Instead the frame waits for a token while this
+    // connection is not read, so TCP flow control slows the peer
+    // (backpressure). If it cannot be admitted within `max_wait`, or the
+    // limiter cannot track a new source, the frame is discarded and the
+    // connection closed: RFC 6613 §2.6.4 says implementations SHOULD treat
+    // "silently discard" as "silently discard and close the connection",
+    // and after the close §2.6.1 lets the NAS resend on a new connection.
+    if let Err(decision) = admit_with_backpressure(
+        &server_config.rate_limiter,
+        peer_ip,
+        limits.backpressure_max_wait,
+    )
+    .await
+    {
+        record_drop(
+            server_config,
+            DropReason::RadSecRateClose(decision),
+            peer_ip,
+            frame.get(1).copied(),
+        )
+        .await;
+        return Err(RadSecError::RateLimitClose(decision.reason_label()));
+    }
+
+    // RFC 6614 §2.1: one TLS connection carries authentication, accounting
+    // and Status-Server alike, so every code is admitted here.
     match RadiusServer::process_request(frame, peer, RADSEC_SECRET, PortRole::Any, server_config)
         .await
     {
-        Ok(Some(response)) => {
-            wr.write_all(&response).await?;
-            wr.flush().await?;
-        }
+        Ok(Some(response)) => write_frame(wr, &response, limits.write_timeout).await?,
         Ok(None) => {}
         Err(e) => warn!("RadSec request rejected: {e}"),
     }
     Ok(())
 }
 
+/// Admit one request from `ip`, sleeping until the limiter's next token (and
+/// re-checking) while it is over its per-source or global rate. No DashMap
+/// guard or limiter lock is held across the sleep: `check` and
+/// `time_until_admissible` release both before they return. Returns the
+/// denying decision if the frame cannot be admitted within `max_wait`, or at
+/// once for [`RateLimitDecision::TrackerFull`] (waiting would not help).
+async fn admit_with_backpressure(
+    limiter: &RateLimiter,
+    ip: IpAddr,
+    max_wait: Duration,
+) -> Result<(), RateLimitDecision> {
+    let start = tokio::time::Instant::now();
+    let mut delayed = false;
+    loop {
+        let decision = limiter.check(ip).await;
+        match decision {
+            RateLimitDecision::Allowed => {
+                if delayed {
+                    RADSEC_FRAMES_DELAYED.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+            RateLimitDecision::TrackerFull => return Err(decision),
+            RateLimitDecision::PerSource | RateLimitDecision::Global => {}
+        }
+        // `None`: no token will ever come (a zero burst), so fail closed now.
+        let Some(wait) = limiter.time_until_admissible(ip).await else {
+            return Err(decision);
+        };
+        let wait = wait.max(MIN_BACKPRESSURE_SLEEP);
+        // Close now rather than sleep to a deadline already known to pass.
+        if wait > max_wait.saturating_sub(start.elapsed()) {
+            return Err(decision);
+        }
+        delayed = true;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Write one frame to the peer, closing the connection (an error) if the
+/// write and flush do not complete within `timeout`. Dropping the timed-out
+/// write leaves the TLS stream mid-record, so the connection cannot be
+/// reused; every caller returns the error, which ends it.
+async fn write_frame(
+    wr: &mut (impl AsyncWriteExt + Unpin),
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), RadSecError> {
+    let write = async {
+        wr.write_all(bytes).await?;
+        wr.flush().await
+    };
+    match tokio::time::timeout(timeout, write).await {
+        Ok(result) => Ok(result?),
+        Err(_) => {
+            RADSEC_CLOSED_WRITE_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+            if let Sample::Emit { suppressed } = WRITE_TIMEOUT_LOG.sample() {
+                warn!(
+                    suppressed,
+                    "RadSec: peer did not read a frame within {timeout:?}; closing connection"
+                );
+            }
+            Err(RadSecError::WriteTimeout(timeout))
+        }
+    }
+}
+
 /// Write a server-originated CoA/Disconnect request: allocate a free Identifier,
 /// compute the Request Authenticator (RFC 5176 §3.4), register the reply waiter,
-/// and send it.
+/// and send it within `write_timeout`. Returns whether the request was
+/// written (and so may be answered).
 async fn send_coa(
     job: CoaJob,
     wr: &mut (impl AsyncWriteExt + Unpin),
     pending: &mut HashMap<u8, Pending>,
     next_id: &mut u8,
-) -> Result<(), RadSecError> {
+    write_timeout: Duration,
+) -> Result<bool, RadSecError> {
     let Some(id) = alloc_identifier(pending, next_id) else {
         // 256 requests already in flight; drop the job (caller sees ConnectionClosed).
         warn!("RadSec: no free Identifier for CoA/Disconnect; dropping request");
-        return Ok(());
+        return Ok(false);
     };
 
     let mut request = job.request;
@@ -307,13 +672,15 @@ async fn send_coa(
                     request_authenticator: request.authenticator,
                 },
             );
-            wr.write_all(&bytes).await?;
-            wr.flush().await?;
+            write_frame(wr, &bytes, write_timeout).await?;
+            Ok(true)
         }
         // Drop the reply sender; the caller's await resolves to ConnectionClosed.
-        Err(e) => warn!("RadSec: failed to encode CoA/Disconnect request: {e}"),
+        Err(e) => {
+            warn!("RadSec: failed to encode CoA/Disconnect request: {e}");
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 /// Find a RADIUS Identifier not currently outstanding, or `None` if all 256 are.
@@ -729,5 +1096,1123 @@ mod tests {
         );
 
         nas.await.unwrap();
+    }
+
+    // --- Admission: per-peer rate limit, connection cap, handshake timeout ---
+
+    /// A `ServerConfig` like `lenient_server_config`, with `tweak` applied to
+    /// the rate-limit keys.
+    fn limited_server_config(tweak: impl FnOnce(&mut crate::config::Config)) -> Arc<ServerConfig> {
+        let mut config = crate::config::Config {
+            strict_rfc_compliance: false,
+            ..crate::config::Config::default()
+        };
+        tweak(&mut config);
+        Arc::new(
+            ServerConfig::from_config(config, Arc::new(crate::server::SimpleAuthHandler::new()))
+                .unwrap(),
+        )
+    }
+
+    /// The defaults, with `tweak` applied.
+    fn limits(tweak: impl FnOnce(&mut RadSecLimits)) -> RadSecLimits {
+        let mut l = RadSecLimits::from_config(None);
+        tweak(&mut l);
+        l
+    }
+
+    /// Like `test_pki::spawn_radsec_home`, through `serve_with` so the
+    /// connection bounds can be shortened.
+    async fn start_serve_with(
+        chain: &TestChain,
+        server_config: Arc<ServerConfig>,
+        limits: RadSecLimits,
+    ) -> (SocketAddr, Arc<NasRegistry>, TestPaths) {
+        let paths = chain.write_to_tempdir();
+        let cfg = RadSecConfig {
+            listen_address: "127.0.0.1".to_string(),
+            listen_port: 0,
+            cert_path: paths.server_cert.clone(),
+            key_path: paths.server_key.clone(),
+            client_ca_path: paths.ca.clone(),
+            revocation: None,
+        };
+        let acceptor = TlsAcceptor::from(build_server_config(&cfg).unwrap());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = NasRegistry::new();
+        let reg = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let _ = serve_with(listener, acceptor, server_config, reg, limits).await;
+        });
+        (addr, registry, paths)
+    }
+
+    async fn connect(
+        chain: &TestChain,
+        addr: SocketAddr,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config(
+            chain,
+            usg_fips_tls::provider::fips_provider(),
+        )));
+        let stream = TcpStream::connect(addr).await?;
+        connector
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+    }
+
+    /// Read one whole RADIUS frame, or `None` if nothing arrives in `wait`.
+    async fn read_frame(tls: &mut (impl AsyncReadExt + Unpin), wait: Duration) -> Option<Vec<u8>> {
+        tokio::time::timeout(wait, async {
+            let mut header = [0u8; RADIUS_HEADER_LEN];
+            tls.read_exact(&mut header).await.ok()?;
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let mut frame = vec![0u8; length];
+            frame[..RADIUS_HEADER_LEN].copy_from_slice(&header);
+            tls.read_exact(&mut frame[RADIUS_HEADER_LEN..]).await.ok()?;
+            Some(frame)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Poll until `f` holds or 5 s pass.
+    async fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f()
+    }
+
+    fn load(c: &std::sync::atomic::AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+
+    const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// Write one Status-Server request with identifier `id`.
+    async fn send_status(tls: &mut (impl AsyncWriteExt + Unpin), id: u8) {
+        tls.write_all(&status_server_packet(id)).await.unwrap();
+        tls.flush().await.unwrap();
+    }
+
+    /// Wait (bounded) for the server to close `tls`: EOF or an error, with
+    /// no RADIUS reply first.
+    async fn assert_closed_without_reply(tls: &mut (impl AsyncReadExt + Unpin)) {
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut byte))
+            .await
+            .expect("the server closes the connection");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+    }
+
+    /// RFC 6613 §2.6.1 / §2.6.4: an over-limit RadSec request is never
+    /// silently lost on an open connection. Within the backpressure bound it
+    /// is answered late on the same connection; past the bound the server
+    /// closes the connection (so the NAS may resend on a new one) and
+    /// releases its slot.
+    #[tokio::test]
+    async fn radsec_rate_limit_backpressure_answers_late_or_closes() {
+        let chain = gen_chain();
+
+        // (a) 5 rps, burst 1: the second frame waits about 200 ms, well
+        // inside the default 5 s bound, and is answered, not dropped.
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_per_client_rps = Some(5);
+            c.rate_limit_per_client_burst = Some(1);
+        });
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        let delayed = load(&RADSEC_FRAMES_DELAYED);
+        send_status(&mut tls, 1).await;
+        send_status(&mut tls, 2).await;
+        let first = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((first[0], first[1]), (2, 1));
+        let second = read_frame(&mut tls, Duration::from_secs(5))
+            .await
+            .expect("an over-limit frame is answered late, not lost");
+        assert_eq!((second[0], second[1]), (2, 2));
+        assert!(load(&RADSEC_FRAMES_DELAYED) > delayed);
+
+        // (b) 1 rps, burst 1, a 100 ms bound: the second frame would need
+        // about 1 s, so the connection is closed and the slot released.
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(1);
+            c.max_concurrent_connections = Some(1);
+        });
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.backpressure_max_wait = Duration::from_millis(100)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        let first = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((first[0], first[1]), (2, 1));
+
+        let closes = load(&crate::ratelimit::RADSEC_CLOSED_RATE_LIMIT);
+        let dropped = load(&crate::ratelimit::REQUESTS_DROPPED_PER_SOURCE_RATE);
+        send_status(&mut tls, 2).await;
+        assert_closed_without_reply(&mut tls).await;
+        assert!(load(&crate::ratelimit::RADSEC_CLOSED_RATE_LIMIT) > closes);
+        assert!(load(&crate::ratelimit::REQUESTS_DROPPED_PER_SOURCE_RATE) > dropped);
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "the closed connection released its slot"
+        );
+
+        // Equivalent to the bucket refilling: a new connection is served.
+        limiter.forget_source(LOOPBACK);
+        let mut tls = connect(&chain, addr).await.expect("the slot is free");
+        send_status(&mut tls, 3).await;
+        let reply = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((reply[0], reply[1]), (2, 3));
+    }
+
+    /// A new source that the limiter cannot track (map full) is closed at
+    /// once: waiting would not free a slot, and admitting it untracked would
+    /// fail open.
+    #[tokio::test]
+    async fn radsec_tracker_full_closes_connection() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(100);
+            c.rate_limit_global_rps = Some(0);
+            c.rate_limit_max_tracked_sources = Some(1);
+        });
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        // Another source holds the only slot, with a drained (unsweepable)
+        // bucket.
+        let other: IpAddr = "192.0.2.10".parse().unwrap();
+        while limiter.check(other).await == RateLimitDecision::Allowed {}
+
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        let closes = load(&crate::ratelimit::RADSEC_CLOSED_TRACKER_FULL);
+        send_status(&mut tls, 1).await;
+        assert_closed_without_reply(&mut tls).await;
+        assert!(load(&crate::ratelimit::RADSEC_CLOSED_TRACKER_FULL) > closes);
+        assert!(eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await);
+    }
+
+    /// RFC 6613 §2.6.7: an established connection with no inbound frame for
+    /// the idle timeout is closed and its slot released. RFC 5176 §2.3: a
+    /// CoA pending on it is not cut short by the idle close; its caller
+    /// times out first (`Timeout`, not `ConnectionClosed`), and the idle
+    /// close follows.
+    #[tokio::test]
+    async fn radsec_idle_connection_is_closed_and_slot_released() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.idle_timeout = Duration::from_secs(1)),
+        )
+        .await;
+
+        let mut tls = connect(&chain, addr).await.unwrap();
+        // One frame first: activity resets the idle deadline.
+        send_status(&mut tls, 1).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+        assert!(
+            eventually(|| registry.connected().iter().any(|n| n == "switch-eth0")).await,
+            "NAS did not register under its cert CN"
+        );
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        // The NAS goes silent: it reads the Disconnect-Request but never
+        // answers, so nothing inbound arrives. The caller's 2 s timeout is
+        // longer than the 1 s idle timeout.
+        let idle_closes = load(&RADSEC_CLOSED_IDLE);
+        let session = crate::coa::SessionKey {
+            acct_session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let err = registry
+            .send(
+                "switch-eth0",
+                crate::coa::disconnect_request(&session),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::coa::CoaError::Timeout),
+            "the idle close waits for the pending CoA's own timeout, got {err:?}"
+        );
+        // The connection outlived the idle timeout while the CoA was pending
+        // (the hold runs a grace period past the caller's timeout).
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        // Then the idle close fires and releases the slot.
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "the idle connection released its slot"
+        );
+        assert!(load(&RADSEC_CLOSED_IDLE) > idle_closes);
+
+        // The peer sees the close (after the Disconnect-Request it was sent).
+        assert!(read_frame(&mut tls, Duration::from_secs(1)).await.is_some());
+        assert_closed_without_reply(&mut tls).await;
+
+        // The slot is usable again.
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 2).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+    }
+
+    /// RFC 5176 §2.3: a connection with a CoA/Disconnect still awaiting its
+    /// reply is not idle. A NAS that answers after the idle timeout has
+    /// passed (and sends nothing else) still delivers its ACK to the caller.
+    #[tokio::test]
+    async fn radsec_pending_coa_defers_idle_close_until_answered() {
+        use radius_proto::calculate_response_authenticator;
+
+        let chain = gen_chain();
+        let (addr, registry, _dir) = start_serve_with(
+            &chain,
+            limited_server_config(|_| {}),
+            limits(|l| l.idle_timeout = Duration::from_secs(1)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+        assert!(eventually(|| registry.connected().iter().any(|n| n == "switch-eth0")).await);
+
+        // NAS: read the Disconnect-Request, stay silent for 1.5 x the idle
+        // timeout, then answer.
+        let nas = tokio::spawn(async move {
+            let frame = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            let req = Packet::decode(&frame).unwrap();
+            assert_eq!(req.code, Code::DisconnectRequest);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut ack = Packet::new(Code::DisconnectAck, req.identifier, [0u8; 16]);
+            ack.authenticator =
+                calculate_response_authenticator(&ack, &req.authenticator, RADSEC_SECRET);
+            tls.write_all(&ack.encode().unwrap()).await.unwrap();
+            tls.flush().await.unwrap();
+            tls
+        });
+
+        let session = crate::coa::SessionKey {
+            acct_session_id: Some("sess-2".into()),
+            ..Default::default()
+        };
+        let reply = registry
+            .send(
+                "switch-eth0",
+                crate::coa::disconnect_request(&session),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("the ACK arrives after the idle timeout on the same connection");
+        assert_eq!(reply.code, Code::DisconnectAck);
+        drop(nas.await.unwrap());
+    }
+
+    /// SEC-007 / RFC 6613 §2.6.7: a response write to a peer that stops
+    /// reading is bounded by the write timeout; the error closes the
+    /// connection and is counted.
+    #[tokio::test]
+    async fn radsec_response_write_to_non_reading_peer_times_out() {
+        let server_config = limited_server_config(|_| {});
+        let lim = limits(|l| l.write_timeout = Duration::from_millis(100));
+        let peer = SocketAddr::new(LOOPBACK, 40_000);
+        let frame = status_server_packet(1);
+        let mut pending = HashMap::new();
+
+        // A reading peer gets its response.
+        let (mut wr, mut nas) = tokio::io::duplex(RADIUS_MAX_LEN);
+        dispatch_inbound(
+            &frame,
+            peer,
+            LOOPBACK,
+            &server_config,
+            &mut wr,
+            &mut pending,
+            &lim,
+        )
+        .await
+        .unwrap();
+        let reply = read_frame(&mut nas, Duration::from_secs(1)).await.unwrap();
+        assert_eq!((reply[0], reply[1]), (2, 1));
+
+        // A peer that never reads: an 8-octet pipe cannot take the
+        // 38-octet response.
+        // A new Identifier, so the duplicate cache does not absorb it.
+        let frame = status_server_packet(2);
+        let (mut wr, _nas) = tokio::io::duplex(8);
+        let before = load(&RADSEC_CLOSED_WRITE_TIMEOUT);
+        let err = dispatch_inbound(
+            &frame,
+            peer,
+            LOOPBACK,
+            &server_config,
+            &mut wr,
+            &mut pending,
+            &lim,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RadSecError::WriteTimeout(_)), "{err:?}");
+        assert!(load(&RADSEC_CLOSED_WRITE_TIMEOUT) > before);
+    }
+
+    /// SEC-007: a CoA/Disconnect write to a peer that stops reading is
+    /// bounded too, and its caller fails cleanly once the connection ends.
+    #[tokio::test]
+    async fn radsec_coa_write_to_non_reading_peer_times_out() {
+        let (mut wr, _nas) = tokio::io::duplex(8);
+        let mut pending = HashMap::new();
+        let mut next_id = 0u8;
+        let (reply, reply_rx) = oneshot::channel();
+        let session = crate::coa::SessionKey {
+            acct_session_id: Some("sess-3".into()),
+            ..Default::default()
+        };
+        let job = CoaJob {
+            request: crate::coa::disconnect_request(&session),
+            reply,
+            timeout: Duration::from_secs(10),
+        };
+        let before = load(&RADSEC_CLOSED_WRITE_TIMEOUT);
+        let err = send_coa(
+            job,
+            &mut wr,
+            &mut pending,
+            &mut next_id,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RadSecError::WriteTimeout(_)), "{err:?}");
+        assert!(load(&RADSEC_CLOSED_WRITE_TIMEOUT) > before);
+
+        // `handle_connection` returns the error, dropping `pending`: the
+        // caller's await resolves (to `CoaError::ConnectionClosed`).
+        drop(pending);
+        assert!(reply_rx.await.is_err());
+    }
+
+    /// The global connection cap refuses at accept even when the per-IP cap
+    /// is unlimited, and a closed connection frees its global permit.
+    #[tokio::test]
+    async fn radsec_global_connection_cap_refuses_and_releases() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(0));
+        let (addr, _registry, _dir) =
+            start_serve_with(&chain, server_config, limits(|l| l.max_connections = 1)).await;
+
+        let mut a = connect(&chain, addr)
+            .await
+            .expect("A holds the only permit");
+        send_status(&mut a, 1).await;
+        assert!(read_frame(&mut a, Duration::from_secs(5)).await.is_some());
+
+        let before = load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL);
+        assert!(
+            connect(&chain, addr).await.is_err(),
+            "B is closed at accept by the global cap"
+        );
+        assert!(load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL) > before);
+
+        drop(a);
+        // The permit is released once A's task ends; retry until then.
+        let mut served = false;
+        for _ in 0..50 {
+            if let Ok(mut c) = connect(&chain, addr).await {
+                send_status(&mut c, 3).await;
+                served = read_frame(&mut c, Duration::from_secs(5)).await.is_some();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(served, "closing A frees the global permit");
+    }
+
+    #[test]
+    fn radsec_limits_come_from_config() {
+        let d = RadSecLimits::from_config(None);
+        assert_eq!(d.handshake_timeout, RADSEC_HANDSHAKE_TIMEOUT);
+        assert_eq!(d.idle_timeout, RADSEC_IDLE_TIMEOUT);
+        assert_eq!(d.max_connections, RADSEC_MAX_CONNECTIONS);
+        assert_eq!(d.backpressure_max_wait, RADSEC_BACKPRESSURE_MAX_WAIT);
+        assert_eq!(
+            RadSecLimits::from_config(Some(&crate::config::Config::default())),
+            d
+        );
+
+        let config = crate::config::Config {
+            radsec_handshake_timeout_secs: Some(45),
+            radsec_idle_timeout_secs: Some(600),
+            radsec_max_connections: Some(10),
+            ..crate::config::Config::default()
+        };
+        let l = RadSecLimits::from_config(Some(&config));
+        assert_eq!(l.handshake_timeout, Duration::from_secs(45));
+        assert_eq!(l.idle_timeout, Duration::from_secs(600));
+        assert_eq!(l.max_connections, 10);
+    }
+
+    #[tokio::test]
+    async fn radsec_connection_cap_refuses_and_releases() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+
+        let mut a = connect(&chain, addr).await.expect("A holds the only slot");
+        a.write_all(&status_server_packet(1)).await.unwrap();
+        a.flush().await.unwrap();
+        assert!(read_frame(&mut a, Duration::from_secs(5)).await.is_some());
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        let before = load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED);
+        assert!(
+            connect(&chain, addr).await.is_err(),
+            "B is closed at accept, before the handshake"
+        );
+        assert!(load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED) > before);
+
+        drop(a);
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "closing A releases its slot"
+        );
+        let mut c = connect(&chain, addr).await.expect("C gets the freed slot");
+        c.write_all(&status_server_packet(3)).await.unwrap();
+        c.flush().await.unwrap();
+        let reply = read_frame(&mut c, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((reply[0], reply[1]), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn radsec_handshake_timeout_frees_slot() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.handshake_timeout = Duration::from_secs(1)),
+        )
+        .await;
+
+        // Open TCP and send nothing: the slot is held from accept ...
+        let before = load(&RADSEC_HANDSHAKE_TIMEOUTS);
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        assert!(eventually(|| limiter.get_connection_count(LOOPBACK) == 1).await);
+
+        // ... until the handshake timeout closes the connection.
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut byte))
+            .await
+            .expect("the server closes a silent peer");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "the timed-out handshake released its slot"
+        );
+        assert!(load(&RADSEC_HANDSHAKE_TIMEOUTS) > before);
+
+        // The slot is usable again.
+        let mut tls = connect(&chain, addr).await.unwrap();
+        tls.write_all(&status_server_packet(4)).await.unwrap();
+        tls.flush().await.unwrap();
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn radsec_coa_reply_not_rate_limited() {
+        use radius_proto::calculate_response_authenticator;
+
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(1);
+        });
+        let (addr, registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+
+        // Spend the burst of one.
+        tls.write_all(&status_server_packet(1)).await.unwrap();
+        tls.flush().await.unwrap();
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+
+        // NAS side: answer the Disconnect-Request with a Disconnect-ACK.
+        let nas = tokio::spawn(async move {
+            let frame = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            let req = Packet::decode(&frame).unwrap();
+            assert_eq!(req.code, Code::DisconnectRequest);
+            let mut ack = Packet::new(Code::DisconnectAck, req.identifier, [0u8; 16]);
+            ack.authenticator =
+                calculate_response_authenticator(&ack, &req.authenticator, RADSEC_SECRET);
+            tls.write_all(&ack.encode().unwrap()).await.unwrap();
+            tls.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        assert!(
+            eventually(|| registry.connected().iter().any(|n| n == "switch-eth0")).await,
+            "NAS did not register under its cert CN"
+        );
+        let session = crate::coa::SessionKey {
+            acct_session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let reply = registry
+            .send(
+                "switch-eth0",
+                crate::coa::disconnect_request(&session),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("a CoA/Disconnect reply is not rate limited");
+        assert_eq!(reply.code, Code::DisconnectAck);
+        nas.await.unwrap();
+    }
+
+    /// A peer that fails the TLS handshake (sends non-TLS bytes) is closed
+    /// and releases its connection slot without waiting for the timeout;
+    /// repeated failures never accumulate slots.
+    #[tokio::test]
+    async fn qa_radsec_tls_failure_releases_slot() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        // A long timeout, so only the TLS error path can free the slot quickly.
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.handshake_timeout = Duration::from_secs(60)),
+        )
+        .await;
+
+        for _ in 0..5 {
+            let mut junk = TcpStream::connect(addr).await.unwrap();
+            junk.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut byte = [0u8; 64];
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match junk.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => continue, // a TLS alert, then EOF
+                    }
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "the server closes a non-TLS peer");
+            assert!(
+                eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+                "a failed handshake released its slot"
+            );
+        }
+
+        let mut tls = connect(&chain, addr).await.expect("slot available");
+        tls.write_all(&status_server_packet(7)).await.unwrap();
+        tls.flush().await.unwrap();
+        let reply = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((reply[0], reply[1]), (2, 7));
+    }
+
+    /// Status-Server is rate limited like every request code on RadSec (no
+    /// watchdog bypass). Under the global limit an over-limit frame is
+    /// answered late (backpressure); one that cannot be admitted within the
+    /// bound closes the connection, counted as `global_rate`, and releases
+    /// its slot.
+    #[tokio::test]
+    async fn qa_radsec_global_limit_backpressure_answers_late_or_closes() {
+        let chain = gen_chain();
+
+        // (a) Global 5 rps, burst 1: the second frame waits about 200 ms.
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_global_rps = Some(5);
+            c.rate_limit_global_burst = Some(1);
+        });
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        let delayed = load(&RADSEC_FRAMES_DELAYED);
+        send_status(&mut tls, 1).await;
+        send_status(&mut tls, 2).await;
+        assert_eq!(
+            read_frame(&mut tls, Duration::from_secs(5)).await.unwrap()[1],
+            1
+        );
+        let second = read_frame(&mut tls, Duration::from_secs(5))
+            .await
+            .expect("a frame over the global limit is answered late, not lost");
+        assert_eq!((second[0], second[1]), (2, 2));
+        assert!(load(&RADSEC_FRAMES_DELAYED) > delayed);
+
+        // (b) Global 1 rps, burst 1, 100 ms bound: closed, slot released.
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_global_rps = Some(1);
+            c.rate_limit_global_burst = Some(1);
+        });
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.backpressure_max_wait = Duration::from_millis(100)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        let closes = load(&crate::ratelimit::RADSEC_CLOSED_RATE_LIMIT);
+        let dropped = load(&crate::ratelimit::REQUESTS_DROPPED_GLOBAL_RATE);
+        send_status(&mut tls, 2).await;
+        assert_closed_without_reply(&mut tls).await;
+        assert!(load(&crate::ratelimit::RADSEC_CLOSED_RATE_LIMIT) > closes);
+        assert!(load(&crate::ratelimit::REQUESTS_DROPPED_GLOBAL_RATE) > dropped);
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "the closed connection released its slot"
+        );
+    }
+
+    // --- QA round 2: connection bounds, idle/CoA hold, backpressure ---
+
+    /// Read until the server closes `rd` (EOF or error) and return how many
+    /// octets arrived first, or `None` if it is still open after `wait`.
+    async fn octets_before_close(
+        rd: &mut (impl AsyncReadExt + Unpin),
+        wait: Duration,
+    ) -> Option<usize> {
+        tokio::time::timeout(wait, async {
+            let mut total = 0;
+            let mut chunk = [0u8; 256];
+            loop {
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return total,
+                    Ok(n) => total += n,
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// The three new keys reach the listener through `serve` (the production
+    /// path, `RadSecLimits::from_config`), not only through `serve_with`:
+    /// a 1 s handshake timeout closes a silent peer long before the 30 s
+    /// default, a global cap of 1 refuses a second connection, and a 1 s
+    /// idle timeout closes an established one.
+    #[tokio::test]
+    async fn qa_radsec_config_keys_reach_the_listener() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| {
+            c.radsec_handshake_timeout_secs = Some(1);
+            c.radsec_idle_timeout_secs = Some(1);
+            c.radsec_max_connections = Some(1);
+            c.max_concurrent_connections = Some(0); // per-IP cap off
+        });
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+
+        // Handshake timeout from the config.
+        let before = load(&RADSEC_HANDSHAKE_TIMEOUTS);
+        let start = tokio::time::Instant::now();
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            octets_before_close(&mut silent, Duration::from_secs(10)).await,
+            Some(0),
+            "a silent peer is closed by the configured 1 s handshake timeout"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(load(&RADSEC_HANDSHAKE_TIMEOUTS) > before);
+
+        // Global cap from the config. The silent peer's permit is freed when
+        // its task ends; retry until then.
+        let mut a = None;
+        for _ in 0..50 {
+            if let Ok(c) = connect(&chain, addr).await {
+                a = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut a = a.expect("A gets the only permit");
+        send_status(&mut a, 1).await;
+        assert!(read_frame(&mut a, Duration::from_secs(5)).await.is_some());
+        let refused = load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL);
+        assert!(
+            connect(&chain, addr).await.is_err(),
+            "radsec_max_connections = 1 refuses B"
+        );
+        assert!(load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL) > refused);
+
+        // Idle timeout from the config.
+        let idle = load(&RADSEC_CLOSED_IDLE);
+        assert_eq!(
+            octets_before_close(&mut a, Duration::from_secs(10)).await,
+            Some(0),
+            "the configured 1 s idle timeout closes A with nothing sent"
+        );
+        assert!(load(&RADSEC_CLOSED_IDLE) > idle);
+    }
+
+    /// SEC-002: the global cap refuses at accept, before any TLS byte is
+    /// read and before the per-IP slot is taken. The refused peer is closed
+    /// at once (not after the 60 s handshake timeout), and the per-IP count
+    /// is unchanged by the refusal.
+    #[tokio::test]
+    async fn qa_radsec_global_cap_refuses_before_tls_and_per_ip_slot() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(10));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| {
+                l.max_connections = 1;
+                l.handshake_timeout = Duration::from_secs(60);
+            }),
+        )
+        .await;
+
+        let mut a = connect(&chain, addr).await.unwrap();
+        send_status(&mut a, 1).await;
+        assert!(read_frame(&mut a, Duration::from_secs(5)).await.is_some());
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        for _ in 0..3 {
+            let refused = load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL);
+            let mut b = TcpStream::connect(addr).await.unwrap();
+            // A ClientHello would be ignored too: the server never reads.
+            assert_eq!(
+                octets_before_close(&mut b, Duration::from_secs(5)).await,
+                Some(0),
+                "refused at accept, well before the 60 s handshake timeout"
+            );
+            assert!(load(&crate::ratelimit::RADSEC_CONNECTIONS_REFUSED_GLOBAL) > refused);
+            assert_eq!(
+                limiter.get_connection_count(LOOPBACK),
+                1,
+                "a globally refused connection never takes a per-IP slot"
+            );
+        }
+
+        // A is still served.
+        send_status(&mut a, 2).await;
+        let reply = read_frame(&mut a, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((reply[0], reply[1]), (2, 2));
+    }
+
+    /// RFC 6613 §2.6.7 idle timeout: a peer that trickles one octet of a
+    /// frame at a time never completes a frame, so it does not reset the
+    /// idle deadline and cannot keep its slot.
+    #[tokio::test]
+    async fn qa_radsec_partial_frame_trickle_does_not_reset_idle() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.idle_timeout = Duration::from_secs(1)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+
+        let idle = load(&RADSEC_CLOSED_IDLE);
+        let (mut rd, mut wr) = tokio::io::split(tls);
+        // 38 octets at one per 200 ms: the frame would complete after 7.6 s.
+        let trickle = tokio::spawn(async move {
+            for byte in status_server_packet(2) {
+                if wr.write_all(&[byte]).await.is_err() || wr.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            octets_before_close(&mut rd, Duration::from_secs(6)).await,
+            Some(0),
+            "the trickling peer is closed by the idle timeout, with no reply"
+        );
+        assert!(start.elapsed() < Duration::from_millis(7600));
+        assert!(load(&RADSEC_CLOSED_IDLE) > idle);
+        assert!(
+            eventually(|| limiter.get_connection_count(LOOPBACK) == 0).await,
+            "the idle-closed connection released its slot"
+        );
+        trickle.abort();
+    }
+
+    /// The idle deadline is reset by every complete inbound frame: a NAS
+    /// sending a request every 400 ms keeps its connection for three times
+    /// the 1 s idle timeout, then is closed once it goes silent.
+    #[tokio::test]
+    async fn qa_radsec_active_connection_outlives_idle_timeout() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| c.max_concurrent_connections = Some(1));
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) = start_serve_with(
+            &chain,
+            server_config,
+            limits(|l| l.idle_timeout = Duration::from_secs(1)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        for id in 1..=8u8 {
+            send_status(&mut tls, id).await;
+            let reply = read_frame(&mut tls, Duration::from_secs(5))
+                .await
+                .expect("an active connection is not idle-closed");
+            assert_eq!((reply[0], reply[1]), (2, id));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert_eq!(limiter.get_connection_count(LOOPBACK), 1);
+
+        let idle = load(&RADSEC_CLOSED_IDLE);
+        assert_eq!(
+            octets_before_close(&mut tls, Duration::from_secs(5)).await,
+            Some(0)
+        );
+        assert!(load(&RADSEC_CLOSED_IDLE) > idle);
+    }
+
+    /// RFC-009: an inbound frame while a CoA is pending cannot cut the hold
+    /// short (the reset is `max(now + idle, coa_hold)`). The NAS answers a
+    /// Status-Server right after the Disconnect-Request, then sends the ACK
+    /// 2 s later, past `frame + idle timeout` but inside the hold.
+    #[tokio::test]
+    async fn qa_radsec_inbound_frame_does_not_cut_coa_hold_short() {
+        use radius_proto::calculate_response_authenticator;
+
+        let chain = gen_chain();
+        let (addr, registry, _dir) = start_serve_with(
+            &chain,
+            limited_server_config(|_| {}),
+            limits(|l| l.idle_timeout = Duration::from_secs(1)),
+        )
+        .await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+        assert!(eventually(|| registry.connected().iter().any(|n| n == "switch-eth0")).await);
+
+        let nas = tokio::spawn(async move {
+            let frame = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            let req = Packet::decode(&frame).unwrap();
+            assert_eq!(req.code, Code::DisconnectRequest);
+            // Inbound traffic while the CoA is pending.
+            send_status(&mut tls, 2).await;
+            let reply = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            assert_eq!((reply[0], reply[1]), (2, 2));
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            let mut ack = Packet::new(Code::DisconnectAck, req.identifier, [0u8; 16]);
+            ack.authenticator =
+                calculate_response_authenticator(&ack, &req.authenticator, RADSEC_SECRET);
+            tls.write_all(&ack.encode().unwrap()).await.unwrap();
+            tls.flush().await.unwrap();
+            tls
+        });
+
+        let session = crate::coa::SessionKey {
+            acct_session_id: Some("sess-qa".into()),
+            ..Default::default()
+        };
+        let reply = registry
+            .send(
+                "switch-eth0",
+                crate::coa::disconnect_request(&session),
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("the hold survives the inbound frame; the late ACK is delivered");
+        assert_eq!(reply.code, Code::DisconnectAck);
+        drop(nas.await.unwrap());
+    }
+
+    fn qa_limiter(rps: u32, burst: u32, global_rps: u32, global_burst: u32) -> RateLimiter {
+        RateLimiter::new(crate::ratelimit::RateLimitConfig {
+            per_client_rps: rps,
+            per_client_burst: burst,
+            global_rps,
+            global_burst,
+            max_concurrent_connections: 0,
+            ..Default::default()
+        })
+    }
+
+    /// Backpressure fails closed at once when no token can ever come (a
+    /// zero per-source or global burst), without sleeping to the bound.
+    #[tokio::test]
+    async fn qa_backpressure_zero_burst_fails_closed_immediately() {
+        let bound = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            admit_with_backpressure(&qa_limiter(10, 0, 0, 0), LOOPBACK, bound).await,
+            Err(RateLimitDecision::PerSource)
+        );
+        assert_eq!(
+            admit_with_backpressure(&qa_limiter(0, 0, 10, 0), LOOPBACK, bound).await,
+            Err(RateLimitDecision::Global)
+        );
+        assert!(
+            start.elapsed() < bound,
+            "no wait for a token that never comes"
+        );
+    }
+
+    /// A wait that would pass the bound closes at once instead of sleeping
+    /// to the deadline, and `TrackerFull` is never waited on.
+    #[tokio::test]
+    async fn qa_backpressure_denies_without_waiting_past_bound() {
+        // 1 rps, burst 1: after one request the next token is ~1 s away.
+        let limiter = qa_limiter(1, 1, 0, 0);
+        assert_eq!(limiter.check(LOOPBACK).await, RateLimitDecision::Allowed);
+        let bound = Duration::from_millis(500);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            admit_with_backpressure(&limiter, LOOPBACK, bound).await,
+            Err(RateLimitDecision::PerSource)
+        );
+        assert!(
+            start.elapsed() < bound,
+            "closed without sleeping to the bound"
+        );
+
+        // Cap of one tracked source, held by another IP with a drained bucket.
+        let limiter = RateLimiter::new(crate::ratelimit::RateLimitConfig {
+            per_client_rps: 1,
+            per_client_burst: 1,
+            global_rps: 0,
+            max_concurrent_connections: 0,
+            max_tracked_sources: 1,
+            ..Default::default()
+        });
+        let other: IpAddr = "192.0.2.20".parse().unwrap();
+        assert_eq!(limiter.check(other).await, RateLimitDecision::Allowed);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            admit_with_backpressure(&limiter, LOOPBACK, Duration::from_secs(5)).await,
+            Err(RateLimitDecision::TrackerFull)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(limiter.client_count(), 1, "no state for the denied source");
+    }
+
+    /// An over-limit frame within the bound waits for the next token and
+    /// is admitted (counted as delayed); an in-limit frame is not delayed.
+    #[tokio::test]
+    async fn qa_backpressure_waits_for_the_next_token() {
+        let limiter = qa_limiter(20, 1, 0, 0); // a token every 50 ms
+        let delayed = load(&RADSEC_FRAMES_DELAYED);
+        assert_eq!(
+            admit_with_backpressure(&limiter, LOOPBACK, Duration::from_secs(5)).await,
+            Ok(())
+        );
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            admit_with_backpressure(&limiter, LOOPBACK, Duration::from_secs(5)).await,
+            Ok(())
+        );
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(30), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(5));
+        assert!(load(&RADSEC_FRAMES_DELAYED) > delayed);
+    }
+
+    /// RadSecLimits edge values: zero is raised to the minimum (validation
+    /// rejects it first), a connection cap above `Semaphore::MAX_PERMITS`
+    /// is clamped (`Semaphore::new` would panic), and huge timeouts are
+    /// accepted and do not overflow when the listener uses them.
+    #[tokio::test]
+    async fn qa_radsec_limits_edge_values() {
+        let zero = crate::config::Config {
+            radsec_handshake_timeout_secs: Some(0),
+            radsec_idle_timeout_secs: Some(0),
+            radsec_max_connections: Some(0),
+            ..crate::config::Config::default()
+        };
+        let l = RadSecLimits::from_config(Some(&zero));
+        assert_eq!(l.handshake_timeout, Duration::from_secs(1));
+        assert_eq!(l.idle_timeout, Duration::from_secs(1));
+        assert_eq!(l.max_connections, 1);
+
+        let huge = crate::config::Config {
+            radsec_handshake_timeout_secs: Some(u64::MAX),
+            radsec_idle_timeout_secs: Some(u64::MAX),
+            radsec_max_connections: Some(usize::MAX),
+            ..crate::config::Config::default()
+        };
+        let l = RadSecLimits::from_config(Some(&huge));
+        assert_eq!(l.max_connections, Semaphore::MAX_PERMITS);
+        assert_eq!(l.idle_timeout, Duration::from_secs(u64::MAX));
+
+        // The listener runs with them: no overflow panic on accept, on the
+        // handshake timeout or on the idle reset after a frame.
+        let chain = gen_chain();
+        let (addr, _registry, _dir) =
+            start_serve_with(&chain, limited_server_config(|_| {}), l).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        for id in 1..=2u8 {
+            send_status(&mut tls, id).await;
+            let reply = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            assert_eq!((reply[0], reply[1]), (2, id));
+        }
+    }
+
+    /// A pre-existing configuration without the three new keys still loads
+    /// through `Config::from_file` (the production path, which validates)
+    /// and gets the documented defaults.
+    #[test]
+    fn qa_legacy_radsec_config_loads_with_default_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "listen_address": "0.0.0.0",
+                "listen_port": 1812,
+                "secret": "legacy-shared-secret",
+                "transport": "radsec",
+                "clients": [{"address": "10.0.0.0/8", "secret": "legacy-client", "enabled": true}],
+                "radsec": {
+                    "listen_address": "::",
+                    "listen_port": 2083,
+                    "cert_path": "/etc/radius/radsec/server.pem",
+                    "key_path": "/etc/radius/radsec/server.key",
+                    "client_ca_path": "/etc/radius/radsec/nas-ca.pem"
+                },
+                "rate_limit_per_client_rps": 100,
+                "max_concurrent_connections": 100
+            }"#,
+        )
+        .unwrap();
+        let config = crate::config::Config::from_file(&path).expect("legacy config loads");
+        assert_eq!(config.radsec_handshake_timeout_secs, None);
+        assert_eq!(config.radsec_idle_timeout_secs, None);
+        assert_eq!(config.radsec_max_connections, None);
+        let l = RadSecLimits::from_config(Some(&config));
+        assert_eq!(l, RadSecLimits::from_config(None));
+        assert_eq!(l.handshake_timeout, Duration::from_secs(30));
+        assert_eq!(l.idle_timeout, Duration::from_secs(300));
+        assert_eq!(l.max_connections, 4096);
     }
 }

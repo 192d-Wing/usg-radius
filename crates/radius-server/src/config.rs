@@ -252,13 +252,44 @@ pub struct Config {
     #[serde(default)]
     pub rate_limit_global_burst: Option<u32>,
 
-    /// Maximum concurrent connections per client (default: 100, 0 = unlimited)
+    /// Concurrent units of work per source IP. UDP: in-flight requests per
+    /// source IP; RadSec: open TCP/TLS connections per peer IP, counted from
+    /// accept (before the handshake). 0 = unlimited. Default 100.
     #[serde(default)]
     pub max_concurrent_connections: Option<u32>,
 
-    /// Maximum bandwidth per client in bytes per second (default: 1000000 = 1 MB/s, 0 = unlimited)
+    /// Maximum number of source IPs the request rate limiter tracks at once
+    /// (default: 65536, must be at least 1). A new source beyond it is
+    /// dropped until idle sources are swept.
+    #[serde(default)]
+    pub rate_limit_max_tracked_sources: Option<usize>,
+
+    /// Deprecated, has no effect. Accepted so existing files still load; a
+    /// warning is logged at load.
     #[serde(default)]
     pub max_bandwidth_bps: Option<u64>,
+
+    /// RadSec: seconds from TCP accept to a completed TLS handshake before
+    /// the connection is closed and its slot released (default: 30, must be
+    /// at least 1). CRL/OCSP revocation fetches for the NAS certificate run
+    /// inside the handshake, so keep it above their worst-case total
+    /// (RFC 6613 §2.6.7: configurable connection limits).
+    #[serde(default)]
+    pub radsec_handshake_timeout_secs: Option<u64>,
+
+    /// RadSec: seconds a connection may go without an inbound RADIUS frame
+    /// before it is closed and its slot released (default: 300, must be at
+    /// least 1). Keep it above the NAS's Status-Server watchdog interval
+    /// (RFC 6613 §2.6, §2.6.7 idle timeouts; RFC 3539 §3.4).
+    #[serde(default)]
+    pub radsec_idle_timeout_secs: Option<u64>,
+
+    /// RadSec: maximum concurrent TCP connections across all peers, counted
+    /// from accept (before the handshake). A connection over it is closed
+    /// at accept (default: 4096, must be at least 1). The per-peer-IP cap is
+    /// `max_concurrent_connections`.
+    #[serde(default)]
+    pub radsec_max_connections: Option<usize>,
 
     /// LDAP configuration for LDAP/AD authentication
     #[serde(default)]
@@ -712,7 +743,11 @@ impl Default for Config {
             rate_limit_global_rps: None,
             rate_limit_global_burst: None,
             max_concurrent_connections: None,
+            rate_limit_max_tracked_sources: None,
             max_bandwidth_bps: None,
+            radsec_handshake_timeout_secs: None,
+            radsec_idle_timeout_secs: None,
+            radsec_max_connections: None,
             ldap: None,
             postgres: None,
             proxy: None,
@@ -847,6 +882,34 @@ impl Config {
             client.parse_network()?;
         }
 
+        // A zero cap would deny every source (or, if treated as "unlimited",
+        // reopen the unbounded map); refuse it.
+        if self.rate_limit_max_tracked_sources == Some(0) {
+            return Err(ConfigError::Invalid(
+                "rate_limit_max_tracked_sources must be at least 1".to_string(),
+            ));
+        }
+        // RadSec connection bounds: zero would close every connection (or,
+        // read as "unlimited", reopen the unbounded resources they bound).
+        for (key, value) in [
+            (
+                "radsec_handshake_timeout_secs",
+                self.radsec_handshake_timeout_secs,
+            ),
+            ("radsec_idle_timeout_secs", self.radsec_idle_timeout_secs),
+            (
+                "radsec_max_connections",
+                self.radsec_max_connections.map(|n| n as u64),
+            ),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::Invalid(format!("{key} must be at least 1")));
+            }
+        }
+        for warning in self.deprecation_warnings() {
+            tracing::warn!("{warning}");
+        }
+
         // Validate users
         for user in &self.users {
             if user.username.is_empty() {
@@ -936,6 +999,20 @@ impl Config {
         Ok(())
     }
 
+    /// Warnings for deprecated keys that are set: accepted, ignored, and
+    /// reported at load (never an error, so existing files keep loading).
+    fn deprecation_warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        if self.max_bandwidth_bps.is_some() {
+            warnings.push(
+                "max_bandwidth_bps is deprecated and has no effect: per-client request rate \
+                 limits already bound a client to rate_limit_per_client_burst + \
+                 rate_limit_per_client_rps × 4096 octets per second; remove the key",
+            );
+        }
+        warnings
+    }
+
     /// Create an example configuration file
     pub fn example() -> Self {
         Config {
@@ -1001,7 +1078,11 @@ impl Config {
             rate_limit_global_rps: Some(1000),
             rate_limit_global_burst: Some(2000),
             max_concurrent_connections: Some(100),
-            max_bandwidth_bps: Some(1_000_000), // 1 MB/s
+            rate_limit_max_tracked_sources: None,
+            max_bandwidth_bps: None,
+            radsec_handshake_timeout_secs: None,
+            radsec_idle_timeout_secs: None,
+            radsec_max_connections: None,
             ldap: None,
             postgres: None,
             proxy: None,
@@ -1332,6 +1413,156 @@ mod tests {
         )
         .unwrap();
         assert!(config.validate().is_ok());
+    }
+
+    /// A pre-existing file with the rate-limit keys, including the now
+    /// deprecated `max_bandwidth_bps`, still loads and validates; the
+    /// deprecated key produces a warning, not an error.
+    #[test]
+    fn legacy_rate_limit_keys_load_with_a_deprecation_warning() {
+        let secret = format!("s-{}", std::process::id());
+        let json = format!(
+            r#"{{"secret": "{secret}", "max_concurrent_connections": 1000,
+                "max_bandwidth_bps": 10000000}}"#
+        );
+        let config: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(config.max_concurrent_connections, Some(1000));
+        assert_eq!(config.max_bandwidth_bps, Some(10_000_000));
+        assert!(config.validate().is_ok());
+        let warnings = config.deprecation_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("max_bandwidth_bps is deprecated"));
+        // The warning names the key only, never a configured value.
+        assert!(!warnings[0].contains("10000000"));
+        assert!(!warnings[0].contains(&secret));
+
+        assert!(Config::default().deprecation_warnings().is_empty());
+        assert!(Config::example().deprecation_warnings().is_empty());
+    }
+
+    #[test]
+    fn zero_max_tracked_sources_is_rejected() {
+        let config = Config {
+            rate_limit_max_tracked_sources: Some(0),
+            ..Config::default()
+        };
+        match config.validate() {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(msg.contains("rate_limit_max_tracked_sources"), "{msg}")
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        let config = Config {
+            rate_limit_max_tracked_sources: Some(1),
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn radsec_connection_bounds_load_and_reject_zero() {
+        let secret = format!("s-{}", std::process::id());
+        let json = format!(
+            r#"{{"secret": "{secret}", "radsec_handshake_timeout_secs": 45,
+                "radsec_idle_timeout_secs": 600, "radsec_max_connections": 10}}"#
+        );
+        let config: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(config.radsec_handshake_timeout_secs, Some(45));
+        assert_eq!(config.radsec_idle_timeout_secs, Some(600));
+        assert_eq!(config.radsec_max_connections, Some(10));
+        assert!(config.validate().is_ok());
+        // Absent keys keep the defaults (backward compatible).
+        assert_eq!(Config::default().radsec_idle_timeout_secs, None);
+
+        for (key, config) in [
+            (
+                "radsec_handshake_timeout_secs",
+                Config {
+                    radsec_handshake_timeout_secs: Some(0),
+                    ..Config::default()
+                },
+            ),
+            (
+                "radsec_idle_timeout_secs",
+                Config {
+                    radsec_idle_timeout_secs: Some(0),
+                    ..Config::default()
+                },
+            ),
+            (
+                "radsec_max_connections",
+                Config {
+                    radsec_max_connections: Some(0),
+                    ..Config::default()
+                },
+            ),
+        ] {
+            match config.validate() {
+                Err(ConfigError::Invalid(msg)) => assert!(msg.contains(key), "{msg}"),
+                other => panic!("{key}: expected Invalid, got {other:?}"),
+            }
+        }
+    }
+
+    /// The real load path (`from_file`, which validates) rejects zero for
+    /// each new RadSec key, accepts the largest values, and the shipped
+    /// schema declares the same minimum of 1.
+    #[test]
+    fn qa_radsec_bounds_through_from_file_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        for key in [
+            "radsec_handshake_timeout_secs",
+            "radsec_idle_timeout_secs",
+            "radsec_max_connections",
+        ] {
+            fs::write(&path, format!(r#"{{"secret": "qa-secret", "{key}": 0}}"#)).unwrap();
+            match Config::from_file(&path) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(!msg.contains("qa-secret"), "the error leaks the secret");
+                }
+                other => panic!("{key} = 0: expected Invalid, got {other:?}"),
+            }
+            // A negative or non-integer value is a parse error, not a default.
+            fs::write(&path, format!(r#"{{"secret": "qa-secret", "{key}": -1}}"#)).unwrap();
+            assert!(
+                Config::from_file(&path).is_err(),
+                "{key} = -1 must not load"
+            );
+
+            fs::write(&path, format!(r#"{{"secret": "qa-secret", "{key}": 1}}"#)).unwrap();
+            Config::from_file(&path).unwrap_or_else(|e| panic!("{key} = 1: {e}"));
+        }
+        fs::write(
+            &path,
+            format!(
+                r#"{{"secret": "qa-secret", "radsec_handshake_timeout_secs": {m},
+                    "radsec_idle_timeout_secs": {m}, "radsec_max_connections": {m}}}"#,
+                m = u64::MAX
+            ),
+        )
+        .unwrap();
+        Config::from_file(&path).expect("the largest values load");
+
+        let schema: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.schema.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for (key, default) in [
+            ("radsec_handshake_timeout_secs", 30),
+            ("radsec_idle_timeout_secs", 300),
+            ("radsec_max_connections", 4096),
+        ] {
+            let prop = &schema["properties"][key];
+            assert_eq!(prop["type"], "integer", "{key}");
+            assert_eq!(prop["minimum"], 1, "{key}");
+            assert_eq!(prop["default"], default, "{key}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
@@ -31,6 +31,9 @@ pub enum AuditEventType {
     RateLimitExceeded,
     /// Unauthorized client
     UnauthorizedClient,
+    /// Concurrency limit exceeded (UDP requests in flight, or RadSec
+    /// connections, per source IP)
+    ConnectionLimitExceeded,
     /// Duplicate request detected
     DuplicateRequest,
     /// Server started
@@ -123,6 +126,64 @@ impl AuditEntry {
     }
 }
 
+/// Window of the per-event-type DoS samplers: at most one record per type
+/// per window.
+pub const AUDIT_SAMPLE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Decision of [`AuditLogger::sample`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sample {
+    /// Emit the log line and audit record; `suppressed` similar events were
+    /// dropped since the previous emitted one.
+    Emit { suppressed: u64 },
+    /// Suppress this occurrence (it is counted into the next `Emit`).
+    Suppress,
+}
+
+/// One fixed-size sampler: O(1) memory whatever the number of sources, so it
+/// cannot itself be grown by a flood. Also used directly (as a `static`) to
+/// sample `warn!` lines a peer could otherwise flood.
+#[derive(Default)]
+pub(crate) struct EventSampler {
+    /// Last emit time and events suppressed since.
+    state: std::sync::Mutex<(Option<Instant>, u64)>,
+}
+
+impl EventSampler {
+    #[cfg(feature = "tls")]
+    pub(crate) const fn new() -> Self {
+        EventSampler {
+            state: std::sync::Mutex::new((None, 0)),
+        }
+    }
+
+    /// Emit at most once per [`AUDIT_SAMPLE_WINDOW`].
+    #[cfg(feature = "tls")]
+    pub(crate) fn sample(&self) -> Sample {
+        self.sample_at(Instant::now())
+    }
+
+    fn sample_at(&self, now: Instant) -> Sample {
+        // A poisoned lock never panics here and never loses the event.
+        let Ok(mut state) = self.state.lock() else {
+            return Sample::Emit { suppressed: 0 };
+        };
+        let (last, suppressed) = &mut *state;
+        match *last {
+            Some(t) if now.saturating_duration_since(t) < AUDIT_SAMPLE_WINDOW => {
+                *suppressed = suppressed.saturating_add(1);
+                Sample::Suppress
+            }
+            _ => {
+                let n = *suppressed;
+                *last = Some(now);
+                *suppressed = 0;
+                Sample::Emit { suppressed: n }
+            }
+        }
+    }
+}
+
 /// Audit logger
 ///
 /// Sinks: a filesystem path, or the literal value `"stdout"` / `"-"` to emit
@@ -130,6 +191,11 @@ impl AuditEntry {
 pub struct AuditLogger {
     file_path: Option<String>,
     sink: Option<AuditSink>,
+    /// Samplers for the per-packet DoS event types, which an attacker can
+    /// otherwise turn into a disk-fill and lock-contention vector.
+    rate_limited: EventSampler,
+    unauthorized: EventSampler,
+    connection_limited: EventSampler,
 }
 
 impl AuditLogger {
@@ -142,7 +208,35 @@ impl AuditLogger {
                 Some(AuditSink::File(Arc::new(Mutex::new(f))))
             }
         };
-        Ok(AuditLogger { file_path, sink })
+        Ok(AuditLogger {
+            file_path,
+            sink,
+            rate_limited: EventSampler::default(),
+            unauthorized: EventSampler::default(),
+            connection_limited: EventSampler::default(),
+        })
+    }
+
+    /// Whether to emit (log and audit) one occurrence of `event_type`.
+    ///
+    /// `rate_limit_exceeded`, `unauthorized_client` and
+    /// `connection_limit_exceeded` are sampled at one per type per
+    /// [`AUDIT_SAMPLE_WINDOW`], with the number suppressed in between; every
+    /// other type is always emitted. Sampling runs even with no sink, because
+    /// it also gates the matching `warn!` line. Exact totals are kept by the
+    /// Prometheus counters.
+    pub fn sample(&self, event_type: &AuditEventType) -> Sample {
+        self.sample_at(event_type, Instant::now())
+    }
+
+    fn sample_at(&self, event_type: &AuditEventType, now: Instant) -> Sample {
+        let sampler = match event_type {
+            AuditEventType::RateLimitExceeded => &self.rate_limited,
+            AuditEventType::UnauthorizedClient => &self.unauthorized,
+            AuditEventType::ConnectionLimitExceeded => &self.connection_limited,
+            _ => return Sample::Emit { suppressed: 0 },
+        };
+        sampler.sample_at(now)
     }
 
     pub async fn log(&self, entry: AuditEntry) {
@@ -225,6 +319,147 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("auth_success"));
         assert!(contents.contains("testuser"));
+    }
+
+    #[test]
+    fn audit_sampler_emits_first_suppresses_then_reports_count() {
+        let logger = AuditLogger::new(None).unwrap();
+        let ev = AuditEventType::RateLimitExceeded;
+        let t0 = Instant::now();
+        assert_eq!(logger.sample_at(&ev, t0), Sample::Emit { suppressed: 0 });
+        for i in 1..=5 {
+            assert_eq!(
+                logger.sample_at(&ev, t0 + Duration::from_millis(i)),
+                Sample::Suppress
+            );
+        }
+        // Just inside the window: still suppressed.
+        let edge = t0 + AUDIT_SAMPLE_WINDOW - Duration::from_millis(1);
+        assert_eq!(logger.sample_at(&ev, edge), Sample::Suppress);
+        // At the window: emitted, carrying the count, and the count resets.
+        let t1 = t0 + AUDIT_SAMPLE_WINDOW;
+        assert_eq!(logger.sample_at(&ev, t1), Sample::Emit { suppressed: 6 });
+        assert_eq!(
+            logger.sample_at(&ev, t1 + Duration::from_millis(1)),
+            Sample::Suppress
+        );
+        assert_eq!(
+            logger.sample_at(&ev, t1 + AUDIT_SAMPLE_WINDOW),
+            Sample::Emit { suppressed: 1 }
+        );
+    }
+
+    #[test]
+    fn audit_samplers_are_independent_per_event_type() {
+        let logger = AuditLogger::new(None).unwrap();
+        let t0 = Instant::now();
+        for ev in [
+            AuditEventType::RateLimitExceeded,
+            AuditEventType::UnauthorizedClient,
+            AuditEventType::ConnectionLimitExceeded,
+        ] {
+            assert_eq!(logger.sample_at(&ev, t0), Sample::Emit { suppressed: 0 });
+            assert_eq!(logger.sample_at(&ev, t0), Sample::Suppress);
+        }
+    }
+
+    /// Fail-secure: a poisoned sampler mutex never panics and never loses the
+    /// security event (it emits), and the other samplers keep sampling.
+    #[test]
+    fn qa_poisoned_sampler_emits_and_others_unaffected() {
+        let logger = Arc::new(AuditLogger::new(None).unwrap());
+        let l = Arc::clone(&logger);
+        let poisoned = std::thread::spawn(move || {
+            let _held = l.rate_limited.state.lock().unwrap();
+            panic!("poison the rate_limited sampler");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(logger.rate_limited.state.is_poisoned());
+
+        let t0 = Instant::now();
+        for i in 0..5 {
+            assert_eq!(
+                logger.sample_at(
+                    &AuditEventType::RateLimitExceeded,
+                    t0 + Duration::from_millis(i)
+                ),
+                Sample::Emit { suppressed: 0 }
+            );
+        }
+        let ev = AuditEventType::UnauthorizedClient;
+        assert_eq!(logger.sample_at(&ev, t0), Sample::Emit { suppressed: 0 });
+        assert_eq!(logger.sample_at(&ev, t0), Sample::Suppress);
+    }
+
+    /// A clock reading earlier than the last emit (non-monotonic injection)
+    /// stays inside the window: it is suppressed, not emitted.
+    #[test]
+    fn qa_sampler_earlier_instant_is_suppressed() {
+        let logger = AuditLogger::new(None).unwrap();
+        let ev = AuditEventType::ConnectionLimitExceeded;
+        let t1 = Instant::now() + Duration::from_secs(60);
+        assert_eq!(logger.sample_at(&ev, t1), Sample::Emit { suppressed: 0 });
+        assert_eq!(
+            logger.sample_at(&ev, t1 - Duration::from_secs(30)),
+            Sample::Suppress
+        );
+        assert_eq!(
+            logger.sample_at(&ev, t1 + AUDIT_SAMPLE_WINDOW),
+            Sample::Emit { suppressed: 1 }
+        );
+    }
+
+    /// Under concurrent use the sampler conserves events: every call is
+    /// either the one emit or counted into the next emit's suppressed count.
+    #[test]
+    fn qa_sampler_counts_every_event_under_contention() {
+        let logger = Arc::new(AuditLogger::new(None).unwrap());
+        let t0 = Instant::now();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let l = Arc::clone(&logger);
+                std::thread::spawn(move || {
+                    (0..1_000)
+                        .filter(|_| {
+                            l.sample_at(&AuditEventType::RateLimitExceeded, t0) != Sample::Suppress
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        let emitted: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(emitted, 1);
+        assert_eq!(
+            logger.sample_at(&AuditEventType::RateLimitExceeded, t0 + AUDIT_SAMPLE_WINDOW),
+            Sample::Emit { suppressed: 7_999 }
+        );
+    }
+
+    #[test]
+    fn non_dos_events_are_never_sampled() {
+        let logger = AuditLogger::new(None).unwrap();
+        let t0 = Instant::now();
+        for ev in [
+            AuditEventType::AuthAttempt,
+            AuditEventType::AuthSuccess,
+            AuditEventType::AuthFailure,
+            AuditEventType::DuplicateRequest,
+            AuditEventType::ServerStart,
+            AuditEventType::ServerStop,
+        ] {
+            for _ in 0..3 {
+                assert_eq!(logger.sample_at(&ev, t0), Sample::Emit { suppressed: 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn connection_limit_exceeded_serializes_snake_case() {
+        let entry = AuditEntry::new(AuditEventType::ConnectionLimitExceeded)
+            .with_client_ip("10.0.0.1".parse().unwrap());
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains("\"event_type\":\"connection_limit_exceeded\""));
     }
 
     #[test]

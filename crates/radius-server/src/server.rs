@@ -1,5 +1,5 @@
 use crate::accounting::AccountingHandler;
-use crate::audit::{AuditEntry, AuditEventType, AuditLogger};
+use crate::audit::{AuditEntry, AuditEventType, AuditLogger, Sample};
 use crate::buffer_pool::BufferPool;
 use crate::cache::{
     Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
@@ -13,7 +13,7 @@ use crate::proxy::radsec_client::{LinkParams, LinkResponse, spawn_link};
 use crate::proxy::realm::Realm;
 use crate::proxy::retry::RetryManager;
 use crate::proxy::router::{Router, RoutingDecision};
-use crate::ratelimit::{RateLimitConfig, RateLimiter};
+use crate::ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use radius_proto::accounting::{AccountingError, AcctStatusType};
 use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::{
@@ -25,8 +25,9 @@ use radius_proto::{
     validate_packet, verify_chap_response,
 };
 use radius_proto::{calculate_message_authenticator, verify_message_authenticator};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::UdpSocket;
@@ -636,7 +637,9 @@ impl ServerConfig {
             global_rps: config.rate_limit_global_rps.unwrap_or(1000),
             global_burst: config.rate_limit_global_burst.unwrap_or(2000),
             max_concurrent_connections: config.max_concurrent_connections.unwrap_or(100),
-            max_bandwidth_bps: config.max_bandwidth_bps.unwrap_or(1_000_000), // 1 MB/s default
+            max_tracked_sources: config
+                .rate_limit_max_tracked_sources
+                .unwrap_or(crate::ratelimit::DEFAULT_MAX_TRACKED_SOURCES),
         };
         let rate_limiter = Arc::new(RateLimiter::new(rate_limit_config));
 
@@ -701,6 +704,142 @@ impl ServerConfig {
             true
         }
     }
+}
+
+/// UDP requests silently discarded because their source is not a configured
+/// client (RFC 2865 §3).
+pub static UNAUTHORIZED_CLIENT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Why a request or connection was dropped before reaching the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropReason {
+    /// UDP source is not a configured client.
+    Unauthorized,
+    /// Request rate limit (per-source, global, or tracker full).
+    Rate(RateLimitDecision),
+    /// UDP source already has `max_concurrent_connections` requests in flight.
+    InFlight,
+    /// RadSec peer IP already holds `max_concurrent_connections` connections.
+    #[cfg(feature = "tls")]
+    RadSecConnectionLimit,
+    /// The RadSec listener already holds `radsec_max_connections` connections.
+    #[cfg(feature = "tls")]
+    RadSecGlobalConnectionLimit,
+    /// A RadSec request frame could not be admitted (rate limit past the
+    /// backpressure bound, or tracker full), so the frame is discarded and
+    /// the connection closed (RFC 6613 §2.6.4).
+    #[cfg(feature = "tls")]
+    RadSecRateClose(RateLimitDecision),
+}
+
+/// The per-reason counter of requests dropped by the rate limiter.
+fn rate_drop_counter(decision: RateLimitDecision) -> &'static AtomicU64 {
+    use crate::ratelimit as rl;
+    match decision {
+        RateLimitDecision::Global => &rl::REQUESTS_DROPPED_GLOBAL_RATE,
+        RateLimitDecision::TrackerFull => &rl::REQUESTS_DROPPED_TRACKER_FULL,
+        _ => &rl::REQUESTS_DROPPED_PER_SOURCE_RATE,
+    }
+}
+
+/// Count a dropped request or connection exactly, and log plus audit it
+/// sampled (one record per event type per `AUDIT_SAMPLE_WINDOW`, carrying the
+/// number suppressed since), so a flood cannot turn the log and audit sink
+/// into a disk-fill or lock-contention vector.
+///
+/// RFC 2865 §1.2: a silently discarded packet SHOULD be loggable and SHOULD be
+/// counted. Only the source IP, the RADIUS Identifier and the reason are
+/// recorded: never packet bytes, attributes or secrets.
+pub(crate) async fn record_drop(
+    config: &ServerConfig,
+    reason: DropReason,
+    ip: IpAddr,
+    request_id: Option<u8>,
+) {
+    use crate::ratelimit as rl;
+    let (counter, event_type, label, message): (&AtomicU64, _, _, _) = match reason {
+        DropReason::Unauthorized => (
+            &UNAUTHORIZED_CLIENT_DROPS,
+            AuditEventType::UnauthorizedClient,
+            "unauthorized_client",
+            "Rejected request from unauthorized client",
+        ),
+        DropReason::Rate(RateLimitDecision::Allowed) => return,
+        DropReason::Rate(d) => (
+            rate_drop_counter(d),
+            AuditEventType::RateLimitExceeded,
+            d.reason_label(),
+            "Rate limit exceeded",
+        ),
+        DropReason::InFlight => (
+            &rl::REQUESTS_DROPPED_INFLIGHT,
+            AuditEventType::ConnectionLimitExceeded,
+            "inflight",
+            "Concurrent request limit exceeded",
+        ),
+        #[cfg(feature = "tls")]
+        DropReason::RadSecConnectionLimit => (
+            &rl::RADSEC_CONNECTIONS_REFUSED,
+            AuditEventType::ConnectionLimitExceeded,
+            "radsec_connections",
+            "RadSec connection limit exceeded",
+        ),
+        #[cfg(feature = "tls")]
+        DropReason::RadSecGlobalConnectionLimit => (
+            &rl::RADSEC_CONNECTIONS_REFUSED_GLOBAL,
+            AuditEventType::ConnectionLimitExceeded,
+            "global_connection_limit",
+            "RadSec global connection limit exceeded",
+        ),
+        #[cfg(feature = "tls")]
+        DropReason::RadSecRateClose(RateLimitDecision::Allowed) => return,
+        #[cfg(feature = "tls")]
+        DropReason::RadSecRateClose(d) => {
+            // The discarded frame is a dropped request too.
+            rate_drop_counter(d).fetch_add(1, Ordering::Relaxed);
+            match d {
+                RateLimitDecision::TrackerFull => (
+                    &rl::RADSEC_CLOSED_TRACKER_FULL,
+                    AuditEventType::RateLimitExceeded,
+                    "radsec_close_tracker_full",
+                    "RadSec connection closed: rate limiter source map full",
+                ),
+                RateLimitDecision::Global => (
+                    &rl::RADSEC_CLOSED_RATE_LIMIT,
+                    AuditEventType::RateLimitExceeded,
+                    "radsec_close_global_rate",
+                    "RadSec connection closed: request not admitted within the backpressure bound",
+                ),
+                _ => (
+                    &rl::RADSEC_CLOSED_RATE_LIMIT,
+                    AuditEventType::RateLimitExceeded,
+                    "radsec_close_per_source_rate",
+                    "RadSec connection closed: request not admitted within the backpressure bound",
+                ),
+            }
+        }
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+
+    let Sample::Emit { suppressed } = config.audit_logger.sample(&event_type) else {
+        return;
+    };
+    warn!(
+        client_ip = %ip,
+        request_id = ?request_id,
+        reason = label,
+        suppressed = suppressed,
+        "{message}"
+    );
+    let mut entry = AuditEntry::new(event_type)
+        .with_client_ip(ip)
+        .with_details(format!(
+            "reason={label}; {suppressed} similar events suppressed since the previous record"
+        ));
+    if let Some(id) = request_id {
+        entry = entry.with_request_id(id);
+    }
+    config.audit_logger.log(entry).await;
 }
 
 /// RADIUS Server
@@ -1001,6 +1140,13 @@ impl RadiusServer {
 
     /// Start the server and handle incoming requests
     pub async fn run(&self) -> Result<(), ServerError> {
+        // Periodically drop idle (refilled) per-source buckets so the rate
+        // limiter's source map stays small; it is also capped.
+        let _sweeper = self
+            .config
+            .rate_limiter
+            .spawn_sweeper(crate::ratelimit::SWEEP_INTERVAL);
+
         // Start retry manager if proxy is enabled
         let _retry_task = self
             .config
@@ -1198,55 +1344,42 @@ impl RadiusServer {
         // selection, rate limiting, dedup, and audit logs — consistent.
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
 
-        // Check rate limit FIRST (before any expensive operations)
-        if !config.rate_limiter.check_rate_limit(addr.ip()).await {
-            let request_id = if data.len() >= 2 { data[1] } else { 0 };
-            warn!(
-                client_ip = %addr.ip(),
-                request_id = request_id,
-                "Rate limit exceeded"
-            );
+        let ip = addr.ip();
+        let request_id = data.get(1).copied();
 
-            // Audit log rate limit event
-            config
-                .audit_logger
-                .log(
-                    AuditEntry::new(AuditEventType::RateLimitExceeded)
-                        .with_client_ip(addr.ip())
-                        .with_request_id(request_id),
-                )
-                .await;
+        // RFC 2865 §3: a request from a client without a configured shared
+        // secret MUST be silently discarded. Checked first, so an unknown or
+        // spoofed source allocates no rate-limiter state and takes no global
+        // token from configured NASes.
+        if !config.is_client_authorized(ip) {
+            record_drop(&config, DropReason::Unauthorized, ip, request_id).await;
+            return Err(ServerError::InvalidClient);
+        }
 
+        // Rate limit before any decode or authenticator work. A limited
+        // request is silently discarded (RFC 2865 §1.2 semantics): an
+        // Access-Reject would be a false verdict, would be cached by the
+        // RFC 5080 §2.2.2 duplicate detection and would reflect traffic at a
+        // spoofed source; with no reply the NAS retransmits or fails over.
+        let decision = config.rate_limiter.check(ip).await;
+        if decision != RateLimitDecision::Allowed {
+            record_drop(&config, DropReason::Rate(decision), ip, request_id).await;
             return Err(ServerError::RateLimited);
         }
 
-        // RFC 2865 Section 3: Validate source IP address
-        if !config.is_client_authorized(addr.ip()) {
-            let request_id = if data.len() >= 2 { data[1] } else { 0 };
-            warn!(
-                client_ip = %addr.ip(),
-                request_id = request_id,
-                "Rejected request from unauthorized client"
-            );
-
-            // Audit log unauthorized client event
-            config
-                .audit_logger
-                .log(
-                    AuditEntry::new(AuditEventType::UnauthorizedClient)
-                        .with_client_ip(addr.ip())
-                        .with_request_id(request_id),
-                )
-                .await;
-
-            return Err(ServerError::InvalidClient);
-        }
+        // In-flight cap per source IP (`max_concurrent_connections`). The
+        // guard is held for the rest of this request and released on every
+        // exit path, including `?` and unwind.
+        let Some(_inflight) = config.rate_limiter.try_acquire_connection(ip) else {
+            record_drop(&config, DropReason::InFlight, ip, request_id).await;
+            return Err(ServerError::RateLimited);
+        };
 
         // Resolve the shared secret from the source IP (UDP transport) and run the
         // transport-agnostic processing pipeline, then send any response back over
         // UDP. RadSec calls `process_request` directly with the fixed "radsec"
         // secret and writes the response over its TLS stream.
-        let secret = config.get_secret_for_client(addr.ip()).to_vec();
+        let secret = config.get_secret_for_client(ip).to_vec();
         if let Some(response_data) =
             Self::process_request(&data, addr, &secret, role, &config).await?
         {
@@ -3758,5 +3891,483 @@ mod tests {
             !log.to_lowercase().contains(&other_secret_hex),
             "a foreign secret (hex) leaked into the log:\n{log}"
         );
+    }
+
+    // --- Admission: authorization, rate limits, in-flight cap ---
+
+    /// A UDP pipeline config with one client `cidr` keyed by `nas_secret`,
+    /// adjusted by `tweak` (rate-limit keys, audit path).
+    fn admission_config(
+        cidr: &str,
+        nas_secret: &str,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Arc<ServerConfig> {
+        let mut config = Config {
+            clients: vec![crate::config::Client {
+                address: cidr.to_string(),
+                secret: nas_secret.to_string(),
+                name: Some("test-nas".to_string()),
+                enabled: true,
+                nas_identifier: None,
+            }],
+            strict_rfc_compliance: false,
+            ..Config::default()
+        };
+        tweak(&mut config);
+        Arc::new(ServerConfig::from_config(config, Arc::new(SimpleAuthHandler::new())).unwrap())
+    }
+
+    /// A server-side socket for `handle_request` and the NAS socket it
+    /// would answer.
+    async fn udp_pair() -> (Arc<UdpSocket>, UdpSocket) {
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        (server, nas)
+    }
+
+    fn load(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn default_max_tracked_sources_reaches_the_limiter() {
+        let cfg = admission_config("10.0.0.0/8", &random_secret_hex(), |_| {});
+        assert_eq!(
+            cfg.rate_limiter.config().max_tracked_sources,
+            crate::ratelimit::DEFAULT_MAX_TRACKED_SOURCES
+        );
+        assert_eq!(crate::ratelimit::DEFAULT_MAX_TRACKED_SOURCES, 65_536);
+        let cfg = admission_config("10.0.0.0/8", &random_secret_hex(), |c| {
+            c.rate_limit_max_tracked_sources = Some(7);
+            c.max_concurrent_connections = Some(3);
+            c.max_bandwidth_bps = Some(1);
+        });
+        assert_eq!(cfg.rate_limiter.config().max_tracked_sources, 7);
+        assert_eq!(cfg.rate_limiter.config().max_concurrent_connections, 3);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_source_creates_no_bucket() {
+        let cfg = admission_config("10.0.0.0/8", &random_secret_hex(), |_| {});
+        let (server, _nas) = udp_pair().await;
+        let (bytes, _) = signed_status_server_bytes(1, &random_secret(), vec![]);
+        let before = load(&UNAUTHORIZED_CLIENT_DROPS);
+        let out = RadiusServer::handle_request(
+            bytes,
+            "192.0.2.1:1812".parse().unwrap(),
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            server,
+        )
+        .await;
+        assert!(matches!(out, Err(ServerError::InvalidClient)), "{out:?}");
+        assert!(load(&UNAUTHORIZED_CLIENT_DROPS) > before);
+        // No limiter state, and no global token taken from configured NASes.
+        assert_eq!(cfg.rate_limiter.client_count(), 0);
+        assert_eq!(
+            cfg.rate_limiter
+                .get_connection_count("192.0.2.1".parse().unwrap()),
+            0
+        );
+        let global = cfg.rate_limiter.get_global_stats().await.unwrap();
+        assert_eq!(global.current_tokens, global.capacity);
+    }
+
+    #[tokio::test]
+    async fn udp_rate_limit_hit_is_silently_discarded() {
+        let nas_secret = random_secret_hex();
+        let mut config = dual_socket_config(AccountingPort::Dedicated(0), &nas_secret);
+        config.rate_limit_per_client_rps = Some(1);
+        config.rate_limit_per_client_burst = Some(1);
+        let server = dual_socket_server(config).await;
+        let auth_addr = server.local_addr().unwrap();
+        let limiter = Arc::clone(&server.config.rate_limiter);
+        tokio::spawn(async move { server.run().await });
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (first, request_auth) = signed_status_server_bytes(1, nas_secret.as_bytes(), vec![]);
+        nas.send_to(&first, auth_addr).await.unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5))
+            .await
+            .expect("the first request is within the burst");
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            1,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+
+        let before = load(&crate::ratelimit::REQUESTS_DROPPED_PER_SOURCE_RATE);
+        let (second, _) = signed_status_server_bytes(2, nas_secret.as_bytes(), vec![]);
+        nas.send_to(&second, auth_addr).await.unwrap();
+        assert!(
+            recv_reply(&nas, Duration::from_millis(500)).await.is_none(),
+            "a rate-limited request is silently discarded: no reply of any kind"
+        );
+        assert!(load(&crate::ratelimit::REQUESTS_DROPPED_PER_SOURCE_RATE) > before);
+
+        // Equivalent to the bucket refilling (a refilled bucket is dropped
+        // by the sweep and a new source starts full).
+        limiter.forget_source("127.0.0.1".parse().unwrap());
+        let (third, request_auth) = signed_status_server_bytes(3, nas_secret.as_bytes(), vec![]);
+        nas.send_to(&third, auth_addr).await.unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5))
+            .await
+            .expect("answered once tokens are available again");
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            3,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+    }
+
+    #[tokio::test]
+    async fn inflight_limit_discards_and_releases() {
+        let nas_secret = random_secret_hex();
+        let cfg = admission_config("127.0.0.1/32", &nas_secret, |c| {
+            c.max_concurrent_connections = Some(1);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+        let ip = nas_addr.ip();
+
+        // Another request from this source is in flight.
+        let held = cfg.rate_limiter.try_acquire_connection(ip).unwrap();
+        let before = load(&crate::ratelimit::REQUESTS_DROPPED_INFLIGHT);
+        let (bytes, _) = signed_status_server_bytes(10, nas_secret.as_bytes(), vec![]);
+        let out = RadiusServer::handle_request(
+            bytes,
+            nas_addr,
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            Arc::clone(&server),
+        )
+        .await;
+        assert!(matches!(out, Err(ServerError::RateLimited)), "{out:?}");
+        assert!(load(&crate::ratelimit::REQUESTS_DROPPED_INFLIGHT) > before);
+        assert!(recv_reply(&nas, Duration::from_millis(300)).await.is_none());
+        assert_eq!(cfg.rate_limiter.get_connection_count(ip), 1);
+
+        drop(held);
+        let (bytes, request_auth) = signed_status_server_bytes(11, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(
+            bytes,
+            nas_addr,
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            Arc::clone(&server),
+        )
+        .await
+        .unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5)).await.unwrap();
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            11,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+        assert_eq!(cfg.rate_limiter.get_connection_count(ip), 0);
+
+        // An error path (undecodable datagram) releases the slot too.
+        let out = RadiusServer::handle_request(
+            vec![12, 13, 0, 5, 0],
+            nas_addr,
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            server,
+        )
+        .await;
+        assert!(out.is_err());
+        assert_eq!(cfg.rate_limiter.get_connection_count(ip), 0);
+    }
+
+    #[tokio::test]
+    async fn audit_flood_is_sampled() {
+        let audit = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit.path().to_str().unwrap().to_string();
+        let cfg = admission_config("10.0.0.0/8", &random_secret_hex(), |c| {
+            c.audit_log_path = Some(audit_path.clone());
+        });
+        let (server, _nas) = udp_pair().await;
+        let (bytes, _) = signed_status_server_bytes(1, &random_secret(), vec![]);
+        let before = load(&UNAUTHORIZED_CLIENT_DROPS);
+        for _ in 0..5_000 {
+            let out = RadiusServer::handle_request(
+                bytes.clone(),
+                "192.0.2.1:1812".parse().unwrap(),
+                PortRole::Auth,
+                Arc::clone(&cfg),
+                Arc::clone(&server),
+            )
+            .await;
+            assert!(matches!(out, Err(ServerError::InvalidClient)));
+        }
+        // Exact count in the counter ...
+        assert!(load(&UNAUTHORIZED_CLIENT_DROPS) - before >= 5_000);
+        // ... but at most one audit record per 10 s window (two if the run
+        // straddles a window boundary).
+        let contents = std::fs::read_to_string(&audit_path).unwrap();
+        let records: Vec<&str> = contents
+            .lines()
+            .filter(|l| l.contains("unauthorized_client"))
+            .collect();
+        assert!(
+            (1..=2).contains(&records.len()),
+            "expected 1-2 sampled records, got {}:\n{contents}",
+            records.len()
+        );
+        assert!(records[0].contains("192.0.2.1"));
+        assert!(records[0].contains("reason=unauthorized_client"));
+        assert!(records[0].contains("similar events suppressed"));
+        assert_eq!(cfg.rate_limiter.client_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn drop_paths_do_not_log_the_secret() {
+        let nas_secret = random_secret_hex();
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer_sink = Arc::clone(&sink);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || LogSink(Arc::clone(&writer_sink)))
+            .finish();
+        // See `discard_paths_do_not_log_the_secret` for why a second
+        // dispatcher and the interest-cache rebuild are needed.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _second_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+
+        let cfg = admission_config("127.0.0.1/32", &nas_secret, |c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(1);
+            c.max_concurrent_connections = Some(1);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+        let send = |id: u8, from: SocketAddr| {
+            let (bytes, _) = signed_status_server_bytes(id, nas_secret.as_bytes(), vec![]);
+            RadiusServer::handle_request(
+                bytes,
+                from,
+                PortRole::Auth,
+                Arc::clone(&cfg),
+                Arc::clone(&server),
+            )
+        };
+
+        // Unauthorized source.
+        let _ = send(1, "192.0.2.1:1812".parse().unwrap()).await;
+        // In flight: takes the only token, then finds the slot held.
+        let held = cfg.rate_limiter.try_acquire_connection(nas_addr.ip());
+        let _ = send(2, nas_addr).await;
+        drop(held);
+        // Rate limited: the burst of one is spent.
+        let _ = send(3, nas_addr).await;
+
+        let log = String::from_utf8_lossy(&sink.lock().unwrap()).into_owned();
+        for expected in [
+            "Rejected request from unauthorized client",
+            "Concurrent request limit exceeded",
+            "Rate limit exceeded",
+        ] {
+            assert!(
+                log.contains(expected),
+                "capture missed the {expected:?} line; captured:\n{log}"
+            );
+        }
+        assert!(
+            !log.contains(&nas_secret),
+            "shared secret leaked into the log:\n{log}"
+        );
+        assert!(
+            !log.contains(&format!("{:?}", nas_secret.as_bytes())),
+            "shared secret (Debug bytes) leaked into the log:\n{log}"
+        );
+    }
+
+    // --- QA: admission boundaries in the pipeline ---
+
+    /// Fail-secure in the pipeline: with the source map full, a request from
+    /// a new (authorized) source is silently discarded as `tracker_full`,
+    /// creates no limiter state, and the tracked NAS is still served.
+    #[tokio::test]
+    async fn qa_tracker_full_is_silently_discarded_in_pipeline() {
+        let nas_secret = random_secret_hex();
+        let cfg = admission_config("127.0.0.0/8", &nas_secret, |c| {
+            c.rate_limit_max_tracked_sources = Some(1);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+
+        let (bytes, request_auth) = signed_status_server_bytes(1, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(
+            bytes,
+            nas_addr,
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            Arc::clone(&server),
+        )
+        .await
+        .unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5)).await.unwrap();
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            1,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+
+        let other: SocketAddr = "127.0.0.2:1812".parse().unwrap();
+        let before = load(&crate::ratelimit::REQUESTS_DROPPED_TRACKER_FULL);
+        for id in 2..10u8 {
+            let (bytes, _) = signed_status_server_bytes(id, nas_secret.as_bytes(), vec![]);
+            let out = RadiusServer::handle_request(
+                bytes,
+                other,
+                PortRole::Auth,
+                Arc::clone(&cfg),
+                Arc::clone(&server),
+            )
+            .await;
+            assert!(matches!(out, Err(ServerError::RateLimited)), "{out:?}");
+        }
+        assert!(load(&crate::ratelimit::REQUESTS_DROPPED_TRACKER_FULL) - before >= 8);
+        assert_eq!(cfg.rate_limiter.client_count(), 1);
+        assert!(cfg.rate_limiter.get_client_stats(other.ip()).is_none());
+        assert_eq!(cfg.rate_limiter.get_connection_count(other.ip()), 0);
+
+        // The tracked NAS is unaffected.
+        let (bytes, request_auth) = signed_status_server_bytes(20, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(bytes, nas_addr, PortRole::Auth, Arc::clone(&cfg), server)
+            .await
+            .unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5)).await.unwrap();
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            20,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+    }
+
+    /// A flood from unconfigured sources takes no global tokens, so a
+    /// configured NAS is still served under a tiny global budget.
+    #[tokio::test]
+    async fn qa_unauthorized_flood_does_not_starve_configured_nas() {
+        let nas_secret = random_secret_hex();
+        let cfg = admission_config("127.0.0.1/32", &nas_secret, |c| {
+            c.rate_limit_global_rps = Some(1);
+            c.rate_limit_global_burst = Some(1);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+        let (junk, _) = signed_status_server_bytes(9, &random_secret(), vec![]);
+        for n in 0..1_000u32 {
+            let from = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(0xc000_0200 | (n & 0xff))),
+                1812,
+            );
+            let out = RadiusServer::handle_request(
+                junk.clone(),
+                from,
+                PortRole::Auth,
+                Arc::clone(&cfg),
+                Arc::clone(&server),
+            )
+            .await;
+            assert!(matches!(out, Err(ServerError::InvalidClient)));
+        }
+        assert_eq!(cfg.rate_limiter.client_count(), 0);
+
+        let (bytes, request_auth) = signed_status_server_bytes(1, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(bytes, nas_addr, PortRole::Auth, Arc::clone(&cfg), server)
+            .await
+            .expect("the single global token is still available");
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5)).await.unwrap();
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            1,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+    }
+
+    /// An IPv4-mapped IPv6 source (dual-stack socket) is canonicalised before
+    /// admission, so it shares the IPv4 source's bucket instead of getting a
+    /// second burst.
+    #[tokio::test]
+    async fn qa_ipv4_mapped_source_shares_the_ipv4_bucket() {
+        let nas_secret = random_secret_hex();
+        let cfg = admission_config("127.0.0.1/32", &nas_secret, |c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(1);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+        let (bytes, _) = signed_status_server_bytes(1, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(
+            bytes,
+            nas_addr,
+            PortRole::Auth,
+            Arc::clone(&cfg),
+            Arc::clone(&server),
+        )
+        .await
+        .unwrap();
+        let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", nas_addr.port())
+            .parse()
+            .unwrap();
+        let (bytes, _) = signed_status_server_bytes(2, nas_secret.as_bytes(), vec![]);
+        let out =
+            RadiusServer::handle_request(bytes, mapped, PortRole::Auth, Arc::clone(&cfg), server)
+                .await;
+        assert!(matches!(out, Err(ServerError::RateLimited)), "{out:?}");
+        assert_eq!(cfg.rate_limiter.client_count(), 1);
+    }
+
+    /// `max_concurrent_connections = 0` means unlimited in-flight requests:
+    /// nothing is tracked and requests are answered.
+    #[tokio::test]
+    async fn qa_zero_inflight_limit_is_unlimited_in_pipeline() {
+        let nas_secret = random_secret_hex();
+        let cfg = admission_config("127.0.0.1/32", &nas_secret, |c| {
+            c.max_concurrent_connections = Some(0);
+        });
+        let (server, nas) = udp_pair().await;
+        let nas_addr = nas.local_addr().unwrap();
+        // Guards from the limiter are inert with a limit of 0.
+        let held: Vec<_> = (0..50)
+            .map(|_| {
+                cfg.rate_limiter
+                    .try_acquire_connection(nas_addr.ip())
+                    .unwrap()
+            })
+            .collect();
+        let (bytes, request_auth) = signed_status_server_bytes(1, nas_secret.as_bytes(), vec![]);
+        RadiusServer::handle_request(bytes, nas_addr, PortRole::Auth, Arc::clone(&cfg), server)
+            .await
+            .unwrap();
+        let (reply, _) = recv_reply(&nas, Duration::from_secs(5)).await.unwrap();
+        assert_status_reply(
+            &reply,
+            Code::AccessAccept,
+            1,
+            &request_auth,
+            nas_secret.as_bytes(),
+        );
+        assert_eq!(cfg.rate_limiter.get_connection_count(nas_addr.ip()), 0);
+        drop(held);
     }
 }
