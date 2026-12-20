@@ -232,22 +232,27 @@ TTL to the RADIUS retransmit window:
 
 ```json
 {
-  "rate_limiting": {
-    "per_client_limit": 100,    // ⚡ Requests per second
-    "per_client_burst": 200,    // ⚡ Burst capacity
-    "global_limit": 10000,      // ⚡ Total RPS
-    "global_burst": 20000,
-    "max_connections_per_client": 100,  // ⚡ Concurrent connections
-    "max_bandwidth_per_client": 10485760,  // 10 MB/s
-    "window_duration_secs": 1
-  }
+  "rate_limit_per_client_rps": 100,
+  "rate_limit_per_client_burst": 200,
+  "rate_limit_global_rps": 10000,
+  "rate_limit_global_burst": 20000,
+  "max_concurrent_connections": 100,
+  "rate_limit_max_tracked_sources": 65536,
+  "radsec_max_connections": 4096
 }
 ```
 
+The limits apply per source IP on both transports. `max_concurrent_connections`
+caps in-flight requests per source IP on UDP and open connections per peer IP
+on RadSec; `radsec_max_connections` caps RadSec connections across all peers.
+There is no bandwidth limit (`max_bandwidth_bps` is deprecated and ignored).
+See [Server Configuration](../configuration/server.md#rate-limits-and-connection-caps).
+
 **Guidelines**:
-- Set `per_client_limit` to prevent DoS
-- Set `global_limit` slightly below max capacity
-- `burst` should be 2x `limit` for normal traffic patterns
+
+- Set `rate_limit_per_client_rps` to prevent DoS; raise it for aggregating peers
+- Set `rate_limit_global_rps` slightly below max capacity, and keep it enabled
+- Burst should be 2x the rate for normal traffic patterns
 
 #### Connection Pooling
 
@@ -479,7 +484,7 @@ htop
 
 | Cause | Diagnosis | Solution |
 |-------|-----------|----------|
-| **Rate Limiting** | Metrics show rejected requests | Increase rate limits in config |
+| **Rate Limiting** | `radius_requests_dropped_total{reason}` or `radius_radsec_connections_closed_total{reason}` rising | Raise `rate_limit_per_client_*` (aggregating peers), `rate_limit_global_*` or `max_concurrent_connections` |
 | **Connection Pool Exhausted** | Timeouts in logs | Increase `max_connections` |
 | **File Descriptors** | `Too many open files` error | Increase ulimit |
 | **Memory** | OOM killer logs | Add more RAM or reduce cache size |

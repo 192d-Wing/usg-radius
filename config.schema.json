@@ -154,7 +154,7 @@
     },
     "rate_limit_per_client_rps": {
       "type": "integer",
-      "description": "Maximum requests per second per client IP. Set to 0 for unlimited",
+      "description": "Maximum requests per second per source IP, on UDP and RadSec alike (a RadSec peer that aggregates many NASes, such as a proxy, counts as one source). Set to 0 for unlimited",
       "default": 100,
       "minimum": 0,
       "maximum": 10000,
@@ -170,7 +170,7 @@
     },
     "rate_limit_global_rps": {
       "type": "integer",
-      "description": "Maximum requests per second globally (all clients). Set to 0 for unlimited",
+      "description": "Maximum requests per second globally (all clients, UDP and RadSec). Set to 0 for unlimited",
       "default": 1000,
       "minimum": 0,
       "maximum": 100000,
@@ -183,6 +183,47 @@
       "minimum": 0,
       "maximum": 200000,
       "examples": [2000, 10000, 20000]
+    },
+    "max_concurrent_connections": {
+      "type": "integer",
+      "description": "Concurrent units of work per source IP: UDP requests in flight, or RadSec TCP/TLS connections counted from accept. Set to 0 for unlimited",
+      "default": 100,
+      "minimum": 0,
+      "examples": [100, 500, 0]
+    },
+    "max_bandwidth_bps": {
+      "type": "integer",
+      "description": "Deprecated, has no effect: accepted so existing files still load, and a warning is logged at load. The per-client request rate limits already bound a client's traffic. Remove the key",
+      "minimum": 0,
+      "deprecated": true
+    },
+    "rate_limit_max_tracked_sources": {
+      "type": "integer",
+      "description": "Maximum number of source IPs the request rate limiter tracks at once. A new source beyond it is dropped (UDP) or its RadSec connection closed until idle sources are swept",
+      "default": 65536,
+      "minimum": 1,
+      "examples": [65536, 262144]
+    },
+    "radsec_handshake_timeout_secs": {
+      "type": "integer",
+      "description": "RadSec: seconds from TCP accept to a completed TLS handshake before the connection is closed. CRL/OCSP fetches for the NAS certificate run inside the handshake, so keep it above their worst-case total",
+      "default": 30,
+      "minimum": 1,
+      "examples": [30, 60]
+    },
+    "radsec_idle_timeout_secs": {
+      "type": "integer",
+      "description": "RadSec: seconds an established connection may go without an inbound RADIUS frame before it is closed (RFC 6613 section 2.6.7). Keep it above the NAS's Status-Server watchdog interval",
+      "default": 300,
+      "minimum": 1,
+      "examples": [300, 600]
+    },
+    "radsec_max_connections": {
+      "type": "integer",
+      "description": "RadSec: maximum concurrent TCP connections across all peers, counted from accept; further connections are closed at accept",
+      "default": 4096,
+      "minimum": 1,
+      "examples": [4096, 16384]
     },
     "transport": {
       "type": "string",

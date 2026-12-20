@@ -165,6 +165,10 @@ make
 }
 ```
 
+`max_concurrent_connections` caps in-flight requests per source IP on UDP and
+open connections per peer IP on RadSec. A peer that carries many NASes over one
+address (a proxy or wireless controller) needs higher per-client limits.
+
 ### Buffer Pool Tuning
 
 The buffer pool is configured in `ServerConfig`:
@@ -304,7 +308,7 @@ Based on internal testing and RFC recommendations:
 
 1. **Check authentication backend**: LDAP/PostgreSQL may be bottleneck
 2. **Profile CPU usage**: Identify hot paths with flamegraph
-3. **Check rate limits**: May be throttling legitimate traffic
+3. **Check rate limits**: May be throttling legitimate traffic; see `radius_requests_dropped_total{reason}` and, on RadSec, `radius_radsec_frames_delayed_total` and `radius_radsec_connections_closed_total{reason}`
 4. **System limits**: UDP buffers, file descriptors
 
 ### High Latency

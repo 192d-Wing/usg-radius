@@ -33,6 +33,22 @@
   "audit_log_path": "/var/log/radius/audit.log",
   "strict_rfc_compliance": true,
 
+  "_limits_notes": [
+    "The values below are the defaults, written out so they can be tuned. They apply per source IP on UDP and RadSec alike; a NAS that uses both from one IP shares one budget.",
+    "RadSec: a peer over rate_limit_per_client_* is slowed (frames wait for a token, up to 5 s) and then disconnected. A peer that aggregates many NASes (a proxy) counts as one source, so raise its limits before upgrading.",
+    "max_concurrent_connections caps open RadSec connections per peer IP (UDP: requests in flight per source IP); radsec_max_connections caps them across all peers. Both are taken at accept, before TLS.",
+    "radsec_handshake_timeout_secs must cover CRL/OCSP fetches, which run inside the handshake. radsec_idle_timeout_secs must exceed the NAS's Status-Server watchdog interval."
+  ],
+  "rate_limit_per_client_rps": 100,
+  "rate_limit_per_client_burst": 200,
+  "rate_limit_global_rps": 1000,
+  "rate_limit_global_burst": 2000,
+  "max_concurrent_connections": 100,
+  "rate_limit_max_tracked_sources": 65536,
+  "radsec_max_connections": 4096,
+  "radsec_handshake_timeout_secs": 30,
+  "radsec_idle_timeout_secs": 300,
+
   "eap": {
     "enable_tls": true,
     "enable_teap": false,

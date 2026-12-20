@@ -171,7 +171,6 @@
   "rate_limit_global_rps": 1000,
   "rate_limit_global_burst": 2000,
   "max_concurrent_connections": 1000,
-  "max_bandwidth_bps": 10000000,
 
   "audit_log_path": "/var/log/radius/audit.log"
 }

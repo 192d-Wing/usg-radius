@@ -27,6 +27,10 @@ pub struct CoaJob {
     pub request: Packet,
     /// Where the connection task delivers the NAS's ACK/NAK packet.
     pub reply: oneshot::Sender<Packet>,
+    /// How long the caller waits for the ACK/NAK. The connection task does
+    /// not idle-close the connection before then (RFC 5176 §2.3: the reply
+    /// reports the outcome of a request the NAS may already have executed).
+    pub timeout: Duration,
 }
 
 /// Errors originating a CoA / Disconnect.
@@ -152,6 +156,7 @@ impl NasRegistry {
         tx.send(CoaJob {
             request,
             reply: reply_tx,
+            timeout,
         })
         .await
         .map_err(|_| CoaError::ConnectionClosed)?;

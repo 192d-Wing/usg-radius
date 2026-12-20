@@ -22,6 +22,13 @@ Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
 persistent TLS 1.3 / ML-KEM-1024 connection per home server, fixed `"radsec"`
 hop secret, Status-Server watchdog, home-server certificate revocation).
+Also closed (unreleased): the configured rate limits are enforced on both
+transports. UDP authorizes the client before any limiter state and caps
+in-flight requests per source IP; RadSec gains global and per-peer-IP
+connection caps, handshake, idle and write timeouts and request rate
+limiting; the per-source map is bounded and fails closed; bandwidth
+throttling (`max_bandwidth_bps`) is deprecated. Residual risks are listed
+under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -219,13 +226,15 @@ hop secret, Status-Server watchdog, home-server certificate revocation).
 
 #### Rate Limiting & DoS Protection ✅ COMPLETED
 
-- ✅ Per-client request rate limiting
-- ✅ Global request rate limiting
+- ✅ Per-client request rate limiting (UDP and RadSec; RadSec unreleased)
+- ✅ Global request rate limiting (UDP and RadSec; RadSec unreleased)
 - ✅ Configurable limits (per-client and global RPS/burst)
-- ✅ Concurrent connection limits
-- ✅ Bandwidth throttling
+- ✅ Bounded per-source tracking with fail-closed admission (`rate_limit_max_tracked_sources`, unreleased)
+- ✅ Concurrent limits (unreleased): UDP in-flight requests and RadSec connections per source IP, RadSec global connection cap, handshake, idle and write timeouts
+- ⚠️ Bandwidth throttling: never enforced; `max_bandwidth_bps` deprecated (accepted, ignored, warned about at load; unreleased)
+- ❌ RadSec: no TCP keepalive, no rate limit on new connections, no connection-lifetime limit
 
-**Status**: ✅ Complete
+**Status**: ✅ Complete (bandwidth throttling deprecated)
 
 ### Configuration
 
@@ -805,7 +814,7 @@ The following legacy methods will **not** be implemented due to modern alternati
   - Non-blocking try_get_global_stats_sync() for performance-critical paths
   - Async get_global_stats() with current token count
   - New statistics types: RateLimiterStats, ClientRateLimitConfig, GlobalRateLimitConfig
-  - Real-time monitoring of active connections and bandwidth usage
+  - Real-time monitoring of active connections (bandwidth statistics removed with the deprecation of `max_bandwidth_bps`, unreleased)
   - Configuration introspection support
 - ✅ **Performance benchmarking framework** - Criterion-based benchmarks
   - Packet encoding/decoding benchmarks (existing)

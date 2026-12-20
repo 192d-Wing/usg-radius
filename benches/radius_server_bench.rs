@@ -91,7 +91,7 @@ fn bench_rate_limiter(c: &mut Criterion) {
         global_rps: 1000,
         global_burst: 2000,
         max_concurrent_connections: 100,
-        max_bandwidth_bps: 10_000_000, // 10 Mbps
+        max_tracked_sources: 65_536,
     };
 
     let limiter = Arc::new(RateLimiter::new(config));
@@ -99,19 +99,11 @@ fn bench_rate_limiter(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements(1));
 
-    // Benchmark bandwidth checking (synchronous)
-    group.bench_function("check_bandwidth", |b| {
-        b.iter(|| black_box(limiter.check_bandwidth(client_ip, 1500)));
-    });
-
-    // Benchmark connection tracking
-    group.bench_function("track_connection", |b| {
+    // Benchmark taking and releasing a concurrency slot (RAII guard)
+    group.bench_function("try_acquire_connection", |b| {
         b.iter(|| {
-            let allowed = limiter.track_connection(client_ip);
-            if allowed {
-                limiter.release_connection(client_ip);
-            }
-            black_box(allowed)
+            let guard = limiter.try_acquire_connection(black_box(client_ip));
+            black_box(guard.is_some())
         });
     });
 

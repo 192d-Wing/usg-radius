@@ -155,9 +155,16 @@ usg-radius --validate config.json
   "rate_limit_per_client_rps": 100,
   "rate_limit_per_client_burst": 200,
   "rate_limit_global_rps": 1000,
-  "rate_limit_global_burst": 2000
+  "rate_limit_global_burst": 2000,
+  "max_concurrent_connections": 100
 }
 ```
+
+The limits apply per source IP on UDP and RadSec. On RadSec the listener also
+caps connections (`radsec_max_connections`) and closes connections whose
+handshake, idle period or writes exceed their timeouts; see
+[Server Configuration](../configuration/server.md#rate-limits-and-connection-caps).
+`max_bandwidth_bps` is deprecated and ignored.
 
 **Hardening options**:
 
@@ -189,7 +196,9 @@ Secrets can be injected via environment variables referenced in the config (e.g.
 ### Application Security
 
 - Enable `strict_rfc_compliance`.
-- Tune per-client and global rate limits to mitigate DoS.
+- Tune per-client and global rate limits to mitigate DoS; keep the global limit enabled
+  and use narrow client entries (/32, /128) so spoofed sources cannot claim a broad
+  CIDR's budget.
 - Use unique, strong shared secrets per client; rotate regularly.
 - Store all secrets in Kubernetes Secrets (or an external secret manager), not in images.
 
@@ -257,13 +266,29 @@ kubectl -n radius logs -f deploy/usg-radius-server
 
 ### Rate limiting
 
-```
-Rate limit exceeded for client X.X.X.X
-```
+Dropped requests and refused connections are logged at `warn` ("Rate limit exceeded",
+"Concurrent request limit exceeded", "RadSec connection limit exceeded", and so on) with
+`client_ip`, `request_id`, a `reason` field and `suppressed`, the number of similar events
+since the previous line (at most one line per event type per 10 s). The exact counts are in `radius_requests_dropped_total{reason}`,
+`radius_radsec_connections_refused_total{reason}` and
+`radius_radsec_connections_closed_total{reason}`. By reason:
 
-Adjust `rate_limit_per_client_rps` (per pod) or investigate a possible DoS. Remember limits
-are enforced per pod, so effective per-client capacity scales with replica count and the
-router's per-flow hashing.
+- `per_source_rate`, `global_rate`, `radsec_close_*_rate`: raise
+  `rate_limit_per_client_rps` / `_burst` (an aggregating peer carrying many NASes over one
+  address is the usual cause after an upgrade, because RadSec peers were not rate limited
+  before) or `rate_limit_global_*`, or investigate a possible DoS.
+- `inflight` (UDP) or `radsec_connections` / `connection_limit` (RadSec): the source has
+  `max_concurrent_connections` requests or connections open; check backend latency, or
+  raise the key.
+- `global_connection_limit`: `radsec_max_connections` is full; check for many silent TCP
+  connections (they hold a slot until `radsec_handshake_timeout_secs`).
+- `tracker_full`: `rate_limit_max_tracked_sources` source IPs are being tracked; usually a
+  spoofed flood inside a broad client CIDR with `rate_limit_global_rps = 0`.
+- `idle_timeout` on RadSec: the NAS sent nothing for `radsec_idle_timeout_secs`; keep it
+  above the NAS's Status-Server watchdog interval.
+
+Remember limits are enforced per pod, so effective per-client capacity scales with replica
+count and the router's per-flow hashing.
 
 ### Config not found / invalid
 

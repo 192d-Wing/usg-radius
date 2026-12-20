@@ -180,6 +180,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A `\r\n` in a User-Name can no longer forge a log line. This is separate
   from the RFC 4515 filter escaping above, which does not cover CR or LF.
 
+- **The rate limiter's per-source state is bounded (NIST SP 800-53 SC-5).**
+  The per-source token buckets were keyed by source IP and never evicted,
+  and on UDP the rate check ran before the client check, so any spoofed or
+  unconfigured source address added an entry for good. A UDP request is now
+  checked against `clients` first: an unauthorized source is discarded
+  silently (RFC 2865 §3), creates no limiter state and spends no global
+  token, so it cannot starve configured NASes. The map holds at most
+  `rate_limit_max_tracked_sources` sources (default 65536). A background
+  sweep every 30 s removes buckets that have refilled, and at the cap a
+  throttled inline sweep runs before a new source is refused. A source that
+  still finds the map full is dropped (`tracker_full`) without taking a
+  global token. Spoofed addresses inside a configured client CIDR can still
+  fill the map up to the cap, but no further.
+- **RadSec peers are rate limited per IP, with backpressure and then a
+  close (RFC 6613 §2.6.4).** RadSec applied no request rate limit, so an
+  authenticated but misbehaving NAS could flood the server.
+  `rate_limit_per_client_*` and `rate_limit_global_*` now apply to every
+  RadSec request frame. A frame over the limit waits for a token, and the
+  connection is not read while it waits, so TCP flow control slows the peer.
+  If no token is available within 5 s, or the source map is full, the frame
+  is discarded and the connection closed, so the NAS can resend on a new
+  connection (RFC 6613 §2.6.1). CoA/Disconnect ACKs and NAKs from the NAS
+  are not rate limited. Status-Server is.
+- **RadSec connections are capped before TLS.** Each accepted TCP
+  connection takes a slot in the global `radsec_max_connections` cap
+  (default 4096) and then a per-peer-IP slot from
+  `max_concurrent_connections` (default 100), before any TLS byte is read.
+  A connection over either cap is closed at once, and the slots are
+  released when the connection ends, on every path.
+- **RadSec handshakes, idle connections and writes have time limits.** An
+  idle or stalled peer used to hold its connection, task and slots
+  indefinitely. The TLS handshake must complete within
+  `radsec_handshake_timeout_secs` (default 30 s; CRL/OCSP fetches run inside
+  it). A connection with no inbound RADIUS frame for
+  `radsec_idle_timeout_secs` (default 300 s) is closed, except while a
+  server-originated CoA/Disconnect is waiting for its reply (held until that
+  request's timeout plus 1 s). A response or CoA write that does not
+  complete within 30 s closes the connection.
+- **Floods can no longer flood the log and the audit trail.** Every request
+  or connection dropped by a limit, and every request from an unauthorized
+  client, used to be logged and audited one by one, which made them a
+  disk-fill and lock-contention vector. These records are now sampled: one
+  `warn!` and one audit record per event type every 10 s, carrying the
+  number suppressed since (`N similar events suppressed`). Every drop is
+  still counted exactly in the metrics below. Invalid or unsolicited CoA
+  ACK/NAK log lines from RadSec peers are sampled the same way. Records hold
+  the source IP, the RADIUS Identifier and the reason, never packet contents
+  or secrets.
+- **A RadSec `accept()` error no longer stops the listener.** A transient
+  error such as `EMFILE` ended the accept loop and took RadSec down for
+  every NAS. The error is now logged (sampled), the loop backs off for
+  100 ms, and it accepts again.
+
 ### Added
 
 - **Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2).**
@@ -251,6 +304,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket); a stapled OCSP response is ignored (revocation is decided by
   `tls.revocation` alone); CRL-DP/OCSP fetches run inside the handshake; the
   proxy is active only under the `udp-insecure` NAS listener, as before.
+
+- **Rate-limit and RadSec connection keys.** `rate_limit_max_tracked_sources`
+  (default 65536), `radsec_max_connections` (default 4096),
+  `radsec_handshake_timeout_secs` (default 30) and `radsec_idle_timeout_secs`
+  (default 300). All are optional and top-level; `0` is a configuration
+  error for each, because it would either refuse everything or remove the
+  bound. `config.schema.json` lists them, together with
+  `max_concurrent_connections`, which it had omitted.
+- **Metrics for dropped requests and RadSec connection limits.**
+  `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`,
+  `tracker_full`, `inflight`, `unauthorized_client`),
+  `radius_radsec_connections_refused_total{reason}` (`connection_limit`,
+  `global_connection_limit`),
+  `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`,
+  `fips_params`, `no_client_cert`),
+  `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`,
+  `tracker_full`, `idle_timeout`, `write_timeout`),
+  `radius_radsec_frames_delayed_total`,
+  `radius_rate_limit_inline_sweeps_total` and the gauge
+  `radius_rate_limit_tracked_sources`. None of them has an IP label. The
+  Grafana dashboard's rate-limit panel now plots
+  `radius_requests_dropped_total` by reason (it queried a metric the server
+  never exported).
+- **Audit event `connection_limit_exceeded`.** It records a UDP request
+  over the in-flight cap and a RadSec connection refused by the per-IP or
+  global connection cap, sampled as described under *Security*.
 
 ### Fixed
 
@@ -383,6 +462,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image build asserts that `openssl list -tls-groups` contains `MLKEM1024`.
   The eapol_test image stays on bookworm. Harness only; the shipping image is
   unchanged.
+- **`max_concurrent_connections` is enforced (upgrade note).** The key was
+  parsed but never read. It now limits UDP requests in flight per source IP
+  and open RadSec connections per peer IP (default 100, `0` = unlimited).
+  The two transports share one budget, and one rate bucket, per IP. Before
+  upgrading, review the limits for RadSec peers in particular. RadSec used
+  to have no request rate limit; a peer is now held to
+  `rate_limit_per_client_rps` / `_burst` (default 100 rps / 200 burst) and
+  to the connection caps. A peer that carries many NASes over one IP, such
+  as an aggregating proxy, is one source, so raise its limits first.
+  Otherwise it will see delayed replies and closed connections, which show
+  up only in `radius_requests_dropped_total` and
+  `radius_radsec_connections_closed_total`. Idle RadSec connections now
+  close after 300 s, so keep the NAS's Status-Server watchdog interval
+  below `radsec_idle_timeout_secs`. Log and audit records for drops and
+  unauthorized clients are sampled (see *Security*); count events from the
+  metrics, not from the log.
+- **`radius-server` library API (breaking for library users).**
+  `RateLimitConfig` has the new field `max_tracked_sources`, and
+  `RateLimiter` has `check` (returning `RateLimitDecision`),
+  `try_acquire_connection` (returning an RAII `ConnectionGuard`),
+  `time_until_admissible`, `sweep_idle`, `spawn_sweeper` and `config`.
+  `AuditEventType` has the new variant `ConnectionLimitExceeded`, and
+  `radsec::RadSecError` has `HandshakeTimeout`, `IdleTimeout`,
+  `WriteTimeout` and `RateLimitClose`; neither enum is `#[non_exhaustive]`,
+  so exhaustive matches need updating. `coa::CoaJob` has the new public
+  field `timeout`. See *Removed* for what has gone.
+
+### Deprecated
+
+- **`max_bandwidth_bps` has no effect.** It was parsed but never enforced,
+  and the server's two defaults for it disagreed. A file that sets it still
+  loads, and a warning is logged at load. Remove the key: the per-client
+  request rate limits already bound a client's traffic (a RADIUS packet is
+  at most 4096 octets). `config.schema.json` marks it deprecated, and
+  `examples/proxy_config.json` no longer sets it.
+
+### Removed
+
+- **Unused rate-limiter API (breaking for library users).**
+  `RateLimiter::track_connection` and `release_connection` are replaced by
+  `try_acquire_connection`, whose guard releases the slot on drop.
+  `RateLimiter::check_bandwidth`, `get_bandwidth_usage` and
+  `BandwidthStats` are removed, and so are
+  `RateLimitConfig::max_bandwidth_bps`,
+  `ClientRateLimitConfig::max_bandwidth_bps` and
+  `RateLimiterStats::total_bandwidth_tracked`.
+  `RateLimiter::cleanup_old_buckets` is no longer public, because it could
+  reset a source's limit before its bucket had refilled. `sweep_idle`
+  replaces it.
 
 ### Testing
 

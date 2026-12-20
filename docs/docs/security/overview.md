@@ -415,9 +415,12 @@ For compliance and forensic analysis, enable JSON audit logging:
 - `auth_attempt` - Every authentication request
 - `auth_success` - Successful authentication
 - `auth_failure` - Failed authentication
-- `rate_limit_exceeded` - Rate limit violations
-- `unauthorized_client` - Requests from unauthorized IPs
+- `rate_limit_exceeded` - Requests dropped by a request rate limit (UDP), or RadSec connections closed because a request could not be admitted
+- `unauthorized_client` - Requests from unauthorized IPs, and management-API authorization denials
+- `connection_limit_exceeded` - UDP requests dropped by the in-flight cap, and RadSec connections refused by the per-peer-IP or global connection cap
 - `duplicate_request` - Replay attack attempts
+
+**Sampling of drop events.** `rate_limit_exceeded`, `connection_limit_exceeded` and `unauthorized_client` records for dropped requests and refused connections are sampled so that a flood cannot fill the audit sink: at most one record (and one `warn!` line) per event type per 10 s, each with `details` reporting how many similar events were suppressed since the previous record. Every event is still counted in Prometheus (see [Denial-of-Service Protection](#denial-of-service-protection)). The sampler is per event type, not per source: while one source keeps a sampler busy, another source's events of the same type are counted but not named in the audit trail. Records carry the source IP, the RADIUS Identifier and a reason label, never packet contents or secrets.
 
 **Audit Entry Format:**
 
@@ -481,6 +484,13 @@ Monitor for security events:
    - Server uptime
    - Response time
    - Request rate
+
+4. **Limits being hit** (Prometheus, no IP labels):
+   - `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`)
+   - `radius_radsec_connections_refused_total{reason}` (`connection_limit`, `global_connection_limit`)
+   - `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`)
+   - `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`, `fips_params`, `no_client_cert`)
+   - `radius_radsec_frames_delayed_total`, `radius_rate_limit_inline_sweeps_total`, and the gauge `radius_rate_limit_tracked_sources`
 
 ### Incident Response
 
@@ -567,7 +577,27 @@ RadSec (RADIUS over TLS, RFC 6614) shipped in v0.10.0 and is the **default trans
 | `"radsec"` (default for config files) | 2083/tcp, TLS 1.3 mTLS | NAS client certificate | Requires the `tls` cargo feature (built into the container image since v0.10.1) |
 | `"udp-insecure"` | `listen_port`/udp (1812) | Shared secret + source IP | **Not FIPS-approved**, spoofable; logs a prominent startup warning. Only for development against legacy NASes |
 
+Connection limits on the listener (global and per-peer-IP caps, handshake, idle and write timeouts, request rate limiting) are described under [Denial-of-Service Protection](#denial-of-service-protection).
+
 Limitations: no DTLS (RFC 7360); no certificate hot-rotation for the listener or the proxy's outbound client certificate (restart the pod to pick up renewed certificates); no certificate pinning or TLS-PSK trust. NAS client certificates can be checked for revocation with a `radsec.revocation` block, and RadSec home-server certificates with `tls.revocation` on the home server (CRL and/or OCSP, fail-closed by default; see [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#certificate-revocation-crlocsp--integrated)). Both use the same revocation module: CRLs and OCSP responses are trusted only when signed by the CA that issued the certificate (or, for OCSP, a delegated responder it authorized with id-kp-OCSPSigning), and every certificate in the chain except the trust anchor is checked. Stapled OCSP is ignored and network fetches run inside the handshake. The proxy components run only under the `udp-insecure` NAS listener, so RadSec-in → RadSec-out proxying is not available; the proxy forwards NAS Identifiers unchanged on its upstream hop (RFC 6613 §2.6).
+
+## Denial-of-Service Protection
+
+One rate limiter serves both transports (Rate Limiting under RFC 2865 in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) has the full statement and [Server Configuration](../configuration/server.md#rate-limits-and-connection-caps) the keys):
+
+- **UDP**: the client is authorized first, so an unknown source creates no limiter state; then the per-source and global request rate, then an in-flight cap per source IP (`max_concurrent_connections`). Every drop is silent (no reply), so nothing is reflected at a spoofed source.
+- **RadSec**: a global connection cap (`radsec_max_connections`) and a per-peer-IP cap, both taken at TCP accept before the TLS handshake; handshake, idle and write timeouts; a per-peer-IP and global request rate limit. An over-limit request waits for a token under TCP backpressure (up to 5 s) and is otherwise discarded with the connection closed, so the NAS can resend on a new connection.
+- **Bounded state**: at most `rate_limit_max_tracked_sources` source IPs are tracked; when the map is full a new source is refused (fail closed) rather than admitted untracked.
+- **Log and audit flood**: drop records are sampled per event type (see [JSON Audit Trail](#json-audit-trail)).
+- `max_bandwidth_bps` is deprecated and ignored.
+
+**Residual risks**:
+
+- ⚠️ **Spoofed UDP sources.** UDP has no source authentication and the limiter runs before any authenticator check. Spoofing a configured NAS's address at its per-client rate denies that NAS; spoofing authorized addresses at the global rate denies every NAS; with `rate_limit_global_rps = 0` and a broad client CIDR, spoofed sources can fill the source map so that legitimate NASes are refused as `tracker_full`. Each case fails closed. Use narrow client entries (/32, /128), keep the global limit enabled, and prefer RadSec.
+- ⚠️ **Pre-handshake RadSec connections share the global cap.** An unauthenticated peer holds a `radsec_max_connections` slot from TCP accept until the handshake completes or times out. A few dozen IPv4 addresses, or one IPv6 /64 (the per-IP cap counts each address separately), can keep every slot taken so that reconnecting NASes are refused; established connections keep working. Expose the RadSec listener only to NAS networks and lower `radsec_handshake_timeout_secs` when no revocation fetch runs in the handshake.
+- ⚠️ **Audit attribution under flood.** Sampling is per event type, so one flooding source can keep another source's events out of the audit trail (they are still counted).
+- ⚠️ **Shared per-IP budgets.** NASes behind one NAT address, and aggregating peers (a proxy or controller carrying many NASes), share one rate budget and one connection count. RadSec peers were not rate limited before this change: raise `rate_limit_per_client_*` and `max_concurrent_connections` for such peers when upgrading. A library embedder that runs both listeners on one configuration also shares one budget per IP across UDP and RadSec.
+- ⚠️ Not implemented: TCP keepalive on accepted RadSec sockets, a rate limit on new RadSec connections, and a connection-lifetime limit (RFC 6613 §2.6, §2.6.7).
 
 ## Management API Authentication
 
@@ -651,7 +681,7 @@ Before deploying to production:
 - [ ] Comprehensive logging enabled (`log_level: "info"`)
 - [ ] JSON audit trail enabled (`audit_log_path` set to `"stdout"` or a collected file)
 - [ ] Strict RFC compliance enabled (`strict_rfc_compliance: true`)
-- [ ] Rate limiting configured appropriately
+- [ ] Rate limiting configured appropriately: `rate_limit_*` and `max_concurrent_connections` raised for aggregating peers, the global limit left enabled, `radsec_handshake_timeout_secs` above the worst-case revocation fetch, `radsec_idle_timeout_secs` above the NAS watchdog interval, and no `max_bandwidth_bps` (deprecated)
 - [ ] Request deduplication cache enabled
 - [ ] Monitoring and alerting configured
 - [ ] Incident response plan documented

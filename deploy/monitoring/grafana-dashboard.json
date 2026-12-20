@@ -720,11 +720,12 @@
       "pluginVersion": "9.0.0",
       "targets": [
         {
-          "expr": "rate(radius_rate_limited_total[5m])",
+          "expr": "sum by (reason) (rate(radius_requests_dropped_total[5m]))",
+          "legendFormat": "{{reason}}",
           "refId": "A"
         }
       ],
-      "title": "Rate Limited Requests",
+      "title": "Dropped Requests (rate and connection limits)",
       "type": "timeseries"
     },
     {

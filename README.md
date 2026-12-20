@@ -35,7 +35,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 
 - **Client Authorization**: IP/CIDR-based client validation
 - **Request Deduplication**: Replay attack prevention with caching
-- **Rate Limiting**: Per-client and global rate limiting with token bucket algorithm
+- **Rate Limiting**: Per-client and global token-bucket rate limiting on UDP and RadSec, bounded source tracking (fails closed), in-flight request caps (UDP) and connection caps with handshake, idle and write timeouts (RadSec)
 - **Message-Authenticator**: HMAC-MD5 integrity protection (RFC 2869), required on EAP requests (RFC 3579, Blast-RADIUS mitigation)
 - **Management API Auth**: Mutual TLS plus IAM-style attribute-based access policy for `/api/v1/*`
 - **Audit Logging**: JSON audit trail for compliance and forensics (file or stdout)
@@ -61,7 +61,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **RFC 5176**: Dynamic Authorization Extensions - Server-originated CoA/Disconnect over RadSec
 - **RFC 5216**: EAP-TLS - Certificate-based authentication with RFC 5705 key export
 - **RFC 5997**: RADIUS Status-Server - Message-Authenticator required and verified, reply code by port, never forwarded by the proxy
-- **RFC 6613**: RADIUS over TCP - connection rules applied to RadSec links from the proxy to its home servers (no retransmission over a connection, close on protocol violation, Status-Server watchdog, Identifier tracking); NAS Identifiers are forwarded unchanged (no rewriting on the upstream hop)
+- **RFC 6613**: RADIUS over TCP - connection rules applied to RadSec links from the proxy to its home servers (no retransmission over a connection, close on protocol violation, Status-Server watchdog, Identifier tracking) and, on the inbound listener, configurable connection limits and idle timeout with over-limit requests delayed, then discarded with the connection closed; NAS Identifiers are forwarded unchanged (no rewriting on the upstream hop)
 - **RFC 6614**: RADIUS over TLS (RadSec) - TLS 1.3 mutual authentication, default transport; outbound from the proxy to `transport: "radsec"` home servers with the fixed `"radsec"` hop secret and home-server certificate revocation checking
 - **RFC 7170**: EAP-TEAP - TLS tunnel and TLV protocol with Crypto-Binding and MSK derivation (inner methods with real keying material pending)
 - **RFC 9190**: EAP-TLS 1.3 - Version-correct exporter labels and EAP-Key-Name
@@ -183,6 +183,12 @@ A complete JSON Schema is provided in [`config.schema.json`](config.schema.json)
 - `rate_limit_per_client_burst`: Per-client burst capacity (default: 200)
 - `rate_limit_global_rps`: Max requests/sec globally (default: 1000)
 - `rate_limit_global_burst`: Global burst capacity (default: 2000)
+- `max_concurrent_connections`: Per source IP: in-flight UDP requests, or open RadSec connections (default: 100, 0 = unlimited)
+- `rate_limit_max_tracked_sources`: Source IPs the rate limiter tracks at once; new sources beyond it are dropped (default: 65536)
+- `radsec_max_connections`, `radsec_handshake_timeout_secs`, `radsec_idle_timeout_secs`: RadSec connection cap and timeouts (defaults: 4096, 30 s, 300 s)
+- `max_bandwidth_bps`: Deprecated and ignored (a warning is logged at load)
+
+All limits apply on both transports; a hit is a silent discard on UDP. See [Rate limits and connection caps](docs/docs/configuration/server.md#rate-limits-and-connection-caps), including the upgrade note for RadSec peers.
 
 **Request Deduplication:**
 
