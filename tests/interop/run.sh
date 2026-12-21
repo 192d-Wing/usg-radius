@@ -397,7 +397,8 @@ teapcert_id=$(compose ps -q usg-home-teapcert 2>/dev/null) || true
 teapcert_user=$(${DOCKER} inspect -f '{{.Config.User}}' "$teapcert_id" 2>/dev/null) || true
 teapcert_status=$(compose exec -T usg-home-teapcert cat /proc/1/status 2>/dev/null) || true
 proc_ids_are() { # <proc status> <Uid|Gid> <id>: all four ids on that line equal <id>
-    grep -Eq "^$2:[[:space:]]+$3[[:space:]]+$3[[:space:]]+$3[[:space:]]+$3[[:space:]]*\$" <<<"$1"
+    local status=$1 field=$2 id=$3
+    grep -Eq "^${field}:[[:space:]]+${id}[[:space:]]+${id}[[:space:]]+${id}[[:space:]]+${id}[[:space:]]*\$" <<<"$status"
 }
 host_check "usg-home-teapcert's container is configured as user 65534:65534" \
     test "$teapcert_user" = "65534:65534"

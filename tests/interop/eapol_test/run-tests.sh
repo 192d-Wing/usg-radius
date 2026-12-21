@@ -12,6 +12,12 @@ FREERADIUS=${FREERADIUS:-10.77.0.10}
 NAS_PROXY_SECRET=${NAS_PROXY_SECRET:-nas-proxy-secret-1}
 NAS_USGHOME_SECRET=${NAS_USGHOME_SECRET:-nas-usghome-secret-3}
 LOGDIR=${LOGDIR:-/tmp/interop}
+
+# Log lines and identities that several scenarios assert on.
+TLS13_NEGOTIATED='Using TLS version TLSv1.3'
+ANON_IDENTITY_SENT='EAP: using anonymous identity'
+ANON_IDENTITY_CHECK="wpa_supplicant sent its anonymous identity"
+SAN_USER='sanuser@usg.test'
 mkdir -p "$LOGDIR"
 
 failures=0
@@ -53,7 +59,7 @@ PAT_EAP_FAILURE='EAP: Status notification: completion (param=failure)'
 # (hostap radius_msg_dump):
 #   RADIUS message: code=2 (Access-Accept) identifier=5 length=257
 #      Attribute 1 (User-Name) length=18
-#         Value: 'sanuser@usg.test'
+#         Value: "$SAN_USER"
 # The value is taken between the quotes; leading timestamps are tolerated.
 radius_user_names() { # radius_user_names <log> <code>
     _run_log=$1 _run_code=$2
@@ -165,7 +171,7 @@ rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated" grep -q 'Using TLS version TLSv1.3' "$LOG"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check "MS-MPPE keys from usg-radius match the supplicant MSK (RFC 9190 exporter)" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-Id exporter)" \
@@ -219,7 +225,7 @@ check "control: the supplicant really fragmented (logged a fragment with more to
     grep -q 'more fragments will follow' "$LOG"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS (every non-final fragment was ACKed, RFC 5216 2.1.5)" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated" grep -q 'Using TLS version TLSv1.3' "$LOG"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check "MS-MPPE keys match the supplicant MSK after a fragmented client flight" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 
@@ -245,7 +251,7 @@ rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated for the TEAP tunnel" grep -q 'Using TLS version TLSv1.3' "$LOG"
+check "TLS 1.3 negotiated for the TEAP tunnel" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check "TEAP version 1 negotiated (RFC 9930 3.1)" grep -q 'EAP-TEAP: Using TEAP version 1' "$LOG"
 check "server Crypto-Binding TLV accepted: Version 1, Received Version 1, Flags 2 (MSK), Sub-Type 0 (RFC 9930 4.2.13)" \
     grep -q 'EAP-TEAP: Crypto-Binding TLV: Version 1 Received Version 1 Flags 2 Sub-Type 0' "$LOG"
@@ -455,14 +461,14 @@ echo "    Access-Request User-Name(s): $(radius_user_names "$LOG" 1 | sort -u | 
 echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated" grep -q 'Using TLS version TLSv1.3' "$LOG"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check "MS-MPPE keys from usg-radius match the supplicant MSK" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
-check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "every Access-Request carries User-Name @usg.test" all_user_names_are "$LOG" 1 '@usg.test'
-check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 'sanuser@usg.test'
+check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 "$SAN_USER"
 check "the Access-Accept carries User-Name sanuser@usg.test (certificate Peer-Id)" \
-    all_user_names_are "$LOG" 2 'sanuser@usg.test'
+    all_user_names_are "$LOG" 2 "$SAN_USER"
 check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 # ---------------------------------------------------------------------------
@@ -482,10 +488,10 @@ check "MS-MPPE keys re-keyed by the proxy match the supplicant MSK (MPPE keys OK
 check "every Access-Request carries User-Name anonymous@usg.test" \
     all_user_names_are "$LOG" 1 'anonymous@usg.test'
 check "the Access-Accept relayed by the proxy carries User-Name sanuser@usg.test" \
-    all_user_names_are "$LOG" 2 'sanuser@usg.test'
+    all_user_names_are "$LOG" 2 "$SAN_USER"
 check "the relayed Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
-check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
-check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 'sanuser@usg.test'
+check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
+check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 "$SAN_USER"
 
 # ---------------------------------------------------------------------------
 section "23a. EAP-TLS: anonymous NAI in a realm the certificate does not name (@other.test) -> usg-radius home server (rejected)"
@@ -538,16 +544,16 @@ echo "    Access-Request User-Name(s): $(radius_user_names "$LOG" 1 | sort -u | 
 echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated for the TEAP tunnel" grep -q 'Using TLS version TLSv1.3' "$LOG"
-check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "TLS 1.3 negotiated for the TEAP tunnel" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "peer completed Phase 2 after the certificate was bound to the inner identity" \
     grep -q 'EAP-TEAP: Authentication completed successfully' "$LOG"
 check "MS-MPPE keys from usg-radius match the supplicant TEAP MSK" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 check "every Access-Request carries User-Name @usg.test" all_user_names_are "$LOG" 1 '@usg.test'
-check "no Access-Request carries the inner identity" no_user_name "$LOG" 1 'sanuser@usg.test'
+check "no Access-Request carries the inner identity" no_user_name "$LOG" 1 "$SAN_USER"
 check "the Access-Accept carries User-Name sanuser@usg.test (inner identity)" \
-    all_user_names_are "$LOG" 2 'sanuser@usg.test'
+    all_user_names_are "$LOG" 2 "$SAN_USER"
 check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 # ---------------------------------------------------------------------------
@@ -590,7 +596,7 @@ summarize_eapol "$LOG"
 echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "MS-MPPE keys re-keyed by the proxy match the supplicant TEAP MSK" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 check "every Access-Request carries User-Name anonymous@usg.test" \
@@ -613,7 +619,7 @@ eapol_test -c /etc/eapol_test/eap-teap-usg-anon-wrongrealm.conf -a "$USG_HOME" -
 rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
-check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 
