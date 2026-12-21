@@ -485,6 +485,14 @@ pub struct EapTlsConfig {
     /// Needs a binary built with the `revocation` feature.
     #[serde(default)]
     pub revocation: Option<RevocationConfig>,
+    /// RFC 9190 §2.1.8: accept an anonymous outer identity (`@realm`,
+    /// `anonymous@realm`, RFC 7542 §2.4) on TLS 1.3 EAP-TLS and authorize as
+    /// the client certificate's single rfc822Name/UPN in that realm, which is
+    /// returned as User-Name in the Access-Accept (RFC 2865 §5.1). Default
+    /// false. Requires `require_client_cert = true` and `ca_path`. Not
+    /// supported under `eap.teap_tls`.
+    #[serde(default)]
+    pub allow_anonymous_identity: bool,
 }
 
 /// Certificate revocation checking for peer certificates (EAP-TLS supplicants
@@ -990,6 +998,31 @@ impl Config {
                     }
                     rev.validate(&format!("{at}.revocation"))?;
                 }
+            }
+
+            // RFC 9190 §2.1.8 anonymous NAI: the Peer-Id comes from the
+            // client certificate, so the option needs verified client
+            // certificates. EAP-TEAP does not bind the outer identity, so the
+            // key would do nothing there: refuse it (fail closed).
+            if eap.tls.allow_anonymous_identity
+                && (!eap.tls.require_client_cert || eap.tls.ca_path.is_none())
+            {
+                return Err(ConfigError::Invalid(
+                    "eap.tls.allow_anonymous_identity requires eap.tls.require_client_cert = true \
+                     and eap.tls.ca_path (the Peer-Id comes from the client certificate)"
+                        .to_string(),
+                ));
+            }
+            if eap
+                .teap_tls
+                .as_ref()
+                .is_some_and(|t| t.allow_anonymous_identity)
+            {
+                return Err(ConfigError::Invalid(
+                    "eap.teap_tls.allow_anonymous_identity is not supported: EAP-TEAP does not \
+                     bind the outer identity"
+                        .to_string(),
+                ));
             }
         }
         if let Some(radsec) = &self.radsec
@@ -1961,6 +1994,65 @@ mod tests {
         let config: Config = serde_json::from_str(json).unwrap();
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("ca_path"), "{err}");
+    }
+
+    /// `eap.tls.allow_anonymous_identity` (RFC 9190 §2.1.8) is off by
+    /// default and needs verified client certificates.
+    #[test]
+    fn allow_anonymous_identity_defaults_off_and_needs_client_certs() {
+        let config: Config = serde_json::from_str(&eap_config_json(None, true)).unwrap();
+        assert!(!config.eap.as_ref().unwrap().tls.allow_anonymous_identity);
+        assert!(config.validate().is_ok());
+
+        let with_anon = |require_client_cert: bool| {
+            let json = eap_config_json(None, require_client_cert).replace(
+                "\"require_client_cert\"",
+                "\"allow_anonymous_identity\": true, \"require_client_cert\"",
+            );
+            serde_json::from_str::<Config>(&json).unwrap()
+        };
+        let config = with_anon(true);
+        assert!(config.eap.as_ref().unwrap().tls.allow_anonymous_identity);
+        assert!(config.validate().is_ok());
+
+        let err = with_anon(false).validate().unwrap_err().to_string();
+        assert!(
+            err.contains("eap.tls.allow_anonymous_identity") && err.contains("require_client_cert"),
+            "{err}"
+        );
+
+        // No CA bundle.
+        let json = r#"{
+            "secret": "s3cret",
+            "eap": {"enable_tls": true, "tls": {"cert_path": "c", "key_path": "k",
+                    "require_client_cert": true, "allow_anonymous_identity": true}}
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("eap.tls.allow_anonymous_identity") && err.contains("ca_path"),
+            "{err}"
+        );
+    }
+
+    /// The key is refused under `eap.teap_tls`: TEAP does not bind the outer
+    /// identity, so it would silently do nothing.
+    #[test]
+    fn allow_anonymous_identity_refused_for_teap_tls() {
+        let json = r#"{
+            "secret": "s3cret",
+            "eap": {"enable_tls": true, "enable_teap": true,
+                    "tls": {"cert_path": "c", "key_path": "k"},
+                    "teap_tls": {"cert_path": "c", "key_path": "k", "ca_path": "ca",
+                                 "require_client_cert": true,
+                                 "allow_anonymous_identity": true}}
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("eap.teap_tls.allow_anonymous_identity"),
+            "{err}"
+        );
     }
 
     #[cfg(feature = "revocation")]

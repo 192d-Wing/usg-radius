@@ -42,6 +42,61 @@ summarize_eapol() {
         sed 's/^/    /'
 }
 
+# User-Name values of the RADIUS messages with code <code> in an eapol_test
+# log, one per line. eapol_test dumps every message it sends and receives
+# (hostap radius_msg_dump):
+#   RADIUS message: code=2 (Access-Accept) identifier=5 length=257
+#      Attribute 1 (User-Name) length=18
+#         Value: 'sanuser@usg.test'
+# The value is taken between the quotes; leading timestamps are tolerated.
+radius_user_names() { # radius_user_names <log> <code>
+    awk -v want="$2" '
+        /RADIUS message: code=/ {
+            c = $0; sub(/.*RADIUS message: code=/, "", c); sub(/[^0-9].*/, "", c)
+            inmsg = (c == want); un = 0; next
+        }
+        inmsg && /Attribute 1 \(User-Name\)/ { un = 1; next }
+        un && /Value: / {
+            v = $0; sub(/.*Value: /, "", v); sub(/[ \t\r]+$/, "", v)
+            print substr(v, 2, length(v) - 2); un = 0; next
+        }
+        { un = 0 }
+    ' "$1"
+}
+# Every User-Name of <code> messages in <log> equals <value>, and there is at
+# least one.
+all_user_names_are() { # all_user_names_are <log> <code> <value>
+    names=$(radius_user_names "$1" "$2")
+    [ -n "$names" ] && [ -z "$(printf '%s\n' "$names" | grep -vxF -- "$3")" ]
+}
+# Every <code> message in <log> carries exactly one User-Name, and there is at
+# least one such message (RFC 2865 5.1: the Access-Accept carries one
+# User-Name, the Peer-Id, never an extra copy of the outer identity).
+one_user_name_per_message() { # one_user_name_per_message <log> <code>
+    awk -v want="$2" '
+        function flush() { if (inmsg) { n++; if (cnt != 1) bad = 1 } }
+        /RADIUS message: code=/ {
+            flush()
+            c = $0; sub(/.*RADIUS message: code=/, "", c); sub(/[^0-9].*/, "", c)
+            inmsg = (c == want); cnt = 0; next
+        }
+        inmsg && /Attribute 1 \(User-Name\)/ { cnt++ }
+        END { flush(); exit !(n > 0 && !bad) }
+    ' "$1"
+}
+# No <code> message in <log> has User-Name <value>.
+no_user_name() { # no_user_name <log> <code> <value>
+    ! radius_user_names "$1" "$2" | grep -qxF -- "$3"
+}
+# The rejected anonymous-NAI scenarios share their checks: a clean EAP-Failure
+# and no Access-Accept at all.
+check_anon_rejected() { # check_anon_rejected <log> <rc>
+    check "eapol_test exit status non-zero (rc=$2)" test "$2" -ne 0
+    check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$1' && ! grep -qx 'SUCCESS' '$1'"
+    check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$1"
+    check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$1'"
+}
+
 section "readiness"
 wait_ready usg-proxy "$PROXY" "$NAS_PROXY_SECRET" || exit 2
 wait_ready usg-home "$USG_HOME" "$NAS_USGHOME_SECRET" || exit 2
@@ -324,6 +379,135 @@ printf 'User-Name = "papuser@radsec.test"\nUser-Password = "not-the-password"\nN
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
 check "wrong password over RadSec: Access-Reject received (not a timeout, not an accept)" grep -q 'Received Access-Reject' "$LOG"
+
+# ---------------------------------------------------------------------------
+section "19. EAP-TLS: SAN rfc822Name equals the identity, CN differs -> usg-radius home server (RFC 5216 5.2)"
+# client-usg-san's CN is "usg san test device"; its rfc822Name SAN is the EAP
+# identity. usg-radius takes the Peer-Id from the SAN, so the CN does not
+# matter. run.sh checks the server logged matched_by=rfc822_name.
+LOG=$LOGDIR/eap-tls-san-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-san.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "MS-MPPE keys from usg-radius match the supplicant MSK" \
+    grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+
+# ---------------------------------------------------------------------------
+section "20. EAP-TLS: SAN present but naming someone else, CN equals the identity -> usg-radius home server (rejected)"
+# Local policy (RFC 5216 5.2 / RFC 9190 2.2, modelled on RFC 6125 6.4.4): once the certificate carries an rfc822Name, dNSName or UPN,
+# the CN is not consulted. client-usg-san-mismatch's CN equals the identity but
+# its rfc822Name does not, so the peer is rejected after the handshake and
+# before the RFC 9190 commitment. run.sh checks the reason code san_mismatch.
+LOG=$LOGDIR/eap-tls-san-mismatch-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-san-mismatch.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
+check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+
+# ---------------------------------------------------------------------------
+section "21. EAP-TLS: UPN otherName equals the identity (domain case differs), CN differs -> usg-radius home server"
+# client-usg-upn carries otherName 1.3.6.1.4.1.311.20.2.3;UTF8:upnuser@USG.test
+# (encoded by OpenSSL, independently of usg-radius); the identity is
+# upnuser@usg.test. The domain part compares case-insensitively (RFC 7542 2.4),
+# the local part exactly. run.sh checks the server logged matched_by=upn.
+LOG=$LOGDIR/eap-tls-upn-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-upn.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "MS-MPPE keys from usg-radius match the supplicant MSK" \
+    grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+
+# ---------------------------------------------------------------------------
+section "22a. EAP-TLS: anonymous NAI @usg.test, TLS 1.3 -> usg-radius home server (RFC 9190 2.1.8)"
+# The outer identity (EAP-Response/Identity and so User-Name) is "@usg.test";
+# the permanent identity sanuser@usg.test is only in the client certificate,
+# inside the encrypted TLS 1.3 handshake. usg-radius authorizes the
+# certificate's rfc822Name in the realm and returns it as User-Name in the
+# Access-Accept (RFC 2865 5.1). run.sh checks matched_by=rfc822_name and
+# anonymous=true in usg-home's log.
+LOG=$LOGDIR/eap-tls-anon-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-anon.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+echo "    Access-Request User-Name(s): $(radius_user_names "$LOG" 1 | sort -u | tr '\n' ' ')"
+echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "TLS 1.3 negotiated" grep -q 'Using TLS version TLSv1.3' "$LOG"
+check "MS-MPPE keys from usg-radius match the supplicant MSK" \
+    grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "every Access-Request carries User-Name @usg.test" all_user_names_are "$LOG" 1 '@usg.test'
+check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 'sanuser@usg.test'
+check "the Access-Accept carries User-Name sanuser@usg.test (certificate Peer-Id)" \
+    all_user_names_are "$LOG" 2 'sanuser@usg.test'
+check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
+
+# ---------------------------------------------------------------------------
+section "22b. EAP-TLS: anonymous NAI anonymous@usg.test -> usg-radius proxy -> usg-radius home server"
+# The proxy routes on the realm, re-keys the MS-MPPE keys for the NAS hop and
+# relays the Access-Accept's User-Name unchanged.
+LOG=$LOGDIR/eap-tls-anon-via-proxy.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-anon-proxy.conf -a "$PROXY" -p 1812 \
+    -s "$NAS_PROXY_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "MS-MPPE keys re-keyed by the proxy match the supplicant MSK (MPPE keys OK: 1  mismatch: 0)" \
+    grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "every Access-Request carries User-Name anonymous@usg.test" \
+    all_user_names_are "$LOG" 1 'anonymous@usg.test'
+check "the Access-Accept relayed by the proxy carries User-Name sanuser@usg.test" \
+    all_user_names_are "$LOG" 2 'sanuser@usg.test'
+check "the relayed Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
+check "wpa_supplicant sent its anonymous identity" grep -q 'EAP: using anonymous identity' "$LOG"
+check "no Access-Request carries the permanent identity" no_user_name "$LOG" 1 'sanuser@usg.test'
+
+# ---------------------------------------------------------------------------
+section "23a. EAP-TLS: anonymous NAI in a realm the certificate does not name (@other.test) -> usg-radius home server (rejected)"
+# RFC 9190 2.1.7: the anonymous realm is derived from the certificate NAI.
+# run.sh checks reason=anonymous_realm_mismatch.
+LOG=$LOGDIR/eap-tls-anon-wrongrealm-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-anon-wrongrealm.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+
+# ---------------------------------------------------------------------------
+section "23b. EAP-TLS: anonymous NAI with a CN-only certificate -> usg-radius home server (rejected)"
+# The Subject CN is never a Peer-Id for an anonymous NAI. run.sh checks
+# reason=anonymous_no_peer_id.
+LOG=$LOGDIR/eap-tls-anon-cnonly-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-anon-cnonly.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+
+# ---------------------------------------------------------------------------
+section "23c. EAP-TLS: anonymous NAI over TLS 1.2 -> usg-radius home server (rejected)"
+# Over TLS 1.2 the client Certificate is sent in clear, so the anonymous mode
+# is TLS 1.3 only. run.sh checks reason=anonymous_requires_tls13.
+LOG=$LOGDIR/eap-tls-anon-tls12-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-anon-tls12.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "TLS 1.2 negotiated" grep -q 'Using TLS version TLSv1.2' "$LOG"
+check_anon_rejected "$LOG" "$rc"
 
 # ---------------------------------------------------------------------------
 section "result"

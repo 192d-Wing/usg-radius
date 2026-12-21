@@ -206,6 +206,23 @@ openssl pkcs12 -export -out client.p12 -inkey client-key.pem \
     -in client.pem -certfile ca.pem
 ```
 
+The certificate above carries its identity in the Subject CN only, which the
+server accepts because it has no SubjectAltName. To put the identity in the
+SubjectAltName (the usual form for enterprise PKIs), sign with an extension
+file. The SAN must equal the User-Name the NAS sends (see
+[Peer Identity Binding](#peer-identity-binding)):
+
+```bash
+cat > client-ext.cnf <<'CNF'
+extendedKeyUsage = clientAuth
+subjectAltName = email:user@example.com
+# or a Microsoft UPN:
+# subjectAltName = otherName:1.3.6.1.4.1.311.20.2.3;UTF8:user@example.com
+CNF
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem \
+    -CAcreateserial -out client.pem -days 365 -extfile client-ext.cnf
+```
+
 ## Protocol Flow
 
 ### EAP-TLS Authentication Sequence
@@ -292,6 +309,110 @@ The first byte of EAP-TLS Type-Data contains flags:
 | `0x80` | Unfragmented with length (large message)   |
 | `0xC0` | First fragment of fragmented message       |
 
+## Peer Identity Binding
+
+*(unreleased)* After the TLS handshake, and before the TLS 1.3 commitment
+message (RFC 9190 §2.5) and key export, the server checks that the client
+certificate identifies the RADIUS User-Name it will authorize and account by
+(RFC 5216 §5.2, RFC 9190 §2.2). The check runs when
+`eap.tls.require_client_cert = true` (then a missing certificate is rejected
+with `no_peer_certificate`) or when the peer presents a certificate. With the
+default `require_client_cert = false` the server asks for no certificate and
+EAP-TLS is server-authenticated only: any User-Name is accepted. Set it to
+`true` for EAP-TLS.
+
+The implementation is `match_peer_identity` in
+[peer_identity.rs](../../../crates/radius-proto/src/eap/peer_identity.rs),
+called from `continue_eap_tls` in
+[eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs).
+
+### Matching rules (named identities)
+
+| User-Name shape | Compared with | Rule |
+|-----------------|---------------|------|
+| `local@domain` (one `@`, both parts non-empty) | SAN rfc822Name, SAN UPN (otherName 1.3.6.1.4.1.311.20.2.3, `[0] EXPLICIT UTF8String`) | Local part exact and case-sensitive; domain ASCII case-insensitive (RFC 5280 §7.5). No wildcards |
+| No `@` (a host name) | SAN dNSName | Whole string, ASCII case-insensitive (RFC 6125 §6.4.1); IDNs as A-labels only; `*` never matches |
+| Anything, when the certificate has **no** rfc822Name, dNSName or UPN entry | Subject CN | The subject must hold exactly one CN, equal to the User-Name octet for octet |
+
+- One matching SAN entry is enough; there is no substring, prefix, realm-stripping or decoration handling.
+- If the certificate has any rfc822Name, dNSName or UPN entry, the CN is never used, even when it equals the User-Name (`san_mismatch`). URI, SRV, iPAddress, directoryName and other otherName entries do not count, so a device certificate with only a URI SAN and a CN is matched by its CN.
+- A non-ASCII User-Name never matches a SAN, and a non-ASCII UPN never matches. The UPN local part is case-sensitive, unlike Active Directory.
+- A certificate is rejected outright if it has a duplicate extension, a critical extension that is unrecognised or does not parse, a SubjectAltName that does not parse or is empty, an rfc822Name or dNSName with non-ASCII or control octets (for example an embedded NUL), or a malformed UPN.
+- Domains compare case-insensitively, but the User-Name is passed to attribute lookup, policy, accounting and backends exactly as the NAS sent it. If a backend is keyed by User-Name, compare case-insensitively there (for example `lower(username) = lower($1)`).
+- A proxy in front of this server that rewrites or strips the realm makes the match fail.
+- Every CA in `eap.tls.ca_path` can assert any identity. Name constraints do not limit the CN fallback, and a CA constrained only to DNS names can still issue rfc822Name or UPN entries. Put only CAs you trust for every user in the bundle.
+- A resumed TLS 1.3 session is checked again against the original certificate (tested for TLS 1.3 only). Revocation is not re-checked on resumption.
+
+### Anonymous outer identity (RFC 9190 §2.1.8)
+
+TLS 1.3 encrypts the client certificate, so a supplicant can hide its
+permanent identity by sending an anonymous NAI as its outer identity
+(wpa_supplicant `anonymous_identity`). This is **opt-in**:
+`eap.tls.allow_anonymous_identity` (default `false`; requires
+`require_client_cert = true` and `ca_path`; refused under `eap.teap_tls`). See
+[server.md](../configuration/server.md#eaptls).
+
+With the option on:
+
+- Recognised anonymous forms are `@realm` and `anonymous@realm` (`anonymous` in any case). The realm must be an ASCII LDH domain with at least two labels and no trailing dot. Any other username, such as `anon@realm` or an encrypted username, is a named identity and must equal a certificate SAN. Realm-less forms (`anonymous`, `@`) are rejected.
+- TLS 1.3 only; TLS 1.2 is rejected (`anonymous_requires_tls13`).
+- The certificate must carry exactly one distinct rfc822Name or UPN mailbox whose domain equals the realm (ASCII case-insensitive, no subdomains). That mailbox, with its domain lowercased, is the **Peer-Id**. The Subject CN and dNSName entries never qualify.
+- The server authorizes the Peer-Id, not the outer identity: attribute lookup, policy and the success audit record use it, and the Access-Accept carries exactly one User-Name set to it (RFC 2865 §5.1), which the NAS should use for accounting.
+
+With the option off (the default), an anonymous outer identity is rejected
+(`anonymous_identity_disabled`); a deployment serving RFC 9190 peers that hide
+their identity must enable it.
+
+Limits: there is no Chargeable-User-Identity (RFC 4372), so a NAS that ignores
+the Access-Accept User-Name accounts as `@realm`; the Peer-Id crosses the
+RADIUS hops in the Access-Accept (in clear on UDP) and appears in the server's
+success log line and audit record, so privacy covers the access link only; do
+not set `strip_realm` on a proxy route that carries anonymous NAIs. EAP-TEAP
+authorizes the outer User-Name as sent; the Peer-Id substitution is EAP-TLS
+only.
+
+wpa_supplicant example:
+
+```text
+network={
+    key_mgmt=WPA-EAP
+    eap=TLS
+    identity="alice@example.com"
+    anonymous_identity="@example.com"
+    ca_cert="/etc/certs/ca.pem"
+    client_cert="/etc/certs/alice.pem"
+    private_key="/etc/certs/alice.key"
+}
+```
+
+The certificate for this supplicant needs `subjectAltName = email:alice@example.com`
+(or the same value as a UPN).
+
+### Reason codes
+
+A rejected conversation gets an Access-Reject with EAP-Failure (no TLS alert
+is sent first). The server logs `continue_eap_tls: peer identity verification
+failed` with one of these codes and the escaped User-Name; certificate values
+are never logged. An accept logs `peer identity verified` with `matched_by`
+(`rfc822_name`, `upn`, `dns_name` or `subject_cn`) and `anonymous`.
+
+| Code | Meaning |
+|------|---------|
+| `no_peer_certificate` | `require_client_cert = true` (or the anonymous path) and no client certificate |
+| `identity_invalid` | User-Name empty, longer than 253 octets, or containing control characters |
+| `san_mismatch` | The certificate has an rfc822Name, dNSName or UPN entry and none equals the User-Name |
+| `cn_absent` / `cn_ambiguous` / `cn_invalid` / `cn_mismatch` | No matchable SAN, and the subject has no CN, more than one CN, an unusable CN, or a CN that differs |
+| `certificate_unparsable` | The end-entity certificate does not parse |
+| `duplicate_extension` | An extension appears twice (RFC 5280 §4.2) |
+| `unknown_critical_extension` | A critical extension is unrecognised or does not parse (RFC 5280 §4.2) |
+| `san_malformed` / `san_entry_invalid` / `upn_malformed` | The SubjectAltName extension, one of its entries, or a UPN is malformed |
+| `anonymous_identity_disabled` | Anonymous outer identity while `allow_anonymous_identity` is off |
+| `anonymous_realm_missing` / `anonymous_realm_invalid` | Anonymous identity without a realm, or with a realm that is not an ASCII LDH domain of two or more labels |
+| `anonymous_requires_tls13` | Anonymous identity on a TLS 1.2 conversation |
+| `anonymous_no_peer_id` | No rfc822Name or UPN eligible as a Peer-Id (for example a CN-only certificate) |
+| `anonymous_realm_mismatch` | Eligible mailboxes exist, none in the outer realm |
+| `anonymous_peer_id_ambiguous` | More than one distinct mailbox in the outer realm |
+
 ## Security Considerations
 
 ### Certificate Validation
@@ -354,7 +475,15 @@ Error: CertificateError("Certificate has expired (not after: ...)")
 
 Solution: Regenerate certificate or update system time
 
-**4. Fragmentation Issues**
+**4. Valid certificate rejected after the handshake**
+
+The log shows `peer identity verification failed` with a `reason`. Look the
+code up in [Reason codes](#reason-codes). The usual causes are a SAN that
+differs from the User-Name the NAS sends (`san_mismatch`), a CN-only
+certificate whose CN differs (`cn_mismatch`), and an anonymous outer identity
+with `allow_anonymous_identity` off (`anonymous_identity_disabled`).
+
+**5. Fragmentation Issues**
 
 If large certificates fail to transmit:
 
@@ -386,6 +515,9 @@ Typical performance metrics (on modern hardware):
 - [RFC 3579](https://tools.ietf.org/html/rfc3579) - RADIUS Support For EAP
 - [RFC 2865](https://tools.ietf.org/html/rfc2865) - RADIUS Protocol
 - [RFC 2548](https://tools.ietf.org/html/rfc2548) - Microsoft Vendor-Specific RADIUS Attributes (MS-MPPE)
+- [RFC 9190](https://tools.ietf.org/html/rfc9190) - EAP-TLS 1.3
+- [RFC 7542](https://tools.ietf.org/html/rfc7542) - The Network Access Identifier
+- [RFC 5280](https://tools.ietf.org/html/rfc5280) - X.509 certificate and CRL profile
 
 ## Next Steps
 

@@ -626,6 +626,12 @@ See [Management API Authentication](mgmt-api-auth.md) for the policy schema, con
 ## EAP Methods
 
 - ✅ **EAP-TLS** (RFC 5216): certificate-based 802.1X with mutual TLS, MSK/EMSK derivation via RFC 5705. See [EAP-TLS](../protocol/EAP-TLS.md).
+- ✅ **EAP-TLS peer identity binding** *(unreleased)*: the supplicant certificate must identify the User-Name the server authorizes: an rfc822Name or UPN SAN (local part exact, domain ASCII case-insensitive), a dNSName SAN (ASCII case-insensitive, no wildcards), or, only for a certificate with none of those SANs, a single Subject CN equal octet for octet. Malformed SANs, duplicate extensions and unrecognised critical extensions reject. The decision is made before the TLS 1.3 commitment message and key export, so a rejected peer never gets an MSK. Reject log lines carry a static reason code and the escaped User-Name; SAN values and CNs are never logged. See [Peer Identity Binding](../protocol/EAP-TLS.md#peer-identity-binding).
+- ⚠️ **The binding needs `eap.tls.require_client_cert = true`.** With the default `false`, the server requests no client certificate, so EAP-TLS is server-authenticated only and any User-Name is accepted with an MSK. With `true`, a handshake that completes without a certificate is rejected (`no_peer_certificate`).
+- ⚠️ **CA trust is identity-wide.** Every CA in `eap.tls.ca_path` can assert any user's identity (and, with anonymous NAIs, a mailbox in any realm). Name constraints do not bound the Subject CN fallback, and a CA constrained only by dNSName subtrees is not restricted in the rfc822Name or UPN entries it issues (RFC 5280 §4.2.1.10 applies per name form; webpki rejects only violations of same-form rfc822Name/otherName constraints). Keep partner or narrowly trusted CAs out of the EAP-TLS bundle, or constrain them with rfc822Name/otherName subtrees.
+- ⚠️ **Case of the User-Name.** Domain parts and dNSNames match case-insensitively, but on the named path the User-Name is passed to attribute lookup, policy, accounting and backends exactly as the NAS sent it (`alice@CORP.EXAMPLE` for a SAN `alice@corp.example`). Backends keyed by User-Name must compare case-insensitively, for example `lower(username) = lower($1)` in a PostgreSQL `attributes_query`, or a per-user restriction can be missed. The policy engine already compares User-Name case-insensitively.
+- ⚠️ **Anonymous NAI (RFC 9190 §2.1.8)** *(unreleased)* is opt-in (`eap.tls.allow_anonymous_identity`, default `false`, TLS 1.3 only). The authorized identity is then the certificate's single in-realm rfc822Name/UPN (domain lowercased), never the outer `@realm`. The privacy it gives covers the access link only: the Peer-Id is returned as User-Name in the Access-Accept (in clear on UDP hops) and appears in the success log line and the audit record. EAP-TEAP does not get this substitution: it authorizes the outer User-Name as sent, so a policy rule keyed on `@realm` also matches every TEAP user who sends that outer identity.
+- ⚠️ Some `username` fields in the EAP handler's log lines (identity dispatch, Nak and session-claim warnings) are not yet escaped, so a User-Name containing a newline can still forge a line there (CWE-117).
 - ⚠️ **EAP-TEAP** (RFC 7170): TLS tunnel and TLV protocol with RFC-correct Crypto-Binding; inner methods producing real keying material are still pending.
 - ✅ **Message-Authenticator** is required on every EAP Access-Request (RFC 3579 §3.2, Blast-RADIUS / CVE-2024-3596 mitigation) and added to every EAP-bearing reply.
 - ❌ EAP-TTLS and PEAP are not planned; use EAP-TLS or EAP-TEAP.
@@ -675,7 +681,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends-
 Remaining security work:
 
 1. **RadSec**: DTLS transport, certificate hot-rotation and pinning, proxying under the inbound RadSec listener, Identifier rewriting on the proxy's upstream hop
-2. **EAP**: EAP-TEAP inner methods with real IMSK
+2. **EAP**: EAP-TEAP inner methods with real IMSK; binding of the TEAP Phase 1 certificate or the inner identity; Chargeable-User-Identity (RFC 4372) for anonymous NAIs; escaping the remaining `username` log fields in the EAP handler
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
 5. **LDAP**: build the handler from the `ldap` config block in the binary, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
@@ -689,6 +695,8 @@ Before deploying to production:
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
 - [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
 - [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
+- [ ] EAP-TLS with `eap.tls.require_client_cert: true`, `ca_path` holding only CAs trusted for every user, and client certificates whose SAN (or, without a SAN, CN) equals the User-Name the NAS sends
+- [ ] Backends keyed by User-Name compare it case-insensitively
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client

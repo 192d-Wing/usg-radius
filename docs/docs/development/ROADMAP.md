@@ -16,6 +16,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ❌ No certificate hot-rotation for RadSec (listener or proxy client certificate) or EAP-TLS
 - ⚠️ Revocation: no delta or Issuing Distribution Point CRLs, static CRLs not hot-reloaded (CRL and OCSP signatures are verified since the unreleased revocation-signature change, for the inbound listeners and the proxy's outbound RadSec link alike)
 - ⚠️ EAP-TEAP has only the Basic-Password-Auth inner method (zero IMSK); no EAP-MSCHAPv2 or inner EAP-TLS
+- ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
@@ -38,6 +39,35 @@ replaced by structured `connection` blocks, and PostgreSQL ≥ 18 with OpenSSL
 the database certificate, an upstream sqlx hook for an injected rustls
 `ClientConfig` (which would retire the bridge), TLS client-certificate
 authentication, and wiring the PostgreSQL handlers into the binary.
+Also closed (unreleased): EAP-TLS binds the User-Name to the client
+certificate's SubjectAltName (rfc822Name, UPN, dNSName; RFC 5216 §5.2), with
+the Subject CN used only for certificates without such a SAN, fail closed on
+malformed certificates and before key export; and anonymous NAIs (RFC 9190
+§2.1.8) are supported, opt-in through `eap.tls.allow_anonymous_identity`
+(TLS 1.3 only, `@realm` / `anonymous@realm`), authorized as the certificate
+Peer-Id and returned as the Access-Accept User-Name. The proxy's
+`strip_realm` no longer forwards an empty User-Name. Interop scenarios 19–23.
+Follow-ups:
+
+- Chargeable-User-Identity (RFC 4372) for anonymous NAIs, so accounting does
+  not depend on the NAS reusing the Access-Accept User-Name
+- A configurable list of anonymous local parts (for example `anon`), or
+  treating any non-matching username in a realm as anonymous; today only
+  `@realm` and `anonymous@realm` are recognised
+- A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
+  binding rejects a peer (RFC 5216 §2.1.3 SHOULD)
+- Case-insensitive proxy realm matching (`exact` and `suffix` compare
+  octets today)
+- Escaping the remaining `username` log fields in `eap_auth.rs` (identity
+  dispatch, Nak and session-claim warnings; CWE-117)
+- Deriving the client-certificate requirement from the rustls verifier
+  instead of a caller-supplied flag (`configure_tls_with_server_config`
+  always registers "optional"), and limiting the `start_eap_tls` realm
+  fallback to the default registration
+- Optional: a realm-less anonymous mode, per-realm TLS configuration
+  selection, a switch to disable the Subject CN fallback, Unicode (U-label)
+  comparison, binding the EAP-TEAP Phase 1 certificate or surfacing the TEAP
+  inner identity as the authorized identity
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -524,7 +554,7 @@ authentication, and wiring the PostgreSQL handlers into the binary.
   - ✅ X.509 certificate chain verification
   - ✅ CA certificate loading and validation
   - ✅ Client certificate support (mutual TLS)
-  - ✅ Client certificate identity verification
+  - ✅ Client certificate identity verification (SubjectAltName rfc822Name / UPN / dNSName with a strict Subject CN fallback, and opt-in RFC 9190 §2.1.8 anonymous NAI, unreleased; before that, the first Subject CN only)
   - ✅ Integration with RADIUS server (EapAuthHandler implementation)
   - ✅ authenticate_request() method for full packet access
   - ✅ EAP-Message attribute extraction and reassembly

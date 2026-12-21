@@ -170,7 +170,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17 (body left unindented to keep it diffable against history).
+# Scenarios 1-17 and 19-23 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -279,6 +279,78 @@ host_check "usg-proxy logged the RadSec link to freeradius-radsec as established
     link_established "$proxy_log"
 host_check "usg-proxy negotiated ML-KEM-1024 on that link (group=Some(MLKEM1024), FIPS 203)" \
     link_negotiated_mlkem1024 "$proxy_log"
+
+# Peer identity binding (scenarios 19-21), from usg-home's side: which rule
+# admitted or refused each peer. tracing renders a &str field as
+# reason="san_mismatch" (quoted), so the patterns allow an optional quote.
+# Certificate identities (SAN values, CNs) must never appear in the log; the
+# User-Name may (escaped), so the negative checks use values that exist only
+# inside the certificates.
+echo "== checking usg-home's peer identity decisions (scenarios 19-21)"
+home_log=$(compose logs --no-color usg-home 2>/dev/null | strip_ansi) || true
+# Lines are selected first, then grepped (no pipe), for the pipefail reason above.
+identity_rejected_san_mismatch() { # <log>: scenario 20's server-side reason
+    local lines
+    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
+    grep -Eq 'reason="?san_mismatch"?([^a-z0-9_]|$)' <<<"$lines"
+}
+identity_matched_by() { # <log> <code>: an accept logged matched_by=<code>
+    local lines
+    lines=$(grep -F "peer identity verified" <<<"$1") || return 1
+    grep -Eq "matched_by=\"?$2\"?([^a-z0-9_]|\$)" <<<"$lines"
+}
+not_in_log() { ! grep -qF -- "$1" <<<"$2"; } # <fixed string> <text>
+host_check "usg-home rejected the SAN-mismatch peer with reason san_mismatch (RFC 9190 2.2 policy, scenario 20)" \
+    identity_rejected_san_mismatch "$home_log"
+host_check "usg-home admitted a peer by its rfc822Name SAN (matched_by=rfc822_name, scenario 19)" \
+    identity_matched_by "$home_log" rfc822_name
+host_check "usg-home admitted a peer by its UPN otherName SAN (matched_by=upn, scenario 21)" \
+    identity_matched_by "$home_log" upn
+host_check "control: usg-home still admits CN-only certificates (matched_by=subject_cn, scenario 4)" \
+    identity_matched_by "$home_log" subject_cn
+for cert_only in 'someone-else@usg.test' 'usg san test device' 'usg upn test device' 'upnuser@USG.test'; do
+    host_check "usg-home log does not contain the certificate identity '$cert_only'" \
+        not_in_log "$cert_only" "$home_log"
+done
+
+# Anonymous NAI (RFC 9190 2.1.8, scenarios 22-23), from usg-home's side. The
+# rejected conversations must log only a static reason and the (anonymous)
+# User-Name, never the certificate's mailbox or CN.
+echo "== checking usg-home's anonymous-NAI decisions (scenarios 22-23)"
+identity_rejected_with() { # <log> <reason>: a reject logged reason=<reason>
+    local lines
+    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
+    grep -Eq "reason=\"?$2\"?([^a-z0-9_]|\$)" <<<"$lines"
+}
+anonymous_matched_by_rfc822() { # <log>: one verified line has both fields
+    local lines
+    lines=$(grep -F "peer identity verified" <<<"$1") || return 1
+    lines=$(grep -E 'anonymous=true([^a-z]|$)' <<<"$lines") || return 1
+    grep -Eq 'matched_by="?rfc822_name"?([^a-z0-9_]|$)' <<<"$lines"
+}
+accept_authorized_as() { # <log> <peer-id>: an Authentication successful line names it
+    local lines
+    lines=$(grep -F "Authentication successful" <<<"$1") || return 1
+    grep -Eq "authorized_identity=\"?$2\"?([^A-Za-z0-9_.@-]|\$)" <<<"$lines"
+}
+anonymous_rejects_hide_cert() { # <log>: no anonymous_* reject line names the certificate
+    local lines
+    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
+    lines=$(grep -E 'reason="?anonymous_' <<<"$lines") || return 1
+    ! grep -qF -e 'sanuser' -e 'usg san test device' -e 'eaptls@usg.test' <<<"$lines"
+}
+host_check "usg-home bound an anonymous NAI by its rfc822Name SAN (matched_by=rfc822_name anonymous=true, scenarios 22a/22b)" \
+    anonymous_matched_by_rfc822 "$home_log"
+host_check "usg-home authorized the anonymous NAI as the certificate Peer-Id (authorized_identity=sanuser@usg.test, scenario 22a)" \
+    accept_authorized_as "$home_log" 'sanuser@usg\.test'
+host_check "usg-home rejected the wrong-realm anonymous NAI (reason anonymous_realm_mismatch, scenario 23a)" \
+    identity_rejected_with "$home_log" anonymous_realm_mismatch
+host_check "usg-home rejected the CN-only certificate for an anonymous NAI (reason anonymous_no_peer_id, scenario 23b)" \
+    identity_rejected_with "$home_log" anonymous_no_peer_id
+host_check "usg-home rejected the anonymous NAI over TLS 1.2 (reason anonymous_requires_tls13, scenario 23c)" \
+    identity_rejected_with "$home_log" anonymous_requires_tls13
+host_check "usg-home's anonymous-NAI reject lines carry no certificate identity" \
+    anonymous_rejects_hide_cert "$home_log"
 }
 
 # Scenario 18: radius-server's PostgreSQL TLS bridge (pg_tls_probe in the
