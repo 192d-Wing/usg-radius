@@ -150,14 +150,14 @@ image build (default 2).
 
 ## What is checked
 
-Eighty-nine assertions across seventeen scenarios inside the `nas` container,
-plus thirteen host-side checks in `run.sh` (the proxy's probes to its three
-home servers, §14; usg-home-badcrl's CRL signature failure, §16; and the RadSec
-hop, §17). Scenario 18 adds thirty assertions inside the `pg-probe` container
-and ten host-side checks of the PostgreSQL servers' logs: 142 in all.
-`tests/interop/run.sh` passed 142/0 with scenario 18 in place; after the
-last change to the PostgreSQL bridge, `INTEROP_SUITE=pg` passed 40/0 (the
-RADIUS scenarios exercise no code that change touched).
+128 assertions inside the `nas` container across scenarios 1–17 and 19–23
+(89 in scenarios 1–17, 39 in scenarios 19–23), plus 27 host-side checks in
+`run.sh` (the proxy's probes to its three home servers, §14; usg-home-badcrl's
+CRL signature failure, §16; the RadSec hop, §17; usg-home's peer identity
+decisions, §19–21; and its anonymous-NAI decisions, §22–23). Scenario 18 adds
+thirty assertions inside the `pg-probe` container and ten host-side checks of
+the PostgreSQL servers' logs: 195 in all. `tests/interop/run.sh` passed 195/0
+on 2026-12-21 with scenarios 19–23 in place.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -546,6 +546,73 @@ of another uid on the bridge socket (unit-tested on the pure check only), and
 the `allow_cleartext` lab path.
 
 `INTEROP_SUITE=pg tests/interop/run.sh` runs this scenario alone.
+
+### 19–21 — EAP-TLS peer identity bound to the SubjectAltName (RFC 5216 §5.2)
+
+`gen-certs.sh` issues three more client certificates under the test CA, all
+directly against usg-home (`eapol_test/eap-tls-usg-{san,san-mismatch,upn}.conf`,
+TLS 1.3 allowed):
+
+| Scenario | Certificate | eapol_test identity | Expected |
+|----------|-------------|---------------------|----------|
+| 19 | `client-usg-san`: CN `usg san test device`, SAN `email:sanuser@usg.test` | `sanuser@usg.test` | Accept: the rfc822Name matches although the CN differs |
+| 20 | `client-usg-san-mismatch`: CN `sanmismatch@usg.test`, SAN `email:someone-else@usg.test` | `sanmismatch@usg.test` | Reject: a SAN is present and does not match, so the equal CN is not used |
+| 21 | `client-usg-upn`: CN `usg upn test device`, UPN `upnuser@USG.test` (OpenSSL `otherName:1.3.6.1.4.1.311.20.2.3;UTF8:`) | `upnuser@usg.test` | Accept: UPN domain compared case-insensitively |
+
+Proven inside the `nas` container (three assertions each): 19 and 21 exit 0,
+print `SUCCESS` and `MPPE keys OK: 1  mismatch: 0`; 20 exits non-zero, prints
+`FAILURE` and not `SUCCESS`, and receives an EAP-Failure
+(`completion (param=failure)`), so it is rejected, not timed out. OpenSSL
+encodes the certificates, including the UPN otherName, independently of the
+server's parser.
+
+Host side, from usg-home's log (eight checks): scenario 20's reject carries
+`reason=san_mismatch`; accepts carry `matched_by=rfc822_name` (19),
+`matched_by=upn` (21) and, as the CN-fallback control, `matched_by=subject_cn`
+(scenario 4's CN-only `client-usg`); and the log contains none of the
+certificate-only values `someone-else@usg.test`, `usg san test device`,
+`usg upn test device` and `upnuser@USG.test`, so certificate identities are
+never logged.
+
+### 22–23 — Anonymous NAI (RFC 9190 §2.1.8)
+
+`home.json` sets `eap.tls.allow_anonymous_identity: true`, so scenarios 4 and
+19–21 also show that named identities are bound as before with the option on.
+Each supplicant sends its permanent identity only inside TLS
+(`anonymous_identity` in the eapol_test configuration). A helper in
+`run-tests.sh` reads the User-Name attributes from eapol_test's own RADIUS
+message dump, so the User-Name checks are made by an independent decoder.
+
+- **22a** (`eap-tls-usg-anon.conf`, `@usg.test`, certificate `client-usg-san`,
+  directly to usg-home; nine assertions): exit 0, `SUCCESS`, TLS 1.3,
+  `MPPE keys OK: 1  mismatch: 0`; wpa_supplicant logged that it used its
+  anonymous identity; every Access-Request carries User-Name `@usg.test` and
+  none the permanent identity; the Access-Accept carries exactly one
+  User-Name, `sanuser@usg.test`, the certificate Peer-Id (RFC 2865 §5.1).
+- **22b** (`eap-tls-usg-anon-proxy.conf`, `anonymous@usg.test`, through
+  usg-proxy to usg-home; eight assertions): the same outcome through the
+  proxy, with the MS-MPPE keys re-keyed by the proxy matching the supplicant's
+  MSK and the relayed Access-Accept carrying exactly one User-Name,
+  `sanuser@usg.test`.
+- **23a** (`@other.test`, a realm the certificate does not name), **23b**
+  (`@usg.test` with the CN-only `client-usg`) and **23c** (`@usg.test` with
+  `tls_disable_tlsv1_3=1`): each exits non-zero, prints `FAILURE`, receives an
+  EAP-Failure and no Access-Accept (four assertions each, plus "TLS 1.2
+  negotiated" in 23c).
+
+Host side, from usg-home's log (six checks): a verified line with both
+`matched_by=rfc822_name` and `anonymous=true` (22a/22b); an `Authentication
+successful` line with `authorized_identity=sanuser@usg.test` (22a); reject
+reasons `anonymous_realm_mismatch` (23a), `anonymous_no_peer_id` (23b) and
+`anonymous_requires_tls13` (23c); and no `anonymous_*` reject line contains
+`sanuser`, `usg san test device` or `eaptls@usg.test`.
+
+Not exercised here (unit and end-to-end tests only): dNSName SANs, the
+ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
+the option switched off, TLS 1.2 named identities and session resumption.
+Interop cannot see the TLS 1.3 commitment message on a reject; that the reject
+comes before it and before key export is shown by the end-to-end tests in
+`eap_auth.rs`.
 
 ### Server fixes this test drove out
 

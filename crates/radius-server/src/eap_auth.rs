@@ -22,10 +22,12 @@ use crate::server::{AuthHandler, AuthResult};
 use radius_proto::eap::eap_teap::TeapPacket;
 #[cfg(feature = "tls")]
 use radius_proto::eap::eap_tls::{
-    EapTlsPacket, EapTlsServer, TlsCertificateConfig, TlsFlags, TlsHandshakeState,
-    build_server_config,
+    EapTlsPacket, EapTlsServer, NoMatchReason, OuterIdentity, PeerIdentity, TlsCertificateConfig,
+    TlsFlags, TlsHandshakeState, build_server_config, classify_outer_identity,
 };
 
+#[cfg(feature = "tls")]
+use crate::ldap_auth::LogEscaped;
 #[cfg(feature = "tls")]
 use std::sync::Arc as StdArc;
 
@@ -46,6 +48,22 @@ pub const STATE_LEN: usize = 16;
 /// EAP-TLS Type-Data (RFC 5216 §2.1.5 / RFC 9930 §3.3). 1020 keeps a fragment
 /// plus the EAP and RADIUS framing inside a 1500-byte Ethernet MTU.
 pub const DEFAULT_MAX_FRAGMENT_SIZE: usize = 1020;
+
+/// A registered EAP-TLS / EAP-TEAP TLS configuration.
+#[cfg(feature = "tls")]
+struct TlsRealmConfig {
+    server_config: StdArc<rustls::ServerConfig>,
+    /// The configuration requires a client certificate (`require_client_cert`).
+    /// EAP-TLS then rejects a completed handshake that carries none instead of
+    /// skipping the identity binding.
+    client_cert_required: bool,
+    /// EAP-TLS accepts an anonymous outer identity (RFC 9190 §2.1.8) and
+    /// authorizes the certificate Peer-Id. Only settable through
+    /// [`EapAuthHandler::set_tls_allow_anonymous_identity`], which requires
+    /// `client_cert_required`. Always false for TEAP entries, which never
+    /// read it.
+    allow_anonymous_identity: bool,
+}
 
 /// EAP Authentication Handler
 ///
@@ -77,7 +95,7 @@ pub struct EapAuthHandler {
 
     /// EAP-TLS server configurations (if TLS feature is enabled)
     #[cfg(feature = "tls")]
-    tls_configs: Arc<RwLock<HashMap<String, StdArc<rustls::ServerConfig>>>>,
+    tls_configs: Arc<RwLock<HashMap<String, TlsRealmConfig>>>,
 
     /// Active EAP-TLS sessions (if TLS feature is enabled)
     #[cfg(feature = "tls")]
@@ -329,7 +347,14 @@ impl EapAuthHandler {
             .map_err(|e| format!("Failed to build TLS config: {:?}", e))?;
 
         let mut configs = self.tls_configs.write().unwrap();
-        configs.insert(realm.to_string(), StdArc::new(server_config));
+        configs.insert(
+            realm.to_string(),
+            TlsRealmConfig {
+                server_config: StdArc::new(server_config),
+                client_cert_required: cert_config.require_client_cert,
+                allow_anonymous_identity: false,
+            },
+        );
 
         Ok(())
     }
@@ -337,14 +362,79 @@ impl EapAuthHandler {
     /// Configure EAP-TLS for a realm from an already-built rustls `ServerConfig`
     /// (e.g. one whose client verifier checks revocation; see
     /// [`Self::configure_from_config`]).
+    ///
+    /// The client certificate is treated as optional: when the peer presents
+    /// one it is bound to the User-Name, and when it presents none the
+    /// conversation is server-authenticated only. Use
+    /// [`Self::configure_tls_with_client_auth`] when the configuration
+    /// requires client certificates.
     #[cfg(feature = "tls")]
     pub fn configure_tls_with_server_config(
         &mut self,
         realm: &str,
         server_config: StdArc<rustls::ServerConfig>,
     ) {
+        self.configure_tls_with_client_auth(realm, server_config, false);
+    }
+
+    /// Configure EAP-TLS for a realm from an already-built rustls
+    /// `ServerConfig`, stating whether it requires client certificates.
+    ///
+    /// With `client_cert_required`, a conversation whose handshake completes
+    /// without a peer certificate is rejected (`no_peer_certificate`) rather
+    /// than accepted without an identity binding, whatever the verifier in
+    /// `server_config` enforces.
+    #[cfg(feature = "tls")]
+    pub fn configure_tls_with_client_auth(
+        &mut self,
+        realm: &str,
+        server_config: StdArc<rustls::ServerConfig>,
+        client_cert_required: bool,
+    ) {
         let mut configs = self.tls_configs.write().unwrap();
-        configs.insert(realm.to_string(), server_config);
+        configs.insert(
+            realm.to_string(),
+            TlsRealmConfig {
+                server_config,
+                client_cert_required,
+                allow_anonymous_identity: false,
+            },
+        );
+    }
+
+    /// Allow (or disallow) an anonymous outer identity (`@realm`,
+    /// `anonymous@realm`) on EAP-TLS conversations that use the TLS config
+    /// registered for `realm` (RFC 9190 §2.1.8).
+    ///
+    /// When allowed, a TLS 1.3 conversation with an anonymous User-Name is
+    /// authorized as the client certificate's single rfc822Name/UPN mailbox
+    /// in the outer realm, which the server returns as User-Name in the
+    /// Access-Accept. TLS 1.2 conversations with an anonymous identity are
+    /// rejected. Named identities are unaffected.
+    ///
+    /// # Errors
+    ///
+    /// No EAP-TLS config is registered for `realm`; or `allow` is true and
+    /// that config does not require client certificates (the Peer-Id comes
+    /// from the certificate, so the anonymous path never runs server-only).
+    #[cfg(feature = "tls")]
+    pub fn set_tls_allow_anonymous_identity(
+        &mut self,
+        realm: &str,
+        allow: bool,
+    ) -> Result<(), String> {
+        let mut configs = self.tls_configs.write().unwrap();
+        let Some(config) = configs.get_mut(realm) else {
+            return Err("no EAP-TLS configuration registered for this realm".to_string());
+        };
+        if allow && !config.client_cert_required {
+            return Err(
+                "anonymous identities require an EAP-TLS configuration that requires client certificates"
+                    .to_string(),
+            );
+        }
+        config.allow_anonymous_identity = allow;
+        Ok(())
     }
 
     /// Configure EAP-TEAP for a realm from an already-built rustls `ServerConfig`.
@@ -355,7 +445,14 @@ impl EapAuthHandler {
         server_config: StdArc<rustls::ServerConfig>,
     ) {
         let mut configs = self.tls_configs.write().unwrap();
-        configs.insert(format!("teap_{}", realm), server_config);
+        configs.insert(
+            format!("teap_{}", realm),
+            TlsRealmConfig {
+                server_config,
+                client_cert_required: false,
+                allow_anonymous_identity: false,
+            },
+        );
     }
 
     /// Configure EAP-TLS and/or EAP-TEAP (default realm) from the server's
@@ -381,7 +478,8 @@ impl EapAuthHandler {
             self.configure_teap_with_server_config("", teap_config);
         }
         if eap_cfg.enable_tls {
-            self.configure_tls_with_server_config("", server_config);
+            self.configure_tls_with_client_auth("", server_config, eap_cfg.tls.require_client_cert);
+            self.set_tls_allow_anonymous_identity("", eap_cfg.tls.allow_anonymous_identity)?;
         }
         self.set_session_limits(eap_cfg.session_idle_timeout_secs, eap_cfg.max_sessions);
         Ok(())
@@ -431,7 +529,14 @@ impl EapAuthHandler {
             .map_err(|e| format!("Failed to build TLS config: {:?}", e))?;
 
         let mut configs = self.tls_configs.write().unwrap();
-        configs.insert(format!("teap_{}", realm), StdArc::new(server_config));
+        configs.insert(
+            format!("teap_{}", realm),
+            TlsRealmConfig {
+                server_config: StdArc::new(server_config),
+                client_cert_required: false,
+                allow_anonymous_identity: false,
+            },
+        );
 
         Ok(())
     }
@@ -675,10 +780,14 @@ impl EapAuthHandler {
             error!(session_id, "start_eap_tls: no TLS config registered");
             return AuthResult::Reject;
         };
-        let config = StdArc::clone(config);
+        let client_cert_required = config.client_cert_required;
+        let allow_anonymous_identity = config.allow_anonymous_identity;
+        let config = StdArc::clone(&config.server_config);
         drop(configs);
 
         let mut tls_server = EapTlsServer::new(config);
+        tls_server.set_client_cert_required(client_cert_required);
+        tls_server.set_allow_anonymous_identity(allow_anonymous_identity);
         if let Err(e) = tls_server.initialize_connection() {
             error!(session_id, error = ?e, "start_eap_tls: initialize_connection failed");
             return AuthResult::Reject;
@@ -766,7 +875,7 @@ impl EapAuthHandler {
 
             // Create EAP-TEAP server for this session
             let mut teap_server = radius_proto::eap::eap_teap::EapTeapServer::with_inner_method(
-                StdArc::clone(config),
+                StdArc::clone(&config.server_config),
                 inner_method,
             );
             if let Some(rounds) = self.teap_max_phase2_rounds {
@@ -962,19 +1071,9 @@ impl EapAuthHandler {
                     return AuthResult::Reject;
                 }
 
-                // Verify the peer certificate's identity (client-cert mode)
-                // before signaling success either way.
-                let identity_verified =
-                    if let Some(_peer_certs) = tls_server.get_peer_certificates() {
-                        tls_server.verify_peer_identity(username).unwrap_or(false)
-                    } else {
-                        true // server-only authentication
-                    };
-                if !identity_verified {
-                    warn!(
-                        session_id,
-                        username, "continue_eap_tls: peer identity verification failed"
-                    );
+                // RFC 5216 §5.2 / RFC 9190 §2.1.8, §2.2: bind the peer
+                // certificate before the commitment and any key export.
+                if !Self::bind_tls_peer_identity(tls_server, username, session_id) {
                     return AuthResult::Reject;
                 }
 
@@ -1024,6 +1123,86 @@ impl EapAuthHandler {
                 AuthResult::Reject
             }
         }
+    }
+
+    /// Bind the peer certificate to the outer identity once the EAP-TLS
+    /// handshake has completed. Returns `true` only when the conversation
+    /// may proceed to the commitment message and key export.
+    ///
+    /// RFC 5216 §5.2: bind the peer certificate to the User-Name
+    /// (client-cert mode) before the RFC 9190 §2.5 commitment and
+    /// before any key export, so a mismatch never releases an MSK.
+    /// Only `Ok(Matched(_))` proceeds; every other outcome rejects.
+    /// When the configuration requires a client certificate, a
+    /// handshake that completed without one (a verifier or
+    /// resumption regression) yields `NoMatch(NoPeerCertificate)`
+    /// and rejects too: fail closed, never server-only. Without
+    /// that requirement, a certificate-less peer is
+    /// server-authenticated only, as configured.
+    ///
+    /// RFC 9190 §2.1.8: with anonymous identities allowed, an
+    /// anonymous outer identity (`@realm`, `anonymous@realm`,
+    /// RFC 7542 §2.4) is not bound to the User-Name; the
+    /// certificate's single rfc822Name/UPN in that realm becomes
+    /// the Peer-Id that is authorized instead (RFC 9190 §2.2).
+    /// That path always requires a certificate and TLS 1.3. With
+    /// the option off, an anonymous identity takes the named path
+    /// and is rejected with `anonymous_identity_disabled`.
+    /// No certificate identity is logged, only static codes.
+    #[cfg(feature = "tls")]
+    fn bind_tls_peer_identity(
+        tls_server: &mut EapTlsServer,
+        username: &str,
+        session_id: &str,
+    ) -> bool {
+        let outer = classify_outer_identity(username);
+        let anonymous = tls_server.allow_anonymous_identity() && outer != OuterIdentity::Named;
+        let outcome = if anonymous {
+            Some(match outer {
+                OuterIdentity::Anonymous { realm } => tls_server.bind_anonymous_peer(realm),
+                OuterIdentity::AnonymousWithoutRealm => {
+                    Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmMissing))
+                }
+                // AnonymousRealmInvalid, and any future
+                // classification: fail closed.
+                _ => Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmInvalid)),
+            })
+        } else if tls_server.client_cert_required() || tls_server.get_peer_certificates().is_some()
+        {
+            Some(match tls_server.peer_identity(username) {
+                Ok(PeerIdentity::NoMatch(_)) if outer != OuterIdentity::Named => Ok(
+                    PeerIdentity::NoMatch(NoMatchReason::AnonymousIdentityDisabled),
+                ),
+                other => other,
+            })
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            let reason = match outcome {
+                Ok(PeerIdentity::Matched(by)) => {
+                    debug!(
+                        session_id,
+                        matched_by = by.as_str(),
+                        anonymous,
+                        "continue_eap_tls: peer identity verified"
+                    );
+                    None
+                }
+                Ok(PeerIdentity::NoMatch(r)) => Some(r.as_str()),
+                Err(e) => Some(e.as_str()),
+            };
+            if let Some(reason) = reason {
+                warn!(
+                    session_id,
+                    reason,
+                    username = %LogEscaped(username),
+                    "continue_eap_tls: peer identity verification failed"
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// Build the EAP-Success Access-Accept for a completed EAP-TLS exchange.
@@ -1080,11 +1259,17 @@ impl EapAuthHandler {
         }
         debug!(
             session_id,
-            username, "continue_eap_tls: success (MSK + EAP-Key-Name emitted)"
+            username = %LogEscaped(username),
+            "continue_eap_tls: success (MSK + EAP-Key-Name emitted)"
         );
         AuthResult::Accept {
             attributes: attrs,
             msk: Some(msk),
+            // RFC 9190 §2.2: the Peer-Id bound on the anonymous path, which
+            // the server authorizes and returns as User-Name. `None` on the
+            // named path. It lives on this conversation's `EapTlsServer`
+            // only, so it cannot leak across conversations.
+            authorized_identity: tls_server.authorized_identity().map(str::to_owned),
         }
     }
 
@@ -1250,6 +1435,7 @@ impl EapAuthHandler {
                         AuthResult::Accept {
                             attributes: eap_attrs,
                             msk: Some(msk),
+                            authorized_identity: None,
                         }
                     }
                     Err(e) => {
@@ -1671,6 +1857,10 @@ mod eap_tls_mppe_tests {
         cert_path: String,
         key_path: String,
         ca_der: CertificateDer<'static>,
+        /// PEM of the CA, for a client-certificate verifier.
+        ca_path: String,
+        /// Signs client certificates for the client-auth tests.
+        ca_issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     }
 
     /// Throwaway CA + CA-signed server certificate, written to PEM files the
@@ -1706,6 +1896,8 @@ mod eap_tls_mppe_tests {
             cert_path: write("server.pem", &server.pem()),
             key_path: write("server.key", &server_key.serialize_pem()),
             ca_der: ca.der().clone(),
+            ca_path: write("ca.pem", &ca.pem()),
+            ca_issuer: Issuer::new(ca_params.clone(), ca_key),
             _dir: dir,
         }
     }
@@ -1742,6 +1934,7 @@ mod eap_tls_mppe_tests {
                 ca_path: None,
                 require_client_cert: false,
                 revocation: None,
+                allow_anonymous_identity: false,
             },
             teap_tls: None,
         };
@@ -1773,6 +1966,7 @@ mod eap_tls_mppe_tests {
                 ca_path: None,
                 require_client_cert: false,
                 revocation: Some(RevocationConfig::default()),
+                allow_anonymous_identity: false,
             },
             teap_tls: None,
         };
@@ -1792,6 +1986,44 @@ mod eap_tls_mppe_tests {
 
     impl Supplicant {
         fn new(pki: &TestPki) -> Self {
+            Self::build(pki, None)
+        }
+
+        /// A peer that presents `cert` (signed by the test CA) and proves
+        /// possession of `key` (RFC 5216 §2.1.1 mutual authentication).
+        fn with_client_cert(
+            pki: &TestPki,
+            cert: CertificateDer<'static>,
+            key: rustls::pki_types::PrivateKeyDer<'static>,
+        ) -> Self {
+            Self::build(pki, Some((cert, key)))
+        }
+
+        fn build(
+            pki: &TestPki,
+            client_auth: Option<(
+                CertificateDer<'static>,
+                rustls::pki_types::PrivateKeyDer<'static>,
+            )>,
+        ) -> Self {
+            Self::from_config(Self::client_config(
+                pki,
+                client_auth,
+                rustls::DEFAULT_VERSIONS,
+            ))
+        }
+
+        /// The peer's rustls configuration, limited to `versions`. Sharing
+        /// one config between conversations shares its in-memory session
+        /// store, so a later conversation can resume an earlier session.
+        fn client_config(
+            pki: &TestPki,
+            client_auth: Option<(
+                CertificateDer<'static>,
+                rustls::pki_types::PrivateKeyDer<'static>,
+            )>,
+            versions: &[&'static rustls::SupportedProtocolVersion],
+        ) -> Arc<ClientConfig> {
             let mut roots = RootCertStore::empty();
             roots.add(pki.ca_der.clone()).unwrap();
             // X25519 only: keeps the ClientHello within a single EAP-TLS
@@ -1800,14 +2032,21 @@ mod eap_tls_mppe_tests {
                 kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
                 ..rustls::crypto::aws_lc_rs::default_provider()
             };
-            let config = ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
+            let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
                 .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                .with_root_certificates(roots);
+            let config = match client_auth {
+                Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
+                None => builder.with_no_client_auth(),
+            };
+            Arc::new(config)
+        }
+
+        /// A fresh conversation over an existing peer configuration.
+        fn from_config(config: Arc<ClientConfig>) -> Self {
             let conn =
-                ClientConnection::new(Arc::new(config), ServerName::try_from(SERVER_NAME).unwrap())
-                    .unwrap();
+                ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap();
             Supplicant {
                 conn,
                 reassembly: Vec::new(),
@@ -1869,11 +2108,26 @@ mod eap_tls_mppe_tests {
         }
 
         fn export(&self, label: &[u8], len: usize) -> Vec<u8> {
+            self.export_with(label, Some(&[EAP_TLS_TYPE_CODE]), len)
+        }
+
+        fn export_with(&self, label: &[u8], context: Option<&[u8]>, len: usize) -> Vec<u8> {
             let mut out = vec![0u8; len];
             self.conn
-                .export_keying_material(out.as_mut_slice(), label, Some(&[EAP_TLS_TYPE_CODE]))
+                .export_keying_material(out.as_mut_slice(), label, context)
                 .unwrap();
             out
+        }
+
+        /// The peer's own MSK over TLS 1.2 (RFC 5216 §2.3:
+        /// PRF(master_secret, "client EAP encryption", client.random ||
+        /// server.random), no exporter context).
+        fn msk_tls12(&self) -> Vec<u8> {
+            assert_eq!(
+                self.conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_2)
+            );
+            self.export_with(b"client EAP encryption", None, 128)[..64].to_vec()
         }
 
         /// The peer's own MSK (RFC 9190 §2.3; the handshake is TLS 1.3).
@@ -2137,7 +2391,9 @@ mod eap_tls_mppe_tests {
                         .add_attribute(Attribute::new(AttributeType::State as u8, state).unwrap());
                     request = answer_challenge(&mut peer, &challenge);
                 }
-                AuthResult::Accept { attributes, msk } => break (attributes, msk),
+                AuthResult::Accept {
+                    attributes, msk, ..
+                } => break (attributes, msk),
                 other @ (AuthResult::Reject | AuthResult::Discard) => {
                     panic!("EAP-TLS rejected at id {}: {other:?}", request.identifier)
                 }
@@ -2297,7 +2553,9 @@ mod eap_tls_mppe_tests {
                         .add_attribute(Attribute::new(AttributeType::State as u8, state).unwrap());
                     request = answer_challenge(&mut peer, &challenge);
                 }
-                AuthResult::Accept { attributes, msk } => break (attributes, msk),
+                AuthResult::Accept {
+                    attributes, msk, ..
+                } => break (attributes, msk),
                 other @ (AuthResult::Reject | AuthResult::Discard) => {
                     panic!("EAP-TLS rejected at id {}: {other:?}", request.identifier)
                 }
@@ -2335,6 +2593,1091 @@ mod eap_tls_mppe_tests {
             peer.session_id(),
             "EAP-Key-Name must equal the peer's derived Session-Id"
         );
+    }
+
+    /// An EAP-TLS handler that requires a client certificate chaining to the
+    /// test CA (WebPKI verifier, as `require_client_cert = true` builds it).
+    fn client_auth_handler(pki: &TestPki) -> EapAuthHandler {
+        use radius_proto::eap::eap_tls::{
+            build_client_cert_verifier, build_server_config_with_client_verifier,
+        };
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let verifier = build_client_cert_verifier(&pki.ca_path).unwrap();
+        let server_config = build_server_config_with_client_verifier(
+            &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+            Some(verifier),
+        )
+        .unwrap();
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler.configure_tls_with_server_config("", Arc::new(server_config));
+        handler
+    }
+
+    /// A P-384 client certificate signed by the test CA with the given
+    /// subject CN and SubjectAltNames, plus its PKCS#8 key.
+    fn client_cert(
+        pki: &TestPki,
+        cn: &str,
+        sans: Vec<rcgen::SanType>,
+    ) -> (
+        CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
+
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.subject_alt_names = sans;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
+        (
+            cert.der().clone(),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+    }
+
+    /// Drive a whole EAP-TLS conversation for User-Name `user` (also the
+    /// EAP-Response/Identity) and return the final non-Challenge result.
+    fn run_eap_tls_as(handler: &EapAuthHandler, peer: &mut Supplicant, user: &str) -> AuthResult {
+        let mut request = access_request_from_nas(
+            1,
+            &EapPacket::identity_response(1, user),
+            None,
+            user,
+            "test-nas",
+            None,
+        );
+        loop {
+            assert!(
+                request.identifier < 64,
+                "EAP-TLS conversation did not converge"
+            );
+            match handler.authenticate_request(&request, secret()) {
+                AuthResult::Challenge {
+                    state, attributes, ..
+                } => {
+                    let challenge =
+                        packet_with(Code::AccessChallenge, request.identifier, attributes);
+                    let eap_request = eap_from_radius_packet(&challenge).unwrap().unwrap();
+                    let eap_response = peer.respond(&eap_request);
+                    request = access_request_from_nas(
+                        request.identifier.wrapping_add(1),
+                        &eap_response,
+                        Some(&state),
+                        user,
+                        "test-nas",
+                        None,
+                    );
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn user_identity(local: &str) -> String {
+        format!("{local}@usg.test")
+    }
+
+    /// RFC 5216 §5.2: the Peer-Id comes from the SubjectAltName. A matching
+    /// rfc822Name admits the peer although the CN names something else, and
+    /// the TLS 1.3 commitment and MSK follow as usual.
+    #[test]
+    fn eap_tls_accepts_cert_whose_san_matches_identity_cn_differs() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("sanuser");
+        let (cert, key) = client_cert(
+            &pki,
+            "usg san test device",
+            vec![rcgen::SanType::Rfc822Name(
+                user.as_str().try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        match run_eap_tls_as(&handler, &mut peer, &user) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+            }
+            other => panic!("expected Access-Accept, got {other:?}"),
+        }
+        assert_eq!(peer.app_data, vec![0x00], "RFC 9190 commitment expected");
+    }
+
+    /// Strict CN fallback (RFC 5216 §5.2 / RFC 9190 §2.2 local policy,
+    /// modelled on RFC 6125 §6.4.4): a SAN that names someone else blocks the
+    /// CN fallback even when the CN equals the User-Name. The reject comes
+    /// before the commitment message, so no MSK is ever exported.
+    #[test]
+    fn eap_tls_rejects_san_mismatch_even_if_cn_matches() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("sanmismatch");
+        let other = user_identity("someone-else");
+        let (cert, key) = client_cert(
+            &pki,
+            &user,
+            vec![rcgen::SanType::Rfc822Name(
+                other.as_str().try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        let result = run_eap_tls_as(&handler, &mut peer, &user);
+        assert!(
+            matches!(result, AuthResult::Reject),
+            "SAN mismatch must be rejected, got {result:?}"
+        );
+        assert!(
+            peer.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+    }
+
+    /// Regression for existing deployments: a certificate with no SAN and
+    /// the User-Name as its only CN is still accepted.
+    #[test]
+    fn eap_tls_accepts_cn_only_cert() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("cnuser");
+        let (cert, key) = client_cert(&pki, &user, Vec::new());
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        match run_eap_tls_as(&handler, &mut peer, &user) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+            }
+            other => panic!("expected Access-Accept, got {other:?}"),
+        }
+    }
+
+    /// A CN-only certificate naming a different user is rejected, as before.
+    #[test]
+    fn eap_tls_rejects_cn_only_cert_for_other_user() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let (cert, key) = client_cert(&pki, &user_identity("cnuser"), Vec::new());
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        let result = run_eap_tls_as(&handler, &mut peer, &user_identity("other"));
+        assert!(matches!(result, AuthResult::Reject), "got {result:?}");
+        assert!(peer.app_data.is_empty());
+    }
+
+    /// A UPN otherName (1.3.6.1.4.1.311.20.2.3) equal to the User-Name
+    /// admits the peer; the domain part compares case-insensitively.
+    #[test]
+    fn eap_tls_accepts_upn_san() {
+        use radius_proto::eap::peer_identity::UPN_OID;
+
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("upnuser");
+        let upn = user.replace("usg.test", "USG.test");
+        let (cert, key) = client_cert(
+            &pki,
+            "usg upn test device",
+            vec![rcgen::SanType::OtherName((
+                UPN_OID.to_vec(),
+                rcgen::OtherNameValue::Utf8String(upn),
+            ))],
+        );
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        match run_eap_tls_as(&handler, &mut peer, &user) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+            }
+            other => panic!("expected Access-Accept, got {other:?}"),
+        }
+    }
+
+    /// An EAP-TLS handler whose rustls config requests no client
+    /// certificate, registered with the given client-certificate requirement.
+    /// With `true` this stands in for a verifier or resumption regression: the
+    /// configuration says a certificate is mandatory, the handshake did not
+    /// enforce it.
+    fn server_only_handler(pki: &TestPki, client_cert_required: bool) -> EapAuthHandler {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server_config = build_server_config(&TlsCertificateConfig::simple(
+            pki.cert_path.clone(),
+            pki.key_path.clone(),
+        ))
+        .unwrap();
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler.configure_tls_with_client_auth("", Arc::new(server_config), client_cert_required);
+        handler
+    }
+
+    /// RFC-004 hardening: when the configuration requires client
+    /// certificates, a handshake that completes without one is rejected with
+    /// `no_peer_certificate` before the RFC 9190 commitment and key export,
+    /// instead of skipping the identity binding.
+    #[test]
+    fn eap_tls_rejects_certless_handshake_when_client_cert_required() {
+        let pki = gen_pki();
+        let handler = server_only_handler(&pki, true);
+        let user = user_identity("nocert");
+        let mut peer = Supplicant::new(&pki);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert!(
+            peer.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("no_peer_certificate"));
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+    }
+
+    /// Server-only mode (`require_client_cert = false`) is unchanged: a peer
+    /// without a certificate completes EAP-TLS and gets the MSK.
+    #[test]
+    fn eap_tls_server_only_mode_accepts_certless_peer() {
+        let pki = gen_pki();
+        let handler = server_only_handler(&pki, false);
+        let mut peer = Supplicant::new(&pki);
+
+        match run_eap_tls_as(&handler, &mut peer, &user_identity("anyone")) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+    }
+
+    /// `configure_from_config` carries `eap.tls.require_client_cert` into
+    /// the EAP-TLS registration; TEAP never binds a Phase 1 certificate.
+    #[test]
+    fn configure_from_config_records_client_cert_requirement() {
+        use crate::config::{EapConfig, EapTlsConfig};
+
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        for required in [true, false] {
+            let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+            let cfg = EapConfig {
+                enable_tls: true,
+                enable_teap: true,
+                session_idle_timeout_secs: 120,
+                max_sessions: 4096,
+                tls: EapTlsConfig {
+                    cert_path: pki.cert_path.clone(),
+                    key_path: pki.key_path.clone(),
+                    ca_path: Some(pki.ca_path.clone()),
+                    require_client_cert: required,
+                    revocation: None,
+                    allow_anonymous_identity: false,
+                },
+                teap_tls: None,
+            };
+            handler.configure_from_config(&cfg).unwrap();
+            let configs = handler.tls_configs.read().unwrap();
+            assert_eq!(configs[""].client_cert_required, required);
+            assert!(!configs["teap_"].client_cert_required);
+        }
+    }
+
+    /// RFC 5216 (TLS 1.2): a client certificate whose SAN matches the
+    /// User-Name is accepted, and the server's MSK equals the peer's
+    /// RFC 5216 §2.3 MSK. TLS 1.2 has no commitment message.
+    #[test]
+    fn eap_tls12_accepts_matching_san() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("tls12user");
+        let (cert, key) = client_cert(
+            &pki,
+            "usg tls12 test device",
+            vec![rcgen::SanType::Rfc822Name(
+                user.as_str().try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS12],
+        ));
+
+        match run_eap_tls_as(&handler, &mut peer, &user) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk_tls12());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        assert!(peer.app_data.is_empty(), "TLS 1.2 has no commitment");
+    }
+
+    /// RFC 5216 (TLS 1.2): a SAN naming someone else is rejected even though
+    /// the CN equals the User-Name; no Access-Accept, so no MSK is released.
+    #[test]
+    fn eap_tls12_rejects_san_mismatch() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("tls12mismatch");
+        let other = user_identity("someone-else");
+        let (cert, key) = client_cert(
+            &pki,
+            &user,
+            vec![rcgen::SanType::Rfc822Name(
+                other.as_str().try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS12],
+        ));
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert_eq!(
+            peer.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_2)
+        );
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("san_mismatch"));
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+    }
+
+    /// RFC 9190 §2.2 ("this also applies to resumption"): a TLS 1.3 session
+    /// established by user A's certificate and resumed by a later
+    /// conversation is bound to A's certificate again. Resuming while
+    /// sending another User-Name is rejected before the commitment; resuming
+    /// as A is accepted with the resumed session's MSK.
+    #[test]
+    fn eap_tls13_resumption_rebinds_identity() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user_a = user_identity("resume-a");
+        let user_b = user_identity("resume-b");
+        let (cert, key) = client_cert(
+            &pki,
+            "usg resumption test device",
+            vec![rcgen::SanType::Rfc822Name(
+                user_a.as_str().try_into().unwrap(),
+            )],
+        );
+        // One peer configuration for every conversation, so its session
+        // store holds the tickets of the first full handshake.
+        let config = Supplicant::client_config(&pki, Some((cert, key)), &[&rustls::version::TLS13]);
+
+        let mut first = Supplicant::from_config(Arc::clone(&config));
+        match run_eap_tls_as(&handler, &mut first, &user_a) {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), first.msk());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        assert_eq!(
+            first.conn.handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+
+        // Resume A's session under a different User-Name.
+        let mut second = Supplicant::from_config(Arc::clone(&config));
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut second, &user_b));
+        assert_eq!(
+            second.conn.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "the second conversation must resume the first session"
+        );
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert!(
+            second.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("san_mismatch"));
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+
+        // Resume again as A: the restored certificate still names A.
+        let mut third = Supplicant::from_config(config);
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut third, &user_a));
+        assert_eq!(
+            third.conn.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "the third conversation must resume a stored session"
+        );
+        match result {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), third.msk());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        assert_eq!(third.app_data, vec![0x00], "RFC 9190 commitment expected");
+        let verified = lines_with(&log, "peer identity verified");
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].contains("rfc822_name"));
+    }
+
+    // ---- anonymous NAI (RFC 9190 §2.1.8) ----
+
+    /// An EAP-TLS handler that requires a client certificate chaining to the
+    /// test CA, with anonymous outer identities allowed or not.
+    fn anon_handler(pki: &TestPki, allow: bool) -> EapAuthHandler {
+        use radius_proto::eap::eap_tls::{
+            build_client_cert_verifier, build_server_config_with_client_verifier,
+        };
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let verifier = build_client_cert_verifier(&pki.ca_path).unwrap();
+        let server_config = build_server_config_with_client_verifier(
+            &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+            Some(verifier),
+        )
+        .unwrap();
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler.configure_tls_with_client_auth("", Arc::new(server_config), true);
+        handler.set_tls_allow_anonymous_identity("", allow).unwrap();
+        handler
+    }
+
+    fn email_san(mailbox: &str) -> rcgen::SanType {
+        rcgen::SanType::Rfc822Name(mailbox.try_into().unwrap())
+    }
+
+    fn upn_san(mailbox: &str) -> rcgen::SanType {
+        use radius_proto::eap::peer_identity::UPN_OID;
+        rcgen::SanType::OtherName((
+            UPN_OID.to_vec(),
+            rcgen::OtherNameValue::Utf8String(mailbox.to_string()),
+        ))
+    }
+
+    /// A TLS 1.3 peer presenting a CA-signed certificate with `sans`.
+    fn anon_peer(pki: &TestPki, sans: Vec<rcgen::SanType>) -> Supplicant {
+        let (cert, key) = client_cert(pki, "usg anon test device", sans);
+        Supplicant::from_config(Supplicant::client_config(
+            pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS13],
+        ))
+    }
+
+    /// Assert a reject with `reason`, before the RFC 9190 commitment and
+    /// with no MSK; the reject line carries no certificate identity.
+    fn assert_anon_reject(result: &AuthResult, peer: &Supplicant, log: &str, reason: &str) {
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert!(
+            peer.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+        let failed = lines_with(log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains(reason), "unexpected reject reason");
+        assert!(!failed[0].contains("sanuser"));
+        assert!(!failed[0].contains("usg anon test device"));
+        assert!(lines_with(log, "MSK + EAP-Key-Name emitted").is_empty());
+    }
+
+    /// RFC 9190 §2.1.8: an anonymous outer identity `@usg.test` over TLS 1.3
+    /// is accepted and authorized as the certificate's rfc822Name in that
+    /// realm (the CN is unrelated). The commitment and the MSK follow as on
+    /// the named path.
+    #[test]
+    fn eap_tls13_anonymous_nai_binds_peer_id_from_san() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let peer_id = user_identity("sanuser");
+        let mut peer = anon_peer(&pki, vec![email_san(&peer_id)]);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        match result {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert_eq!(authorized_identity.as_deref(), Some(peer_id.as_str()));
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        assert_eq!(peer.app_data, vec![0x00], "RFC 9190 commitment expected");
+        let verified = lines_with(&log, "peer identity verified");
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].contains("rfc822_name"));
+        assert!(verified[0].contains("anonymous=true"));
+    }
+
+    /// The legacy `anonymous@REALM` form, detected case-insensitively, with a
+    /// UPN SAN: the Peer-Id is the UPN with its domain lowercased.
+    #[test]
+    fn eap_tls13_anonymous_keyword_with_upn() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let mut peer = anon_peer(&pki, vec![upn_san(&format!("{}@usg.TEST", "upnuser"))]);
+
+        match run_eap_tls_as(&handler, &mut peer, "anonymous@USG.test") {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert_eq!(
+                    authorized_identity.as_deref(),
+                    Some(user_identity("upnuser").as_str())
+                );
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+    }
+
+    /// RFC 9190 §2.1.7: the certificate mailbox must be in the outer realm.
+    #[test]
+    fn eap_tls13_anonymous_wrong_realm_rejected() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let mut peer = anon_peer(&pki, vec![email_san(&user_identity("sanuser"))]);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@other.test"));
+        assert_anon_reject(&result, &peer, &log, "anonymous_realm_mismatch");
+    }
+
+    /// Option off (the default): an anonymous identity is rejected as before,
+    /// now with the reason `anonymous_identity_disabled`.
+    #[test]
+    fn eap_tls13_anonymous_disabled_rejected() {
+        let pki = gen_pki();
+        for handler in [anon_handler(&pki, false), client_auth_handler(&pki)] {
+            let mut peer = anon_peer(&pki, vec![email_san(&user_identity("sanuser"))]);
+            let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+            assert_anon_reject(&result, &peer, &log, "anonymous_identity_disabled");
+        }
+    }
+
+    /// The anonymous mode is TLS 1.3 only: over TLS 1.2 the client
+    /// Certificate travels in clear, so the request is rejected.
+    #[test]
+    fn eap_tls12_anonymous_rejected() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let (cert, key) = client_cert(
+            &pki,
+            "usg anon test device",
+            vec![email_san(&user_identity("sanuser"))],
+        );
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS12],
+        ));
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        assert_eq!(
+            peer.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_2)
+        );
+        assert_anon_reject(&result, &peer, &log, "anonymous_requires_tls13");
+    }
+
+    /// The Subject CN is never a Peer-Id in anonymous mode.
+    #[test]
+    fn eap_tls13_anonymous_cn_only_cert_rejected() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let (cert, key) = client_cert(&pki, &user_identity("cnuser"), Vec::new());
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS13],
+        ));
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        assert_anon_reject(&result, &peer, &log, "anonymous_no_peer_id");
+        assert!(!log.contains("cnuser"));
+    }
+
+    /// Two distinct mailboxes in the outer realm: the server cannot tell
+    /// which user to authorize, so it rejects.
+    #[test]
+    fn eap_tls13_anonymous_ambiguous_rejected() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let mut peer = anon_peer(
+            &pki,
+            vec![
+                email_san(&user_identity("sanuser")),
+                email_san(&user_identity("other")),
+            ],
+        );
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        assert_anon_reject(&result, &peer, &log, "anonymous_peer_id_ambiguous");
+    }
+
+    /// Realm-less and invalid-realm anonymous identities are rejected.
+    #[test]
+    fn eap_tls13_anonymous_realmless_rejected() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        for (outer, reason) in [
+            ("anonymous", "anonymous_realm_missing"),
+            ("@local", "anonymous_realm_invalid"),
+        ] {
+            let mut peer = anon_peer(&pki, vec![email_san(&user_identity("sanuser"))]);
+            let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, outer));
+            assert_anon_reject(&result, &peer, &log, reason);
+        }
+    }
+
+    /// With the option on, named identities keep the strict binding and the
+    /// Accept carries no authorized identity.
+    #[test]
+    fn eap_tls13_named_identity_unchanged_with_option_on() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let user = user_identity("sanuser");
+
+        let mut peer = anon_peer(&pki, vec![email_san(&user)]);
+        match run_eap_tls_as(&handler, &mut peer, &user) {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(authorized_identity.is_none());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+
+        let mut peer = anon_peer(&pki, vec![email_san(&user)]);
+        let (result, log) =
+            capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user_identity("bob")));
+        assert_anon_reject(&result, &peer, &log, "san_mismatch");
+    }
+
+    /// RFC 9190 §2.2 ("this also applies to resumption"): a resumed TLS 1.3
+    /// session is bound again, against the realm of the new conversation.
+    #[test]
+    fn eap_tls13_anonymous_resumption_rebinds_realm() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let peer_id = user_identity("sanuser");
+        let (cert, key) = client_cert(&pki, "usg anon test device", vec![email_san(&peer_id)]);
+        let config = Supplicant::client_config(&pki, Some((cert, key)), &[&rustls::version::TLS13]);
+
+        let mut first = Supplicant::from_config(Arc::clone(&config));
+        match run_eap_tls_as(&handler, &mut first, "@usg.test") {
+            AuthResult::Accept {
+                authorized_identity,
+                ..
+            } => assert_eq!(authorized_identity.as_deref(), Some(peer_id.as_str())),
+            _ => panic!("expected Access-Accept"),
+        }
+
+        let mut second = Supplicant::from_config(Arc::clone(&config));
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut second, "@other.test"));
+        assert_eq!(
+            second.conn.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "the second conversation must resume the first session"
+        );
+        assert_anon_reject(&result, &second, &log, "anonymous_realm_mismatch");
+
+        let mut third = Supplicant::from_config(config);
+        let result = run_eap_tls_as(&handler, &mut third, "@usg.test");
+        assert_eq!(
+            third.conn.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed),
+            "the third conversation must resume a stored session"
+        );
+        match result {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), third.msk());
+                assert_eq!(authorized_identity.as_deref(), Some(peer_id.as_str()));
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        assert_eq!(third.app_data, vec![0x00], "RFC 9190 commitment expected");
+    }
+
+    /// QA: with the option off (the default), every anonymous form is
+    /// rejected before the commitment and with no MSK, whatever the
+    /// certificate says: `anonymous@REALM`, a realm-less `anonymous`, and an
+    /// invalid realm.
+    #[test]
+    fn eap_tls13_anonymous_forms_rejected_when_disabled() {
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, false);
+        for outer in [
+            "anonymous@usg.test",
+            "ANONYMOUS@usg.test",
+            "anonymous",
+            "@local",
+        ] {
+            let mut peer = anon_peer(&pki, vec![email_san(&user_identity("sanuser"))]);
+            let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, outer));
+            assert_anon_reject(&result, &peer, &log, "anonymous_identity_disabled");
+        }
+    }
+
+    /// QA, fail-secure on the `Err` branch in anonymous mode: a CA-signed
+    /// certificate whose UPN is malformed (IA5String, not UTF8String) is
+    /// rejected with `upn_malformed`, even though an rfc822Name in the outer
+    /// realm would otherwise make it the Peer-Id.
+    #[test]
+    fn eap_tls13_anonymous_malformed_upn_rejected() {
+        use rcgen::{CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair};
+
+        let pki = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let mailbox = user_identity("sanuser");
+
+        // SAN ::= SEQUENCE { [1] rfc822Name <mailbox>,
+        //   [0] otherName { UPN OID, [0] EXPLICIT IA5String <mailbox> } }
+        let rfc822 = {
+            let mut v = vec![0x81, mailbox.len() as u8];
+            v.extend_from_slice(mailbox.as_bytes());
+            v
+        };
+        let upn = {
+            let mut ia5 = vec![0x16, mailbox.len() as u8];
+            ia5.extend_from_slice(mailbox.as_bytes());
+            let mut explicit = vec![0xa0, ia5.len() as u8];
+            explicit.extend(ia5);
+            let mut other = vec![
+                0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x14, 0x02, 0x03,
+            ];
+            other.extend(explicit);
+            let mut gn = vec![0xa0, other.len() as u8];
+            gn.extend(other);
+            gn
+        };
+        let mut body = rfc822;
+        body.extend(upn);
+        let mut san = vec![0x30, body.len() as u8];
+        san.extend(body);
+
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "usg anon test device");
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.custom_extensions = vec![CustomExtension::from_oid_content(&[2, 5, 29, 17], san)];
+        let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((
+                cert.der().clone(),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )),
+            &[&rustls::version::TLS13],
+        ));
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        assert_anon_reject(&result, &peer, &log, "upn_malformed");
+    }
+
+    /// QA: the Peer-Id only ever comes from a certificate that chains to the
+    /// configured CA. A certificate from another CA carrying an in-realm
+    /// rfc822Name fails the handshake: no Accept, no Peer-Id, no commitment,
+    /// no MSK, and no peer-identity decision is logged at all.
+    #[test]
+    fn eap_tls13_anonymous_untrusted_cert_never_binds() {
+        let pki = gen_pki();
+        let rogue = gen_pki();
+        let handler = anon_handler(&pki, true);
+        let (cert, key) = client_cert(
+            &rogue,
+            "usg anon test device",
+            vec![email_san(&user_identity("sanuser"))],
+        );
+        let mut peer = Supplicant::from_config(Supplicant::client_config(
+            &pki,
+            Some((cert, key)),
+            &[&rustls::version::TLS13],
+        ));
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@usg.test"));
+        assert!(
+            !matches!(result, AuthResult::Accept { .. }),
+            "an untrusted certificate must never be accepted"
+        );
+        assert!(peer.app_data.is_empty(), "no RFC 9190 commitment expected");
+        assert!(lines_with(&log, "peer identity verified").is_empty());
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+        assert!(!log.contains("sanuser"));
+    }
+
+    /// The library setter refuses anonymous identities for a realm without
+    /// a registration or without required client certificates.
+    #[test]
+    fn set_tls_allow_anonymous_identity_requires_client_cert() {
+        let pki = gen_pki();
+        let mut optional = client_auth_handler(&pki);
+        assert!(optional.set_tls_allow_anonymous_identity("", true).is_err());
+        assert!(!optional.tls_configs.read().unwrap()[""].allow_anonymous_identity);
+        // Turning it off is always allowed.
+        assert!(optional.set_tls_allow_anonymous_identity("", false).is_ok());
+        assert!(
+            optional
+                .set_tls_allow_anonymous_identity("other.test", false)
+                .is_err()
+        );
+
+        let mut required = server_only_handler(&pki, true);
+        assert!(required.set_tls_allow_anonymous_identity("", true).is_ok());
+        assert!(required.tls_configs.read().unwrap()[""].allow_anonymous_identity);
+        assert!(
+            required
+                .set_tls_allow_anonymous_identity("other.test", true)
+                .is_err()
+        );
+    }
+
+    /// `configure_from_config` carries `eap.tls.allow_anonymous_identity`
+    /// into the EAP-TLS registration; TEAP is always false.
+    #[test]
+    fn configure_from_config_records_anonymous_flag() {
+        use crate::config::{EapConfig, EapTlsConfig};
+
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        for allow in [true, false] {
+            let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+            let cfg = EapConfig {
+                enable_tls: true,
+                enable_teap: true,
+                session_idle_timeout_secs: 120,
+                max_sessions: 4096,
+                tls: EapTlsConfig {
+                    cert_path: pki.cert_path.clone(),
+                    key_path: pki.key_path.clone(),
+                    ca_path: Some(pki.ca_path.clone()),
+                    require_client_cert: true,
+                    revocation: None,
+                    allow_anonymous_identity: allow,
+                },
+                teap_tls: None,
+            };
+            handler.configure_from_config(&cfg).unwrap();
+            let configs = handler.tls_configs.read().unwrap();
+            assert_eq!(configs[""].allow_anonymous_identity, allow);
+            assert!(!configs["teap_"].allow_anonymous_identity);
+        }
+
+        // Without required client certificates the library refuses it too
+        // (config validation catches this first in the binary).
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        let cfg = EapConfig {
+            enable_tls: true,
+            enable_teap: false,
+            session_idle_timeout_secs: 120,
+            max_sessions: 4096,
+            tls: EapTlsConfig {
+                cert_path: pki.cert_path.clone(),
+                key_path: pki.key_path.clone(),
+                ca_path: Some(pki.ca_path.clone()),
+                require_client_cert: false,
+                revocation: None,
+                allow_anonymous_identity: true,
+            },
+            teap_tls: None,
+        };
+        assert!(handler.configure_from_config(&cfg).is_err());
+    }
+
+    // ---- QA additions: peer identity ----
+
+    #[derive(Clone)]
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` with every tracing event (TRACE and up) captured; returns
+    /// `f`'s value and the captured text. Same interest-cache workaround as
+    /// `ldap_auth::forged_newline_in_username_stays_on_one_log_line`.
+    fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let sink = LogSink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _second_dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let value = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (value, out)
+    }
+
+    /// The lines of `log` that contain `needle`.
+    fn lines_with<'a>(log: &'a str, needle: &str) -> Vec<&'a str> {
+        log.lines().filter(|l| l.contains(needle)).collect()
+    }
+
+    /// Fail secure on the `Err` branch: a CA-signed certificate whose UPN
+    /// otherName is malformed (`[0]` wraps an IA5String, not a UTF8String)
+    /// passes the handshake (webpki does not decode otherName) but is
+    /// rejected by the identity check with `upn_malformed`, before the
+    /// RFC 9190 commitment, although the CN equals the User-Name.
+    #[test]
+    fn eap_tls_rejects_cert_with_malformed_upn_san() {
+        use rcgen::{CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair};
+
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("upnbad");
+
+        // SAN ::= SEQUENCE { [0] otherName { OID 1.3.6.1.4.1.311.20.2.3,
+        //   [0] EXPLICIT IA5String <user> } }, hand-encoded.
+        let value = {
+            let mut v = vec![0x16, user.len() as u8];
+            v.extend_from_slice(user.as_bytes());
+            let mut w = vec![0xa0, v.len() as u8];
+            w.extend(v);
+            w
+        };
+        let mut other = vec![
+            0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x14, 0x02, 0x03,
+        ];
+        other.extend(value);
+        let mut gn = vec![0xa0, other.len() as u8];
+        gn.extend(other);
+        let mut san = vec![0x30, gn.len() as u8];
+        san.extend(gn);
+
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, user.as_str());
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.custom_extensions = vec![CustomExtension::from_oid_content(&[2, 5, 29, 17], san)];
+        let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
+        let mut peer = Supplicant::with_client_cert(
+            &pki,
+            cert.der().clone(),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        );
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert!(
+            peer.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+        // The reject came from the identity check, not the handshake.
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("upn_malformed"));
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+    }
+
+    /// A device certificate whose dNSName equals a host-style User-Name is
+    /// accepted (case-insensitively) and logged as `matched_by=dns_name`.
+    #[test]
+    fn eap_tls_accepts_dns_name_san() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let (cert, key) = client_cert(
+            &pki,
+            "usg dns test device",
+            vec![rcgen::SanType::DnsName(
+                "Host1.USG.test".try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "host1.usg.test"));
+        match result {
+            AuthResult::Accept { msk, .. } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        let verified = lines_with(&log, "peer identity verified");
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].contains("dns_name"));
+        // No certificate identity (CN or SAN as encoded) is logged.
+        assert!(!log.contains("usg dns test device"));
+        assert!(!log.contains("Host1.USG.test"));
+    }
+
+    /// The reject line carries a static reason code and an escaped
+    /// User-Name, and never the certificate's own identities (SAN or CN).
+    #[test]
+    fn eap_tls_identity_reject_log_has_reason_and_no_cert_identity() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let user = user_identity("sanmismatch");
+        let other = user_identity("someone-else");
+        let (cert, key) = client_cert(
+            &pki,
+            "usg mismatch device",
+            vec![rcgen::SanType::Rfc822Name(
+                other.as_str().try_into().unwrap(),
+            )],
+        );
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("san_mismatch"));
+        assert!(
+            !log.contains(other.as_str()),
+            "SAN value must not be logged"
+        );
+        assert!(
+            !log.contains("usg mismatch device"),
+            "CN must not be logged"
+        );
+    }
+
+    /// A User-Name with an embedded line break cannot forge a log line from
+    /// the identity-check warn: it is rejected as `identity_invalid` and
+    /// written escaped.
+    #[test]
+    fn eap_tls_identity_reject_log_escapes_username() {
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        let base = user_identity("cnuser");
+        let (cert, key) = client_cert(&pki, &base, Vec::new());
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+        let forged = format!("{base}\nFORGED line");
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &forged));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("identity_invalid"));
+        assert!(failed[0].contains("\\nFORGED line"));
     }
 
     #[tokio::test]
@@ -2987,7 +4330,9 @@ mod eap_tls_mppe_tests {
 
         let (result, last_id) = run_teap(&handler, &mut peer);
         let (attributes, msk) = match result {
-            AuthResult::Accept { attributes, msk } => (attributes, msk),
+            AuthResult::Accept {
+                attributes, msk, ..
+            } => (attributes, msk),
             other => panic!("expected Accept, got {other:?}"),
         };
         assert_eq!(msk.expect("MSK"), peer.msk(), "RFC 9930 §6.4 MSK agrees");
@@ -3020,7 +4365,9 @@ mod eap_tls_mppe_tests {
 
         let (result, last_id) = run_teap(&handler, &mut peer);
         let (attributes, msk) = match result {
-            AuthResult::Accept { attributes, msk } => (attributes, msk),
+            AuthResult::Accept {
+                attributes, msk, ..
+            } => (attributes, msk),
             other => panic!("expected Accept, got {other:?}"),
         };
         assert_eq!(msk.expect("MSK"), peer.msk());

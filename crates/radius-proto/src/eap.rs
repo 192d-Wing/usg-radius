@@ -511,6 +511,12 @@ pub mod eap_tls {
     use super::*;
     use sha2::Sha256;
 
+    pub use super::peer_identity::{
+        AnonymousPeerIdentity, AuthenticatedPeerId, MatchedBy, NoMatchReason, OuterIdentity,
+        PeerIdentity, PeerIdentityError, classify_outer_identity, match_anonymous_peer_identity,
+        match_peer_identity,
+    };
+
     /// EAP-TLS flags (first byte of Type-Data)
     ///
     /// ```text
@@ -1490,6 +1496,17 @@ pub mod eap_tls {
         /// have the peer acknowledge it before EAP-Success; the peer derives no
         /// key otherwise. Always false for a TLS 1.2 session.
         commitment_sent: bool,
+        /// The server configuration demands a client certificate, so a
+        /// completed handshake without one must be rejected rather than
+        /// treated as server-only authentication.
+        client_cert_required: bool,
+        /// The server accepts an anonymous outer identity (RFC 9190 §2.1.8)
+        /// on this conversation. Read by the caller; `bind_anonymous_peer`
+        /// itself does not check it.
+        allow_anonymous_identity: bool,
+        /// The Peer-Id bound by [`Self::bind_anonymous_peer`]; `None` on the
+        /// named path. There is deliberately no public setter.
+        authorized_identity: Option<AuthenticatedPeerId>,
     }
 
     #[cfg(feature = "tls")]
@@ -1501,7 +1518,37 @@ pub mod eap_tls {
                 context: EapTlsContext::new(),
                 config,
                 commitment_sent: false,
+                client_cert_required: false,
+                allow_anonymous_identity: false,
+                authorized_identity: None,
             }
+        }
+
+        /// Record whether this conversation's configuration requires a client
+        /// certificate. When set, a caller binding the peer to its identity
+        /// (RFC 5216 §5.2) must treat a missing certificate as a failure
+        /// instead of as server-only authentication. Defaults to `false`.
+        pub fn set_client_cert_required(&mut self, required: bool) {
+            self.client_cert_required = required;
+        }
+
+        /// Whether a client certificate is required (see
+        /// [`Self::set_client_cert_required`]).
+        pub fn client_cert_required(&self) -> bool {
+            self.client_cert_required
+        }
+
+        /// Record whether this conversation accepts an anonymous outer
+        /// identity (RFC 9190 §2.1.8). Defaults to `false`. The server, not
+        /// this type, decides policy: see [`Self::bind_anonymous_peer`].
+        pub fn set_allow_anonymous_identity(&mut self, allow: bool) {
+            self.allow_anonymous_identity = allow;
+        }
+
+        /// Whether an anonymous outer identity is accepted (see
+        /// [`Self::set_allow_anonymous_identity`]).
+        pub fn allow_anonymous_identity(&self) -> bool {
+            self.allow_anonymous_identity
         }
 
         /// Initialize TLS connection (called after receiving EAP-TLS Start response)
@@ -1879,48 +1926,117 @@ pub mod eap_tls {
             ))
         }
 
-        /// Verify client certificate identity matches EAP identity
+        /// Match the peer's end-entity certificate against the EAP identity.
         ///
-        /// For mutual TLS, this checks that the certificate's Subject CN
-        /// or SubjectAltName matches the provided EAP identity.
+        /// RFC 5216 §5.2: the Peer-Id comes from the certificate's
+        /// subjectAltName, or from the subject name when it has none. The
+        /// rules (see [`match_peer_identity`] for the full list):
+        ///
+        /// * `rfc822Name` and UPN otherName (1.3.6.1.4.1.311.20.2.3) entries
+        ///   are compared with an identity of the form `local@domain`: local
+        ///   part exact, domain ASCII case-insensitive.
+        /// * `dNSName` entries are compared with an identity without `@`,
+        ///   ASCII case-insensitive; wildcards never match.
+        /// * The Subject CN is used only when the certificate has no
+        ///   `rfc822Name`, `dNSName` or UPN entry, and then must be the only
+        ///   CN and equal the identity exactly. This is RFC 5216 §5.2 /
+        ///   RFC 9190 §2.2 local policy modelled on RFC 6125 §6.4.4 (RFC 9525
+        ///   §6.3); URI, SRV, IP and other SAN types do not block it.
+        /// * No realm stripping, decoration removal or substring matching.
+        ///
+        /// This is the named path only; an anonymous outer identity is bound
+        /// with [`Self::bind_anonymous_peer`] instead.
+        ///
+        /// Returns `Ok(NoMatch(NoPeerCertificate))` when the peer presented
+        /// no certificate. Only `Ok(Matched(_))` may lead to an accept;
+        /// callers reject on every other outcome, including `Err`.
+        pub fn peer_identity(&self, identity: &str) -> Result<PeerIdentity, PeerIdentityError> {
+            let Some(certs) = self.connection.as_ref().and_then(|c| c.peer_certificates()) else {
+                return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
+            };
+            // The first certificate is the end-entity certificate.
+            match certs.first() {
+                Some(end_entity) => match_peer_identity(end_entity.as_ref(), identity),
+                None => Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)),
+            }
+        }
+
+        /// Bind an anonymous outer identity (`@realm`, `anonymous@realm`) to
+        /// the peer's certificate and store the resulting Peer-Id.
+        ///
+        /// RFC 9190 §2.1.8: EAP-TLS 1.3 implementations MUST support
+        /// anonymous NAIs; RFC 9190 §2.2: the outer identity is then not used
+        /// for authorization, the certificate Peer-Id is (RFC 5216 §5.2).
+        /// `realm` is the realm of [`OuterIdentity::Anonymous`].
+        ///
+        /// Order: any stored Peer-Id is cleared; no or empty certificate
+        /// chain → `NoMatch(NoPeerCertificate)` (a certificate is always
+        /// required here, whatever [`Self::client_cert_required`] says); a
+        /// conversation that is not TLS 1.3 → `NoMatch(AnonymousRequiresTls13)`
+        /// (in TLS 1.2 the Certificate travels in clear, so there is no
+        /// privacy to gain); otherwise [`match_anonymous_peer_identity`]
+        /// against the end-entity certificate. The Peer-Id is stored only on
+        /// `Matched`, and is then returned by [`Self::authorized_identity`].
+        ///
+        /// This method does not check [`Self::allow_anonymous_identity`]:
+        /// the caller is the policy point. Callers reject on every outcome
+        /// but `Ok(Matched(_))`.
+        pub fn bind_anonymous_peer(
+            &mut self,
+            realm: &str,
+        ) -> Result<PeerIdentity, PeerIdentityError> {
+            self.authorized_identity = None;
+            let Some(certs) = self.connection.as_ref().and_then(|c| c.peer_certificates()) else {
+                return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
+            };
+            let Some(end_entity) = certs.first() else {
+                return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
+            };
+            if !self.is_tls13() {
+                return Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRequiresTls13));
+            }
+            match match_anonymous_peer_identity(end_entity.as_ref(), realm)? {
+                AnonymousPeerIdentity::Matched(peer_id) => {
+                    let by = peer_id.matched_by();
+                    self.authorized_identity = Some(peer_id);
+                    Ok(PeerIdentity::Matched(by))
+                }
+                AnonymousPeerIdentity::NoMatch(reason) => Ok(PeerIdentity::NoMatch(reason)),
+            }
+        }
+
+        /// The Peer-Id stored by [`Self::bind_anonymous_peer`]: the identity
+        /// to authorize, audit and return as User-Name. `None` on the named
+        /// path, where the authorized identity is the RADIUS User-Name.
+        pub fn authorized_identity(&self) -> Option<&str> {
+            self.authorized_identity
+                .as_ref()
+                .map(AuthenticatedPeerId::as_str)
+        }
+
+        /// Verify that the client certificate identifies the EAP identity.
+        ///
+        /// A boolean wrapper over [`Self::peer_identity`], which applies
+        /// RFC 5216 §5.2 SubjectAltName matching with a strict Subject CN
+        /// fallback. Named path only: an anonymous NAI never matches here
+        /// (see [`Self::bind_anonymous_peer`]).
         ///
         /// # Arguments
-        /// * `expected_identity` - Expected identity from EAP-Identity
+        /// * `expected_identity` - The identity the server authorizes as:
+        ///   the RADIUS User-Name (RFC 3579 §2.1), which the NAS copies from
+        ///   the EAP-Response/Identity but which may differ from it
         ///
         /// # Returns
-        /// * `Ok(true)` - Certificate identity matches
-        /// * `Ok(false)` - Certificate identity doesn't match
-        /// * `Err(_)` - Error parsing certificate
+        /// * `Ok(true)` - The certificate identifies `expected_identity`
+        /// * `Ok(false)` - No certificate, or it names a different identity
+        /// * `Err(_)` - The certificate is unusable for identity (unparsable,
+        ///   duplicate or unknown critical extension, malformed SAN). The
+        ///   error carries only a static reason code, never certificate data.
         pub fn verify_peer_identity(&self, expected_identity: &str) -> Result<bool, EapError> {
-            use x509_parser::prelude::*;
-
-            let peer_certs = match self.get_peer_certificates() {
-                Some(certs) if !certs.is_empty() => certs,
-                _ => return Ok(false), // No peer cert
-            };
-
-            // Parse the first certificate (end-entity certificate)
-            let (_, cert) = X509Certificate::from_der(&peer_certs[0]).map_err(|e| {
-                EapError::CertificateError(format!("Failed to parse peer certificate: {}", e))
-            })?;
-
-            // Extract Subject CN
-            let subject_cn = cert
-                .subject()
-                .iter_common_name()
-                .next()
-                .and_then(|cn| cn.as_str().ok())
-                .unwrap_or("");
-
-            // Check if CN matches identity
-            if subject_cn == expected_identity {
-                return Ok(true);
+            match self.peer_identity(expected_identity) {
+                Ok(outcome) => Ok(outcome.is_matched()),
+                Err(e) => Err(EapError::CertificateError(e.as_str().into())),
             }
-
-            // TODO: Also check SubjectAltName for email/DNS matches
-            // For now, just check CN
-
-            Ok(false)
         }
     }
 
@@ -4559,6 +4675,39 @@ mod tests {
             let result = server.verify_peer_identity("test@example.com");
             assert!(result.is_ok());
             assert!(!result.unwrap());
+            assert_eq!(
+                server.peer_identity("test@example.com"),
+                Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate))
+            );
+        }
+
+        #[test]
+        fn bind_anonymous_peer_without_certificate() {
+            use rustls::ServerConfig;
+            use std::sync::Arc;
+
+            let config = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+
+            let mut server = EapTlsServer::new(Arc::new(config));
+            assert!(!server.allow_anonymous_identity());
+            server.set_allow_anonymous_identity(true);
+            assert!(server.allow_anonymous_identity());
+            // A certificate is required on the anonymous path even when the
+            // configuration does not require one.
+            assert!(!server.client_cert_required());
+            assert_eq!(
+                server.bind_anonymous_peer("usg.test"),
+                Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate))
+            );
+            assert_eq!(server.authorized_identity(), None);
+            server.initialize_connection().unwrap();
+            assert_eq!(
+                server.bind_anonymous_peer("usg.test"),
+                Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate))
+            );
+            assert_eq!(server.authorized_identity(), None);
         }
     }
 }
@@ -4577,3 +4726,9 @@ mod tests {
 /// - Protected Access Credential (PAC) support for fast reconnect
 #[cfg(feature = "tls")]
 pub mod eap_teap;
+
+/// EAP-TLS peer identity binding: match the peer certificate's
+/// SubjectAltName (or, for SAN-less certificates, Subject CN) against the EAP
+/// identity (RFC 5216 §5.2).
+#[cfg(feature = "tls")]
+pub mod peer_identity;

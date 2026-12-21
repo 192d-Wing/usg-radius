@@ -25,6 +25,24 @@ pub enum RoutingDecision {
     Reject,
 }
 
+/// The User-Name to forward when the realm is stripped, or `None` to forward
+/// the original User-Name unchanged.
+///
+/// RFC 2865 §5.1: User-Name has Length >= 3, so at least one octet of value;
+/// RFC 8044 §3.4-3.5: zero-length text and string attributes MUST NOT be sent.
+/// A privacy NAI such as `@realm` (RFC 7542 §2.4, RFC 9190 §2.1.8) has an
+/// empty user part, so stripping it would put an invalid empty User-Name on
+/// the wire. Forward it as received instead; the home server sees the realm.
+fn stripped_user_name(username: &str) -> Option<String> {
+    let stripped = strip_realm(username);
+    if stripped.is_empty() {
+        debug!("Realm not stripped: the user part is empty");
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
 /// Router
 pub struct Router {
     /// Configured realms (in order of priority)
@@ -88,7 +106,7 @@ impl Router {
                     match configured_realm.pool.select_server() {
                         Some(home_server) => {
                             let stripped_username = if configured_realm.strip_realm {
-                                Some(strip_realm(&username))
+                                stripped_user_name(&username)
                             } else {
                                 None
                             };
@@ -308,6 +326,59 @@ mod tests {
             }
             _ => panic!("Expected Proxy decision"),
         }
+    }
+
+    /// RFC 2865 §5.1: stripping `@realm` would forward an empty User-Name,
+    /// so the router leaves it unstripped.
+    #[test]
+    fn test_router_strip_realm_keeps_empty_user_part_unstripped() {
+        let pool = create_test_pool("example_pool", "example_server");
+        let realm_config = RealmConfig {
+            name: "example.com".to_string(),
+            match_config: RealmMatchConfig {
+                match_type: "suffix".to_string(),
+                pattern: "example.com".to_string(),
+            },
+            pool: "example_pool".to_string(),
+            strip_realm: true,
+        };
+        let realm = Realm::new(realm_config, pool).unwrap();
+        let router = Router::new(vec![realm], None);
+
+        match router.route_request(&create_test_request("@example.com")) {
+            RoutingDecision::Proxy {
+                home_server,
+                stripped_username,
+            } => {
+                assert_eq!(home_server.name, "example_server");
+                assert_eq!(
+                    stripped_username, None,
+                    "an empty user part must not be stripped"
+                );
+            }
+            _ => panic!("Expected Proxy decision"),
+        }
+
+        match router.route_request(&create_test_request("user@example.com")) {
+            RoutingDecision::Proxy {
+                stripped_username, ..
+            } => assert_eq!(stripped_username.as_deref(), Some("user")),
+            _ => panic!("Expected Proxy decision"),
+        }
+    }
+
+    #[test]
+    fn test_stripped_user_name() {
+        assert_eq!(stripped_user_name("@example.com"), None);
+        assert_eq!(stripped_user_name("CORP\\"), None);
+        assert_eq!(
+            stripped_user_name("user@example.com").as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            stripped_user_name("plainuser").as_deref(),
+            Some("plainuser")
+        );
     }
 
     #[test]

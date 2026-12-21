@@ -419,7 +419,15 @@ async fn main() {
                     );
                 }
                 if eap_cfg.enable_tls {
-                    info!("EAP-TLS enabled (cert: {})", eap_cfg.tls.cert_path);
+                    info!(
+                        "EAP-TLS enabled (cert: {}, anonymous NAI {})",
+                        eap_cfg.tls.cert_path,
+                        if eap_cfg.tls.allow_anonymous_identity {
+                            "allowed"
+                        } else {
+                            "not allowed"
+                        }
+                    );
                 }
                 if let Some(rev) = &eap_cfg.tls.revocation {
                     info!(

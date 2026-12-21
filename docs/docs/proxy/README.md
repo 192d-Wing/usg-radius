@@ -219,6 +219,12 @@ Three match types are supported:
    - Matches: `user@sub.example.com`
    - Doesn't match: `user@example.com` (no subdomain)
 
+Exact and suffix matching compare octets, so they are case-sensitive:
+`user@EXAMPLE.com` does not match the pattern `example.com`. Configure the
+realm in the case your supplicants send (an EAP-TLS home server compares the
+realm of an anonymous NAI case-insensitively, but the proxy must route it
+first).
+
 ### Username Formats
 
 The proxy supports two standard username formats:
@@ -234,6 +240,13 @@ When `strip_realm` is enabled, the realm is removed before forwarding:
 - `GUEST\john` → `john`
 
 This is useful when the home server doesn't need the realm information.
+
+A User-Name whose user part is empty (`@corp.example.com`, `GUEST\`) is
+forwarded unchanged, because stripping it would leave an empty User-Name,
+which RFC 2865 §5.1 forbids *(unreleased; before, an empty User-Name was
+forwarded)*. Do not enable `strip_realm` on a realm that carries anonymous
+EAP-TLS identities (RFC 9190 §2.1.8): `anonymous@corp.example.com` would reach
+the home server as `anonymous` and be rejected (`anonymous_realm_missing` when the home server allows anonymous identities).
 
 ### Load Balancing Strategies
 

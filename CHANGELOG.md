@@ -295,6 +295,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated secret containing `${+/=}`), which used to fail to load, is now
   kept literally. A secret that must contain `${NAME}` literally has to be
   supplied through an environment variable.
+- **EAP-TLS binds the User-Name to the certificate's SubjectAltName (RFC
+  5216 §5.2, RFC 9190 §2.2).** `verify_peer_identity` was documented as
+  "Subject CN or SubjectAltName" but compared only the first Subject CN, so
+  a certificate whose SAN named one user and whose CN named another
+  authenticated as the CN. The client certificate is now matched against
+  its rfc822Name, UPN (otherName 1.3.6.1.4.1.311.20.2.3) and dNSName
+  entries: exact match, fail closed, no substring, prefix or wildcard
+  matching. Mailbox local parts compare case-sensitively and domains and
+  dNSNames ASCII case-insensitively; IDNs match only as A-labels, and a
+  non-ASCII identity never matches a SAN. The Subject CN is used only when
+  the certificate has no rfc822Name, dNSName or UPN entry at all (URI, SRV,
+  iPAddress and directoryName SANs do not block it, so Intune-style device
+  certificates keep working) and the subject holds exactly one CN, equal
+  octet for octet. See *Changed* for the conversations this now rejects.
+  The check runs after the handshake and before the TLS 1.3 commitment
+  message and key export, and a rejected peer gets an Access-Reject.
+- **A required client certificate is enforced on the identity binding.**
+  With `eap.tls.require_client_cert = true`, a handshake that completes
+  without a peer certificate is now rejected (`no_peer_certificate`)
+  instead of skipping the identity check. rustls' mandatory client
+  verifier already refuses such a handshake, so this is defence in depth.
+  `require_client_cert = false` (server-authenticated only, the default) is
+  unchanged.
+- **Identity fields in the EAP-TLS and policy log lines are escaped
+  (CWE-117).** The peer-identity reject warning, the EAP-TLS success debug
+  line, the "Authentication successful" line's new `authorized_identity`
+  field and the policy-deny warning pass the User-Name through `LogEscaped`,
+  so a crafted identity cannot forge log lines. Reject lines carry only a
+  static reason code (`san_mismatch`, `cn_mismatch`, `anonymous_no_peer_id`,
+  ...) and the escaped User-Name; certificate SAN values and CNs are never
+  logged. Other `username` fields in `eap_auth.rs` are not yet escaped.
 
 ### Added
 
@@ -407,6 +438,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run.sh` and never committed. `INTEROP_SUITE=pg tests/interop/run.sh`
   runs only this scenario (`all`, the default, runs everything); CI's
   interop job runs all of it and uploads `postgres*.log` on failure.
+- **EAP-TLS anonymous NAI (RFC 9190 §2.1.8), opt-in.** With the new
+  `eap.tls.allow_anonymous_identity: true` a supplicant may send `@realm`
+  or `anonymous@realm` as its outer identity (wpa_supplicant
+  `anonymous_identity`), so its permanent identity travels only inside the
+  encrypted TLS 1.3 handshake. The certificate must carry exactly one
+  rfc822Name or UPN mailbox whose domain equals the outer realm (ASCII
+  case-insensitive, no subdomains); that mailbox is the Peer-Id (RFC 9190
+  §2.1.7) and the authorized identity: attribute lookup, policy and audit
+  use it, and the Access-Accept carries exactly one User-Name set to it
+  (RFC 2865 §5.1), which the NAS should use for accounting. The Subject CN
+  and dNSName entries never qualify. TLS 1.2, realm-less (`anonymous`, `@`),
+  wrong-realm, ambiguous and CN-only conversations are rejected with an
+  `anonymous_*` reason code. The default is `false`; `true` requires
+  `require_client_cert = true` and `ca_path`, and is refused under
+  `eap.teap_tls`. CUI (RFC 4372) is not implemented, and the Peer-Id
+  crosses RADIUS hops in the clear on UDP. Do not set `strip_realm` on a
+  proxy route for an anonymous-NAI realm. The EAP-TLS startup line now
+  says whether anonymous NAI is allowed. `examples/configs/eap-tls-revocation.json`
+  documents the key.
+- Interop scenarios 19–23 (eapol_test against the usg-radius home server):
+  an rfc822Name SAN that differs from the CN is accepted, a SAN naming
+  someone else is rejected even though the CN matches, a UPN with a
+  differently cased domain is accepted, and an anonymous NAI is bound to
+  the SAN mailbox directly and through the proxy (the Access-Accept
+  User-Name is the Peer-Id) and rejected for a wrong realm, a CN-only
+  certificate and TLS 1.2. Host-side checks assert the logged reason codes
+  and that no certificate identity reaches the logs (195 checks in all).
 
 ### Fixed
 
@@ -460,6 +518,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ProxyCache::insert` refused to replace an existing Proxy-State's entry
   when the cache was full, which the retry manager relies on to re-insert an
   entry before resending it.
+- **`strip_realm` no longer forwards an empty User-Name.** On a proxy route
+  with `strip_realm: true`, a User-Name with an empty user part (`@realm`,
+  `REALM\`) was stripped to an empty string, which RFC 2865 §5.1 forbids
+  and home servers reject. Such a User-Name is now forwarded unchanged.
+  `anonymous@realm` is still stripped to `anonymous`.
 
 ### Changed
 
@@ -640,6 +703,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PgConnectionConfig` and `PgTransportPool` are re-exported from
   `radius_server`. `Config::example()` no longer sets an accounting
   database.
+- **EAP-TLS rejects certificates it used to accept.** Because of the
+  SubjectAltName binding (see *Security*), these conversations now get an
+  Access-Reject: a certificate with an rfc822Name, UPN or dNSName SAN that
+  does not match the User-Name, even when the CN does (`san_mismatch`); a
+  CN-only certificate whose subject holds more than one CN (`cn_ambiguous`);
+  a certificate with a malformed SubjectAltName extension or entry, a
+  malformed UPN, a duplicate extension, or a critical extension that is
+  unrecognized or does not parse (`san_malformed`, `san_entry_invalid`,
+  `upn_malformed`, `duplicate_extension`, `unknown_critical_extension`).
+  With `allow_anonymous_identity` off, an anonymous outer identity is
+  rejected as `anonymous_identity_disabled` (was `san_mismatch` or
+  `cn_mismatch`). Before upgrading, check that each client certificate's
+  rfc822Name, UPN or dNSName equals the User-Name the NAS sends. A proxy
+  that rewrites or strips the realm in front of this server makes the
+  match fail. The accepted User-Name still goes to authorization,
+  accounting and backends as the NAS sent it, so backends keyed by
+  User-Name should compare the domain case-insensitively.
+- **EAP-TLS library API (breaking for library users).**
+  `AuthResult::Accept` has the new field
+  `authorized_identity: Option<String>` (its `Debug` output redacts it), and
+  `EapTlsConfig` has `allow_anonymous_identity`.
+  `EapTlsServer::verify_peer_identity` now returns `Err` carrying only a
+  static reason code. New API: the `radius_proto::eap::peer_identity`
+  module (`match_peer_identity`, `PeerIdentity`, `MatchedBy`,
+  `NoMatchReason`, `PeerIdentityError`, `UPN_OID`, `OuterIdentity`,
+  `classify_outer_identity`, `AuthenticatedPeerId`,
+  `AnonymousPeerIdentity`, `match_anonymous_peer_identity`, re-exported from
+  `eap_tls`); `EapTlsServer::{peer_identity, set_client_cert_required,
+  client_cert_required, set_allow_anonymous_identity,
+  allow_anonymous_identity, bind_anonymous_peer, authorized_identity}`; and
+  `EapAuthHandler::{configure_tls_with_client_auth,
+  set_tls_allow_anonymous_identity}`. `configure_tls_with_server_config`
+  keeps its signature and registers an optional client certificate.
 
 ### Deprecated
 

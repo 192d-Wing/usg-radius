@@ -3,7 +3,12 @@
 # server certificates (FreeRADIUS home server, usg-radius home server; the
 # FreeRADIUS one also serves its RadSec listener), one RadSec client certificate
 # for the usg-radius proxy (usg-proxy, EKU clientAuth), three EAP-TLS client
-# certificates whose CN is the EAP identity each run uses, a CRL from the CA
+# certificates whose CN is the EAP identity each run uses, three EAP-TLS client
+# certificates with a SubjectAltName for the peer identity scenarios (19-21:
+# client-usg-san with an rfc822Name equal to the identity and an unrelated CN,
+# client-usg-san-mismatch whose CN equals the identity but whose rfc822Name
+# names someone else, client-usg-upn with a UPN otherName whose domain differs
+# in case from the identity), a CRL from the CA
 # that revokes one of them (client-usg-revoked), and a forged CRL
 # (ca-wrongkey.crl) that names the CA as issuer and revokes nothing but is
 # signed by a different key. For the PostgreSQL TLS scenario (18) it also
@@ -24,11 +29,11 @@ out=${1:-$here/certs}
 mkdir -p "$out" && out=$(cd "$out" && pwd)
 days=${INTEROP_CERT_DAYS:-30}
 
-# usg-proxy.crt, ca-wrongkey.crl and pg-server.crt are the newest files in the
-# set: a certs/ dir from before any of them was added is regenerated instead of
-# reused.
+# usg-proxy.crt, ca-wrongkey.crl, pg-server.crt and client-usg-upn.crt are the
+# newest files in the set: a certs/ dir from before any of them was added is
+# regenerated instead of reused.
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
-    && [ -s "$out/pg-server.crt" ] \
+    && [ -s "$out/pg-server.crt" ] && [ -s "$out/client-usg-upn.crt" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -39,6 +44,10 @@ mkdir -p "$out"
 cd "$out"
 
 # openssl req -x509 -subj ... needs an extension file for SAN/EKU; write it once.
+# OpenSSL expands every ${ENV::...} in the file when it loads it, so each call
+# that reads ext.cnf needs SAN_DNS and SAN_VALUE set; SAN_VALUE gets a default.
+SAN_VALUE=unused
+export SAN_VALUE
 cat > ext.cnf <<'CNF'
 [ca]
 basicConstraints = critical, CA:TRUE
@@ -59,6 +68,24 @@ keyUsage = critical, digitalSignature
 extendedKeyUsage = clientAuth, 1.3.6.1.5.5.7.3.14
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
+
+# EAP-TLS peer identity in the SubjectAltName (RFC 5216 5.2): an rfc822Name,
+# or the Microsoft UPN otherName (1.3.6.1.4.1.311.20.2.3, [0] UTF8String).
+[client_san_email]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth, 1.3.6.1.5.5.7.3.14
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = email:${ENV::SAN_VALUE}
+
+[client_san_upn]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth, 1.3.6.1.5.5.7.3.14
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = otherName:1.3.6.1.4.1.311.20.2.3;UTF8:${ENV::SAN_VALUE}
 
 [pg_server]
 basicConstraints = CA:FALSE
@@ -86,6 +113,11 @@ issue() { # issue <name> <subject CN> <section>
     rm -f "$name.csr"
 }
 
+issue_san() { # issue_san <name> <subject CN> <section> <SAN value>
+    san_name=$1 san_cn=$2 san_section=$3 san_value=$4
+    SAN_VALUE=$san_value issue "$san_name" "$san_cn" "$san_section"
+}
+
 # Server certificates (SAN = the compose service name).
 issue freeradius-server freeradius server
 issue usg-home-server   usg-home   server
@@ -94,11 +126,21 @@ issue usg-home-server   usg-home   server
 # 2.3: mutual TLS). FreeRADIUS checks the chain against ca.crt, not the CN.
 issue usg-proxy usg-proxy client
 
-# Client certificates: CN must equal the EAP identity. usg-radius checks that
-# (EapTlsServer::verify_peer_identity); FreeRADIUS does not by default.
+# Client certificates without a SubjectAltName: the CN must equal the EAP
+# identity. usg-radius checks that (EapTlsServer::peer_identity, Subject CN
+# fallback); FreeRADIUS does not by default.
 issue client-freeradius eaptls@freeradius.test client
 issue client-usg        eaptls@usg.test        client
 issue client-usg-revoked revoked@usg.test      client
+
+# Client certificates with a SubjectAltName (scenarios 19-21). usg-radius takes
+# the peer identity from the SAN and ignores the CN once an rfc822Name, dNSName
+# or UPN is present (local policy under RFC 5216 5.2 / RFC 9190 2.2,
+# modelled on RFC 6125 6.4.4), so client-usg-san-mismatch is rejected
+# although its CN equals the identity it is used with.
+issue_san client-usg-san          "usg san test device"  client_san_email sanuser@usg.test
+issue_san client-usg-san-mismatch sanmismatch@usg.test   client_san_email someone-else@usg.test
+issue_san client-usg-upn          "usg upn test device"  client_san_upn   upnuser@USG.test
 
 # CRL: revoke client-usg-revoked. `openssl ca` needs a database and config even
 # for a CA whose certificates were issued with `openssl x509 -req`; it records

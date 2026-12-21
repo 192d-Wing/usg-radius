@@ -258,7 +258,17 @@ impl EapTlsServer {
     pub fn get_msk(&self) -> Option<&[u8; 64]>;
     pub fn get_emsk(&self) -> Option<&[u8; 64]>;
     pub fn get_peer_certificates(&self) -> Option<Vec<Vec<u8>>>;
+    pub fn is_tls13(&self) -> bool;
+    // Peer identity binding (RFC 5216 §5.2), see "Peer identity" below
+    pub fn set_client_cert_required(&mut self, required: bool);
+    pub fn client_cert_required(&self) -> bool;
+    pub fn peer_identity(&self, identity: &str) -> Result<PeerIdentity, PeerIdentityError>;
     pub fn verify_peer_identity(&self, expected_identity: &str) -> Result<bool, EapError>;
+    // Anonymous NAI (RFC 9190 §2.1.8)
+    pub fn set_allow_anonymous_identity(&mut self, allow: bool);
+    pub fn allow_anonymous_identity(&self) -> bool;
+    pub fn bind_anonymous_peer(&mut self, realm: &str) -> Result<PeerIdentity, PeerIdentityError>;
+    pub fn authorized_identity(&self) -> Option<&str>;
     pub fn context(&self) -> &EapTlsContext;
     pub fn context_mut(&mut self) -> &mut EapTlsContext;
 }
@@ -293,9 +303,12 @@ if tls_server.is_handshake_complete() {
     // Extract MSK/EMSK
     tls_server.extract_keys()?;
 
-    // Verify client certificate identity
-    if tls_server.verify_peer_identity("user@example.com")? {
-        println!("Client certificate matches identity");
+    // Verify client certificate identity (the RADIUS User-Name).
+    // Only Ok(Matched(_)) may lead to an accept.
+    match tls_server.peer_identity("user@example.com") {
+        Ok(PeerIdentity::Matched(by)) => println!("matched by {}", by.as_str()),
+        Ok(PeerIdentity::NoMatch(reason)) => return Err(reason.as_str().into()),
+        Err(e) => return Err(e.as_str().into()),
     }
 
     let msk = tls_server.get_msk().unwrap();
@@ -477,6 +490,52 @@ let key = load_private_key_from_pem("server-key.pem")?;
 validate_cert_key_pair(&certs[0], &key)?;
 println!("Certificate and key are valid!");
 ```
+
+---
+
+## Peer identity
+
+*(unreleased)* Module `radius_proto::eap::peer_identity` (feature `tls`),
+re-exported from `eap_tls`. The rules are in
+[EAP-TLS: Peer Identity Binding](../protocol/EAP-TLS.md#peer-identity-binding).
+
+```rust
+pub const UPN_OID: &[u64]; // 1.3.6.1.4.1.311.20.2.3
+
+pub fn match_peer_identity(cert_der: &[u8], identity: &str)
+    -> Result<PeerIdentity, PeerIdentityError>;
+
+pub enum PeerIdentity { Matched(MatchedBy), NoMatch(NoMatchReason) }
+#[non_exhaustive] pub enum MatchedBy { Rfc822Name, DnsName, Upn, SubjectCn }
+#[non_exhaustive] pub enum NoMatchReason { NoPeerCertificate, IdentityInvalid, SanMismatch,
+    CnAbsent, CnAmbiguous, CnInvalid, CnMismatch, AnonymousIdentityDisabled,
+    AnonymousRealmMissing, AnonymousRealmInvalid, AnonymousRequiresTls13,
+    AnonymousNoPeerId, AnonymousRealmMismatch, AnonymousPeerIdAmbiguous }
+#[non_exhaustive] pub enum PeerIdentityError { CertificateUnparsable, DuplicateExtension,
+    UnknownCriticalExtension, SanMalformed, SanEntryInvalid, UpnMalformed }
+
+// Anonymous NAI (RFC 9190 §2.1.8, RFC 7542 §2.4)
+pub fn classify_outer_identity(identity: &str) -> OuterIdentity<'_>;
+#[non_exhaustive] pub enum OuterIdentity<'a> { Named, Anonymous { realm: &'a str },
+    AnonymousWithoutRealm, AnonymousRealmInvalid }
+pub fn match_anonymous_peer_identity(cert_der: &[u8], realm: &str)
+    -> Result<AnonymousPeerIdentity, PeerIdentityError>;
+pub enum AnonymousPeerIdentity { Matched(AuthenticatedPeerId), NoMatch(NoMatchReason) }
+pub struct AuthenticatedPeerId { /* private */ } // as_str(), matched_by(); Debug redacted
+```
+
+- `MatchedBy`, `NoMatchReason` and `PeerIdentityError` have `as_str()`, a stable snake_case code (`rfc822_name`, `san_mismatch`, `upn_malformed`, ...) that contains no identity and is safe to log. Their `Debug` output carries no certificate data either; `OuterIdentity`'s and `AuthenticatedPeerId`'s `Debug` redact the realm and the Peer-Id.
+- `Ok(NoMatch(_))` means the certificate is well formed but does not identify the identity; `Err(_)` means it is unusable for identity. Callers must reject on both.
+- `EapTlsServer::peer_identity` applies `match_peer_identity` to the end-entity certificate; with no certificate it returns `Ok(NoMatch(NoPeerCertificate))`.
+- `EapTlsServer::verify_peer_identity` is a boolean wrapper: `Ok(true)` only for a match, `Ok(false)` for no certificate or no match, and `Err(EapError::CertificateError(code))` where `code` is the static `PeerIdentityError` code, never certificate text. Both functions handle named identities only; an anonymous NAI never matches.
+- `EapTlsServer::set_client_cert_required(true)` tells the caller to treat a missing certificate as a failure; the server's own caller rejects with `no_peer_certificate`.
+- `EapTlsServer::bind_anonymous_peer(realm)` clears any stored Peer-Id, requires a certificate (whatever `client_cert_required` says) and TLS 1.3, then runs `match_anonymous_peer_identity`; on `Matched` the Peer-Id is stored and returned by `authorized_identity()`. It does not check `allow_anonymous_identity()`: the caller is the policy point.
+
+In `radius-server`:
+
+- `EapAuthHandler::configure_tls_with_client_auth(realm, server_config, client_cert_required)` registers a TLS configuration and whether it requires client certificates (`configure_tls_with_server_config` keeps meaning "optional").
+- `EapAuthHandler::set_tls_allow_anonymous_identity(realm, allow) -> Result<(), String>` enables the anonymous NAI mode for a registered realm; it fails for an unregistered realm and for `allow = true` on a realm that does not require client certificates.
+- `AuthResult::Accept` has the field `authorized_identity: Option<String>`: the identity the server authorizes, audits and returns as User-Name instead of the request's User-Name. Only the EAP-TLS anonymous path sets it; `Debug` redacts it.
 
 ---
 

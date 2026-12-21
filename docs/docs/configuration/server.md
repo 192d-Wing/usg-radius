@@ -589,6 +589,7 @@ store for TEAP's inner Basic-Password-Auth.
       "key_path": "/etc/radius/eap/server.key",
       "ca_path": "/etc/radius/eap/supplicant-ca.pem",
       "require_client_cert": true,
+      "allow_anonymous_identity": false,
       "revocation": {
         "mode": "crl_only",
         "on_error": "fail_closed",
@@ -614,10 +615,44 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `cert_path` | String | required | PEM server certificate chain presented to supplicants |
 | `key_path` | String | required | PEM private key for `cert_path` |
 | `ca_path` | String | none | PEM CA bundle used to verify supplicant certificates |
-| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS). EAP-TLS deployments set this to `true` |
+| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only |
 | `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json` |
+| `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`; not allowed under `eap.teap_tls` |
 
 The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS.
+
+**Peer identity** *(unreleased)*. With `require_client_cert: true`, a
+conversation is accepted only if the supplicant certificate identifies the
+User-Name: an rfc822Name or UPN SAN equal to `local@domain` (local part exact,
+domain case-insensitive), a dNSName SAN equal to a host-name User-Name
+(case-insensitive), or, only when the certificate has none of those SANs, a
+single Subject CN equal to the User-Name. A handshake that ends without a
+client certificate is rejected (`no_peer_certificate`). Each reject is logged
+with a reason code; see
+[EAP-TLS: Peer Identity Binding](../protocol/EAP-TLS.md#peer-identity-binding).
+The accepted User-Name reaches backends as the NAS sent it, so a backend keyed
+by User-Name should compare case-insensitively. Every CA in `ca_path` can
+assert any user's identity.
+
+**`allow_anonymous_identity`** *(unreleased)*. Off by default. With the option
+off, an anonymous outer identity is rejected (`anonymous_identity_disabled`);
+a deployment serving RFC 9190 peers that hide their identity must enable it.
+With it on, a TLS 1.3 conversation whose User-Name is `@realm` or
+`anonymous@realm` (`anonymous` in any case; the realm an ASCII domain with at
+least two labels) is accepted when the certificate carries exactly one
+distinct rfc822Name or UPN whose domain equals the realm. That mailbox (domain
+lowercased) is the identity the server looks attributes up for, evaluates
+policy on, audits, and returns as the Access-Accept User-Name. Other outer
+forms (`anon@realm`, encrypted usernames) are treated as named identities.
+Rejects: `anonymous_realm_missing`, `anonymous_realm_invalid`,
+`anonymous_requires_tls13` (TLS 1.2), `anonymous_no_peer_id` (no eligible
+rfc822Name/UPN, for example a CN-only certificate),
+`anonymous_realm_mismatch`, `anonymous_peer_id_ambiguous`. The NAS must reuse
+the Access-Accept User-Name in its Accounting-Requests to account by the
+Peer-Id (there is no Chargeable-User-Identity support), and the Peer-Id
+travels in the Access-Accept in clear on UDP hops. Do not set `strip_realm`
+on a proxy realm that carries anonymous NAIs. The startup line
+`EAP-TLS enabled` states whether anonymous NAI is allowed.
 
 ### eap.teap_tls
 
@@ -628,6 +663,9 @@ only and the user with a password inside it; `require_client_cert: false`
 makes the tunnel server-authenticated. Omitted, TEAP shares `eap.tls`,
 including its `require_client_cert`. The same validation applies (a
 `revocation` block needs `require_client_cert: true` and `ca_path`).
+`allow_anonymous_identity` is refused here: EAP-TEAP does not bind the
+outer identity, and authorizes the outer User-Name as sent. A TEAP Phase 1
+client certificate is verified but not bound to any identity.
 
 ### eap.enable_tls
 
@@ -966,7 +1004,13 @@ Error: eap.session_idle_timeout_secs must be at least 1
 
 `eap.max_sessions: 0` is rejected the same way, and `eap.tls.revocation`
 without `require_client_cert: true` and `ca_path` is rejected because there
-would be no supplicant certificate to check.
+would be no supplicant certificate to check. The same goes for
+`eap.tls.allow_anonymous_identity` *(unreleased)*:
+
+```plain
+Error: eap.tls.allow_anonymous_identity requires eap.tls.require_client_cert = true and eap.tls.ca_path (the Peer-Id comes from the client certificate)
+Error: eap.teap_tls.allow_anonymous_identity is not supported: EAP-TEAP does not bind the outer identity
+```
 
 ## Environment Variables
 

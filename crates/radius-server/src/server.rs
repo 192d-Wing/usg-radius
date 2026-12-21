@@ -5,6 +5,7 @@ use crate::cache::{
     Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
 };
 use crate::config::{AccountingPort, AccountingPortMode, Config};
+use crate::ldap_auth::LogEscaped;
 use crate::proxy::ProxyConfig;
 use crate::proxy::handler::ProxyHandler;
 use crate::proxy::pool::HomeServerPool;
@@ -290,9 +291,16 @@ pub enum AuthResult {
     /// the transport (per-client for UDP, `"radsec"` for RadSec) and the
     /// Request Authenticator — neither of which the handler needs to know.
     /// `None` for methods without key material (PAP/CHAP).
+    ///
+    /// `authorized_identity` is the identity the handler authenticated when
+    /// it differs from the request's User-Name (an EAP-TLS anonymous NAI's
+    /// certificate Peer-Id, RFC 9190 §2.1.8). When `Some`, the server
+    /// authorizes, audits and returns it as User-Name in the Access-Accept
+    /// (RFC 9190 §2.2, RFC 2865 §5.1); `None` means the request's User-Name.
     Accept {
         attributes: Vec<Attribute>,
         msk: Option<Vec<u8>>,
+        authorized_identity: Option<String>,
     },
     /// Authentication failed
     Reject,
@@ -312,14 +320,30 @@ pub enum AuthResult {
     Discard,
 }
 
-/// Prints the MSK's length, never its octets (keys stay out of `Debug`).
+/// Prints the MSK's length, never its octets (keys stay out of `Debug`), and
+/// whether an authorized identity is present, never its value.
 impl std::fmt::Debug for AuthResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AuthResult::Accept { attributes, msk } => f
+            AuthResult::Accept {
+                attributes,
+                msk,
+                authorized_identity,
+            } => f
                 .debug_struct("Accept")
                 .field("attributes", attributes)
                 .field("msk_len", &msk.as_ref().map(|k| k.len()))
+                .field(
+                    "authorized_identity",
+                    &format_args!(
+                        "{}",
+                        if authorized_identity.is_some() {
+                            "Some(<redacted>)"
+                        } else {
+                            "None"
+                        }
+                    ),
+                )
                 .finish(),
             AuthResult::Reject => f.write_str("Reject"),
             AuthResult::Challenge {
@@ -338,13 +362,14 @@ impl std::fmt::Debug for AuthResult {
 }
 
 impl AuthResult {
-    /// Shorthand for `AuthResult::Accept { attributes: vec![], msk: None }` —
-    /// use when the response carries no protocol-specific attributes or key
-    /// material (typical PAP/CHAP).
+    /// Shorthand for `AuthResult::Accept { attributes: vec![], msk: None,
+    /// authorized_identity: None }` — use when the response carries no
+    /// protocol-specific attributes or key material (typical PAP/CHAP).
     pub fn accept() -> Self {
         AuthResult::Accept {
             attributes: Vec::new(),
             msk: None,
+            authorized_identity: None,
         }
     }
 }
@@ -1862,39 +1887,127 @@ impl RadiusServer {
             AuthResult::Accept {
                 attributes: extra_attrs,
                 msk,
+                authorized_identity,
             } => {
-                info!(
-                    username = %username,
-                    client_ip = %source_ip,
-                    request_id = request.identifier,
-                    "Authentication successful"
-                );
+                // RFC 9190 §2.2: when the handler authenticated an identity
+                // other than the outer User-Name (an EAP-TLS anonymous NAI),
+                // that identity, not the outer one, is what is authorized,
+                // looked up, evaluated by policy and audited.
+                let auth_user: &str = authorized_identity.as_deref().unwrap_or(&username);
 
-                // Audit log authentication success
                 let client_name = config
                     .config
                     .as_ref()
                     .and_then(|c| c.find_client(source_ip))
                     .and_then(|client| client.name.clone());
+                let failure_entry = |detail: &'static str| {
+                    AuditEntry::new(AuditEventType::AuthFailure)
+                        .with_username(auth_user)
+                        .with_client_ip(source_ip)
+                        .with_request_id(request.identifier)
+                        .with_client_name(
+                            client_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                        )
+                        .with_details(detail)
+                };
 
-                config
-                    .audit_logger
-                    .log(
-                        AuditEntry::new(AuditEventType::AuthSuccess)
-                            .with_username(&username)
-                            .with_client_ip(source_ip)
-                            .with_request_id(request.identifier)
-                            .with_client_name(
-                                client_name.clone().unwrap_or_else(|| "unknown".to_string()),
-                            ),
-                    )
-                    .await;
+                // Encode the Accept attributes that can fail closed before
+                // anything records a success (NIST SP 800-53 AU-3): a request
+                // that ends here sends no Accept, so its audit trail must show
+                // a failure, not an AuthSuccess.
+                //
+                // RFC 2548 §2.4: hand the EAP MSK to the NAS as MS-MPPE-Recv-Key /
+                // MS-MPPE-Send-Key. The keys are encrypted under this request's
+                // authenticator and the transport's shared secret, so this is
+                // the one place with everything needed. A key-deriving method
+                // whose keys cannot be encoded must not yield a usable
+                // session — fail the request rather than send a keyless Accept
+                // that would strand the supplicant in the 4-way handshake.
+                let mppe_attrs = match msk {
+                    Some(msk) => match MppeKeys::from_msk(&msk)
+                        .and_then(|keys| keys.to_attributes(secret, &request.authenticator))
+                    {
+                        Ok(attrs) => attrs,
+                        Err(e) => {
+                            error!(
+                                username = %username,
+                                error = %e,
+                                "Failed to encode MS-MPPE keys for Access-Accept"
+                            );
+                            config
+                                .audit_logger
+                                .log(failure_entry(
+                                    "access-accept not sent: MS-MPPE keys not encodable",
+                                ))
+                                .await;
+                            return Err(ServerError::AuthFailed);
+                        }
+                    },
+                    None => Vec::new(),
+                };
+
+                // RFC 2865 §5.1: User-Name carries at least one and at most 253
+                // octets. The authorized identity is returned to the NAS as
+                // User-Name below; one that cannot be encoded fails closed.
+                let peer_id_attr = match authorized_identity.as_deref() {
+                    Some(peer_id) => {
+                        match Attribute::string(AttributeType::UserName as u8, peer_id) {
+                            Ok(attr) => Some(attr),
+                            Err(_) => {
+                                error!(
+                                    username = %username,
+                                    "Failed to encode the authorized identity as User-Name for Access-Accept"
+                                );
+                                config
+                                    .audit_logger
+                                    .log(failure_entry(
+                                        "access-accept not sent: authorized identity not encodable",
+                                    ))
+                                    .await;
+                                return Err(ServerError::AuthFailed);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
+                if let Some(peer_id) = authorized_identity.as_deref() {
+                    info!(
+                        username = %username,
+                        authorized_identity = %LogEscaped(peer_id),
+                        client_ip = %source_ip,
+                        request_id = request.identifier,
+                        "Authentication successful"
+                    );
+                } else {
+                    info!(
+                        username = %username,
+                        client_ip = %source_ip,
+                        request_id = request.identifier,
+                        "Authentication successful"
+                    );
+                }
+
+                // Audit log authentication success
+                let mut success = AuditEntry::new(AuditEventType::AuthSuccess)
+                    .with_username(auth_user)
+                    .with_client_ip(source_ip)
+                    .with_request_id(request.identifier)
+                    .with_client_name(client_name.clone().unwrap_or_else(|| "unknown".to_string()));
+                if authorized_identity.is_some() {
+                    // The earlier AuthAttempt record carries the outer
+                    // User-Name; they correlate on request_id / client_ip.
+                    success = success
+                        .with_details("eap-tls anonymous NAI; authorized as certificate Peer-Id");
+                }
+                config.audit_logger.log(success).await;
 
                 // Create Access-Accept response
                 let mut response = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
 
-                // Add attributes from auth handler
-                for attr in config.auth_handler.get_accept_attributes(&username) {
+                // Add attributes from auth handler, keyed by the authorized
+                // identity.
+                for attr in config.auth_handler.get_accept_attributes(auth_user) {
                     response.add_attribute(attr);
                 }
 
@@ -1904,27 +2017,10 @@ impl RadiusServer {
                     response.add_attribute(attr);
                 }
 
-                // RFC 2548 §2.4: hand the EAP MSK to the NAS as MS-MPPE-Recv-Key /
-                // MS-MPPE-Send-Key. The keys are encrypted under this request's
-                // authenticator and the transport's shared secret, so this is
-                // the one place with everything needed. A key-deriving method
-                // whose keys cannot be encoded must not yield a usable
-                // session — fail the request rather than send a keyless Accept
-                // that would strand the supplicant in the 4-way handshake.
-                if let Some(msk) = msk {
-                    let attrs = MppeKeys::from_msk(&msk)
-                        .and_then(|keys| keys.to_attributes(secret, &request.authenticator))
-                        .map_err(|e| {
-                            error!(
-                                username = %username,
-                                error = %e,
-                                "Failed to encode MS-MPPE keys for Access-Accept"
-                            );
-                            ServerError::AuthFailed
-                        })?;
-                    for attr in attrs {
-                        response.add_attribute(attr);
-                    }
+                // RFC 2548 §2.4: the MS-MPPE-Recv-Key / MS-MPPE-Send-Key
+                // attributes encoded above.
+                for attr in mppe_attrs {
+                    response.add_attribute(attr);
                 }
 
                 // Phase 2b: enforce the authorization policy. Only active when a
@@ -1942,7 +2038,7 @@ impl RadiusServer {
                         if guard.policy_sets.is_empty() {
                             None
                         } else {
-                            let ctx = crate::policy_enforce::request_context(request, &username);
+                            let ctx = crate::policy_enforce::request_context(request, auth_user);
                             Some(guard.evaluate(&ctx))
                         }
                     };
@@ -1950,7 +2046,7 @@ impl RadiusServer {
                         match decision.effect {
                             crate::policy::Effect::Reject => {
                                 warn!(
-                                    username = %username,
+                                    username = %LogEscaped(auth_user),
                                     reason = %decision.reason,
                                     "Authorization policy denied access"
                                 );
@@ -1964,7 +2060,7 @@ impl RadiusServer {
                                     .audit_logger
                                     .log(
                                         AuditEntry::new(AuditEventType::AuthFailure)
-                                            .with_username(&username)
+                                            .with_username(auth_user)
                                             .with_client_ip(source_ip)
                                             .with_request_id(request.identifier)
                                             .with_client_name(
@@ -2027,6 +2123,21 @@ impl RadiusServer {
                             }
                         }
                     }
+                }
+
+                // RFC 2865 §5.1: an Access-Accept MAY carry User-Name, and the
+                // NAS SHOULD use it in its Accounting-Requests. When the
+                // authorized identity differs from the outer one, send exactly
+                // one User-Name, equal to it: a backend or handler attribute
+                // cannot inject or override it. Done after policy; a policy
+                // reject replaced the response and carries no Peer-Id.
+                if let Some(attr) = peer_id_attr
+                    && response.code == Code::AccessAccept
+                {
+                    response
+                        .attributes
+                        .retain(|a| a.attr_type != AttributeType::UserName as u8);
+                    response.add_attribute(attr);
                 }
 
                 copy_proxy_state(request, &mut response);
@@ -2888,15 +2999,33 @@ mod tests {
         }
     }
 
+    /// `Debug` of an Accept says whether an authorized identity is present,
+    /// never its value.
+    #[test]
+    fn auth_result_debug_redacts_authorized_identity() {
+        let peer_id = format!("{}@{}", "peer", "usg.test");
+        let accept = AuthResult::Accept {
+            attributes: Vec::new(),
+            msk: None,
+            authorized_identity: Some(peer_id.clone()),
+        };
+        let shown = format!("{accept:?}");
+        assert!(shown.contains("authorized_identity: Some(<redacted>)"));
+        assert!(!shown.contains(&peer_id));
+        assert!(!shown.contains('@'));
+    }
+
     /// `Debug` of an Accept shows the MSK's length, never its octets.
     #[test]
     fn auth_result_debug_redacts_the_msk() {
         let accept = AuthResult::Accept {
             attributes: Vec::new(),
             msk: Some(vec![0xAB; 64]),
+            authorized_identity: None,
         };
         let shown = format!("{accept:?}");
         assert!(shown.contains("msk_len: Some(64)"), "{shown}");
+        assert!(shown.contains("authorized_identity: None"), "{shown}");
         assert!(!shown.contains("171"), "{shown}");
         assert_eq!(format!("{:?}", AuthResult::Discard), "Discard");
     }
@@ -4369,5 +4498,473 @@ mod tests {
         );
         assert_eq!(cfg.rate_limiter.get_connection_count(nas_addr.ip()), 0);
         drop(held);
+    }
+
+    // --- EAP-TLS anonymous NAI: authorized identity (RFC 9190 §2.2) ---
+
+    /// An EAP handler stand-in that accepts every request with a fixed
+    /// authorized identity (or none), and whose `get_accept_attributes`
+    /// records the identity it is asked about and returns a Filter-Id
+    /// derived from it plus a stray User-Name.
+    struct PeerIdHandler {
+        authorized_identity: Option<String>,
+        looked_up: std::sync::Mutex<Vec<String>>,
+        /// When set, the handler's own Accept attributes also carry a
+        /// User-Name (as an inner method could), which must not survive.
+        inner_user_name: bool,
+        /// MSK the Accept carries (none by default).
+        msk: Option<Vec<u8>>,
+    }
+
+    impl PeerIdHandler {
+        fn new(authorized_identity: Option<String>) -> Self {
+            PeerIdHandler {
+                authorized_identity,
+                looked_up: std::sync::Mutex::new(Vec::new()),
+                inner_user_name: false,
+                msk: None,
+            }
+        }
+
+        fn with_msk(mut self, msk: Vec<u8>) -> Self {
+            self.msk = Some(msk);
+            self
+        }
+
+        fn with_inner_user_name(mut self) -> Self {
+            self.inner_user_name = true;
+            self
+        }
+    }
+
+    impl AuthHandler for PeerIdHandler {
+        fn authenticate(&self, _username: &str, _password: &str) -> bool {
+            false
+        }
+
+        fn authenticate_request_from(
+            &self,
+            request: &Packet,
+            _secret: &[u8],
+            _client: IpAddr,
+        ) -> AuthResult {
+            let eap_id = request
+                .find_attribute(AttributeType::EapMessage as u8)
+                .and_then(|a| a.value.get(1).copied())
+                .unwrap_or(0);
+            let success = radius_proto::eap::EapPacket::success(eap_id).to_bytes();
+            let mut attributes =
+                vec![Attribute::new(AttributeType::EapMessage as u8, success).unwrap()];
+            if self.inner_user_name {
+                attributes
+                    .push(Attribute::string(AttributeType::UserName as u8, "inner-value").unwrap());
+            }
+            AuthResult::Accept {
+                attributes,
+                msk: self.msk.clone(),
+                authorized_identity: self.authorized_identity.clone(),
+            }
+        }
+
+        fn get_accept_attributes(&self, username: &str) -> Vec<Attribute> {
+            self.looked_up.lock().unwrap().push(username.to_string());
+            // An identity too long for a Filter-Id simply gets none.
+            Attribute::string(AttributeType::FilterId as u8, format!("f-{username}"))
+                .into_iter()
+                .chain([Attribute::string(AttributeType::UserName as u8, "backend-value").unwrap()])
+                .collect()
+        }
+    }
+
+    const ANON_OUTER: &str = "@usg.test";
+
+    fn anon_peer_id() -> String {
+        format!("{}@{}", "sanuser", "usg.test")
+    }
+
+    /// Run one signed EAP Access-Request with User-Name `@usg.test` through
+    /// `handler`; returns the decoded reply, the audit records and the
+    /// secret.
+    async fn run_authorized_identity(
+        handler: Arc<PeerIdHandler>,
+        policy: Option<crate::policy::PolicyConfig>,
+    ) -> (Packet, Vec<serde_json::Value>, Vec<u8>) {
+        let audit = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit.path().to_str().unwrap().to_string();
+        let config = Config {
+            strict_rfc_compliance: false,
+            audit_log_path: Some(audit_path.clone()),
+            ..Config::default()
+        };
+        let mut cfg = ServerConfig::from_config(config, handler).unwrap();
+        if let Some(policy) = policy {
+            cfg = cfg.with_policy(Arc::new(std::sync::RwLock::new(policy)));
+        }
+        let secret = random_secret();
+        let data = signed_access_request_bytes(
+            vec![
+                Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap(),
+                eap_identity_attr(),
+            ],
+            &secret,
+        );
+        let reply = RadiusServer::process_request(
+            &data,
+            "10.0.0.1:1812".parse().unwrap(),
+            &secret,
+            PortRole::Auth,
+            &Arc::new(cfg),
+        )
+        .await
+        .expect("a normal reply")
+        .expect("a reply is sent");
+        let reply = Packet::decode(&reply).unwrap();
+        let records = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (reply, records, secret)
+    }
+
+    fn user_names(reply: &Packet) -> Vec<String> {
+        reply
+            .attributes
+            .iter()
+            .filter(|a| a.attr_type == AttributeType::UserName as u8)
+            .map(|a| String::from_utf8(a.value.clone()).unwrap())
+            .collect()
+    }
+
+    fn filter_ids(reply: &Packet) -> Vec<String> {
+        reply
+            .attributes
+            .iter()
+            .filter(|a| a.attr_type == AttributeType::FilterId as u8)
+            .map(|a| String::from_utf8(a.value.clone()).unwrap())
+            .collect()
+    }
+
+    fn audit_usernames(records: &[serde_json::Value], event: &str) -> Vec<String> {
+        records
+            .iter()
+            .filter(|r| r["event_type"] == event)
+            .map(|r| r["username"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// Backend attribute lookup is keyed by the authorized identity, never
+    /// by the anonymous outer User-Name.
+    #[tokio::test]
+    async fn accept_attributes_keyed_by_authorized_identity() {
+        let peer_id = anon_peer_id();
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (reply, _, _) = run_authorized_identity(Arc::clone(&handler), None).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(*handler.looked_up.lock().unwrap(), vec![peer_id.clone()]);
+        assert_eq!(filter_ids(&reply), vec![format!("f-{peer_id}")]);
+    }
+
+    /// RFC 2865 §5.1: exactly one User-Name in the Access-Accept, equal to
+    /// the authorized identity; a backend-supplied User-Name is dropped. The
+    /// Response Authenticator and the Message-Authenticator cover it.
+    #[tokio::test]
+    async fn authorized_identity_overrides_backend_user_name() {
+        let peer_id = anon_peer_id();
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (reply, _, secret) = run_authorized_identity(handler, None).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(user_names(&reply), vec![peer_id]);
+        let request_auth = [0u8; 16];
+        assert!(verify_response_authenticator(
+            &reply,
+            &request_auth,
+            &secret
+        ));
+        assert!(
+            reply
+                .find_attribute(AttributeType::EapMessage as u8)
+                .is_some()
+        );
+        assert!(reply_message_authenticator_valid(
+            &reply,
+            &request_auth,
+            &secret
+        ));
+    }
+
+    fn user_name_policy(value: &str, effect: crate::policy::Effect) -> crate::policy::PolicyConfig {
+        use crate::policy::{
+            AuthzProfile, Condition, Operator, PolicyConfig, PolicySet, ReplyAttribute, Rule,
+        };
+        PolicyConfig {
+            policy_sets: vec![PolicySet {
+                id: "set".into(),
+                name: "set".into(),
+                enabled: true,
+                condition: Condition::Always,
+                rules: vec![Rule {
+                    id: "rule".into(),
+                    name: "rule".into(),
+                    enabled: true,
+                    condition: Condition::Attr {
+                        attribute: "User-Name".into(),
+                        operator: Operator::Equals,
+                        value: value.to_string(),
+                    },
+                    profile: "matched".into(),
+                }],
+            }],
+            authz_profiles: vec![
+                AuthzProfile {
+                    id: "matched".into(),
+                    name: "matched".into(),
+                    effect,
+                    attributes: vec![ReplyAttribute {
+                        name: "Class".into(),
+                        value: "policy-matched".into(),
+                    }],
+                    reply_message: None,
+                },
+                AuthzProfile {
+                    id: "fallback".into(),
+                    name: "fallback".into(),
+                    effect: crate::policy::Effect::Accept,
+                    attributes: Vec::new(),
+                    reply_message: None,
+                },
+            ],
+            default_profile: Some("fallback".into()),
+        }
+    }
+
+    /// The policy engine sees the authorized identity as `User-Name`: a rule
+    /// on the Peer-Id fires; a reject rule on the outer `@usg.test` does not.
+    #[tokio::test]
+    async fn policy_context_uses_authorized_identity() {
+        use crate::policy::Effect;
+
+        let peer_id = anon_peer_id();
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (reply, _, _) =
+            run_authorized_identity(handler, Some(user_name_policy(&peer_id, Effect::Accept)))
+                .await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        let class = reply
+            .find_attribute(AttributeType::Class as u8)
+            .expect("policy reply attribute");
+        assert_eq!(class.value, b"policy-matched");
+        assert_eq!(user_names(&reply), vec![peer_id.clone()]);
+
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (reply, _, _) =
+            run_authorized_identity(handler, Some(user_name_policy(ANON_OUTER, Effect::Reject)))
+                .await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert!(reply.find_attribute(AttributeType::Class as u8).is_none());
+
+        // A policy reject on the Peer-Id replaces the Accept; the Reject
+        // carries no Peer-Id, and the denial is audited under it.
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (reply, records, _) =
+            run_authorized_identity(handler, Some(user_name_policy(&peer_id, Effect::Reject)))
+                .await;
+        assert_eq!(reply.code, Code::AccessReject);
+        assert!(user_names(&reply).is_empty());
+        assert_eq!(audit_usernames(&records, "auth_failure"), vec![peer_id]);
+    }
+
+    /// Audit: the AuthAttempt record keeps the outer User-Name, the
+    /// AuthSuccess record carries the authorized identity and a static note.
+    #[tokio::test]
+    async fn audit_success_records_authorized_identity() {
+        let peer_id = anon_peer_id();
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
+        let (_, records, _) = run_authorized_identity(handler, None).await;
+        assert_eq!(
+            audit_usernames(&records, "auth_attempt"),
+            vec![ANON_OUTER.to_string()]
+        );
+        assert_eq!(audit_usernames(&records, "auth_success"), vec![peer_id]);
+        let success = records
+            .iter()
+            .find(|r| r["event_type"] == "auth_success")
+            .unwrap();
+        assert_eq!(
+            success["details"],
+            "eap-tls anonymous NAI; authorized as certificate Peer-Id"
+        );
+    }
+
+    /// Without an authorized identity the Accept is as before: attributes
+    /// are looked up by the request's User-Name and the server adds no
+    /// User-Name of its own (only the handler's attributes appear).
+    #[tokio::test]
+    async fn accept_without_authorized_identity_is_unchanged() {
+        let handler = Arc::new(PeerIdHandler::new(None));
+        let (reply, records, _) = run_authorized_identity(Arc::clone(&handler), None).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(
+            *handler.looked_up.lock().unwrap(),
+            vec![ANON_OUTER.to_string()]
+        );
+        // The backend's own User-Name passes through untouched.
+        assert_eq!(user_names(&reply), vec!["backend-value".to_string()]);
+        assert_eq!(
+            audit_usernames(&records, "auth_success"),
+            vec![ANON_OUTER.to_string()]
+        );
+        let success = records
+            .iter()
+            .find(|r| r["event_type"] == "auth_success")
+            .unwrap();
+        assert!(success.get("details").is_none());
+    }
+
+    /// Like `run_authorized_identity`, but with extra request attributes and
+    /// the raw `process_request` outcome (so a fail-closed `Err` is visible).
+    async fn process_authorized_identity(
+        handler: Arc<PeerIdHandler>,
+        extra_request_attrs: Vec<Attribute>,
+    ) -> (
+        Result<Option<Vec<u8>>, ServerError>,
+        Vec<serde_json::Value>,
+        Vec<u8>,
+    ) {
+        let audit = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit.path().to_str().unwrap().to_string();
+        let config = Config {
+            strict_rfc_compliance: false,
+            audit_log_path: Some(audit_path.clone()),
+            ..Config::default()
+        };
+        let cfg = ServerConfig::from_config(config, handler).unwrap();
+        let secret = random_secret();
+        let mut attrs = vec![
+            Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap(),
+            eap_identity_attr(),
+        ];
+        attrs.extend(extra_request_attrs);
+        let data = signed_access_request_bytes(attrs, &secret);
+        let outcome = RadiusServer::process_request(
+            &data,
+            "10.0.0.1:1812".parse().unwrap(),
+            &secret,
+            PortRole::Auth,
+            &Arc::new(cfg),
+        )
+        .await;
+        let records = std::fs::read_to_string(&audit_path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (outcome, records, secret)
+    }
+
+    /// QA: a User-Name injected by the inner handler (not only the backend)
+    /// is also dropped; Proxy-State is still echoed in order after the
+    /// replacement, and both the Message-Authenticator and the Response
+    /// Authenticator cover the final attribute list (RFC 2865 §5.33,
+    /// RFC 3579 §3.2).
+    #[tokio::test]
+    async fn authorized_identity_replaces_inner_user_name_and_keeps_proxy_state() {
+        let peer_id = anon_peer_id();
+        let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())).with_inner_user_name());
+        let ps1 = Attribute::new(AttributeType::ProxyState as u8, b"hop-one".to_vec()).unwrap();
+        let ps2 = Attribute::new(AttributeType::ProxyState as u8, b"hop-two".to_vec()).unwrap();
+        let (outcome, _, secret) = process_authorized_identity(handler, vec![ps1, ps2]).await;
+        let reply = Packet::decode(&outcome.expect("a normal reply").expect("a reply")).unwrap();
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(user_names(&reply), vec![peer_id]);
+        let proxy_states: Vec<Vec<u8>> = reply
+            .attributes
+            .iter()
+            .filter(|a| a.attr_type == AttributeType::ProxyState as u8)
+            .map(|a| a.value.clone())
+            .collect();
+        assert_eq!(proxy_states, vec![b"hop-one".to_vec(), b"hop-two".to_vec()]);
+        let request_auth = [0u8; 16];
+        assert!(verify_response_authenticator(
+            &reply,
+            &request_auth,
+            &secret
+        ));
+        assert!(reply_message_authenticator_valid(
+            &reply,
+            &request_auth,
+            &secret
+        ));
+        // A wrong secret must not verify (the check has power).
+        assert!(!verify_response_authenticator(
+            &reply,
+            &request_auth,
+            &random_secret()
+        ));
+    }
+
+    /// QA, fail-secure: an authorized identity that cannot be encoded as a
+    /// User-Name (more than 253 octets, RFC 2865 §5.1) never yields an
+    /// Access-Accept: `process_request` errors, so nothing is sent.
+    #[tokio::test]
+    async fn unencodable_authorized_identity_never_accepts() {
+        let oversized = format!("{}@{}", "a".repeat(245), "usg.test");
+        assert!(oversized.len() > 253);
+        let handler = Arc::new(PeerIdHandler::new(Some(oversized)));
+        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
+        match outcome {
+            Err(ServerError::AuthFailed) => {}
+            Err(_) => panic!("expected AuthFailed"),
+            Ok(Some(bytes)) => {
+                let reply = Packet::decode(&bytes).unwrap();
+                assert_ne!(reply.code, Code::AccessAccept, "must not accept");
+            }
+            Ok(None) => {}
+        }
+        assert_no_success_audited(
+            &records,
+            "access-accept not sent: authorized identity not encodable",
+        );
+    }
+
+    /// QA-002 / SEC-006 (NIST SP 800-53 AU-3): an MSK that cannot be encoded
+    /// as MS-MPPE keys fails the request closed, and the audit trail records
+    /// a failure, never an AuthSuccess.
+    #[tokio::test]
+    async fn unencodable_mppe_keys_audit_failure_not_success() {
+        // Shorter than the 64-octet minimum (RFC 2548 §2.4 keys from the MSK).
+        let handler = Arc::new(PeerIdHandler::new(Some(anon_peer_id())).with_msk(vec![0x5A; 16]));
+        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
+        assert!(
+            matches!(outcome, Err(ServerError::AuthFailed)),
+            "expected AuthFailed"
+        );
+        assert_no_success_audited(
+            &records,
+            "access-accept not sent: MS-MPPE keys not encodable",
+        );
+
+        // Control: a full-length MSK on the same path is accepted and audited
+        // as a success (the assertions above have power).
+        let handler = Arc::new(PeerIdHandler::new(Some(anon_peer_id())).with_msk(vec![0x5A; 64]));
+        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
+        let reply = Packet::decode(&outcome.expect("a reply").expect("a reply is sent")).unwrap();
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(audit_usernames(&records, "auth_success").len(), 1);
+        assert!(audit_usernames(&records, "auth_failure").is_empty());
+    }
+
+    /// Exactly one AuthFailure with `detail`, and no AuthSuccess.
+    fn assert_no_success_audited(records: &[serde_json::Value], detail: &str) {
+        assert!(
+            audit_usernames(records, "auth_success").is_empty(),
+            "no auth_success may be audited when no Accept is sent"
+        );
+        let failures: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_type"] == "auth_failure")
+            .collect();
+        assert_eq!(failures.len(), 1, "exactly one auth_failure");
+        assert_eq!(failures[0]["details"], detail);
     }
 }
