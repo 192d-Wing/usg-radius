@@ -260,19 +260,25 @@ See [Server Configuration](../configuration/server.md#rate-limits-and-connection
 
 ```json
 {
-  "auth_handler": {
-    "type": "postgresql",
-    "connection_string": "postgresql://radius:pass@localhost/radiusdb",
+  "postgres": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radiusdb",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem",
+      "connect_timeout_secs": 10
+    },
     "max_connections": 20,  // ⚡ Tune based on CPU cores
-    "min_connections": 5,
-    "acquire_timeout_secs": 10,
-    "idle_timeout_secs": 300
+    "timeout": 10
   }
 }
 ```
 
 **Guidelines**:
 - `max_connections` = number of CPU cores × 2-4
+- `timeout` bounds the wait for a pooled connection; `connect_timeout_secs` bounds each stage of opening a new one (TCP, `SSLRequest`, TLS handshake)
+- Every new pooled connection is a full TLS 1.3 / ML-KEM-1024 handshake (no session resumption), so keep the pool warm rather than small
 - Monitor with: `SELECT count(*) FROM pg_stat_activity;`
 
 ##### LDAP
@@ -523,7 +529,7 @@ curl http://localhost:2812/health | jq '.backend'
 
 # Test backend directly
 # PostgreSQL
-psql -U radius -h localhost -d radiusdb -c "SELECT 1;"
+psql "host=db.example.mil dbname=radiusdb user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" -c "SELECT 1;"
 
 # LDAP
 ldapsearch -H ldaps://ldap.example.com -D bind_dn -w password -b base_dn "(uid=test)"

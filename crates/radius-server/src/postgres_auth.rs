@@ -33,40 +33,81 @@
 //!
 //! Without proper indexes, queries will perform full table scans (O(n) complexity)
 //! which severely degrades performance with many users.
+//!
+//! ## Transport security
+//!
+//! The pool is opened by [`crate::pg_transport::connect_pool`]: TLS 1.3 with
+//! ML-KEM-1024 and AES-256-GCM to a server verified against `ca_path` alone,
+//! cleartext only with `allow_cleartext`. The URL form (`postgres.url`) is
+//! refused at validation with a migration message.
 
+use crate::pg_transport::{self, LegacyDbUrl, PgConnectError, PgConnectionConfig, PgTransportPool};
 use crate::server::AuthHandler;
 use dashmap::DashMap;
 use radius_proto::attributes::Attribute;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
+/// PostgreSQL backend errors.
+///
+/// Payloads can carry peer-supplied text (the RADIUS User-Name, a server
+/// diagnostic), so `Display` escapes control and format characters: an
+/// `error = %e` log field cannot start a forged log line. No variant ever
+/// carries a password.
 #[derive(Error, Debug)]
 pub enum PostgresError {
-    #[error("Database connection error: {0}")]
+    #[error("Database connection error: {}", .0.escape_debug())]
     Connection(String),
-    #[error("Database query error: {0}")]
+    #[error("Database query error: {}", .0.escape_debug())]
     Query(String),
-    #[error("User not found: {0}")]
+    #[error("User not found: {}", .0.escape_debug())]
     UserNotFound(String),
     #[error("Authentication failed")]
     AuthFailed,
-    #[error("Password verification error: {0}")]
+    #[error("Password verification error: {}", .0.escape_debug())]
     PasswordVerification(String),
+    /// The configuration is insecure, incomplete or unusable; raised before
+    /// any connection.
+    #[error("PostgreSQL configuration error: {}", .0.escape_debug())]
+    Config(String),
+    /// The TLS connection to the server was refused or failed. The payload
+    /// is the `PgTlsFailure` Display, which already escapes peer-supplied
+    /// text, so it is printed as is (escaping it again would double every
+    /// backslash and quote).
+    #[error("PostgreSQL TLS error: {0}")]
+    Tls(String),
 }
+
+impl From<PgConnectError> for PostgresError {
+    fn from(e: PgConnectError) -> Self {
+        match e {
+            PgConnectError::Config(msg) => PostgresError::Config(msg),
+            PgConnectError::Tls(failure) => PostgresError::Tls(failure.to_string()),
+            PgConnectError::Connect(msg) => PostgresError::Connection(msg),
+        }
+    }
+}
+
+const LEGACY_URL_MESSAGE: &str = "postgres.url is no longer supported: use postgres.connection \
+     { host, port, database, username, password, ca_path } (see CHANGELOG)";
 
 /// PostgreSQL authentication handler configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
-    /// PostgreSQL connection URL
-    /// Format: postgresql://username:password@host:port/database
-    /// Example: postgresql://radius:secret@localhost:5432/radius
-    pub url: String,
+    /// Server, credentials and transport (TLS with `ca_path`, or the
+    /// `allow_cleartext` lab opt-in).
+    #[serde(default)]
+    pub connection: PgConnectionConfig,
+
+    /// Removed: the URL form. Kept only so an old configuration fails
+    /// validation with a migration message; never serialised or shown.
+    #[serde(default, skip_serializing)]
+    pub url: Option<LegacyDbUrl>,
 
     /// Maximum number of connections in the pool
     #[serde(default = "default_max_connections")]
@@ -141,7 +182,8 @@ fn default_cache_size() -> usize {
 impl Default for PostgresConfig {
     fn default() -> Self {
         PostgresConfig {
-            url: "postgresql://radius:changeme@localhost:5432/radius".to_string(),
+            connection: PgConnectionConfig::default(),
+            url: None,
             max_connections: default_max_connections(),
             timeout: default_timeout(),
             query: default_query(),
@@ -151,6 +193,31 @@ impl Default for PostgresConfig {
             password_cache_ttl: default_cache_ttl(),
             password_cache_size: default_cache_size(),
         }
+    }
+}
+
+impl PostgresConfig {
+    /// Validate the block (no I/O; the CA bundle is read at construction).
+    ///
+    /// # Errors
+    /// [`PostgresError::Config`] naming the first problem; never contains the
+    /// password or the legacy URL.
+    pub fn validate(&self) -> Result<(), PostgresError> {
+        if self.url.is_some() {
+            return Err(PostgresError::Config(LEGACY_URL_MESSAGE.to_string()));
+        }
+        self.connection.validate("postgres.connection")?;
+        if self.max_connections == 0 {
+            return Err(PostgresError::Config(
+                "postgres.max_connections must be at least 1".to_string(),
+            ));
+        }
+        if self.timeout == 0 {
+            return Err(PostgresError::Config(
+                "postgres.timeout must be at least 1".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -165,8 +232,9 @@ struct PasswordCacheEntry {
 
 /// PostgreSQL authentication handler
 pub struct PostgresAuthHandler {
+    /// Declared first so it drops first: the pool, then its TLS bridge.
+    transport: PgTransportPool,
     config: PostgresConfig,
-    pool: Arc<PgPool>,
     /// Password verification cache (username+password -> hash + timestamp)
     /// Key is blake3 hash of username:password for security and fixed size
     password_cache: Arc<DashMap<[u8; 32], PasswordCacheEntry>>,
@@ -175,29 +243,38 @@ pub struct PostgresAuthHandler {
 impl PostgresAuthHandler {
     /// Create a new PostgreSQL authentication handler
     ///
-    /// This will establish a connection pool to the database.
-    /// Returns an error if the database cannot be reached.
+    /// Validates the configuration, then opens the pool (over the TLS bridge
+    /// unless `allow_cleartext`) and one connection, so a bad CA, server
+    /// name, TLS parameter, authentication method or password fails here.
+    /// Must be called inside a Tokio runtime.
     pub async fn new(config: PostgresConfig) -> Result<Self, PostgresError> {
+        config.validate()?;
+        let conn = &config.connection;
         debug!(
-            "Creating PostgreSQL connection pool to {}",
-            mask_url(&config.url)
+            host = %conn.host.escape_debug(),
+            port = conn.port,
+            database = %conn.database.escape_debug(),
+            "Creating PostgreSQL connection pool"
         );
 
-        let pool = PgPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.timeout))
-            .connect(&config.url)
-            .await
-            .map_err(|e| PostgresError::Connection(e.to_string()))?;
+        let transport = pg_transport::connect_pool(
+            conn,
+            config.max_connections,
+            Duration::from_secs(config.timeout),
+        )
+        .await?;
 
         info!(
+            host = %conn.host.escape_debug(),
+            port = conn.port,
+            database = %conn.database.escape_debug(),
             max_connections = config.max_connections,
             "PostgreSQL connection pool created successfully"
         );
 
         Ok(PostgresAuthHandler {
+            transport,
             config,
-            pool: Arc::new(pool),
             password_cache: Arc::new(DashMap::new()),
         })
     }
@@ -359,7 +436,7 @@ impl PostgresAuthHandler {
         // be explicit for any non-'static query string.
         let row = sqlx::query(sqlx::AssertSqlSafe(self.config.query.as_str()))
             .bind(username)
-            .fetch_optional(&*self.pool)
+            .fetch_optional(self.transport.pool())
             .await
             .map_err(|e| PostgresError::Query(e.to_string()))?;
 
@@ -387,7 +464,7 @@ impl PostgresAuthHandler {
             // Operator-configured SQL; the username is bound, never interpolated.
             match sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .bind(username)
-                .fetch_all(&*self.pool)
+                .fetch_all(self.transport.pool())
                 .await
             {
                 Ok(rows) => {
@@ -506,21 +583,6 @@ impl AuthHandler for PostgresAuthHandler {
     }
 }
 
-/// Mask sensitive parts of database URL for logging
-fn mask_url(url: &str) -> String {
-    if let Some(at_pos) = url.find('@') {
-        if let Some(scheme_end) = url.find("://") {
-            let scheme = &url[..=scheme_end + 2];
-            let host_part = &url[at_pos..];
-            format!("{}***:***{}", scheme, host_part)
-        } else {
-            "***:***@***".to_string()
-        }
-    } else {
-        url.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,19 +599,228 @@ mod tests {
         assert_eq!(config.password_cache_size, 1000);
     }
 
-    #[test]
-    fn test_mask_url() {
-        let url = "postgresql://user:password@localhost:5432/database";
-        let masked = mask_url(url);
-        assert!(masked.contains("***:***"));
-        assert!(!masked.contains("password"));
-        assert!(masked.contains("@localhost:5432/database"));
+    /// Runtime-built password so no credential literal appears in source.
+    fn sentinel_password() -> String {
+        ["pg-sentinel-", &std::process::id().to_string()].concat()
+    }
+
+    fn valid_config() -> PostgresConfig {
+        PostgresConfig {
+            connection: PgConnectionConfig {
+                host: "db.example.test".into(),
+                password: sentinel_password().into(),
+                allow_cleartext: true,
+                ..PgConnectionConfig::default()
+            },
+            ..PostgresConfig::default()
+        }
+    }
+
+    fn config_err(config: &PostgresConfig) -> String {
+        match config.validate() {
+            Err(e @ PostgresError::Config(_)) => e.to_string(),
+            other => panic!("expected a Config error, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_mask_url_without_credentials() {
-        let url = "postgresql://localhost:5432/database";
-        let masked = mask_url(url);
-        assert_eq!(masked, url);
+    fn default_template_does_not_validate() {
+        let msg = config_err(&PostgresConfig::default());
+        assert!(msg.contains("password is required"), "{msg}");
+    }
+
+    #[test]
+    fn cleartext_opt_in_validates() {
+        assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_url_is_refused_without_echoing_it() {
+        let pw = sentinel_password();
+        let json = format!(
+            r#"{{"url": "postgresql://radius:{pw}@db.example.test/radius",
+                "connection": {{"host": "db.example.test", "database": "radius",
+                "username": "radius", "password": "{pw}", "allow_cleartext": true}}}}"#
+        );
+        let config: PostgresConfig = serde_json::from_str(&json).unwrap();
+        let msg = config_err(&config);
+        assert!(msg.contains("postgres.url is no longer supported"), "{msg}");
+        assert!(msg.contains("postgres.connection"), "{msg}");
+        assert!(!msg.contains(&pw));
+        let shown = format!("{config:?}");
+        assert!(!shown.contains(&pw), "{shown}");
+        assert!(shown.contains("LegacyDbUrl(<redacted>"));
+        // The legacy key is never written back out.
+        let out = serde_json::to_string(&config).unwrap();
+        assert!(!out.contains("\"url\""), "{out}");
+    }
+
+    #[test]
+    fn legacy_url_alone_reaches_the_migration_message() {
+        // An old config has no `connection` block; it must still fail with
+        // the migration text, not a serde "missing field" error.
+        let pw = sentinel_password();
+        let json = format!(r#"{{"url": "postgresql://radius:{pw}@db.example.test/radius"}}"#);
+        let config: PostgresConfig = serde_json::from_str(&json).unwrap();
+        let msg = config_err(&config);
+        assert!(msg.contains("postgres.url is no longer supported"), "{msg}");
+        assert!(!msg.contains(&pw));
+    }
+
+    #[test]
+    fn zero_pool_bounds_are_refused() {
+        let config = PostgresConfig {
+            max_connections: 0,
+            ..valid_config()
+        };
+        assert!(config_err(&config).contains("max_connections"));
+        let config = PostgresConfig {
+            timeout: 0,
+            ..valid_config()
+        };
+        assert!(config_err(&config).contains("timeout"));
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let pw = sentinel_password();
+        let shown = format!("{:?}", valid_config());
+        assert!(!shown.contains(&pw), "{shown}");
+        assert!(shown.contains("DbPassword(<redacted>)"));
+        let shown = format!("{:#?}", valid_config());
+        assert!(!shown.contains(&pw));
+    }
+
+    #[test]
+    fn error_display_escapes_control_characters() {
+        let e = PostgresError::UserNotFound("alice\nFAKE log line".into());
+        assert!(!e.to_string().contains('\n'));
+        assert!(e.to_string().contains("\\n"));
+    }
+
+    #[tokio::test]
+    async fn new_refuses_an_invalid_config_without_connecting() {
+        let config = PostgresConfig {
+            connection: PgConnectionConfig {
+                password: sentinel_password().into(),
+                ..PgConnectionConfig::default()
+            },
+            ..PostgresConfig::default()
+        };
+        match PostgresAuthHandler::new(config).await {
+            Err(PostgresError::Config(msg)) => assert!(msg.contains("ca_path is required")),
+            Err(e) => panic!("expected Config, got {e}"),
+            Ok(_) => panic!("expected Config, got a handler"),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // QA additions (plan §8 gap analysis).
+    // ---------------------------------------------------------------------
+
+    // Each PgConnectError maps to the matching PostgresError, keeps its
+    // reason, escapes control characters and never carries the password.
+    #[test]
+    fn pg_connect_error_mapping() {
+        use crate::pg_transport::PgTlsFailure;
+        let pw = sentinel_password();
+        let e: PostgresError =
+            PgConnectError::Config("postgres.connection.port must not be 0".into()).into();
+        assert!(
+            matches!(&e, PostgresError::Config(m) if m.contains("port")),
+            "{e:?}"
+        );
+
+        let e: PostgresError = PgConnectError::Tls(PgTlsFailure::AuthMethodRefused(5)).into();
+        assert!(
+            matches!(&e, PostgresError::Tls(m) if m.contains("MD5") && m.contains("code 5")),
+            "{e:?}"
+        );
+        let e: PostgresError =
+            PgConnectError::Tls(PgTlsFailure::Handshake("bad\nline".into())).into();
+        assert!(!e.to_string().contains('\n'), "{e}");
+        // QA-003: escaped once, the same text as the accounting path shows.
+        let failure = PgTlsFailure::Handshake(r#"not valid for name "db.example""#.into());
+        let e: PostgresError = PgConnectError::Tls(failure.clone()).into();
+        assert_eq!(
+            e.to_string(),
+            format!("PostgreSQL TLS error: {failure}"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains(r#"not valid for name \"db.example\""#),
+            "{e}"
+        );
+
+        let e: PostgresError = PgConnectError::Connect("pool timed out\r\nX".into()).into();
+        assert!(matches!(&e, PostgresError::Connection(_)), "{e:?}");
+        assert!(!e.to_string().contains('\n') && !e.to_string().contains('\r'));
+        for e in [
+            PostgresError::Config("x".into()),
+            PostgresError::Tls("y".into()),
+            PostgresError::Connection("z".into()),
+        ] {
+            assert!(!e.to_string().contains(&pw));
+        }
+    }
+
+    // `new()` refuses the legacy URL before any connection attempt (the URL
+    // points at a host that does not exist), without echoing it.
+    #[tokio::test]
+    async fn new_refuses_legacy_url_without_connecting() {
+        let pw = sentinel_password();
+        let json = format!(r#"{{"url": "postgresql://radius:{pw}@db.invalid:1/radius"}}"#);
+        let config: PostgresConfig = serde_json::from_str(&json).unwrap();
+        let started = std::time::Instant::now();
+        match PostgresAuthHandler::new(config).await {
+            Err(e @ PostgresError::Config(_)) => {
+                assert!(
+                    e.to_string()
+                        .contains("postgres.url is no longer supported")
+                );
+                assert!(!e.to_string().contains(&pw), "{e}");
+                assert!(!format!("{e:?}").contains(&pw), "{e:?}");
+                assert!(!e.to_string().contains("db.invalid"), "{e}");
+            }
+            Err(e) => panic!("expected Config, got {e}"),
+            Ok(_) => panic!("expected Config, got a handler"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    // `ca_path` + `allow_cleartext` is refused by the backend's own
+    // validate with the full key path.
+    #[test]
+    fn ca_path_and_cleartext_are_exclusive() {
+        let mut config = valid_config();
+        config.connection.ca_path = Some("/etc/radius/pg-ca.pem".into());
+        let msg = config_err(&config);
+        assert!(
+            msg.contains("postgres.connection.ca_path and allow_cleartext"),
+            "{msg}"
+        );
+        assert!(!msg.contains(&sentinel_password()));
+    }
+
+    // Fail secure on the opt-in cleartext path: an unreachable server is a
+    // Connection error, never a handler, and the error holds no password.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_cleartext_unreachable_fails_closed() {
+        let port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut config = valid_config();
+        config.connection.host = "127.0.0.1".into();
+        config.connection.port = port;
+        config.timeout = 2;
+        match PostgresAuthHandler::new(config).await {
+            Err(e @ PostgresError::Connection(_)) => {
+                assert!(!e.to_string().contains(&sentinel_password()), "{e}");
+            }
+            Err(e) => panic!("expected Connection, got {e}"),
+            Ok(_) => panic!("expected an error, got a handler"),
+        }
     }
 }

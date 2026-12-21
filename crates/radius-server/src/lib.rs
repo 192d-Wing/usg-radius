@@ -57,6 +57,7 @@ pub mod health;
 pub mod ldap_auth;
 pub mod metrics;
 pub mod mgmt;
+pub mod pg_transport;
 pub mod policy;
 pub mod policy_enforce;
 pub mod postgres_auth;
@@ -84,6 +85,9 @@ pub use cache::{Admission, RequestCache, RequestFingerprint};
 pub use config::{AccountingPort, AccountingPortMode, Client, Config, ConfigError, User};
 pub use eap_auth::EapAuthHandler;
 pub use ldap_auth::{BindPassword, LdapAuthHandler, LdapConfig, LdapError};
+pub use pg_transport::{
+    AccountingDatabaseConfig, DbPassword, PgConnectError, PgConnectionConfig, PgTransportPool,
+};
 pub use policy::{
     AuthzProfile, Condition, Decision, Dictionary, Effect, Operator, PolicyConfig, PolicySet,
     ReplyAttribute, RequestContext, Rule, dictionary,

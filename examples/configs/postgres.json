@@ -24,7 +24,14 @@
   ],
 
   "postgres": {
-    "url": "postgresql://radius:${DB_PASSWORD}@localhost:5432/radius",
+    "connection": {
+      "host": "db.example.mil",
+      "port": 5432,
+      "database": "radius",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",

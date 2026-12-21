@@ -99,6 +99,11 @@ zeroize = { version = "1.8", features = ["serde"] }
 # runtime `sqlx::query(...)` API (no compile-time `query!`/`FromRow`). Omitting it
 # drops `sqlx-macros-core`, which otherwise pulls every driver (mysql/sqlite) and
 # the unpatched `rsa` crate (RUSTSEC-2023-0071) into the tree.
+# No sqlx TLS feature may be enabled: TLS to PostgreSQL is done by
+# `radius_server::pg_transport` (usg-fips-tls CNSA profile, CA-only trust,
+# post-handshake parameter gate). sqlx's `tls-rustls-*` features would bring
+# webpki-roots, trust the Mozilla roots next to the configured CA, and offer
+# TLS 1.2 / AES-128 / non-ML-KEM-1024 groups; `tls-native-tls` brings OpenSSL.
 sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "postgres",

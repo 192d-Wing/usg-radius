@@ -56,11 +56,11 @@ This guide helps you migrate from FreeRADIUS 3.x to USG RADIUS with minimal down
 | **Accounting** |
 | Start/Stop/Interim | ✅ | ✅ |
 | File logging | ✅ | ✅ |
-| SQL accounting | ✅ | ✅ (PostgreSQL) |
+| SQL accounting | ✅ | ⚠️ (PostgreSQL, library API; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
 | **Backends** |
 | Files | ✅ | ✅ (JSON config) |
 | LDAP | ✅ | ✅ (LDAPS, failover) |
-| SQL | ✅ | ✅ (PostgreSQL) |
+| SQL | ✅ | ⚠️ (PostgreSQL, library API; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
 | PAM | ✅ | ❌ |
 | **Proxy** |
 | Realm routing | ✅ | ✅ |
@@ -222,16 +222,22 @@ DEFAULT Auth-Type := Reject
 **USG RADIUS** (PostgreSQL with attributes):
 ```json
 {
-  "auth_handler": {
-    "type": "postgresql",
-    "connection_string": "postgresql://radius:pass@localhost/radiusdb",
-    "users_query": "SELECT password, attributes FROM radius_users WHERE username = $1",
-    "password_column": "password",
-    "password_type": "bcrypt",
-    "attributes_column": "attributes"
+  "postgres": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radiusdb",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
+    "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
+    "password_hash": "bcrypt",
+    "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   }
 }
 ```
+
+The PostgreSQL backend is library API: the `usg-radius` binary validates the `postgres` block but does not build a handler from it. Connections always use TLS 1.3 with ML-KEM-1024, so the database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with `scram-sha-256` authentication (FreeRADIUS's `rlm_sql` `md5` pg_hba setups must move to SCRAM). There is no connection URL or `sslmode`. See [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md).
 
 ### 3. LDAP Configuration
 
@@ -347,19 +353,24 @@ accounting {
 }
 ```
 
-**USG RADIUS**:
+**USG RADIUS** (PostgreSQL accounting store, library API):
 ```json
 {
-  "accounting_handler": {
-    "type": "postgresql",
-    "connection_string": "postgresql://radius:pass@localhost/radiusdb",
-    "table": "radacct",
-    "start_query": "INSERT INTO radacct (...) VALUES (...)",
-    "stop_query": "UPDATE radacct SET ... WHERE acct_session_id = $1",
-    "interim_query": "UPDATE radacct SET ... WHERE acct_session_id = $1"
+  "accounting_database": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radiusdb",
+      "username": "radius_acct",
+      "password": "${ACCT_DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
+    "max_connections": 10,
+    "acquire_timeout_secs": 30
   }
 }
 ```
+
+`PostgresAccountingHandler` uses its own schema (it creates it with `migrate()`), not FreeRADIUS's `radacct` queries. The `usg-radius` binary validates `accounting_database` but keeps accounting in memory; applications that embed the library pass the block to `PostgresAccountingHandler::connect`. The same TLS and server requirements as for authentication apply.
 
 Alternatively, file-based:
 ```json
@@ -483,7 +494,7 @@ with open('users.sql', 'r') as f:
 3. **Import to PostgreSQL**:
 
 ```bash
-psql -U radius -d radiusdb < users_hashed.sql
+psql "host=db.example.mil dbname=radiusdb user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" < users_hashed.sql
 ```
 
 ### From LDAP to LDAP (Config Migration)

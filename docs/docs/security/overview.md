@@ -652,6 +652,24 @@ The LDAP/Active Directory handler (`LdapAuthHandler`, a library API; the `radius
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) for the full list.
 
+## PostgreSQL Backend
+
+The PostgreSQL authentication handler (`PostgresAuthHandler`) and accounting store (`PostgresAccountingHandler`) are library API; the `radius-server` binary validates the `postgres` and `accounting_database` blocks but builds neither. Every connection they open goes through an in-process TLS bridge, because sqlx cannot be given a TLS configuration (unreleased):
+
+- ✅ **Transport**: radius-server sends the PostgreSQL `SSLRequest` and runs the TLS handshake itself with the RadSec/LDAP profile through `usg-fips-tls` (rustls + aws-lc-rs): TLS 1.3, `TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only, resumption and 0-RTT off, ALPN `postgresql`. The negotiated parameters are re-checked with `enforce_fips_parameters` before any PostgreSQL byte is relayed. sqlx is compiled without TLS and reaches the bridge over a private Unix socket.
+- ✅ **Server authentication**: the certificate must chain to the `ca_path` bundle (required; no OS or public roots) and match `host` in a subjectAltName (RFC 9525).
+- ✅ **No downgrade**: only an `S` answer to the `SSLRequest` proceeds, read as a single unbuffered byte (CVE-2021-23222 class); the body of an error answer is never read or shown (CVE-2024-10977 class); there is no cleartext fallback.
+- ✅ **Password authentication**: requests for the cleartext password or an MD5 hash are refused before sqlx answers them, so neither is ever sent; SCRAM-SHA-256 runs inside the TLS session.
+- ✅ **Fail-closed configuration**: no URLs and no `sslmode`; cleartext only with `allow_cleartext` (exclusive with `ca_path`, warned about for every pool); builds without `tls`, and non-Unix builds, refuse TLS configurations.
+- ✅ **Local hop**: the socket directory is 0700 (exclusive create, random name), the socket 0600, and only this process (same uid and PID) may connect. `socket_dir` is resolved once and must not be writable by other users unless sticky; see the Kubernetes guidance in [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#bridge-socket-directory-and-kubernetes).
+- ✅ **Credential handling**: the role password is held in `Zeroizing` memory, prints as `<redacted>` in `Debug`, and never appears in errors or logs; `${VAR}` expansion is single-pass, so an environment value is never re-expanded or echoed.
+- ✅ Shown by unit tests against an in-process mock server and by interop scenario 18 against PostgreSQL 18 / OpenSSL 3.5 (TLS 1.3, `TLS_AES_256_GCM_SHA384` and ML-KEM-1024 confirmed by both ends; wrong CA, host-name mismatch, a classical-groups server and `md5` / `password` pg_hba methods refused).
+- ⚠️ Residual risks: no SCRAM channel binding (sqlx sends `n,,`); the database certificate is not checked for revocation; sqlx's copy of the password and the SCRAM-derived keys are not zeroized; the PostgreSQL protocol crosses the in-process socket in plaintext; `PGOPTIONS` from the environment is still read; server certificates are classical (use ECDSA P-384 or RSA ≥ 3072).
+- ⚠️ PostgreSQL 18 or later built with OpenSSL 3.5 or later is required; there is no compatibility mode.
+- ⚠️ `allow_cleartext` has no TLS, no server authentication and no MD5/cleartext refusal, and is not limited to loopback hosts. Lab use only.
+
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) ("PostgreSQL transport and credential handling", "PostgreSQL limitations").
+
 ## Future Enhancements
 
 Remaining security work:
@@ -661,6 +679,7 @@ Remaining security work:
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
 5. **LDAP**: build the handler from the `ldap` config block in the binary, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
+6. **PostgreSQL**: build the handlers from the config blocks in the binary, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
 
 ## Security Checklist
 
@@ -669,6 +688,7 @@ Before deploying to production:
 - [ ] RadSec transport enabled (`transport: "radsec"`) with a NAS client CA; `udp-insecure` only where unavoidable
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
 - [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
+- [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client

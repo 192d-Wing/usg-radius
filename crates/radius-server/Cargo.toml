@@ -75,3 +75,8 @@ observability = ["dep:axum", "dep:tower", "dep:tower-http"]
 # which brings reqwest (rustls backend without its own CryptoProvider, so the
 # process keeps a single aws-lc-rs provider).
 revocation = ["tls", "radius-proto/revocation"]
+
+# PostgreSQL TLS bridge interop probe (tests/interop, scenario 18).
+[[example]]
+name = "pg_tls_probe"
+required-features = ["tls"]

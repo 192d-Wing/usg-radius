@@ -6,7 +6,11 @@
 # certificates whose CN is the EAP identity each run uses, a CRL from the CA
 # that revokes one of them (client-usg-revoked), and a forged CRL
 # (ca-wrongkey.crl) that names the CA as issuer and revokes nothing but is
-# signed by a different key.
+# signed by a different key. For the PostgreSQL TLS scenario (18) it also
+# writes a separate ECDSA P-384 CA (pg-ca), a P-384 server certificate for both
+# interop PostgreSQL servers (pg-server, SAN pg.interop.test and
+# pg-classic.interop.test, no IP SAN) and an unrelated P-384 CA certificate
+# (pg-other-ca) whose key is discarded.
 #
 #   gen-certs.sh [out-dir]    # default tests/interop/certs/; run.sh passes .runs/<project>/certs
 #
@@ -20,9 +24,11 @@ out=${1:-$here/certs}
 mkdir -p "$out" && out=$(cd "$out" && pwd)
 days=${INTEROP_CERT_DAYS:-30}
 
-# usg-proxy.crt and ca-wrongkey.crl are the newest files in the set: a certs/
-# dir from before either was added is regenerated instead of reused.
+# usg-proxy.crt, ca-wrongkey.crl and pg-server.crt are the newest files in the
+# set: a certs/ dir from before any of them was added is regenerated instead of
+# reused.
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
+    && [ -s "$out/pg-server.crt" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -53,6 +59,14 @@ keyUsage = critical, digitalSignature
 extendedKeyUsage = clientAuth, 1.3.6.1.5.5.7.3.14
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
+
+[pg_server]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = DNS:pg.interop.test, DNS:pg-classic.interop.test
 CNF
 
 # CA (ECDSA P-256; both FreeRADIUS/OpenSSL and rustls accept it).
@@ -144,8 +158,34 @@ crl_verify_result() { # crl_verify_result <crl>: prints OK, failure or the opens
 [ "$(crl_verify_result ca-wrongkey.crl)" = failure ] \
     || { echo "gen-certs: forged CRL verifies with the CA key (or could not be checked)" >&2; exit 1; }
 
+# PostgreSQL TLS (scenario 18). Its own CA, so the radius-server TLS bridge
+# trusts exactly one P-384 anchor; ECDSA P-384 with SHA-384 throughout (CNSA
+# 2.0 transition profile for classical certificates). The server certificate
+# has DNS SANs only: connecting by IP address must fail the name check (N2).
+SAN_DNS=ca openssl ecparam -name secp384r1 -genkey -noout -out pg-ca.key
+SAN_DNS=ca openssl req -new -x509 -sha384 -key pg-ca.key -out pg-ca.crt -days "$days" \
+    -subj "/C=US/O=usg-radius interop/CN=usg-radius interop PostgreSQL CA" \
+    -config ext.cnf -extensions ca
+openssl ecparam -name secp384r1 -genkey -noout -out pg-server.key
+openssl req -new -sha384 -key pg-server.key -out pg-server.csr \
+    -subj "/C=US/O=usg-radius interop/CN=pg.interop.test"
+SAN_DNS=unused openssl x509 -req -sha384 -in pg-server.csr -CA pg-ca.crt -CAkey pg-ca.key \
+    -CAcreateserial -out pg-server.crt -days "$days" -extfile ext.cnf -extensions pg_server
+rm -f pg-server.csr
+# Unrelated CA (different key and subject): a bridge that trusts only it must
+# fail the chain with UnknownIssuer (N1).
+openssl ecparam -name secp384r1 -genkey -noout -out pg-other-ca.key
+SAN_DNS=ca openssl req -new -x509 -sha384 -key pg-other-ca.key -out pg-other-ca.crt -days "$days" \
+    -subj "/C=US/O=usg-radius interop other/CN=unrelated PostgreSQL CA" \
+    -config ext.cnf -extensions ca
+openssl verify -CAfile pg-ca.crt pg-server.crt >/dev/null \
+    || { echo "gen-certs: pg-server.crt does not verify under pg-ca.crt" >&2; exit 1; }
+if openssl verify -CAfile pg-other-ca.crt pg-server.crt >/dev/null 2>&1; then
+    echo "gen-certs: pg-server.crt verifies under pg-other-ca.crt" >&2; exit 1
+fi
+
 rm -f ext.cnf crl.cnf wrongkey.cnf ca.srl index.txt index.txt.* wrongkey-index.txt wrongkey-index.txt.* \
-    crlnumber crlnumber.old wrongkey.key wrongkey.crt
+    crlnumber crlnumber.old wrongkey.key wrongkey.crt pg-ca.srl pg-other-ca.key
 chmod 0644 ./*
 echo "gen-certs: wrote test PKI to $out"
 ls -1 "$out"

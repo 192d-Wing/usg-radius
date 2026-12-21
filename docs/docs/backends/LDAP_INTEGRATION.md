@@ -98,7 +98,7 @@ See `examples/configs/ldap.json` and `examples/configs/active-directory.json` fo
 | `attribute_cache_ttl_secs` | integer | `60` | How long a user's attributes stay cached after a successful Bind. Must be ≥ 1. |
 | `attribute_cache_max_entries` | integer | `10000` | Cache size limit. Must be ≥ 1. |
 
-`${VAR}` placeholders in `bind_password` are **not** expanded. The configuration loader expands them only in RADIUS shared secrets, so a `${VAR}` value would be sent to the directory literally. The example configurations therefore carry an obviously fake value. Supply the real password when you construct `LdapConfig`: read it from a mounted secret file (for example a Kubernetes Secret volume) or the process environment in the embedding application. Do not inline it in a JSON file that is kept in a ConfigMap, version control or backups.
+`${VAR}` placeholders in `bind_password` are **not** expanded. The configuration loader expands them only in RADIUS shared secrets and the PostgreSQL `password` fields, so a `${VAR}` value would be sent to the directory literally. The example configurations therefore carry an obviously fake value. Supply the real password when you construct `LdapConfig`: read it from a mounted secret file (for example a Kubernetes Secret volume) or the process environment in the embedding application. Do not inline it in a JSON file that is kept in a ConfigMap, version control or backups.
 
 ---
 

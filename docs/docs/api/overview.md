@@ -336,6 +336,8 @@ impl AuthHandler for DatabaseAuthHandler {
 }
 ```
 
+This sketch opens its own sqlx pool from a URL, which is outside the project's PostgreSQL transport security. The bundled backends instead build their pool with `radius_server::pg_transport::connect_pool(&PgConnectionConfig, max_connections, acquire_timeout)`, which returns a `PgTransportPool` (query through `.pool()`) whose connections run over TLS 1.3 / ML-KEM-1024 verified against `ca_path`, with MD5 and cleartext password authentication refused. See [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#transport-security).
+
 ## Testing
 
 USG RADIUS includes comprehensive tests:

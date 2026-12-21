@@ -113,15 +113,21 @@ The auth backend is configured in the RADIUS config Secret. Common options:
 
 ```json
 {
-  "auth_handler": {
-    "type": "postgresql",
-    "connection_string": "postgresql://radius:password@db/radiusdb",
-    "users_query": "SELECT password, attributes FROM radius_users WHERE username = $1 AND enabled = true",
-    "password_column": "password",
-    "password_type": "bcrypt"
+  "postgres": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radiusdb",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem"
+    },
+    "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
+    "password_hash": "bcrypt"
   }
 }
 ```
+
+The `usg-radius` binary validates this block but does not yet build a PostgreSQL handler from it (library API). Connections always use TLS 1.3 with ML-KEM-1024 and are verified against `ca_path`, so the database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with `scram-sha-256` authentication. The TLS bridge also needs a private, writable `socket_dir`; with `readOnlyRootFilesystem` see the Kubernetes guidance in [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#bridge-socket-directory-and-kubernetes).
 
 See the schemas in [`examples/postgres_schema.sql`](../../../examples/postgres_schema.sql).
 

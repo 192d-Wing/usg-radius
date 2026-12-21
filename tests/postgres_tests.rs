@@ -1,10 +1,63 @@
 //! PostgreSQL Authentication Handler Tests
 //!
-//! These tests verify the PostgreSQL authentication handler functionality.
-//! Note: Most tests are unit tests that don't require a real PostgreSQL server.
-//! Integration tests with a real PostgreSQL server would require Docker or similar setup.
+//! Configuration schema, fail-closed validation and redaction run without a
+//! database. The live tests are `#[ignore]`d and read `PGTEST_HOST`,
+//! `PGTEST_PORT`, `PGTEST_USER`, `PGTEST_PASSWORD`, `PGTEST_DB` and (for TLS)
+//! `PGTEST_CA`; without `PGTEST_CA` they use the `allow_cleartext` lab path.
 
-use radius_server::PostgresConfig;
+use radius_server::{PgConnectionConfig, PostgresAuthHandler, PostgresConfig, PostgresError};
+
+/// Runtime-built password so no credential literal appears in source.
+fn test_password() -> String {
+    ["pw", "-", &std::process::id().to_string()].concat()
+}
+
+/// A TLS block validates wherever radius-server has the TLS bridge (`tls`
+/// feature on Unix); elsewhere it is refused with the feature message, never
+/// downgraded. (This crate's own `tls` feature does not decide radius-server's.)
+fn assert_validates_or_needs_tls_feature(config: &PostgresConfig) {
+    if let Err(e) = config.validate() {
+        assert!(e.to_string().contains("requires the `tls` feature"), "{e}");
+    }
+}
+
+/// A committed test CA certificate, used as the `ca_path` trust anchor.
+fn test_ca_path() -> String {
+    format!("{}/tests/pki/ca/root-ca.crt", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn tls_connection() -> PgConnectionConfig {
+    PgConnectionConfig {
+        host: "db.example.com".to_string(),
+        password: test_password().into(),
+        ca_path: Some(test_ca_path()),
+        ..Default::default()
+    }
+}
+
+/// A `postgres` block with the given extra keys after a TLS `connection`.
+fn postgres_json(extra: &str) -> String {
+    format!(
+        r#"{{
+            "connection": {{
+                "host": "db.example.com", "database": "radius", "username": "radius",
+                "password": "{}", "ca_path": "/etc/radius/pg-ca.pem"
+            }}{extra}
+        }}"#,
+        test_password()
+    )
+}
+
+fn config_error(config: &PostgresConfig) -> String {
+    match config.validate() {
+        Err(e @ PostgresError::Config(_)) => {
+            let shown = e.to_string();
+            assert!(!shown.contains(&test_password()), "{shown}");
+            shown
+        }
+        other => panic!("expected a Config error, got {other:?}"),
+    }
+}
 
 #[test]
 fn test_postgres_config_default() {
@@ -12,16 +65,18 @@ fn test_postgres_config_default() {
     assert_eq!(config.max_connections, 10);
     assert_eq!(config.timeout, 10);
     assert_eq!(config.password_hash, "bcrypt");
-    assert!(config.url.contains("postgresql://"));
     assert!(config.query.contains("SELECT"));
+    assert_eq!(config.connection.port, 5432);
+    assert!(!config.connection.allow_cleartext);
+    assert!(config.connection.ca_path.is_none());
+    // The template has no password or CA, so it does not validate.
+    assert!(config.validate().is_err());
 }
 
 #[test]
 fn test_postgres_config_serialization() {
-    use serde_json;
-
     let config = PostgresConfig {
-        url: "postgresql://radius:secret@db.example.com:5432/radius".to_string(),
+        connection: tls_connection(),
         max_connections: 20,
         timeout: 15,
         query: "SELECT username, password_hash FROM users WHERE username = $1".to_string(),
@@ -33,292 +88,314 @@ fn test_postgres_config_serialization() {
         ..Default::default()
     };
 
-    // Test serialization
     let json = serde_json::to_string_pretty(&config).expect("Failed to serialize");
-    assert!(json.contains("postgresql://"));
+    assert!(json.contains("\"connection\""));
+    assert!(json.contains("\"ca_path\""));
     assert!(json.contains("bcrypt"));
     assert!(json.contains("user_attributes"));
+    // The removed key is never written.
+    assert!(!json.contains("\"url\""));
 
-    // Test deserialization
     let deserialized: PostgresConfig = serde_json::from_str(&json).expect("Failed to deserialize");
-    assert_eq!(deserialized.url, config.url);
+    assert_eq!(deserialized.connection.host, config.connection.host);
+    assert_eq!(deserialized.connection.ca_path, config.connection.ca_path);
     assert_eq!(deserialized.max_connections, config.max_connections);
     assert_eq!(deserialized.query, config.query);
     assert_eq!(deserialized.password_hash, config.password_hash);
+    assert_validates_or_needs_tls_feature(&deserialized);
 }
 
 #[test]
 fn test_postgres_config_with_defaults() {
-    use serde_json;
-
-    let json = r#"{
-        "url": "postgresql://user:pass@localhost/db"
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
-
-    // Verify defaults are applied
-    assert_eq!(config.url, "postgresql://user:pass@localhost/db");
-    assert_eq!(config.max_connections, 10); // default
-    assert_eq!(config.timeout, 10); // default
-    assert_eq!(config.password_hash, "bcrypt"); // default
-    assert!(config.query.contains("SELECT")); // default query
-    assert!(config.attributes_query.is_none());
-}
-
-#[test]
-fn test_postgres_config_environment_variable_support() {
-    use serde_json;
-
-    // Config with environment variable placeholders
-    let json = r#"{
-        "url": "postgresql://radius:${DB_PASSWORD}@localhost:5432/radius",
-        "max_connections": 10,
-        "timeout": 10,
-        "query": "SELECT username, password_hash FROM users WHERE username = $1",
-        "password_hash": "bcrypt"
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
-
-    // URL should contain the placeholder (expansion happens in Config, not PostgresConfig)
-    assert!(config.url.contains("${DB_PASSWORD}"));
-}
-
-#[test]
-fn test_postgres_config_custom_query() {
-    use serde_json;
-
-    let json = r#"{
-        "url": "postgresql://localhost/radius",
-        "query": "SELECT u.username, u.password_hash FROM users u JOIN departments d ON u.dept_id = d.id WHERE u.username = $1 AND d.active = true",
-        "password_hash": "bcrypt"
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
-    assert!(config.query.contains("JOIN departments"));
-    assert!(config.query.contains("d.active = true"));
-}
-
-#[test]
-fn test_postgres_config_bcrypt_algorithm() {
-    use serde_json;
-
-    let json = r#"{
-        "url": "postgresql://localhost/radius",
-        "password_hash": "bcrypt"
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
+    let config: PostgresConfig = serde_json::from_str(&postgres_json("")).expect("parse");
+    assert_eq!(config.connection.port, 5432);
+    assert_eq!(config.connection.connect_timeout_secs, 10);
+    assert_eq!(config.max_connections, 10);
+    assert_eq!(config.timeout, 10);
     assert_eq!(config.password_hash, "bcrypt");
+    assert!(config.query.contains("SELECT"));
+    assert!(config.attributes_query.is_none());
+    assert_validates_or_needs_tls_feature(&config);
 }
 
 #[test]
-fn test_postgres_config_plain_algorithm() {
-    use serde_json;
-
+fn test_postgres_config_environment_variable_placeholder() {
     let json = r#"{
-        "url": "postgresql://localhost/radius",
-        "password_hash": "plain"
+        "connection": {
+            "host": "db.example.com", "database": "radius", "username": "radius",
+            "password": "${DB_PASSWORD}", "ca_path": "/etc/radius/pg-ca.pem"
+        }
     }"#;
+    let config: PostgresConfig = serde_json::from_str(json).expect("parse");
+    // Expansion happens in Config::from_file, not in PostgresConfig.
+    let shown = serde_json::to_string(&config).unwrap();
+    assert!(shown.contains("${DB_PASSWORD}"));
+}
 
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
+#[test]
+fn test_postgres_config_custom_query_and_algorithms() {
+    let config: PostgresConfig = serde_json::from_str(&postgres_json(
+        r#", "query": "SELECT u.username, u.password_hash FROM users u JOIN departments d ON u.dept_id = d.id WHERE u.username = $1 AND d.active = true", "password_hash": "plain""#,
+    ))
+    .expect("parse");
+    assert!(config.query.contains("JOIN departments"));
     assert_eq!(config.password_hash, "plain");
 }
 
 #[test]
-fn test_postgres_config_with_attributes_query() {
-    use serde_json;
-
-    let json = r#"{
-        "url": "postgresql://localhost/radius",
-        "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
-    assert!(config.attributes_query.is_some());
-    assert!(config.attributes_query.unwrap().contains("user_attributes"));
-}
-
-#[test]
 fn test_postgres_config_connection_pool_settings() {
-    use serde_json;
-
-    let json = r#"{
-        "url": "postgresql://localhost/radius",
-        "max_connections": 50,
-        "timeout": 30
-    }"#;
-
-    let config: PostgresConfig = serde_json::from_str(json).expect("Failed to parse");
+    let config: PostgresConfig =
+        serde_json::from_str(&postgres_json(r#", "max_connections": 50, "timeout": 30"#))
+            .expect("parse");
     assert_eq!(config.max_connections, 50);
     assert_eq!(config.timeout, 30);
 }
 
-// Note: The following tests would require a real PostgreSQL server
-// They are commented out but serve as documentation for integration testing
-
-/*
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server
-async fn test_postgres_connection() {
-    use radius_server::AuthHandler;
-
-    let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 10,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true".to_string(),
-        password_hash: "bcrypt".to_string(),
-        attributes_query: None,
-    };
-
-    let handler = PostgresAuthHandler::new(config)
-        .await
-        .expect("Failed to create handler");
-
-    // Test authentication with valid credentials
-    // Assumes testuser exists with bcrypt hash of "password123"
-    let result = handler.authenticate("testuser", "password123");
-    assert!(result);
+#[test]
+fn legacy_url_config_is_refused() {
+    let pw = test_password();
+    let json = format!(
+        r#"{{"url": "postgresql://radius:{pw}@db.example.com:5432/radius", "max_connections": 10}}"#
+    );
+    let config: PostgresConfig = serde_json::from_str(&json).expect("parse");
+    let msg = config_error(&config);
+    assert!(msg.contains("postgres.url is no longer supported"), "{msg}");
+    assert!(!format!("{config:?}").contains(&pw));
 }
 
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server
-async fn test_postgres_authentication_failure() {
-    use radius_server::AuthHandler;
-
-    let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 10,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true".to_string(),
-        password_hash: "bcrypt".to_string(),
-        attributes_query: None,
-    };
-
-    let handler = PostgresAuthHandler::new(config)
-        .await
-        .expect("Failed to create handler");
-
-    // Test authentication with invalid password
-    let result = handler.authenticate("testuser", "wrongpassword");
-    assert!(!result);
-
-    // Test authentication with non-existent user
-    let result = handler.authenticate("nonexistent", "password");
-    assert!(!result);
+#[test]
+fn sslmode_in_connection_is_refused() {
+    let json = postgres_json("").replace(
+        r#""ca_path": "/etc/radius/pg-ca.pem""#,
+        r#""ca_path": "/etc/radius/pg-ca.pem", "sslmode": "disable""#,
+    );
+    let err = serde_json::from_str::<PostgresConfig>(&json).unwrap_err();
+    assert!(err.to_string().contains("unknown field"), "{err}");
 }
 
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server
-async fn test_postgres_user_attributes() {
-    use radius_server::AuthHandler;
-
+#[test]
+fn allow_cleartext_and_ca_path_refused() {
     let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 10,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true".to_string(),
-        password_hash: "bcrypt".to_string(),
-        attributes_query: Some("SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1".to_string()),
+        connection: PgConnectionConfig {
+            allow_cleartext: true,
+            ..tls_connection()
+        },
+        ..Default::default()
     };
-
-    let handler = PostgresAuthHandler::new(config)
-        .await
-        .expect("Failed to create handler");
-
-    // Get attributes for a user
-    let attributes = handler.get_accept_attributes("testuser");
-    assert!(!attributes.is_empty());
+    assert!(config_error(&config).contains("mutually exclusive"));
 }
 
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server with plain text password support
-async fn test_postgres_plain_password() {
-    use radius_server::AuthHandler;
-
+#[test]
+fn missing_ca_path_refused() {
     let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 10,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1".to_string(),
-        password_hash: "plain".to_string(),
-        attributes_query: None,
+        connection: PgConnectionConfig {
+            ca_path: None,
+            ..tls_connection()
+        },
+        ..Default::default()
     };
-
-    let handler = PostgresAuthHandler::new(config)
-        .await
-        .expect("Failed to create handler");
-
-    // Test with plain text password
-    // Assumes plainuser exists with plain password "testpass"
-    let result = handler.authenticate("plainuser", "testpass");
-    assert!(result);
-
-    let result = handler.authenticate("plainuser", "wrongpass");
-    assert!(!result);
+    let msg = config_error(&config);
+    assert!(msg.contains("ca_path is required"), "{msg}");
 }
 
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server
-async fn test_postgres_disabled_user() {
-    use radius_server::AuthHandler;
-
+#[test]
+fn cleartext_opt_in_validates() {
     let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 10,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true".to_string(),
-        password_hash: "bcrypt".to_string(),
-        attributes_query: None,
+        connection: PgConnectionConfig {
+            ca_path: None,
+            allow_cleartext: true,
+            ..tls_connection()
+        },
+        ..Default::default()
     };
-
-    let handler = PostgresAuthHandler::new(config)
-        .await
-        .expect("Failed to create handler");
-
-    // Test authentication with disabled user
-    // Assumes disableduser exists but enabled = false
-    let result = handler.authenticate("disableduser", "password");
-    assert!(!result);
+    assert!(config.validate().is_ok());
 }
 
-#[tokio::test]
-#[ignore] // Requires PostgreSQL server
-async fn test_postgres_connection_pool() {
-    let config = PostgresConfig {
-        url: "postgresql://radius:password@localhost:5432/radius_test".to_string(),
-        max_connections: 5,
-        timeout: 10,
-        query: "SELECT username, password_hash FROM users WHERE username = $1".to_string(),
-        password_hash: "bcrypt".to_string(),
-        attributes_query: None,
+#[test]
+fn server_config_debug_redacts_postgres_password() {
+    let pw = test_password();
+    let config = radius_server::Config {
+        postgres: Some(PostgresConfig {
+            connection: tls_connection(),
+            ..Default::default()
+        }),
+        ..radius_server::Config::default()
     };
+    let json = serde_json::to_string(&config).expect("serialize");
+    let back: radius_server::Config = serde_json::from_str(&json).expect("deserialize");
+    for c in [&config, &back] {
+        let shown = format!("{c:?}");
+        assert!(!shown.contains(&pw));
+        assert!(shown.contains("DbPassword(<redacted>)"));
+        assert!(!format!("{c:#?}").contains(&pw));
+    }
+}
 
-    // Create handler (establishes connection pool)
-    let handler = PostgresAuthHandler::new(config)
+/// An unreachable TLS server fails construction quickly, as a TLS or
+/// connection error, never a panic or an accepting handler.
+#[cfg(all(feature = "tls", unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_with_unreachable_tls_server_fails_closed() {
+    let config = PostgresConfig {
+        connection: PgConnectionConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            connect_timeout_secs: 2,
+            ..tls_connection()
+        },
+        timeout: 5,
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    match PostgresAuthHandler::new(config).await {
+        Err(PostgresError::Tls(msg)) | Err(PostgresError::Connection(msg)) => {
+            assert!(!msg.contains(&test_password()), "{msg}");
+        }
+        Err(e) => panic!("expected a TLS/connection error, got {e}"),
+        Ok(_) => panic!("expected an error, got a handler"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// QA: a CA bundle that is not PEM fails construction as a configuration
+/// error (no connection attempt, no handler), naming `ca_path` but not the
+/// password.
+#[cfg(all(feature = "tls", unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_with_unusable_ca_bundle_is_a_config_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad = dir.path().join("not-a-ca.pem");
+    std::fs::write(&bad, b"this is not PEM\n").expect("write");
+    let config = PostgresConfig {
+        connection: PgConnectionConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            ca_path: Some(bad.to_str().expect("utf-8 path").to_string()),
+            ..tls_connection()
+        },
+        ..Default::default()
+    };
+    match PostgresAuthHandler::new(config).await {
+        Err(e @ PostgresError::Config(_)) => {
+            let shown = e.to_string();
+            assert!(shown.contains("ca_path"), "{shown}");
+            assert!(!shown.contains(&test_password()), "{shown}");
+        }
+        Err(e) => panic!("expected Config, got {e}"),
+        Ok(_) => panic!("expected Config, got a handler"),
+    }
+}
+
+/// QA: a server config file in the old URL form does not load; the error
+/// names the migration and never the URL.
+#[test]
+fn old_url_server_config_file_fails_to_load() {
+    let pw = test_password();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"secret": "s3cret-for-test", "transport": "udp-insecure",
+                "postgres": {{"url": "postgresql://radius:{pw}@db.example.com/radius"}},
+                "accounting_database_url": "postgresql://acct:{pw}@db.example.com/radius"}}"#
+        ),
+    )
+    .expect("write");
+    let err = radius_server::Config::from_file(&path).expect_err("must not load");
+    let shown = err.to_string();
+    assert!(shown.contains("no longer supported"), "{shown}");
+    assert!(!shown.contains(&pw), "{shown}");
+    assert!(!shown.contains("db.example.com"), "{shown}");
+}
+
+/// QA: the accounting store through the public API refuses a TLS block
+/// without `ca_path` before any I/O.
+#[tokio::test]
+async fn accounting_connect_refuses_missing_ca() {
+    use radius_server::accounting::postgres::PostgresAccountingHandler;
+    let config = radius_server::AccountingDatabaseConfig {
+        connection: PgConnectionConfig {
+            ca_path: None,
+            ..tls_connection()
+        },
+        max_connections: 2,
+        acquire_timeout_secs: 2,
+    };
+    match PostgresAccountingHandler::connect(&config).await {
+        Err(e @ radius_server::PgConnectError::Config(_)) => {
+            let shown = e.to_string();
+            assert!(shown.contains("ca_path is required"), "{shown}");
+            assert!(!shown.contains(&test_password()), "{shown}");
+        }
+        Err(e) => panic!("expected Config, got {e}"),
+        Ok(_) => panic!("expected Config, got a handler"),
+    }
+}
+
+/// Settings for the live tests (see the module docs).
+fn live_config(query: &str, password_hash: &str) -> PostgresConfig {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let ca_path = var("PGTEST_CA");
+    PostgresConfig {
+        connection: PgConnectionConfig {
+            host: var("PGTEST_HOST").unwrap_or_else(|| "localhost".into()),
+            port: var("PGTEST_PORT")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(5432),
+            database: var("PGTEST_DB").unwrap_or_else(|| "radius_test".into()),
+            username: var("PGTEST_USER").unwrap_or_else(|| "radius".into()),
+            password: var("PGTEST_PASSWORD")
+                .expect("set PGTEST_PASSWORD to run the live-database tests")
+                .into(),
+            allow_cleartext: ca_path.is_none(),
+            ca_path,
+            ..Default::default()
+        },
+        query: query.to_string(),
+        password_hash: password_hash.to_string(),
+        ..Default::default()
+    }
+}
+
+const ENABLED_QUERY: &str =
+    "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore] // Requires a PostgreSQL server (PGTEST_* variables)
+async fn test_postgres_connection_and_authentication() {
+    use radius_server::AuthHandler;
+
+    let handler = PostgresAuthHandler::new(live_config(ENABLED_QUERY, "bcrypt"))
         .await
         .expect("Failed to create handler");
 
-    // Verify we can make multiple concurrent requests
+    // Assumes `testuser` exists with the bcrypt hash of PGTEST_USER_PASSWORD.
+    if let Ok(pw) = std::env::var("PGTEST_USER_PASSWORD") {
+        assert!(handler.authenticate("testuser", &pw));
+    }
+    assert!(!handler.authenticate("testuser", &test_password()));
+    assert!(!handler.authenticate("nonexistent", &test_password()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore] // Requires a PostgreSQL server (PGTEST_* variables)
+async fn test_postgres_connection_pool_concurrency() {
     use radius_server::AuthHandler;
     use std::sync::Arc;
 
-    let handler = Arc::new(handler);
+    let handler = Arc::new(
+        PostgresAuthHandler::new(live_config(ENABLED_QUERY, "bcrypt"))
+            .await
+            .expect("Failed to create handler"),
+    );
     let mut handles = vec![];
-
     for _ in 0..10 {
-        let h = handler.clone();
-        let handle = tokio::spawn(async move {
-            h.authenticate("testuser", "password123")
-        });
-        handles.push(handle);
+        let h = Arc::clone(&handler);
+        let pw = test_password();
+        handles.push(tokio::spawn(async move { h.authenticate("testuser", &pw) }));
     }
-
-    // Wait for all requests to complete
     for handle in handles {
         handle.await.expect("Task panicked");
     }
 }
-*/

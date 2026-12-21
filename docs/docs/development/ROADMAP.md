@@ -29,6 +29,15 @@ connection caps, handshake, idle and write timeouts and request rate
 limiting; the per-source map is bounded and fails closed; bandwidth
 throttling (`max_bandwidth_bps`) is deprecated. Residual risks are listed
 under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
+Also closed (unreleased): PostgreSQL connections (authentication backend and
+accounting store, library API) use TLS 1.3 / `TLS_AES_256_GCM_SHA384` /
+ML-KEM-1024 through an in-process bridge, verified against `ca_path` only,
+with MD5 and cleartext password authentication refused; the URL keys are
+replaced by structured `connection` blocks, and PostgreSQL ≥ 18 with OpenSSL
+≥ 3.5 is required. Follow-ups: SCRAM channel binding, revocation checking of
+the database certificate, an upstream sqlx hook for an injected rustls
+`ClientConfig` (which would retire the bridge), TLS client-certificate
+authentication, and wiring the PostgreSQL handlers into the binary.
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -103,7 +112,7 @@ under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 #### Enterprise Features (v0.6.0)
 
-- ✅ PostgreSQL authentication backend with connection pooling
+- ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; library API, not built by the binary)
 - ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256)
 - ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
@@ -439,7 +448,7 @@ under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
   - All AccountingHandler trait methods implemented
   - Session query APIs (get_active_sessions, get_session)
   - IP address conversion (IpAddr ↔ INET)
-  - Configuration support via accounting_database_url
+  - Configuration support via accounting_database_url (replaced by the `accounting_database` block, unreleased)
   - Data retention and cleanup (cleanup_old_data method)
   - Usage aggregation methods:
     - get_user_usage: Total usage by user with time range filtering
