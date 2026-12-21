@@ -433,8 +433,15 @@ pub struct EapConfig {
     /// TLS configuration of the EAP-TEAP Phase 1 tunnel (RFC 9930 §3.2) when
     /// it differs from `tls`: typically the same certificate without
     /// `require_client_cert`, so that TEAP peers authenticate with the inner
-    /// Basic-Password-Auth method instead of a client certificate. Omitted ⇒
-    /// TEAP uses `tls`.
+    /// Basic-Password-Auth method only. Omitted ⇒ TEAP uses `tls` (including
+    /// `require_client_cert`, but never `allow_anonymous_identity`).
+    ///
+    /// A Phase 1 client certificate (with `require_client_cert`) must
+    /// identify the inner Basic-Password-Auth identity (same SAN/CN rules as
+    /// EAP-TLS); the inner method always runs. `allow_anonymous_identity`
+    /// here accepts an anonymous outer identity on EAP-TEAP and authorizes
+    /// the inner identity, which must lie in the outer realm; it does not
+    /// require client certificates and requires `enable_teap`.
     #[serde(default)]
     pub teap_tls: Option<EapTlsConfig>,
     /// Enable EAP-TLS (Type 13). Default: false.
@@ -489,8 +496,11 @@ pub struct EapTlsConfig {
     /// `anonymous@realm`, RFC 7542 §2.4) on TLS 1.3 EAP-TLS and authorize as
     /// the client certificate's single rfc822Name/UPN in that realm, which is
     /// returned as User-Name in the Access-Accept (RFC 2865 §5.1). Default
-    /// false. Requires `require_client_cert = true` and `ca_path`. Not
-    /// supported under `eap.teap_tls`.
+    /// false. Under `eap.tls` it requires `require_client_cert = true` and
+    /// `ca_path` and applies to EAP-TLS only (EAP-TEAP never inherits it).
+    /// Under `eap.teap_tls` it means RFC 9930 §2 for EAP-TEAP instead: the
+    /// inner (Phase 2) identity is authorized and must be `local@<outer
+    /// realm>`; requires `eap.enable_teap`, not client certificates.
     #[serde(default)]
     pub allow_anonymous_identity: bool,
 }
@@ -1002,8 +1012,7 @@ impl Config {
 
             // RFC 9190 §2.1.8 anonymous NAI: the Peer-Id comes from the
             // client certificate, so the option needs verified client
-            // certificates. EAP-TEAP does not bind the outer identity, so the
-            // key would do nothing there: refuse it (fail closed).
+            // certificates.
             if eap.tls.allow_anonymous_identity
                 && (!eap.tls.require_client_cert || eap.tls.ca_path.is_none())
             {
@@ -1013,14 +1022,18 @@ impl Config {
                         .to_string(),
                 ));
             }
-            if eap
-                .teap_tls
-                .as_ref()
-                .is_some_and(|t| t.allow_anonymous_identity)
+            // RFC 9930 §2 anonymous outer identity on EAP-TEAP: the
+            // authorized identity comes from Phase 2, so no client
+            // certificate is needed; without EAP-TEAP the key does nothing,
+            // so refuse it (fail closed).
+            if !eap.enable_teap
+                && eap
+                    .teap_tls
+                    .as_ref()
+                    .is_some_and(|t| t.allow_anonymous_identity)
             {
                 return Err(ConfigError::Invalid(
-                    "eap.teap_tls.allow_anonymous_identity is not supported: EAP-TEAP does not \
-                     bind the outer identity"
+                    "eap.teap_tls.allow_anonymous_identity has no effect without eap.enable_teap"
                         .to_string(),
                 ));
             }
@@ -2035,22 +2048,38 @@ mod tests {
         );
     }
 
-    /// The key is refused under `eap.teap_tls`: TEAP does not bind the outer
-    /// identity, so it would silently do nothing.
+    /// Under `eap.teap_tls` the key (RFC 9930 §2) authorizes the inner
+    /// identity, so it needs no client certificates.
     #[test]
-    fn allow_anonymous_identity_refused_for_teap_tls() {
+    fn teap_tls_allow_anonymous_identity_accepted_without_client_certs() {
         let json = r#"{
             "secret": "s3cret",
-            "eap": {"enable_tls": true, "enable_teap": true,
+            "eap": {"enable_teap": true,
                     "tls": {"cert_path": "c", "key_path": "k"},
-                    "teap_tls": {"cert_path": "c", "key_path": "k", "ca_path": "ca",
-                                 "require_client_cert": true,
+                    "teap_tls": {"cert_path": "c", "key_path": "k",
+                                 "allow_anonymous_identity": true}}
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        config.validate().unwrap();
+        let eap = config.eap.as_ref().unwrap();
+        assert!(eap.teap_tls.as_ref().unwrap().allow_anonymous_identity);
+        assert!(!eap.tls.allow_anonymous_identity);
+    }
+
+    /// Without EAP-TEAP the key would silently do nothing: refused.
+    #[test]
+    fn teap_tls_allow_anonymous_identity_requires_enable_teap() {
+        let json = r#"{
+            "secret": "s3cret",
+            "eap": {"enable_tls": true,
+                    "tls": {"cert_path": "c", "key_path": "k"},
+                    "teap_tls": {"cert_path": "c", "key_path": "k",
                                  "allow_anonymous_identity": true}}
         }"#;
         let config: Config = serde_json::from_str(json).unwrap();
         let err = config.validate().unwrap_err().to_string();
         assert!(
-            err.contains("eap.teap_tls.allow_anonymous_identity"),
+            err.contains("eap.teap_tls.allow_anonymous_identity") && err.contains("enable_teap"),
             "{err}"
         );
     }

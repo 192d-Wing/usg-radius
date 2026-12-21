@@ -31,6 +31,7 @@ nas 10.77.0.40 ──[nas-proxy-secret-1]──▶ usg-proxy 10.77.0.20 ──[p
                                                                ──[proxy-usghome-secret-4, UDP 1812]────▶ usg-home 10.77.0.30    (realm usg.test)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home 10.77.0.30   (usg-radius as EAP-TLS / EAP-TEAP home server, no proxy)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-badcrl 10.77.0.31 (EAP-TLS home server whose CRL is signed by the wrong key)
+nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-teapcert 10.77.0.32 (EAP-TEAP home server requiring a Phase 1 client certificate; runs as UID/GID 65534)
 ```
 
 On the RadSec hop the secret is the fixed `"radsec"` of RFC 6614 §2.3 and the
@@ -150,14 +151,17 @@ image build (default 2).
 
 ## What is checked
 
-128 assertions inside the `nas` container across scenarios 1–17 and 19–23
-(89 in scenarios 1–17, 39 in scenarios 19–23), plus 27 host-side checks in
-`run.sh` (the proxy's probes to its three home servers, §14; usg-home-badcrl's
-CRL signature failure, §16; the RadSec hop, §17; usg-home's peer identity
-decisions, §19–21; and its anonymous-NAI decisions, §22–23). Scenario 18 adds
-thirty assertions inside the `pg-probe` container and ten host-side checks of
-the PostgreSQL servers' logs: 195 in all. `tests/interop/run.sh` passed 195/0
-on 2026-12-21 with scenarios 19–23 in place.
+165 assertions inside the `nas` container across scenarios 1–17 and 19–24
+(89 in scenarios 1–17, 39 in scenarios 19–23, 37 in scenario 24), plus 37
+host-side checks in `run.sh` (the proxy's probes to its three home servers,
+§14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions,
+§22–23; and the EAP-TEAP identity decisions of usg-home-teapcert and
+usg-home plus the three checks that usg-home-teapcert runs unprivileged,
+§24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
+ten host-side checks of the PostgreSQL servers' logs: 242 in all.
+`tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
+place, and 242/0 the same day with scenarios 24a–24e and the UID/GID checks.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -613,6 +617,71 @@ the option switched off, TLS 1.2 named identities and session resumption.
 Interop cannot see the TLS 1.3 commitment message on a reject; that the reject
 comes before it and before key export is shown by the end-to-end tests in
 `eap_auth.rs`.
+
+### 24 — EAP-TEAP identity: inner identity authorized, Phase 1 certificate bound (RFC 9930 §2, §3.7)
+
+A fourth usg-radius instance, `usg-home-teapcert` (`.32`,
+`usg-radius/home-teapcert.json`), runs EAP-TEAP only with
+`eap.teap_tls.require_client_cert` and `allow_anonymous_identity` on; its
+users are `sanuser@usg.test`, `otheruser@usg.test` and
+`realmuser@other.test`. `home.json` (usg-home) now also sets
+`eap.teap_tls.allow_anonymous_identity: true`, so scenarios 10–13 show that
+named TEAP identities work as before with the option on, and adds
+`realmuser@other.test` for 24e. The certificate is the OpenSSL-issued
+`client-usg-san` (rfc822Name `sanuser@usg.test`, CN `usg san test device`),
+so the server's matcher is checked against an independent encoder. Each
+supplicant sends `anonymous_identity` as its outer identity and its inner
+identity only inside the tunnel.
+
+| Scenario | Path | Outer / inner identity | Certificate | Expected |
+|----------|------|------------------------|-------------|----------|
+| 24a | nas → usg-home-teapcert | `@usg.test` / `sanuser@usg.test` | `client-usg-san` | Accept |
+| 24b | nas → usg-home-teapcert | `@usg.test` / `otheruser@usg.test` (correct password) | `client-usg-san` | Reject: the certificate names another user |
+| 24c | nas → usg-home-teapcert | `@usg.test` / `realmuser@other.test` (correct password) | `client-usg-san` | Reject: inner identity outside the outer realm |
+| 24d | nas → usg-proxy → usg-home | `anonymous@usg.test` / `teapuser@usg.test` | none | Accept |
+| 24e | nas → usg-home | `@usg.test` / `realmuser@other.test` (correct password) | none | Reject: inner identity outside the outer realm |
+
+Proven inside the `nas` container (37 assertions):
+
+- **24a** (ten): exit 0, `SUCCESS`, TLS 1.3, wpa_supplicant used its
+  anonymous identity, `EAP-TEAP: Authentication completed successfully`,
+  `MPPE keys OK: 1  mismatch: 0`; every Access-Request carries User-Name
+  `@usg.test` and none the inner identity; the Access-Accept carries exactly
+  one User-Name, `sanuser@usg.test`, the inner identity (RFC 2865 §5.1).
+- **24b**, **24c** (six each): non-zero exit, `FAILURE`, an EAP-Failure and
+  no Access-Accept; the peer saw the server's Result TLV (Failure) inside the
+  tunnel (`EAP-TEAP: Server rejected authentication`); no `MS-MPPE-` key.
+- **24d** (eight): exit 0, `SUCCESS`, anonymous identity sent, MS-MPPE keys
+  re-keyed by the proxy match the supplicant's TEAP MSK; every Access-Request
+  carries `anonymous@usg.test` and none the inner identity; the relayed
+  Access-Accept carries exactly one User-Name, `teapuser@usg.test`.
+- **24e** (seven): as 24b, plus "anonymous identity sent". usg-home requires
+  no certificate, and the user exists with the password the peer sends, so
+  only the realm rule can refuse the conversation. 24c cannot show that on
+  its own, because its certificate also fails the binding.
+
+Host side (seven checks of scenario 24, from the servers' logs):
+usg-home-teapcert logged `matched_by=rfc822_name` (24a), `reason=san_mismatch`
+(24b) and `reason=anonymous_realm_mismatch` (24c); usg-home logged
+`authorized_identity=teapuser@usg.test` (24d) and
+`reason=anonymous_realm_mismatch` (24e); and no TEAP refusal line on either
+server names `sanuser`, `otheruser`, `realmuser` or the certificate CN.
+
+`usg-home-teapcert` is the one usg-radius service that runs unprivileged
+(`user: "65534:65534"` in `compose.yaml`; the image has no `USER`). Three
+more host checks read this from the running container, not the compose
+file: `docker inspect` reports `Config.User` `65534:65534`, and
+`/proc/1/status` of the server process shows `Uid:` and `Gid:` 65534 for the
+real, effective, saved and filesystem IDs.
+
+Not exercised here (unit and handler tests only): UPN and CN-only
+certificates, the `eap.tls` fallback when `eap.teap_tls` is absent, a
+required certificate missing after the handshake, malformed certificates,
+realm-less and invalid anonymous outer identities, realm case, the option
+switched off, a named outer identity with a different inner identity, and
+the policy and audit records (`eap_teap_*` tests in `eap_auth.rs`). TLS 1.2
+with a Phase 1 certificate and an anonymous outer identity, and TEAP
+resumption, are not tested at all.
 
 ### Server fixes this test drove out
 

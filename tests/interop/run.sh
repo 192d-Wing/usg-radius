@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Interop test driver. Generates the test PKI, builds the images, starts
-# FreeRADIUS and the usg-radius instances (proxy, home, home with a forged CRL), runs the checks in the `nas`
+# FreeRADIUS and the usg-radius instances (proxy, home, home with a forged CRL,
+# EAP-TEAP home with client certificates), runs the checks in the `nas`
 # container (eapol_test + radclient), starts the two PostgreSQL 18 servers and
 # runs the PostgreSQL TLS bridge checks in the `pg-probe` container (scenario
 # 18), and tears everything down.
@@ -86,7 +87,7 @@ compose() { ${DOCKER} compose -p "$INTEROP_PROJECT" --env-file "$ENV_FILE" -f "$
 strip_ansi() { perl -pe 's/\e\[[0-9;]*m//g'; }
 echo "run.sh: compose project $INTEROP_PROJECT, suite $INTEROP_SUITE, run directory $RUN_DIR"
 SERVICES=()
-suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl)
+suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl usg-home-teapcert)
 suite_has_pg && SERVICES+=(postgres postgres-classic)
 
 ./gen-certs.sh "$RUN_DIR/certs"
@@ -170,7 +171,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17 and 19-23 (body left unindented to keep it diffable against history).
+# Scenarios 1-17 and 19-24 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -354,6 +355,57 @@ host_check "usg-home rejected the anonymous NAI over TLS 1.2 (reason anonymous_r
     identity_rejected_with "$home_log" anonymous_requires_tls13
 host_check "usg-home's anonymous-NAI reject lines carry no certificate identity" \
     anonymous_rejects_hide_cert "$home_log"
+
+# EAP-TEAP identity binding (scenario 24), from the servers' side: the Phase 1
+# certificate bound to the inner identity, the reason for each refusal, and
+# no inner identity or certificate value on any refusal line (the outer
+# User-Name there is "@usg.test").
+echo "== checking the EAP-TEAP identity decisions (scenario 24)"
+teapcert_log=$(compose logs --no-color usg-home-teapcert 2>/dev/null | strip_ansi) || true
+teap_lines_with() { # <log> <message> <field regex>: a line with the message matches the field
+    local log=$1 message=$2 field=$3 lines
+    lines=$(grep -F "$message" <<<"$log") || return 1
+    grep -Eq "$field" <<<"$lines"
+}
+teap_refusals_hide_identities() { # <log>: no refusal line names an inner or certificate identity
+    local log=$1 lines
+    lines=$(grep -F -e "continue_eap_teap: peer identity verification failed" \
+        -e "continue_eap_teap: inner identity refused" <<<"$log") || return 1
+    ! grep -qF -e 'sanuser' -e 'otheruser' -e 'realmuser' -e 'usg san test device' <<<"$lines"
+}
+host_check "usg-home-teapcert bound the Phase 1 certificate to the inner identity (matched_by=rfc822_name, scenario 24a)" \
+    teap_lines_with "$teapcert_log" "continue_eap_teap: peer identity verified" 'matched_by="?rfc822_name"?([^a-z0-9_]|$)'
+host_check "usg-home-teapcert rejected a certificate naming another user (reason san_mismatch, scenario 24b)" \
+    teap_lines_with "$teapcert_log" "continue_eap_teap: peer identity verification failed" 'reason="?san_mismatch"?([^a-z0-9_]|$)'
+host_check "usg-home-teapcert refused an inner identity outside the outer realm (reason anonymous_realm_mismatch, scenario 24c)" \
+    teap_lines_with "$teapcert_log" "continue_eap_teap: inner identity refused" 'reason="?anonymous_realm_mismatch"?([^a-z0-9_]|$)'
+host_check "usg-home-teapcert's refusal lines carry no inner or certificate identity" \
+    teap_refusals_hide_identities "$teapcert_log"
+host_check "usg-home authorized the anonymous EAP-TEAP conversation as the inner identity (authorized_identity=teapuser@usg.test, scenario 24d)" \
+    accept_authorized_as "$home_log" 'teapuser@usg\.test'
+host_check "usg-home refused an inner identity outside the outer realm without a client certificate (reason anonymous_realm_mismatch, scenario 24e)" \
+    teap_lines_with "$home_log" "continue_eap_teap: inner identity refused" 'reason="?anonymous_realm_mismatch"?([^a-z0-9_]|$)'
+host_check "usg-home's EAP-TEAP refusal lines carry no inner identity (scenario 24e)" \
+    teap_refusals_hide_identities "$home_log"
+
+# usg-home-teapcert is the one usg-radius service that runs unprivileged
+# (compose.yaml user 65534:65534; the image has no USER). Read it back from the
+# running container rather than trusting the compose file: the configured user,
+# and the real, effective, saved and filesystem UID/GID of PID 1, the server.
+echo "== checking usg-home-teapcert runs as nobody (UID/GID 65534)"
+teapcert_id=$(compose ps -q usg-home-teapcert 2>/dev/null) || true
+teapcert_user=$(${DOCKER} inspect -f '{{.Config.User}}' "$teapcert_id" 2>/dev/null) || true
+teapcert_status=$(compose exec -T usg-home-teapcert cat /proc/1/status 2>/dev/null) || true
+proc_ids_are() { # <proc status> <Uid|Gid> <id>: all four ids on that line equal <id>
+    local status=$1 field=$2 id=$3
+    grep -Eq "^${field}:[[:space:]]+${id}[[:space:]]+${id}[[:space:]]+${id}[[:space:]]+${id}[[:space:]]*\$" <<<"$status"
+}
+host_check "usg-home-teapcert's container is configured as user 65534:65534" \
+    test "$teapcert_user" = "65534:65534"
+host_check "usg-home-teapcert's server process runs with UID 65534 (real, effective, saved, fs)" \
+    proc_ids_are "$teapcert_status" Uid 65534
+host_check "usg-home-teapcert's server process runs with GID 65534 (real, effective, saved, fs)" \
+    proc_ids_are "$teapcert_status" Gid 65534
 }
 
 # Scenario 18: radius-server's PostgreSQL TLS bridge (pg_tls_probe in the

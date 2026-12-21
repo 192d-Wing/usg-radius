@@ -572,7 +572,8 @@ The optional `eap` object enables EAP-TLS (RFC 5216) and/or EAP-TEAP
 binary built with the `tls` cargo feature (the release binary and the
 container image are); a binary built without it refuses a configuration that
 has an `eap` block. `examples/configs/eap-tls-revocation.json` shows the
-complete block.
+complete block for EAP-TLS, and `examples/configs/eap-teap.json` an EAP-TEAP
+tunnel whose client certificate is bound to the inner identity.
 At least one of `enable_tls` and `enable_teap` must be set, or the
 server refuses to start. The in-memory `users` list is the credential
 store for TEAP's inner Basic-Password-Auth.
@@ -599,7 +600,8 @@ store for TEAP's inner Basic-Password-Auth.
     "teap_tls": {
       "cert_path": "/etc/radius/eap/server.pem",
       "key_path": "/etc/radius/eap/server.key",
-      "require_client_cert": false
+      "require_client_cert": false,
+      "allow_anonymous_identity": false
     }
   }
 }
@@ -615,9 +617,9 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `cert_path` | String | required | PEM server certificate chain presented to supplicants |
 | `key_path` | String | required | PEM private key for `cert_path` |
 | `ca_path` | String | none | PEM CA bundle used to verify supplicant certificates |
-| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only |
+| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(unreleased)* |
 | `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json` |
-| `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`; not allowed under `eap.teap_tls` |
+| `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
 
 The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS.
 
@@ -661,11 +663,49 @@ Optional TLS material for the EAP-TEAP tunnel, with the same keys as
 certificates while TEAP authenticates the tunnel with the server certificate
 only and the user with a password inside it; `require_client_cert: false`
 makes the tunnel server-authenticated. Omitted, TEAP shares `eap.tls`,
-including its `require_client_cert`. The same validation applies (a
-`revocation` block needs `require_client_cert: true` and `ca_path`).
-`allow_anonymous_identity` is refused here: EAP-TEAP does not bind the
-outer identity, and authorizes the outer User-Name as sent. A TEAP Phase 1
-client certificate is verified but not bound to any identity.
+including its `require_client_cert` but never its `allow_anonymous_identity`
+(a startup `info!` line says so when that key is on). The same validation
+applies (a `revocation` block needs `require_client_cert: true` and
+`ca_path`).
+
+**Identity** *(unreleased)*. EAP-TEAP authorizes the identity that
+authenticated inside the tunnel (the Basic-Password-Auth username), not the
+outer User-Name. With a named outer identity the inner username must equal
+the User-Name exactly, octet for octet, including the realm's case
+(`inner_identity_mismatch` otherwise). A refused inner identity fails like a
+wrong password.
+
+**`require_client_cert`** *(unreleased)*. The Phase 1 client certificate
+must identify the inner username, by the same SubjectAltName and Subject CN
+rules as
+[EAP-TLS peer identity](../protocol/EAP-TLS.md#peer-identity-binding). A
+certificate for another user is rejected (`san_mismatch`, `cn_mismatch`), so
+a **machine certificate paired with a user password is rejected**; keep
+`require_client_cert: false` for password-only TEAP. A handshake that ends
+without a required certificate is rejected (`no_peer_certificate`). The
+inner method always runs: certificate-only TEAP is not supported.
+
+**`allow_anonymous_identity`** *(unreleased)*. Off by default. With it on,
+an outer User-Name `@realm` or `anonymous@realm` (same forms and realm
+syntax as EAP-TLS) is accepted, and the inner username must be a
+`local@domain` mailbox whose domain equals the realm (ASCII
+case-insensitive, no subdomains; `anonymous_realm_mismatch`,
+`inner_identity_invalid` otherwise). That inner identity is what the server
+looks attributes up for, evaluates policy on, audits, and returns as the
+single Access-Accept User-Name. It needs `eap.enable_teap` but not client
+certificates. With it off, an anonymous outer identity never authenticates
+over EAP-TEAP (`anonymous_identity_disabled`). With `require_client_cert` as well, use TLS 1.3: over TLS 1.2 the
+client certificate is sent in clear and names the identity the anonymous
+NAI hides, and such conversations are not rejected. The same privacy limits
+as the EAP-TLS anonymous mode apply (the inner identity crosses RADIUS hops
+in the Access-Accept; no Chargeable-User-Identity; no `strip_realm` on
+routes that carry anonymous NAIs).
+
+The server uses the default EAP-TEAP configuration; the User-Name realm
+does not select one. See
+[RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#rfc-9930---tunnel-eap-teap-version-1-obsoletes-rfc-7170)
+for the remaining limits (no Error TLV with the Failure, no Identity-Type
+Outer TLV required).
 
 ### eap.enable_tls
 
@@ -1005,11 +1045,13 @@ Error: eap.session_idle_timeout_secs must be at least 1
 `eap.max_sessions: 0` is rejected the same way, and `eap.tls.revocation`
 without `require_client_cert: true` and `ca_path` is rejected because there
 would be no supplicant certificate to check. The same goes for
-`eap.tls.allow_anonymous_identity` *(unreleased)*:
+`eap.tls.allow_anonymous_identity` *(unreleased)*, and
+`eap.teap_tls.allow_anonymous_identity` without `eap.enable_teap`, where it
+would have no effect:
 
 ```plain
 Error: eap.tls.allow_anonymous_identity requires eap.tls.require_client_cert = true and eap.tls.ca_path (the Peer-Id comes from the client certificate)
-Error: eap.teap_tls.allow_anonymous_identity is not supported: EAP-TEAP does not bind the outer identity
+Error: eap.teap_tls.allow_anonymous_identity has no effect without eap.enable_teap
 ```
 
 ## Environment Variables

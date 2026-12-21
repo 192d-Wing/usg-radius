@@ -349,8 +349,8 @@ TLS 1.3 encrypts the client certificate, so a supplicant can hide its
 permanent identity by sending an anonymous NAI as its outer identity
 (wpa_supplicant `anonymous_identity`). This is **opt-in**:
 `eap.tls.allow_anonymous_identity` (default `false`; requires
-`require_client_cert = true` and `ca_path`; refused under `eap.teap_tls`). See
-[server.md](../configuration/server.md#eaptls).
+`require_client_cert = true` and `ca_path`; EAP-TLS only, never inherited by
+EAP-TEAP). See [server.md](../configuration/server.md#eaptls).
 
 With the option on:
 
@@ -368,8 +368,11 @@ the Access-Accept User-Name accounts as `@realm`; the Peer-Id crosses the
 RADIUS hops in the Access-Accept (in clear on UDP) and appears in the server's
 success log line and audit record, so privacy covers the access link only; do
 not set `strip_realm` on a proxy route that carries anonymous NAIs. EAP-TEAP
-authorizes the outer User-Name as sent; the Peer-Id substitution is EAP-TLS
-only.
+has its own opt-in, `eap.teap_tls.allow_anonymous_identity` *(unreleased)*:
+there the authorized identity is the inner (Phase 2) identity, which must be
+in the outer realm, and a Phase 1 client certificate must name it, using the
+same SubjectAltName/CN matcher as above. See
+[server.md](../configuration/server.md#eapteap_tls).
 
 wpa_supplicant example:
 

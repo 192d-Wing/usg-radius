@@ -293,10 +293,12 @@ pub enum AuthResult {
     /// `None` for methods without key material (PAP/CHAP).
     ///
     /// `authorized_identity` is the identity the handler authenticated when
-    /// it differs from the request's User-Name (an EAP-TLS anonymous NAI's
-    /// certificate Peer-Id, RFC 9190 §2.1.8). When `Some`, the server
-    /// authorizes, audits and returns it as User-Name in the Access-Accept
-    /// (RFC 9190 §2.2, RFC 2865 §5.1); `None` means the request's User-Name.
+    /// it differs from the request's User-Name: an EAP-TLS anonymous NAI's
+    /// certificate Peer-Id (RFC 9190 §2.1.8), or an EAP-TEAP anonymous outer
+    /// identity's inner (Phase 2) identity (RFC 9930 §3.7). When `Some`, the
+    /// server authorizes, audits and returns it as User-Name in the
+    /// Access-Accept (RFC 9190 §2.2, RFC 2865 §5.1); `None` means the
+    /// request's User-Name.
     Accept {
         attributes: Vec<Attribute>,
         msk: Option<Vec<u8>>,
@@ -406,6 +408,11 @@ pub trait AuthHandler: Send + Sync {
     /// Returns None if user doesn't exist or password retrieval is not supported.
     /// This is needed for CHAP authentication since the server must compute
     /// the expected response using the plaintext password.
+    ///
+    /// EAP-TEAP calls this for the inner Basic-Password-Auth identity while
+    /// holding the TEAP session-table write lock
+    /// ([`radius_proto::eap::eap_teap::PasswordLookup`]); an implementation
+    /// must not block or do I/O, or every TEAP conversation stalls behind it.
     fn get_user_password(&self, _username: &str) -> Option<String> {
         None // Default: not supported
     }
@@ -1889,10 +1896,12 @@ impl RadiusServer {
                 msk,
                 authorized_identity,
             } => {
-                // RFC 9190 §2.2: when the handler authenticated an identity
-                // other than the outer User-Name (an EAP-TLS anonymous NAI),
-                // that identity, not the outer one, is what is authorized,
-                // looked up, evaluated by policy and audited.
+                // RFC 9190 §2.2 / RFC 9930 §3.7: when the handler
+                // authenticated an identity other than the outer User-Name
+                // (an EAP-TLS anonymous NAI's certificate Peer-Id, an
+                // EAP-TEAP anonymous outer identity's inner identity), that
+                // identity, not the outer one, is what is authorized, looked
+                // up, evaluated by policy and audited.
                 let auth_user: &str = authorized_identity.as_deref().unwrap_or(&username);
 
                 let client_name = config
@@ -1997,8 +2006,9 @@ impl RadiusServer {
                 if authorized_identity.is_some() {
                     // The earlier AuthAttempt record carries the outer
                     // User-Name; they correlate on request_id / client_ip.
-                    success = success
-                        .with_details("eap-tls anonymous NAI; authorized as certificate Peer-Id");
+                    success = success.with_details(
+                        "anonymous outer identity; authorized as the authenticated Peer-Id",
+                    );
                 }
                 config.audit_logger.log(success).await;
 
@@ -4693,51 +4703,6 @@ mod tests {
         ));
     }
 
-    fn user_name_policy(value: &str, effect: crate::policy::Effect) -> crate::policy::PolicyConfig {
-        use crate::policy::{
-            AuthzProfile, Condition, Operator, PolicyConfig, PolicySet, ReplyAttribute, Rule,
-        };
-        PolicyConfig {
-            policy_sets: vec![PolicySet {
-                id: "set".into(),
-                name: "set".into(),
-                enabled: true,
-                condition: Condition::Always,
-                rules: vec![Rule {
-                    id: "rule".into(),
-                    name: "rule".into(),
-                    enabled: true,
-                    condition: Condition::Attr {
-                        attribute: "User-Name".into(),
-                        operator: Operator::Equals,
-                        value: value.to_string(),
-                    },
-                    profile: "matched".into(),
-                }],
-            }],
-            authz_profiles: vec![
-                AuthzProfile {
-                    id: "matched".into(),
-                    name: "matched".into(),
-                    effect,
-                    attributes: vec![ReplyAttribute {
-                        name: "Class".into(),
-                        value: "policy-matched".into(),
-                    }],
-                    reply_message: None,
-                },
-                AuthzProfile {
-                    id: "fallback".into(),
-                    name: "fallback".into(),
-                    effect: crate::policy::Effect::Accept,
-                    attributes: Vec::new(),
-                    reply_message: None,
-                },
-            ],
-            default_profile: Some("fallback".into()),
-        }
-    }
-
     /// The policy engine sees the authorized identity as `User-Name`: a rule
     /// on the Peer-Id fires; a reject rule on the outer `@usg.test` does not.
     #[tokio::test]
@@ -4746,9 +4711,14 @@ mod tests {
 
         let peer_id = anon_peer_id();
         let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
-        let (reply, _, _) =
-            run_authorized_identity(handler, Some(user_name_policy(&peer_id, Effect::Accept)))
-                .await;
+        let (reply, _, _) = run_authorized_identity(
+            handler,
+            Some(crate::policy::user_name_equals_policy(
+                &peer_id,
+                Effect::Accept,
+            )),
+        )
+        .await;
         assert_eq!(reply.code, Code::AccessAccept);
         let class = reply
             .find_attribute(AttributeType::Class as u8)
@@ -4757,18 +4727,28 @@ mod tests {
         assert_eq!(user_names(&reply), vec![peer_id.clone()]);
 
         let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
-        let (reply, _, _) =
-            run_authorized_identity(handler, Some(user_name_policy(ANON_OUTER, Effect::Reject)))
-                .await;
+        let (reply, _, _) = run_authorized_identity(
+            handler,
+            Some(crate::policy::user_name_equals_policy(
+                ANON_OUTER,
+                Effect::Reject,
+            )),
+        )
+        .await;
         assert_eq!(reply.code, Code::AccessAccept);
         assert!(reply.find_attribute(AttributeType::Class as u8).is_none());
 
         // A policy reject on the Peer-Id replaces the Accept; the Reject
         // carries no Peer-Id, and the denial is audited under it.
         let handler = Arc::new(PeerIdHandler::new(Some(peer_id.clone())));
-        let (reply, records, _) =
-            run_authorized_identity(handler, Some(user_name_policy(&peer_id, Effect::Reject)))
-                .await;
+        let (reply, records, _) = run_authorized_identity(
+            handler,
+            Some(crate::policy::user_name_equals_policy(
+                &peer_id,
+                Effect::Reject,
+            )),
+        )
+        .await;
         assert_eq!(reply.code, Code::AccessReject);
         assert!(user_names(&reply).is_empty());
         assert_eq!(audit_usernames(&records, "auth_failure"), vec![peer_id]);
@@ -4792,7 +4772,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             success["details"],
-            "eap-tls anonymous NAI; authorized as certificate Peer-Id"
+            "anonymous outer identity; authorized as the authenticated Peer-Id"
         );
     }
 

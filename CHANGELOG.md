@@ -326,6 +326,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   static reason code (`san_mismatch`, `cn_mismatch`, `anonymous_no_peer_id`,
   ...) and the escaped User-Name; certificate SAN values and CNs are never
   logged. Other `username` fields in `eap_auth.rs` are not yet escaped.
+- **EAP-TEAP authorizes the identity that authenticated, never the outer
+  User-Name (RFC 9930 §3.7, §8.4.1).** TEAP used to look up the password for
+  the outer User-Name, return no authorized identity, and let attribute
+  lookup, policy, audit and the Access-Accept use the outer name as sent. A
+  local user record named after a realm-only NAI (`@realm`) therefore
+  granted access to anyone who sent it, and a policy rule keyed on `@realm`
+  matched every TEAP user who used it. The password is now looked up for the
+  inner Basic-Password-Auth username, under a rule checked first: on a named
+  outer identity the inner username must equal it octet for octet
+  (`inner_identity_mismatch`, unchanged on the wire for existing
+  deployments). An anonymous outer identity (`@realm`, `anonymous@realm`)
+  authenticates only with the new opt-in
+  `eap.teap_tls.allow_anonymous_identity` (see *Added*). A refused inner
+  identity does the same constant-time comparison as an unknown user or a
+  wrong password, so it is indistinguishable on the wire. The looked-up
+  password is held in `Zeroizing` only for the comparison, no longer for the
+  whole conversation. The MSK is derived only after the identity decision,
+  so a refused conversation never releases key material.
+- **The EAP-TEAP Phase 1 client certificate is bound to the inner identity.**
+  A certificate required by `eap.teap_tls.require_client_cert` (or
+  `eap.tls.require_client_cert` when `teap_tls` is absent) was chain-verified
+  and then bound to no identity. When the inner method completes,
+  the certificate must now identify the inner identity under the EAP-TLS
+  SubjectAltName/CN rules (the same matcher, no second one); otherwise the
+  tunnel ends with a protected Result=Failure, no Crypto-Binding and no MSK,
+  and the NAS gets an Access-Reject (`san_mismatch`, `cn_mismatch`,
+  `no_peer_certificate`, ...). The binding runs whether or not the password
+  was right, and the two results are combined without short-circuit, so a
+  holder of any valid certificate learns nothing about password correctness
+  from timing. Binding to the outer name, or to either identity, was
+  rejected: the outer name is unauthenticated, and "either" would combine
+  two principals' credentials into one session. See *Changed* for what this
+  now rejects.
+- **EAP-TEAP identity log lines are escaped (CWE-117).** Refusal lines carry
+  a static reason code and the `LogEscaped` outer User-Name only, never the
+  inner identity (it may be the permanent identity an anonymous NAI hides),
+  certificate SAN/CN values or passwords. The success debug line carries
+  `matched_by` and `anonymous`; the authorized identity reaches the log only
+  through the escaped `authorized_identity` field.
 
 ### Added
 
@@ -465,6 +504,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   User-Name is the Peer-Id) and rejected for a wrong realm, a CN-only
   certificate and TLS 1.2. Host-side checks assert the logged reason codes
   and that no certificate identity reaches the logs (195 checks in all).
+- **EAP-TEAP anonymous outer identity (RFC 9930 §2), opt-in.** With the new
+  `eap.teap_tls.allow_anonymous_identity: true` a supplicant may send
+  `@realm` or `anonymous@realm` as its outer identity (wpa_supplicant
+  `anonymous_identity`) and its real identity only inside the tunnel. The
+  inner Basic-Password-Auth username must be `local@realm` in the outer
+  realm (ASCII case-insensitive, no subdomains; realm-less and `anonymous@`
+  inner names are refused). That inner identity, as sent, is the authorized
+  identity: attribute lookup, policy and audit use it, and the Access-Accept
+  carries exactly one User-Name set to it (RFC 2865 §5.1), which the NAS
+  should use for accounting. Refusals log `anonymous_identity_disabled`,
+  `anonymous_realm_missing`, `anonymous_realm_invalid`,
+  `anonymous_realm_mismatch` or `inner_identity_invalid`. The default is
+  `false`. Unlike the EAP-TLS key it needs no client certificate, because the
+  identity comes from Phase 2. It requires `eap.enable_teap`, and is read
+  only from `eap.teap_tls`: `eap.tls.allow_anonymous_identity` stays EAP-TLS
+  only and is never inherited, even when `teap_tls` is absent (a startup
+  line says so when that key is on and TEAP is enabled). TLS 1.2 is not
+  refused, but a Phase 1 client certificate then travels in clear. The new
+  `examples/configs/eap-teap.json` documents the keys.
+- Interop scenarios 24a–24e (eapol_test, TEAP): an anonymous outer identity
+  with a Phase 1 certificate naming the inner user is accepted and the
+  Access-Accept User-Name is the inner identity; a certificate naming
+  another user, an inner identity in another realm (with and without a
+  certificate) are rejected with a Result=Failure inside the tunnel; an
+  anonymous identity through the proxy is accepted and re-keyed. A fourth
+  usg-radius instance, `usg-home-teapcert`, runs as uid/gid 65534, and
+  host-side checks assert that, the logged reason codes and that no inner
+  or certificate identity reaches the refusal lines (242 checks in all).
 
 ### Fixed
 
@@ -736,6 +803,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EapAuthHandler::{configure_tls_with_client_auth,
   set_tls_allow_anonymous_identity}`. `configure_tls_with_server_config`
   keeps its signature and registers an optional client certificate.
+- **EAP-TEAP rejects conversations it used to accept.** Because of the
+  identity binding (see *Security*): a Phase 1 *machine* certificate paired
+  with a *user* password in Phase 2 is now rejected (`san_mismatch` /
+  `cn_mismatch`); EAP chaining with several Peer-Ids (RFC 9930 §3.7) is not
+  supported, so keep `require_client_cert = false` for password-only TEAP.
+  When `eap.teap_tls` is absent, TEAP now follows
+  `eap.tls.require_client_cert` (it always registered `false` before), so a
+  deployment with EAP-TLS client certificates required now requires and
+  binds one for TEAP too; add a `teap_tls` block without
+  `require_client_cert` to keep password-only TEAP. A local user literally
+  named `@realm` or `anonymous@realm` can no longer authenticate over TEAP.
+  Certificate-only TEAP (no inner method, RFC 9930 §3.6) is still not
+  supported. The audit detail of an anonymous-identity success is now
+  `"anonymous outer identity; authorized as the authenticated Peer-Id"` for
+  EAP-TLS and EAP-TEAP (was `"eap-tls anonymous NAI; authorized as
+  certificate Peer-Id"`). `eap.teap_tls.allow_anonymous_identity`, refused
+  by validation before, is now accepted with `enable_teap` and refused
+  without it.
+- **EAP method configuration is chosen deterministically (breaking for
+  library users).** With several realm registrations and no default (`""`)
+  registration, `EapAuthHandler` used whichever entry the HashMap returned
+  first, and EAP-TLS could pick up a TEAP registration. Now the default
+  registration is used if present, otherwise the only registration of that
+  method, otherwise the conversation is rejected (`ambiguous_without_default`
+  or `not_registered`); EAP-TLS never uses a TEAP registration. The User-Name
+  realm still does not select a registration. The shipped server registers
+  only the default and is unaffected.
+- **EAP-TEAP library API.** New: `BasicPasswordAuthHandler::with_password_lookup`
+  and `PasswordLookup` (looked up per inner username; runs under the TEAP
+  session-table lock, so it must not block); `EapTeapServer::{is_authenticated,
+  authenticated_identity, set_client_cert_required, client_cert_required,
+  set_allow_anonymous_identity, allow_anonymous_identity,
+  phase1_identity_binding}`; `mailbox_realm`, re-exported from `eap_tls`;
+  and `EapAuthHandler::{configure_teap_with_client_auth,
+  set_teap_allow_anonymous_identity}`. `configure_teap_with_server_config`
+  keeps its signature and registers no client certificate requirement.
+  radius-proto's `tls` feature now depends on `zeroize` (already in the
+  lockfile).
 
 ### Deprecated
 

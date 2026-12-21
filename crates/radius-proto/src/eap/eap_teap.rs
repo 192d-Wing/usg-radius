@@ -48,8 +48,10 @@
 
 use super::EapError;
 use super::eap_tls::{EapTlsPacket, EapTlsServer, LengthFlagPolicy, TlsFlags};
+use super::peer_identity::{NoMatchReason, PeerIdentity, PeerIdentityError};
 use crate::auth::constant_time_eq;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 // Cryptographic imports for Crypto-Binding
 use hmac::{Hmac, KeyInit, Mac};
@@ -1132,6 +1134,11 @@ pub struct EapTeapServer {
     /// Compound-MAC BUFFER (§6.3).
     peer_outer_tlvs: Vec<u8>,
 
+    /// Outcome of binding the Phase 1 client certificate to the inner
+    /// method's identity, set when the inner method completes; `None` if
+    /// the binding did not apply (see [`Self::phase1_identity_binding`]).
+    phase1_binding: Option<Result<PeerIdentity, PeerIdentityError>>,
+
     /// When set, `derive_session_key_seed` returns this value instead of
     /// invoking the TLS keying-material exporter. This lets unit tests drive
     /// the crypto-binding flow without completing a real TLS handshake.
@@ -1200,6 +1207,7 @@ impl EapTeapServer {
             peer_version: None,
             server_outer_tlvs: Vec::new(),
             peer_outer_tlvs: Vec::new(),
+            phase1_binding: None,
             #[cfg(test)]
             test_session_key_seed: None,
             #[cfg(test)]
@@ -1283,15 +1291,77 @@ impl EapTeapServer {
     /// Result=Success with a Result=Success of its own; a failed, unbound or
     /// unacknowledged conversation yields no keying material.
     pub fn get_msk(&self) -> Option<Vec<u8>> {
-        if !self.crypto_binding_verified {
-            return None;
-        }
-        if self.sent_result != Some(TeapResult::Success)
-            || self.peer_result != Some(TeapResult::Success)
-        {
+        if !self.authenticated() {
             return None;
         }
         self.crypto_binding.as_ref().map(CryptoBinding::derive_msk)
+    }
+
+    /// Whether the conversation authenticated the peer, i.e. whether
+    /// [`Self::get_msk`] would return `Some`, without deriving the MSK. Lets
+    /// a caller make its authorization decision before key material exists.
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated()
+    }
+
+    /// The conversation authenticated the peer: the Crypto-Binding verified
+    /// and both Results were Success. The server sends Result=Success only
+    /// when the inner method succeeded and the Phase 1 certificate binding
+    /// passed or did not apply.
+    fn authenticated(&self) -> bool {
+        self.crypto_binding_verified
+            && self.crypto_binding.is_some()
+            && self.sent_result == Some(TeapResult::Success)
+            && self.peer_result == Some(TeapResult::Success)
+    }
+
+    /// The inner method's authenticated identity (RFC 9930 §3.7: the Peer-Id
+    /// comes from the inner method). `Some` only when [`Self::get_msk`] is
+    /// `Some`: inner success, Phase 1 binding passed or not applicable,
+    /// Crypto-Binding verified, both Results Success.
+    pub fn authenticated_identity(&self) -> Option<String> {
+        if !self.authenticated() {
+            return None;
+        }
+        self.inner_method.as_ref().and_then(|m| m.get_identity())
+    }
+
+    /// Record whether the configuration requires a Phase 1 client
+    /// certificate (mirror of [`EapTlsServer::set_client_cert_required`]).
+    /// When set, a completed inner method whose tunnel carries no client
+    /// certificate fails (`no_peer_certificate`) instead of running
+    /// server-authenticated. Defaults to `false`.
+    pub fn set_client_cert_required(&mut self, required: bool) {
+        self.tls_server.set_client_cert_required(required);
+    }
+
+    /// Whether a Phase 1 client certificate is required (see
+    /// [`Self::set_client_cert_required`]).
+    pub fn client_cert_required(&self) -> bool {
+        self.tls_server.client_cert_required()
+    }
+
+    /// Record whether this conversation accepts an anonymous outer identity
+    /// (RFC 9930 §2, RFC 7542 §2.4). A policy flag read by the caller, which
+    /// then authorizes the inner identity; this type does not check it.
+    /// Defaults to `false`.
+    pub fn set_allow_anonymous_identity(&mut self, allow: bool) {
+        self.tls_server.set_allow_anonymous_identity(allow);
+    }
+
+    /// Whether an anonymous outer identity is accepted (see
+    /// [`Self::set_allow_anonymous_identity`]).
+    pub fn allow_anonymous_identity(&self) -> bool {
+        self.tls_server.allow_anonymous_identity()
+    }
+
+    /// Outcome of binding the Phase 1 end-entity certificate to the inner
+    /// identity (RFC 5216 §5.2 rules via [`EapTlsServer::peer_identity`]),
+    /// once the inner method completed. `None` if the binding did not run:
+    /// no certificate was required or presented, or the inner method has not
+    /// completed. Only `Some(Ok(Matched(_)))` lets the conversation succeed.
+    pub fn phase1_identity_binding(&self) -> Option<Result<PeerIdentity, PeerIdentityError>> {
+        self.phase1_binding
     }
 
     /// True while server-side fragments of the previous outbound message are
@@ -1621,6 +1691,8 @@ impl EapTeapServer {
     /// Send the server's final Result=Failure TLV (RFC 9930 §3.6.6) and wait
     /// for the peer's acknowledgement.
     fn send_failure_result(&mut self) -> Result<Option<Vec<u8>>, EapError> {
+        // TODO(gap): no Error TLV accompanies the Failure (RFC 9930 §4.2.6,
+        // e.g. 1021 realm mismatch); the reason is in the server log only.
         self.sent_result = Some(TeapResult::Failure);
         self.phase = TeapPhase::Phase2ResultSent;
         self.send_tlvs(&[TeapResult::Failure.to_result_tlv()])
@@ -1642,11 +1714,54 @@ impl EapTeapServer {
     }
 
     /// Act on a completed inner method.
-    fn finish_inner_method(&mut self, result: TeapResult) -> Result<Option<Vec<u8>>, EapError> {
-        match result {
-            TeapResult::Success => self.send_binding_and_result(),
-            TeapResult::Failure => self.send_failure_result(),
+    ///
+    /// The Phase 1 certificate binding runs first and whether or not the
+    /// inner method succeeded, and the two outcomes are combined without
+    /// short-circuit: certificate parsing must not happen only when the
+    /// password was right (a timing oracle for password correctness). On
+    /// any failure the server sends Result=Failure (RFC 9930 §3.6.6
+    /// protected termination): no Crypto-Binding Request, so no MSK.
+    fn finish_inner_method(
+        &mut self,
+        inner_result: TeapResult,
+    ) -> Result<Option<Vec<u8>>, EapError> {
+        let bound = self.bind_phase1_certificate();
+        if (inner_result == TeapResult::Success) & bound {
+            self.send_binding_and_result()
+        } else {
+            self.send_failure_result()
         }
+    }
+
+    /// Bind the Phase 1 client certificate to the inner method's identity
+    /// and record the outcome; `true` when the binding passed or does not
+    /// apply.
+    ///
+    /// RFC 9930 §3.7: the Peer-Id comes from the inner method, and with a
+    /// client certificate also from its subject/subjectAltName; this server
+    /// requires both to name the same principal, so one Peer-Id is exported.
+    /// The certificate is bound to the inner (authenticated) identity, never
+    /// to the outer one, which RFC 9930 §8.4.1 says not to trust. Applies
+    /// when the configuration requires a certificate or the peer presented
+    /// one; a required certificate that is missing fails closed
+    /// (`no_peer_certificate`).
+    fn bind_phase1_certificate(&mut self) -> bool {
+        // TODO(gap): EAP chaining of a machine certificate (Phase 1) with a
+        // user password (Phase 2) is rejected; it needs Identity-Type Machine
+        // and several Peer-Ids per conversation (RFC 9930 §3.7).
+        self.phase1_binding = None;
+        if !self.tls_server.client_cert_required()
+            && self.tls_server.get_peer_certificates().is_none()
+        {
+            return true;
+        }
+        let outcome = match self.inner_method.as_ref().and_then(|m| m.get_identity()) {
+            Some(identity) => self.tls_server.peer_identity(&identity),
+            // Defensive: a completed inner method always has an identity.
+            None => Ok(PeerIdentity::NoMatch(NoMatchReason::IdentityInvalid)),
+        };
+        self.phase1_binding = Some(outcome);
+        matches!(outcome, Ok(PeerIdentity::Matched(_)))
     }
 
     /// Process the peer's Phase 2 TLVs while the inner method runs.
@@ -1720,6 +1835,9 @@ impl EapTeapServer {
     /// carrying EAP-Request/Identity — together with an Identity-Type TLV
     /// asking for a user identity.
     fn open_phase2(&mut self) -> Result<Option<Vec<u8>>, EapError> {
+        // TODO(gap): certificate-only TEAP (RFC 9930 §3.6: straight to the
+        // Crypto-Binding/Result exchange without an inner method) is not
+        // supported; an inner method always runs.
         let identity_tlv = IdentityType::User.to_tlv();
         let first_request = match self.inner_method.as_mut() {
             Some(handler) => handler
@@ -1792,6 +1910,13 @@ pub trait InnerMethodHandler: Send + Sync {
     }
 }
 
+// Number of `password_matches` calls on this thread (tests assert that every
+// Basic-Password-Auth path does the same work).
+#[cfg(test)]
+thread_local! {
+    static PASSWORD_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Compare a supplied Basic-Password-Auth password (RFC 9930 §4.2.15) with
 /// the stored one without leaking the stored password's length.
 ///
@@ -1806,10 +1931,22 @@ pub trait InnerMethodHandler: Send + Sync {
 /// password under 112 octets hashes in a single compression).
 fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
     use sha2::Digest;
+    #[cfg(test)]
+    PASSWORD_COMPARISONS.with(|c| c.set(c.get() + 1));
     let supplied_digest = Sha384::digest(supplied);
     let expected_digest = Sha384::digest(expected);
     constant_time_eq(&supplied_digest, &expected_digest)
 }
+
+/// Looks up the stored cleartext password for an inner username; `None`
+/// refuses the identity (unknown user, or rejected by the caller's policy).
+/// See [`BasicPasswordAuthHandler::with_password_lookup`].
+///
+/// The lookup runs inside [`EapTeapServer::process_client_message`]; the
+/// server calls that while holding its TEAP session-table write lock, so a
+/// lookup that blocks or does I/O stalls every other TEAP conversation. It
+/// must return promptly from memory (prefetch or cache anything slower).
+pub type PasswordLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Basic Password Authentication Handler (RFC 9930 §3.6.3)
 ///
@@ -1830,6 +1967,10 @@ pub struct BasicPasswordAuthHandler {
     expected_username: Option<String>,
     /// Expected password
     expected_password: Option<String>,
+    /// Password lookup for the username the peer sends (see
+    /// [`Self::with_password_lookup`]); taken on first use, so it runs at
+    /// most once per conversation.
+    password_lookup: Option<PasswordLookup>,
     /// Received username
     username: Option<String>,
     /// Authentication complete flag
@@ -1849,6 +1990,7 @@ impl BasicPasswordAuthHandler {
         Self {
             expected_username: Some(expected_username),
             expected_password: Some(expected_password),
+            password_lookup: None,
             username: None,
             complete: false,
             result: TeapResult::Failure,
@@ -1860,6 +2002,7 @@ impl BasicPasswordAuthHandler {
         Self {
             expected_username: None,
             expected_password: None,
+            password_lookup: None,
             username: None,
             complete: false,
             result: TeapResult::Failure,
@@ -1875,10 +2018,55 @@ impl BasicPasswordAuthHandler {
         Self {
             expected_username: Some(expected_username),
             expected_password: None,
+            password_lookup: None,
             username: None,
             complete: false,
             result: TeapResult::Failure,
         }
+    }
+
+    /// Handler whose expected username is the one the peer sends, with the
+    /// stored password from `lookup`.
+    ///
+    /// `lookup` runs exactly once, on the first Basic-Password-Auth-Resp
+    /// (RFC 9930 §3.6.3: the server tracks one username per conversation),
+    /// and is where the caller applies its identity policy: it returns `None`
+    /// to refuse the identity. Its result is held in [`Zeroizing`] for the
+    /// comparison only and never stored on the handler. A `None` fails
+    /// exactly like a wrong password (the same single SHA-384 digest
+    /// comparison runs), so a refused identity is indistinguishable on the
+    /// wire from an unknown user or a wrong password.
+    ///
+    /// `lookup` must not block or do I/O: see [`PasswordLookup`].
+    pub fn with_password_lookup(lookup: PasswordLookup) -> Self {
+        Self {
+            expected_username: None,
+            expected_password: None,
+            password_lookup: Some(lookup),
+            username: None,
+            complete: false,
+            result: TeapResult::Failure,
+        }
+    }
+
+    /// The expected username and stored password for a response carrying
+    /// `username`. With a lookup (taken here, so it runs once) the expected
+    /// username is the received one; otherwise the fixed credentials. The
+    /// password copy lives in `Zeroizing` and is wiped when dropped.
+    fn expected_credentials(
+        &mut self,
+        username: &str,
+    ) -> (Option<String>, Option<Zeroizing<String>>) {
+        if let Some(lookup) = self.password_lookup.take() {
+            return (
+                Some(username.to_owned()),
+                lookup(username).map(Zeroizing::new),
+            );
+        }
+        (
+            self.expected_username.clone(),
+            self.expected_password.clone().map(Zeroizing::new),
+        )
     }
 
     /// Parse and check a Basic-Password-Auth-Resp TLV (RFC 9930 §4.2.15):
@@ -1927,11 +2115,12 @@ impl BasicPasswordAuthHandler {
         // wrong username never authenticates. The username is the peer's own
         // claimed identity, not a secret; it is compared with
         // `constant_time_eq` so its content does not shape the timing.
-        let exp_user = self.expected_username.as_deref().unwrap_or("");
-        let exp_pass = self.expected_password.as_deref();
+        let (expected_username, expected_password) = self.expected_credentials(&username);
+        let exp_user = expected_username.as_deref().unwrap_or("");
+        let exp_pass = expected_password.as_deref().map(String::as_str);
         let stored = exp_pass.unwrap_or("").as_bytes();
         let password_ok = password_matches(password, stored);
-        let username_ok = self.expected_username.is_some()
+        let username_ok = expected_username.is_some()
             & constant_time_eq(username.as_bytes(), exp_user.as_bytes());
         let passwords_present = exp_pass.is_some() & !stored.is_empty() & !password.is_empty();
         let auth_success = password_ok & username_ok & passwords_present;
@@ -4739,5 +4928,221 @@ mod tests {
              bbabbe9d422de41cfdb162f6daae8252fde8ee0a0eeec93d85c45c8c"
         );
         assert_eq!(CryptoBinding::derive_cmk(&imck), &imck[40..60]);
+    }
+
+    // ===== Basic-Password-Auth with a password lookup =====
+
+    /// A lookup that answers `password` for every username and counts calls.
+    fn counting_lookup(
+        password: Option<String>,
+    ) -> (PasswordLookup, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let lookup: PasswordLookup = Box::new(move |_user: &str| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            password.clone()
+        });
+        (lookup, calls)
+    }
+
+    #[test]
+    fn basic_password_lookup_success() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&seen);
+        let lookup: PasswordLookup = Box::new(move |user: &str| {
+            record.lock().unwrap().push(user.to_owned());
+            Some(test_password().to_string())
+        });
+        let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+        let result_tlv = handler
+            .process_inner_request(&password_response(
+                b"bob@x.test",
+                test_password().as_bytes(),
+            ))
+            .unwrap();
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        assert_eq!(handler.get_identity(), Some("bob@x.test".to_string()));
+        assert_eq!(
+            TeapResult::from_result_tlv(&result_tlv).unwrap(),
+            TeapResult::Success
+        );
+        // The lookup was asked for exactly the username the peer sent.
+        assert_eq!(*seen.lock().unwrap(), vec!["bob@x.test".to_string()]);
+    }
+
+    #[test]
+    fn basic_password_lookup_refusal_fails() {
+        let (lookup, calls) = counting_lookup(None);
+        let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+        handler
+            .process_inner_request(&password_response(b"alice", test_password().as_bytes()))
+            .unwrap();
+        assert!(handler.is_complete());
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+        assert_eq!(handler.get_identity(), Some("alice".to_string()));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn basic_password_lookup_wrong_password_fails() {
+        let (lookup, _) = counting_lookup(Some(test_password().to_string()));
+        let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+        handler
+            .process_inner_request(&password_response(b"alice", wrong_password().as_bytes()))
+            .unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+    }
+
+    #[test]
+    fn basic_password_lookup_empty_passwords_fail() {
+        let empty = test_password()[..0].to_string();
+        // Empty stored password: never matches, not even an empty supplied one.
+        for supplied in [empty.as_str(), test_password()] {
+            let (lookup, _) = counting_lookup(Some(empty.clone()));
+            let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+            handler
+                .process_inner_request(&password_response(b"alice", supplied.as_bytes()))
+                .unwrap();
+            assert_eq!(handler.get_result(), TeapResult::Failure);
+        }
+        // Empty supplied password against a stored one.
+        let (lookup, _) = counting_lookup(Some(test_password().to_string()));
+        let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+        handler
+            .process_inner_request(&password_response(b"alice", empty.as_bytes()))
+            .unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+    }
+
+    /// RFC 9930 §3.6.3: one username per conversation. The lookup runs on
+    /// the first response only; a second response never reaches it and
+    /// cannot succeed.
+    #[test]
+    fn basic_password_lookup_called_once() {
+        let (lookup, calls) = counting_lookup(Some(test_password().to_string()));
+        let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+        let response = password_response(b"alice", test_password().as_bytes());
+        handler.process_inner_request(&response).unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Success);
+        handler.process_inner_request(&response).unwrap();
+        assert_eq!(handler.get_result(), TeapResult::Failure);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A refused identity does the same work and produces the same output as
+    /// a wrong password: one digest comparison, the same Result TLV.
+    #[test]
+    fn basic_password_lookup_refusal_does_same_work() {
+        let run = |stored: Option<String>, supplied: &[u8]| {
+            let (lookup, _) = counting_lookup(stored);
+            let mut handler = BasicPasswordAuthHandler::with_password_lookup(lookup);
+            let before = PASSWORD_COMPARISONS.with(std::cell::Cell::get);
+            let tlv = handler
+                .process_inner_request(&password_response(b"alice", supplied))
+                .unwrap();
+            let comparisons = PASSWORD_COMPARISONS.with(std::cell::Cell::get) - before;
+            (tlv.to_bytes(), handler.get_result(), comparisons)
+        };
+        let refused = run(None, test_password().as_bytes());
+        let wrong = run(
+            Some(test_password().to_string()),
+            wrong_password().as_bytes(),
+        );
+        assert_eq!(refused, wrong);
+        assert_eq!(refused.1, TeapResult::Failure);
+        assert_eq!(refused.2, 1);
+    }
+
+    // ===== Phase 1 certificate binding =====
+
+    /// Without a required or presented certificate the binding does not run
+    /// and the Success path is unchanged.
+    #[test]
+    fn phase1_binding_not_run_without_certificate_or_requirement() {
+        let mut server = password_server();
+        assert!(!server.client_cert_required());
+        server.open_phase2().unwrap();
+        let tlvs = parse(
+            server
+                .process_phase2_tlvs(&[password_response(b"alice", test_password().as_bytes())])
+                .unwrap(),
+        );
+        assert_eq!(server.phase1_identity_binding(), None);
+        assert_eq!(types(&tlvs)[1], Some(TlvType::Result));
+        assert_eq!(
+            TeapResult::from_result_tlv(&tlvs[1]).unwrap(),
+            TeapResult::Success
+        );
+    }
+
+    /// A required certificate that is missing after the handshake fails
+    /// closed: Result=Failure only, no Crypto-Binding, no MSK, no identity.
+    #[test]
+    fn phase1_binding_required_without_certificate_sends_failure() {
+        let mut server = password_server();
+        server.set_client_cert_required(true);
+        assert!(server.client_cert_required());
+        server.open_phase2().unwrap();
+        let tlvs = parse(
+            server
+                .process_phase2_tlvs(&[password_response(b"alice", test_password().as_bytes())])
+                .unwrap(),
+        );
+        assert_eq!(
+            server.phase1_identity_binding(),
+            Some(Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)))
+        );
+        assert_eq!(types(&tlvs), [Some(TlvType::Result)]);
+        assert_eq!(
+            TeapResult::from_result_tlv(&tlvs[0]).unwrap(),
+            TeapResult::Failure
+        );
+        assert!(server.crypto_binding.is_none());
+        let ack = [TeapResult::Failure.to_result_tlv()];
+        assert!(server.process_result_ack(&ack).unwrap().is_none());
+        assert!(server.is_complete());
+        assert!(server.get_msk().is_none());
+        assert!(server.authenticated_identity().is_none());
+    }
+
+    /// The binding runs even when the password is wrong (no timing oracle
+    /// for password correctness).
+    #[test]
+    fn phase1_binding_runs_on_wrong_password() {
+        let mut server = password_server();
+        server.set_client_cert_required(true);
+        server.open_phase2().unwrap();
+        server
+            .process_phase2_tlvs(&[password_response(b"alice", wrong_password().as_bytes())])
+            .unwrap();
+        assert_eq!(
+            server.phase1_identity_binding(),
+            Some(Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)))
+        );
+    }
+
+    #[test]
+    fn authenticated_identity_only_after_verified_binding() {
+        let mut server = password_server();
+        server.open_phase2().unwrap();
+        let tlvs = parse(
+            server
+                .process_phase2_tlvs(&[password_response(b"alice", test_password().as_bytes())])
+                .unwrap(),
+        );
+        assert!(server.authenticated_identity().is_none());
+        let answer = peer_binding_answer(&server, &tlvs[2], true);
+        server.process_result_ack(&answer).unwrap();
+        assert!(server.get_msk().is_some());
+        assert_eq!(server.authenticated_identity(), Some("alice".to_string()));
+    }
+
+    #[test]
+    fn anonymous_flag_is_recorded() {
+        let mut server = password_server();
+        assert!(!server.allow_anonymous_identity());
+        server.set_allow_anonymous_identity(true);
+        assert!(server.allow_anonymous_identity());
     }
 }
