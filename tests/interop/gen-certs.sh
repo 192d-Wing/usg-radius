@@ -114,7 +114,8 @@ issue() { # issue <name> <subject CN> <section>
 }
 
 issue_san() { # issue_san <name> <subject CN> <section> <SAN value>
-    SAN_VALUE=$4 issue "$1" "$2" "$3"
+    san_name=$1 san_cn=$2 san_section=$3 san_value=$4
+    SAN_VALUE=$san_value issue "$san_name" "$san_cn" "$san_section"
 }
 
 # Server certificates (SAN = the compose service name).

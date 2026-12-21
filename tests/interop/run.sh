@@ -290,16 +290,19 @@ echo "== checking usg-home's peer identity decisions (scenarios 19-21)"
 home_log=$(compose logs --no-color usg-home 2>/dev/null | strip_ansi) || true
 # Lines are selected first, then grepped (no pipe), for the pipefail reason above.
 identity_rejected_san_mismatch() { # <log>: scenario 20's server-side reason
-    local lines
-    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
+    local log=$1 lines
+    lines=$(grep -F "peer identity verification failed" <<<"$log") || return 1
     grep -Eq 'reason="?san_mismatch"?([^a-z0-9_]|$)' <<<"$lines"
 }
 identity_matched_by() { # <log> <code>: an accept logged matched_by=<code>
-    local lines
-    lines=$(grep -F "peer identity verified" <<<"$1") || return 1
-    grep -Eq "matched_by=\"?$2\"?([^a-z0-9_]|\$)" <<<"$lines"
+    local log=$1 code=$2 lines
+    lines=$(grep -F "peer identity verified" <<<"$log") || return 1
+    grep -Eq "matched_by=\"?$code\"?([^a-z0-9_]|\$)" <<<"$lines"
 }
-not_in_log() { ! grep -qF -- "$1" <<<"$2"; } # <fixed string> <text>
+not_in_log() { # <fixed string> <text>
+    local needle=$1 text=$2
+    ! grep -qF -- "$needle" <<<"$text"
+}
 host_check "usg-home rejected the SAN-mismatch peer with reason san_mismatch (RFC 9190 2.2 policy, scenario 20)" \
     identity_rejected_san_mismatch "$home_log"
 host_check "usg-home admitted a peer by its rfc822Name SAN (matched_by=rfc822_name, scenario 19)" \
@@ -318,24 +321,24 @@ done
 # User-Name, never the certificate's mailbox or CN.
 echo "== checking usg-home's anonymous-NAI decisions (scenarios 22-23)"
 identity_rejected_with() { # <log> <reason>: a reject logged reason=<reason>
-    local lines
-    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
-    grep -Eq "reason=\"?$2\"?([^a-z0-9_]|\$)" <<<"$lines"
+    local log=$1 reason=$2 lines
+    lines=$(grep -F "peer identity verification failed" <<<"$log") || return 1
+    grep -Eq "reason=\"?$reason\"?([^a-z0-9_]|\$)" <<<"$lines"
 }
 anonymous_matched_by_rfc822() { # <log>: one verified line has both fields
-    local lines
-    lines=$(grep -F "peer identity verified" <<<"$1") || return 1
+    local log=$1 lines
+    lines=$(grep -F "peer identity verified" <<<"$log") || return 1
     lines=$(grep -E 'anonymous=true([^a-z]|$)' <<<"$lines") || return 1
     grep -Eq 'matched_by="?rfc822_name"?([^a-z0-9_]|$)' <<<"$lines"
 }
 accept_authorized_as() { # <log> <peer-id>: an Authentication successful line names it
-    local lines
-    lines=$(grep -F "Authentication successful" <<<"$1") || return 1
-    grep -Eq "authorized_identity=\"?$2\"?([^A-Za-z0-9_.@-]|\$)" <<<"$lines"
+    local log=$1 peer_id=$2 lines
+    lines=$(grep -F "Authentication successful" <<<"$log") || return 1
+    grep -Eq "authorized_identity=\"?$peer_id\"?([^A-Za-z0-9_.@-]|\$)" <<<"$lines"
 }
 anonymous_rejects_hide_cert() { # <log>: no anonymous_* reject line names the certificate
-    local lines
-    lines=$(grep -F "peer identity verification failed" <<<"$1") || return 1
+    local log=$1 lines
+    lines=$(grep -F "peer identity verification failed" <<<"$log") || return 1
     lines=$(grep -E 'reason="?anonymous_' <<<"$lines") || return 1
     ! grep -qF -e 'sanuser' -e 'usg san test device' -e 'eaptls@usg.test' <<<"$lines"
 }

@@ -42,6 +42,11 @@ summarize_eapol() {
         sed 's/^/    /'
 }
 
+# Check labels and the log pattern shared by the rejected-conversation scenarios.
+MSG_PRINTED_FAILURE='eapol_test printed FAILURE, not SUCCESS'
+MSG_EAP_FAILURE='EAP-Failure received (rejected, not timed out)'
+PAT_EAP_FAILURE='EAP: Status notification: completion (param=failure)'
+
 # User-Name values of the RADIUS messages with code <code> in an eapol_test
 # log, one per line. eapol_test dumps every message it sends and receives
 # (hostap radius_msg_dump):
@@ -50,7 +55,8 @@ summarize_eapol() {
 #         Value: 'sanuser@usg.test'
 # The value is taken between the quotes; leading timestamps are tolerated.
 radius_user_names() { # radius_user_names <log> <code>
-    awk -v want="$2" '
+    _run_log=$1 _run_code=$2
+    awk -v want="$_run_code" '
         /RADIUS message: code=/ {
             c = $0; sub(/.*RADIUS message: code=/, "", c); sub(/[^0-9].*/, "", c)
             inmsg = (c == want); un = 0; next
@@ -61,19 +67,21 @@ radius_user_names() { # radius_user_names <log> <code>
             print substr(v, 2, length(v) - 2); un = 0; next
         }
         { un = 0 }
-    ' "$1"
+    ' "$_run_log"
 }
 # Every User-Name of <code> messages in <log> equals <value>, and there is at
 # least one.
 all_user_names_are() { # all_user_names_are <log> <code> <value>
-    names=$(radius_user_names "$1" "$2")
-    [ -n "$names" ] && [ -z "$(printf '%s\n' "$names" | grep -vxF -- "$3")" ]
+    _aun_log=$1 _aun_code=$2 _aun_value=$3
+    names=$(radius_user_names "$_aun_log" "$_aun_code")
+    [ -n "$names" ] && ! printf '%s\n' "$names" | grep -qvxF -- "$_aun_value"
 }
 # Every <code> message in <log> carries exactly one User-Name, and there is at
 # least one such message (RFC 2865 5.1: the Access-Accept carries one
 # User-Name, the Peer-Id, never an extra copy of the outer identity).
 one_user_name_per_message() { # one_user_name_per_message <log> <code>
-    awk -v want="$2" '
+    _oun_log=$1 _oun_code=$2
+    awk -v want="$_oun_code" '
         function flush() { if (inmsg) { n++; if (cnt != 1) bad = 1 } }
         /RADIUS message: code=/ {
             flush()
@@ -82,19 +90,21 @@ one_user_name_per_message() { # one_user_name_per_message <log> <code>
         }
         inmsg && /Attribute 1 \(User-Name\)/ { cnt++ }
         END { flush(); exit !(n > 0 && !bad) }
-    ' "$1"
+    ' "$_oun_log"
 }
 # No <code> message in <log> has User-Name <value>.
 no_user_name() { # no_user_name <log> <code> <value>
-    ! radius_user_names "$1" "$2" | grep -qxF -- "$3"
+    _nun_log=$1 _nun_code=$2 _nun_value=$3
+    ! radius_user_names "$_nun_log" "$_nun_code" | grep -qxF -- "$_nun_value"
 }
 # The rejected anonymous-NAI scenarios share their checks: a clean EAP-Failure
 # and no Access-Accept at all.
 check_anon_rejected() { # check_anon_rejected <log> <rc>
-    check "eapol_test exit status non-zero (rc=$2)" test "$2" -ne 0
-    check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$1' && ! grep -qx 'SUCCESS' '$1'"
-    check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$1"
-    check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$1'"
+    _car_log=$1 _car_rc=$2
+    check "eapol_test exit status non-zero (rc=$_car_rc)" test "$_car_rc" -ne 0
+    check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$_car_log' && ! grep -qx 'SUCCESS' '$_car_log'"
+    check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$_car_log"
+    check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$_car_log'"
 }
 
 section "readiness"
@@ -169,8 +179,8 @@ eapol_test -c /etc/eapol_test/eap-tls-usg-revoked.conf -a "$USG_HOME" -p 1812 \
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
-check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
-check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "6. EAP-TLS: eapol_test -> usg-radius proxy -> usg-radius home server (valid certificate)"
@@ -192,8 +202,8 @@ eapol_test -c /etc/eapol_test/eap-tls-usg-revoked.conf -a "$PROXY" -p 1812 \
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
-check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
-check "EAP-Failure relayed through the proxy (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "EAP-Failure relayed through the proxy (rejected, not timed out)" grep -q "$PAT_EAP_FAILURE" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "8. EAP-TLS: supplicant-side fragmentation (fragment_size=300) -> usg-radius home server"
@@ -282,9 +292,9 @@ eapol_test -c /etc/eapol_test/eap-teap-usg-badpass.conf -a "$USG_HOME" -p 1812 \
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
-check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
 check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
-check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 
 # ---------------------------------------------------------------------------
@@ -341,8 +351,8 @@ eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME_BADCRL" -p 1812 \
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
-check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
-check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "17. EAP-TLS and PAP: eapol_test/radclient -> usg-radius proxy -> FreeRADIUS over RadSec (RFC 6614)"
@@ -407,8 +417,8 @@ eapol_test -c /etc/eapol_test/eap-tls-usg-san-mismatch.conf -a "$USG_HOME" -p 18
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
-check "eapol_test printed FAILURE, not SUCCESS" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
-check "EAP-Failure received (rejected, not timed out)" grep -q 'EAP: Status notification: completion (param=failure)' "$LOG"
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "21. EAP-TLS: UPN otherName equals the identity (domain case differs), CN differs -> usg-radius home server"

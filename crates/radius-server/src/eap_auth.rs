@@ -1071,74 +1071,10 @@ impl EapAuthHandler {
                     return AuthResult::Reject;
                 }
 
-                // RFC 5216 §5.2: bind the peer certificate to the User-Name
-                // (client-cert mode) before the RFC 9190 §2.5 commitment and
-                // before any key export, so a mismatch never releases an MSK.
-                // Only `Ok(Matched(_))` proceeds; every other outcome rejects.
-                // When the configuration requires a client certificate, a
-                // handshake that completed without one (a verifier or
-                // resumption regression) yields `NoMatch(NoPeerCertificate)`
-                // and rejects too: fail closed, never server-only. Without
-                // that requirement, a certificate-less peer is
-                // server-authenticated only, as configured.
-                //
-                // RFC 9190 §2.1.8: with anonymous identities allowed, an
-                // anonymous outer identity (`@realm`, `anonymous@realm`,
-                // RFC 7542 §2.4) is not bound to the User-Name; the
-                // certificate's single rfc822Name/UPN in that realm becomes
-                // the Peer-Id that is authorized instead (RFC 9190 §2.2).
-                // That path always requires a certificate and TLS 1.3. With
-                // the option off, an anonymous identity takes the named path
-                // and is rejected with `anonymous_identity_disabled`.
-                // No certificate identity is logged, only static codes.
-                let outer = classify_outer_identity(username);
-                let anonymous =
-                    tls_server.allow_anonymous_identity() && outer != OuterIdentity::Named;
-                let outcome = if anonymous {
-                    Some(match outer {
-                        OuterIdentity::Anonymous { realm } => tls_server.bind_anonymous_peer(realm),
-                        OuterIdentity::AnonymousWithoutRealm => {
-                            Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmMissing))
-                        }
-                        // AnonymousRealmInvalid, and any future
-                        // classification: fail closed.
-                        _ => Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmInvalid)),
-                    })
-                } else if tls_server.client_cert_required()
-                    || tls_server.get_peer_certificates().is_some()
-                {
-                    Some(match tls_server.peer_identity(username) {
-                        Ok(PeerIdentity::NoMatch(_)) if outer != OuterIdentity::Named => Ok(
-                            PeerIdentity::NoMatch(NoMatchReason::AnonymousIdentityDisabled),
-                        ),
-                        other => other,
-                    })
-                } else {
-                    None
-                };
-                if let Some(outcome) = outcome {
-                    let reason = match outcome {
-                        Ok(PeerIdentity::Matched(by)) => {
-                            debug!(
-                                session_id,
-                                matched_by = by.as_str(),
-                                anonymous,
-                                "continue_eap_tls: peer identity verified"
-                            );
-                            None
-                        }
-                        Ok(PeerIdentity::NoMatch(r)) => Some(r.as_str()),
-                        Err(e) => Some(e.as_str()),
-                    };
-                    if let Some(reason) = reason {
-                        warn!(
-                            session_id,
-                            reason,
-                            username = %LogEscaped(username),
-                            "continue_eap_tls: peer identity verification failed"
-                        );
-                        return AuthResult::Reject;
-                    }
+                // RFC 5216 §5.2 / RFC 9190 §2.1.8, §2.2: bind the peer
+                // certificate before the commitment and any key export.
+                if !Self::bind_tls_peer_identity(tls_server, username, session_id) {
+                    return AuthResult::Reject;
                 }
 
                 // RFC 9190 §2.5: EAP-TLS over TLS 1.3 requires a protected
@@ -1187,6 +1123,86 @@ impl EapAuthHandler {
                 AuthResult::Reject
             }
         }
+    }
+
+    /// Bind the peer certificate to the outer identity once the EAP-TLS
+    /// handshake has completed. Returns `true` only when the conversation
+    /// may proceed to the commitment message and key export.
+    ///
+    /// RFC 5216 §5.2: bind the peer certificate to the User-Name
+    /// (client-cert mode) before the RFC 9190 §2.5 commitment and
+    /// before any key export, so a mismatch never releases an MSK.
+    /// Only `Ok(Matched(_))` proceeds; every other outcome rejects.
+    /// When the configuration requires a client certificate, a
+    /// handshake that completed without one (a verifier or
+    /// resumption regression) yields `NoMatch(NoPeerCertificate)`
+    /// and rejects too: fail closed, never server-only. Without
+    /// that requirement, a certificate-less peer is
+    /// server-authenticated only, as configured.
+    ///
+    /// RFC 9190 §2.1.8: with anonymous identities allowed, an
+    /// anonymous outer identity (`@realm`, `anonymous@realm`,
+    /// RFC 7542 §2.4) is not bound to the User-Name; the
+    /// certificate's single rfc822Name/UPN in that realm becomes
+    /// the Peer-Id that is authorized instead (RFC 9190 §2.2).
+    /// That path always requires a certificate and TLS 1.3. With
+    /// the option off, an anonymous identity takes the named path
+    /// and is rejected with `anonymous_identity_disabled`.
+    /// No certificate identity is logged, only static codes.
+    #[cfg(feature = "tls")]
+    fn bind_tls_peer_identity(
+        tls_server: &mut EapTlsServer,
+        username: &str,
+        session_id: &str,
+    ) -> bool {
+        let outer = classify_outer_identity(username);
+        let anonymous = tls_server.allow_anonymous_identity() && outer != OuterIdentity::Named;
+        let outcome = if anonymous {
+            Some(match outer {
+                OuterIdentity::Anonymous { realm } => tls_server.bind_anonymous_peer(realm),
+                OuterIdentity::AnonymousWithoutRealm => {
+                    Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmMissing))
+                }
+                // AnonymousRealmInvalid, and any future
+                // classification: fail closed.
+                _ => Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmInvalid)),
+            })
+        } else if tls_server.client_cert_required() || tls_server.get_peer_certificates().is_some()
+        {
+            Some(match tls_server.peer_identity(username) {
+                Ok(PeerIdentity::NoMatch(_)) if outer != OuterIdentity::Named => Ok(
+                    PeerIdentity::NoMatch(NoMatchReason::AnonymousIdentityDisabled),
+                ),
+                other => other,
+            })
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            let reason = match outcome {
+                Ok(PeerIdentity::Matched(by)) => {
+                    debug!(
+                        session_id,
+                        matched_by = by.as_str(),
+                        anonymous,
+                        "continue_eap_tls: peer identity verified"
+                    );
+                    None
+                }
+                Ok(PeerIdentity::NoMatch(r)) => Some(r.as_str()),
+                Err(e) => Some(e.as_str()),
+            };
+            if let Some(reason) = reason {
+                warn!(
+                    session_id,
+                    reason,
+                    username = %LogEscaped(username),
+                    "continue_eap_tls: peer identity verification failed"
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// Build the EAP-Success Access-Accept for a completed EAP-TLS exchange.
