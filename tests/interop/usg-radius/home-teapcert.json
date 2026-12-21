@@ -1,0 +1,35 @@
+{
+  "_comment": "usg-radius as an EAP-TEAP home server whose Phase 1 tunnel requires a client certificate (scenarios 24a-24c). The certificate must identify the inner Basic-Password-Auth identity (the EAP-TLS SAN/CN matcher); anonymous outer identities (@usg.test, anonymous@usg.test) are allowed and authorized as the inner identity, which must lie in the outer realm (RFC 9930 2, 3.7, 4.2.6). Users: sanuser@usg.test (named by certs/client-usg-san.crt), otheruser@usg.test (a valid password the certificate does not name, 24b) and realmuser@other.test (outside the outer realm, 24c). EAP-TLS is off, so the eap.tls block is unused.",
+  "listen_address": "0.0.0.0",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "transport": "udp-insecure",
+  "secret": "unused-default-secret",
+  "clients": [
+    { "name": "nas (eapol_test)", "address": "10.77.0.40/32", "secret": "nas-usghome-secret-3" }
+  ],
+  "users": [
+    { "username": "sanuser@usg.test", "password": "teapcert-san-password-1" },
+    { "username": "otheruser@usg.test", "password": "teapcert-other-password-2" },
+    { "username": "realmuser@other.test", "password": "teapcert-realm-password-3" }
+  ],
+  "verbose": true,
+  "log_level": "debug",
+  "strict_rfc_compliance": true,
+  "eap": {
+    "enable_tls": false,
+    "enable_teap": true,
+    "tls": {
+      "cert_path": "/certs/usg-home-server.crt",
+      "key_path": "/certs/usg-home-server.key",
+      "require_client_cert": false
+    },
+    "teap_tls": {
+      "cert_path": "/certs/usg-home-server.crt",
+      "key_path": "/certs/usg-home-server.key",
+      "ca_path": "/certs/ca.crt",
+      "require_client_cert": true,
+      "allow_anonymous_identity": true
+    }
+  }
+}

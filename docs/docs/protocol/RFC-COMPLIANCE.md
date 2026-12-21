@@ -4,7 +4,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 
 ## Summary
 
-**Scope**: Reflects **v0.13.0** plus the unreleased changes on `main` (audited against commit 276b8cc; the rate-limiting statements revised in document 3.11 for the unreleased rate-limit enforcement, the PostgreSQL statements in document 3.12 for the unreleased PostgreSQL TLS transport, and the EAP-TLS peer identity statements in document 3.13 for the unreleased SubjectAltName binding and anonymous NAI); items not yet in a release are marked *(unreleased)*.
+**Scope**: Reflects **v0.13.0** plus the unreleased changes on `main` (audited against commit 276b8cc; the rate-limiting statements revised in document 3.11 for the unreleased rate-limit enforcement, the PostgreSQL statements in document 3.12 for the unreleased PostgreSQL TLS transport, the EAP-TLS peer identity statements in document 3.13 for the unreleased SubjectAltName binding and anonymous NAI, and the EAP-TEAP identity statements in document 3.14 for the unreleased inner-identity authorization and Phase 1 certificate binding); items not yet in a release are marked *(unreleased)*.
 
 **Overall Status**: Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) with the users listed in the configuration file (`users`), over RadSec or UDP, with in-memory accounting**, plus server-originated CoA/Disconnect over RadSec and certificate revocation checking. Other deployments are blocked by the following, each described in its section below:
 
@@ -12,8 +12,8 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - the binary keeps accounting in memory only: no file or PostgreSQL persistence, exports or retention (`accounting_log_path`, `accounting_database`, `accounting_retention_days` are parsed but not read; `accounting_database` is validated at load, fail closed);
 - the RADIUS proxy runs only behind a UDP (`udp-insecure`) NAS hop; a `proxy` block under inbound RadSec is silently ignored.
 
-**Implemented**: Core RADIUS authentication (RFC 2865, PAP + CHAP), Accounting (RFC 2866) on a dedicated 1813/udp socket, Message-Authenticator (RFC 2869 / RFC 3579), EAP-TLS (RFC 5216 / RFC 9190) with the peer identity bound to the certificate's SubjectAltName (rfc822Name, UPN, dNSName) or, for certificates without one, the Subject CN (RFC 5216 §5.2) *(unreleased)*, and anonymous NAIs over TLS 1.3 (RFC 9190 §2.1.8, opt-in) *(unreleased)*, EAP-TEAP (RFC 9930, Basic-Password-Auth inner method, interoperable with wpa_supplicant), EAP-Nak method negotiation (RFC 3748 §5.3.1), MS-MPPE key delivery (RFC 2548), RadSec (RFC 6614), Status-Server (RFC 5997), CoA/Disconnect (RFC 5176), certificate revocation checking (RFC 5280 CRL, RFC 6960 OCSP) for EAP-TLS supplicant and RadSec NAS certificates, with CRL/OCSP signatures verified and RadSec home-server certificates checked *(unreleased)*, RADIUS proxy with secret re-keying on both legs and a UDP upstream leg, or a RadSec (RFC 6614 / RFC 6613) upstream leg *(unreleased)*, per home server (proxy only behind a UDP NAS hop), per-source and global request rate limiting on UDP and RadSec with bounded source tracking (`rate_limit_max_tracked_sources`, fail closed), an in-flight request cap per source IP (UDP) and per-peer-IP and global connection caps with handshake, idle and write timeouts (RadSec) *(unreleased)*
-**Partial**: EAP-TEAP inner methods that derive keying material (EAP-MSCHAPv2, inner EAP-TLS); certificate revocation (no delta or partitioned CRLs, no hot reload of static CRLs); LDAP and PostgreSQL authentication and file/PostgreSQL accounting (library API, not wired into the binary; PostgreSQL connections use TLS 1.3 / ML-KEM-1024 and need PostgreSQL ≥ 18 *(unreleased)*, with no SCRAM channel binding and no revocation check of the database certificate); EAP-TLS identity binding (ASCII and A-label comparison only, no Unicode; UPN local part compared case-sensitively; no TLS alert on an identity reject; the anonymous NAI mode is off by default, TLS 1.3 only, recognises only `@realm` and `anonymous@realm`, and has no Chargeable-User-Identity); NAS identification (NAS-IPv6-Address alone not accepted)
+**Implemented**: Core RADIUS authentication (RFC 2865, PAP + CHAP), Accounting (RFC 2866) on a dedicated 1813/udp socket, Message-Authenticator (RFC 2869 / RFC 3579), EAP-TLS (RFC 5216 / RFC 9190) with the peer identity bound to the certificate's SubjectAltName (rfc822Name, UPN, dNSName) or, for certificates without one, the Subject CN (RFC 5216 §5.2) *(unreleased)*, and anonymous NAIs over TLS 1.3 (RFC 9190 §2.1.8, opt-in) *(unreleased)*, EAP-TEAP (RFC 9930, Basic-Password-Auth inner method, interoperable with wpa_supplicant) with the inner (Phase 2) identity as the authorized identity, a Phase 1 client certificate bound to it, and anonymous outer identities (RFC 9930 §2, opt-in) *(unreleased)*, EAP-Nak method negotiation (RFC 3748 §5.3.1), MS-MPPE key delivery (RFC 2548), RadSec (RFC 6614), Status-Server (RFC 5997), CoA/Disconnect (RFC 5176), certificate revocation checking (RFC 5280 CRL, RFC 6960 OCSP) for EAP-TLS supplicant and RadSec NAS certificates, with CRL/OCSP signatures verified and RadSec home-server certificates checked *(unreleased)*, RADIUS proxy with secret re-keying on both legs and a UDP upstream leg, or a RadSec (RFC 6614 / RFC 6613) upstream leg *(unreleased)*, per home server (proxy only behind a UDP NAS hop), per-source and global request rate limiting on UDP and RadSec with bounded source tracking (`rate_limit_max_tracked_sources`, fail closed), an in-flight request cap per source IP (UDP) and per-peer-IP and global connection caps with handshake, idle and write timeouts (RadSec) *(unreleased)*
+**Partial**: EAP-TEAP inner methods that derive keying material (EAP-MSCHAPv2, inner EAP-TLS); certificate revocation (no delta or partitioned CRLs, no hot reload of static CRLs); LDAP and PostgreSQL authentication and file/PostgreSQL accounting (library API, not wired into the binary; PostgreSQL connections use TLS 1.3 / ML-KEM-1024 and need PostgreSQL ≥ 18 *(unreleased)*, with no SCRAM channel binding and no revocation check of the database certificate); EAP-TLS identity binding (ASCII and A-label comparison only, no Unicode; UPN local part compared case-sensitively; no TLS alert on an identity reject; the anonymous NAI mode is off by default, TLS 1.3 only, recognises only `@realm` and `anonymous@realm`, and has no Chargeable-User-Identity); EAP-TEAP identity binding (no certificate-only TEAP; a machine certificate paired with a user password is rejected; on a named outer identity the inner identity must equal it octet for octet; no Error TLV with the Failure; with a Phase 1 client certificate the anonymous outer identity hides nothing over TLS 1.2; the User-Name realm does not select the TEAP configuration) *(unreleased)*; NAS identification (NAS-IPv6-Address alone not accepted)
 **Missing**: legacy tunneled EAP methods (TTLS/PEAP), DTLS transport, UDP-originated CoA, bandwidth throttling (`max_bandwidth_bps` is deprecated: accepted, ignored and warned about at load *(unreleased)*)
 
 **Major Milestones Completed** (versions before v0.8.0 are not tagged in git; labels follow CHANGELOG.md where it has an entry, see Version History):
@@ -30,7 +30,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - ✅ v0.11.0: MS-MPPE-Send/Recv-Key (RFC 2548) on EAP Access-Accepts, RFC 9190 TLS 1.3 exporter labels + EAP-Key-Name, RFC 7170 §5.2 IMCK/CMK and §5.4 MSK, Vendor-Specific and Tunnel-Password codecs, proxy re-keying of User-Password / Message-Authenticator / MS-MPPE / Tunnel-Password
 - ✅ v0.12.0: CRL/OCSP revocation checking wired into EAP-TLS and RadSec client-certificate verification (`revocation` block, fail-closed default), EAP-Failure on every EAP Access-Reject, interop harness (24 assertions incl. a revoked supplicant) running in CI
 - ✅ v0.13.0: EAP-TEAP (RFC 9930) interoperable with wpa_supplicant (Crypto-Binding TLV, key schedule, fragmentation, EAP-Nak negotiation, `eap.teap_tls`), bounded EAP session store, Basic-Password-Auth fails closed, `eap.enable_teap` off by default; Status-Server per RFC 5997 with conformant health probes; dedicated 1813/udp accounting socket (`accounting_port`); interop harness at 67 assertions
-- ✅ *(unreleased)*: RadSec upstream to home servers (RFC 6614 / RFC 6613), CRL/OCSP signature verification and whole-chain checks, RFC 5080 retransmission replay, Message-Authenticator verified before the duplicate cache and proxy routing, CSPRNG EAP State bound to the NAS, constant-time CHAP, LDAP filter escaping and TLS 1.3 / ML-KEM-1024 transport, enforced request rate, in-flight and connection limits on UDP and RadSec, TLS 1.3 / ML-KEM-1024 transport to PostgreSQL, EAP-TLS SubjectAltName identity binding and opt-in anonymous NAI (RFC 9190 §2.1.8); interop harness at 128 assertions across scenarios 1–17 and 19–23 plus 27 host-side checks, and 40 PostgreSQL TLS checks (scenario 18)
+- ✅ *(unreleased)*: RadSec upstream to home servers (RFC 6614 / RFC 6613), CRL/OCSP signature verification and whole-chain checks, RFC 5080 retransmission replay, Message-Authenticator verified before the duplicate cache and proxy routing, CSPRNG EAP State bound to the NAS, constant-time CHAP, LDAP filter escaping and TLS 1.3 / ML-KEM-1024 transport, enforced request rate, in-flight and connection limits on UDP and RadSec, TLS 1.3 / ML-KEM-1024 transport to PostgreSQL, EAP-TLS SubjectAltName identity binding and opt-in anonymous NAI (RFC 9190 §2.1.8), EAP-TEAP inner-identity authorization with the Phase 1 certificate bound to it and opt-in anonymous outer identity (RFC 9930 §2, §3.7); interop harness at 165 assertions across scenarios 1–17 and 19–24 plus 37 host-side checks, and 40 PostgreSQL TLS checks (scenario 18)
 
 ---
 
@@ -48,7 +48,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - ✅ User-Password encryption/decryption (MD5 XOR)
 - ✅ Basic attribute encoding/decoding
 - ✅ User-Name attribute (Type 1)
-- ✅ §5.1 User-Name in the Access-Accept *(unreleased)*: when EAP-TLS authorizes an anonymous NAI as its certificate Peer-Id (see EAP-TLS under RFC 2869), the Access-Accept carries exactly one User-Name, the Peer-Id, so the NAS can account by it (§5.1 SHOULD). Any User-Name from the handler, backend or policy is removed first. It is added after policy and only if the reply is still an Access-Accept, before Proxy-State, the Message-Authenticator and the Response Authenticator, so both authenticators cover it. If the value cannot be encoded, no Access-Accept is sent and an `auth_failure` is audited. Tests `authorized_identity_overrides_backend_user_name`, `authorized_identity_replaces_inner_user_name_and_keeps_proxy_state`, `unencodable_authorized_identity_never_accepts` ([server.rs](../../../crates/radius-server/src/server.rs)); interop scenarios 22a and 22b (eapol_test sees exactly one User-Name, directly and through the proxy)
+- ✅ §5.1 User-Name in the Access-Accept *(unreleased)*: when EAP-TLS authorizes an anonymous NAI as its certificate Peer-Id (see EAP-TLS under RFC 2869), or EAP-TEAP authorizes the inner (Phase 2) identity under an anonymous outer identity (see RFC 9930), the Access-Accept carries exactly one User-Name, that authorized identity, so the NAS can account by it (§5.1 SHOULD). Any User-Name from the handler, backend or policy is removed first. It is added after policy and only if the reply is still an Access-Accept, before Proxy-State, the Message-Authenticator and the Response Authenticator, so both authenticators cover it. If the value cannot be encoded, no Access-Accept is sent and an `auth_failure` is audited. Tests `authorized_identity_overrides_backend_user_name`, `authorized_identity_replaces_inner_user_name_and_keeps_proxy_state`, `unencodable_authorized_identity_never_accepts` ([server.rs](../../../crates/radius-server/src/server.rs)), `eap_teap_anonymous_policy_keys_on_inner_identity` ([eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs)); interop scenarios 22a and 22b (EAP-TLS) and 24a and 24d (EAP-TEAP): eapol_test sees exactly one User-Name, directly and through the proxy
 - ✅ User-Password attribute (Type 2)
 - ✅ State attribute (Type 24) for multi-round authentication
 - ✅ Named attribute types for the RFC 2865/2866 core (see Attribute Handling); other types carried as opaque type/value pairs
@@ -406,7 +406,7 @@ The server authorizes and accounts by the RADIUS User-Name, so a client certific
 
 **Anonymous outer identity (RFC 9190 §2.1.8, RFC 7542 §2.4)** *(unreleased)*:
 
-- ✅ §2.1.8 anonymous NAI supported — **opt-in** (`eap.tls.allow_anonymous_identity`, default `false`; requires `require_client_cert = true` and `ca_path`); TLS 1.3 only; recognised forms `@realm` and `anonymous@realm` (case-insensitive `anonymous`). Configuration validation refuses the key without those two settings and under `eap.teap_tls`; `EapAuthHandler::set_tls_allow_anonymous_identity` refuses it for a realm without required client certificates ([config.rs](../../../crates/radius-server/src/config.rs), [eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs))
+- ✅ §2.1.8 anonymous NAI supported — **opt-in** (`eap.tls.allow_anonymous_identity`, default `false`; requires `require_client_cert = true` and `ca_path`); TLS 1.3 only; recognised forms `@realm` and `anonymous@realm` (case-insensitive `anonymous`). Configuration validation refuses the key without those two settings. Under `eap.tls` the key applies to EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent (a startup `info!` says so when EAP-TEAP is enabled without `eap.teap_tls`); EAP-TEAP has its own `eap.teap_tls.allow_anonymous_identity` with different semantics (see RFC 9930) *(document 3.14; until then the key was refused under `eap.teap_tls`)*. `EapAuthHandler::set_tls_allow_anonymous_identity` refuses it for a realm without required client certificates ([config.rs](../../../crates/radius-server/src/config.rs), [eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs))
 - ⚠️ With the option off (the default), an anonymous outer identity is rejected (`anonymous_identity_disabled`); a deployment serving RFC 9190 peers that hide their identity must enable it
 - ✅ §2.1.7 realm rule: the realm of the outer identity must equal the domain of exactly one distinct rfc822Name/UPN mailbox in the certificate (ASCII case-insensitive, no subdomains). That mailbox, with its local part as in the certificate and its domain lowercased, is the Peer-Id (RFC 5216 §5.2). Mailboxes in other realms are ignored; two distinct in-realm mailboxes are rejected (`anonymous_peer_id_ambiguous`); none in the realm gives `anonymous_realm_mismatch`, none eligible at all gives `anonymous_no_peer_id`. Eligible entries are ASCII with one `@`, a non-empty local part that is not itself `anonymous`, no `*`, at most 253 octets. Certificate-level errors are the same as on the named path
 - ✅ §2.2: the Peer-Id, never the outer identity, is what the server authorizes: attribute lookup, the policy context, the success audit record and the policy-deny audit use it, and it is returned as the single User-Name of the Access-Accept (RFC 2865 §5.1, see RFC 2865 above). The `AuthAttempt` audit record keeps the outer identity. The Peer-Id is set only by `EapTlsServer::bind_anonymous_peer` after a match against a verified chain (test `eap_tls13_anonymous_untrusted_cert_never_binds`)
@@ -420,7 +420,7 @@ The server authorizes and accounts by the RADIUS User-Name, so a client certific
 - ⚠️ The Subject CN, subject `emailAddress` and dNSName entries never yield a Peer-Id on the anonymous path, so a certificate whose NAI is only in the subject is rejected (`anonymous_no_peer_id`); this narrows RFC 9190 §2.1.7 as §2.2 policy
 - ⚠️ Accounting by the Peer-Id depends on the NAS honouring the RFC 2865 §5.1 SHOULD to reuse the Access-Accept User-Name; otherwise accounting, sessions and CoA-by-user see `@realm`. Chargeable-User-Identity (RFC 4372) is not implemented
 - ⚠️ Privacy covers the access link only: the Peer-Id crosses the RADIUS hops in the Access-Accept User-Name, in clear on UDP hops, and appears in the server's success log line and audit record
-- ⚠️ Only the default EAP-TLS configuration (realm `""`) is used; the outer realm does not select the TLS configuration
+- ⚠️ The outer realm does not select the TLS configuration. EAP-TLS uses the default registration (realm `""`), otherwise the only EAP-TLS registration, and fails closed (`not_registered`, `ambiguous_without_default`) when there is none or several without a default; it never uses an EAP-TEAP registration (`select_realm_config` in [eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs); tests `select_realm_config_is_deterministic_and_kind_scoped`, `start_eap_tls_never_uses_a_teap_config`) *(unreleased; before, a library caller with several realms and no default got an arbitrary registration)*. The shipped binary registers only the default
 
 **Cryptography (100%)**:
 
@@ -787,8 +787,7 @@ the in-memory `users` list does.
   with Result (Failure), PAC / Request-Action handling (a Request-Action TLV
   from the peer is ignored; an unknown mandatory TLV ends the conversation)
 - ⚠️ Peer Outer TLVs in a fragmented first message (O with M) are rejected
-- ⚠️ The Phase 1 client certificate (when `eap.teap_tls` is absent and `eap.tls.require_client_cert = true`, or `teap_tls.require_client_cert = true`) is chain-verified but bound to no identity; Phase 2 authenticates the inner user (pre-existing)
-- ⚠️ TEAP authorizes, audits and looks up attributes by the outer User-Name as sent, including an anonymous `@realm`: the EAP-TLS Peer-Id substitution does not apply to TEAP, and the inner identity is not surfaced. Policy rules keyed on a realm-only User-Name match every TEAP user who sends it. `eap.teap_tls.allow_anonymous_identity` is refused by configuration validation
+- ✅ Identity: the inner (Phase 2) identity is the authorized identity, and a Phase 1 client certificate must name it; see **Identity binding** below *(unreleased; until document 3.14 the Phase 1 certificate was bound to no identity and TEAP authorized the outer User-Name as sent)*
 - ⚠️ TLS session resumption is not supported
 - ℹ️ wpa_supplicant ≤ 2.11 derives the Basic-Password-Auth MSK from S-IMCK[0]
   (its pre-RFC 9930 reading of RFC 7170 §5.2) and reports an MS-MPPE key
@@ -823,13 +822,183 @@ the in-memory `users` list does.
   granularity (every password under 112 octets hashes in one compression);
   the configured username's length shows through the early return of
   `constant_time_eq` (the username is the peer's own claimed identity, not
-  a secret); the password-derived digests, like the cleartext passwords,
-  are not zeroized
+  a secret); the password-derived digests and the peer-supplied password
+  in the decrypted TLV are not zeroized, nor is the stored password of the
+  library-only `BasicPasswordAuthHandler::new` path (`expected_password`).
+  The server's path (`with_password_lookup`, unreleased) holds the looked-up
+  password in `Zeroizing` for the comparison only and no longer keeps it in
+  session memory during Phase 1 (pre-existing; see the key-material row of
+  the compliance policy's known non-conforming table)
 - ✅ Phase 2 bounded per conversation: at most 32 reassembled Phase 2
   messages (`EapTeapServer::MAX_PHASE2_ROUNDS`), and a repeated Identity-Type
   TLV is a protocol error; both fail closed (`EapError::Phase2LimitExceeded`
   → Access-Reject, session released). Only a packet answered with an
   Access-Challenge refreshes the session's LRU position
+
+**Identity binding (RFC 9930 §2, §3.7, §8.4.1)** *(unreleased)*:
+
+The inner method's authenticated identity, never the outer User-Name, is what
+the server authorizes, and a Phase 1 client certificate must identify that
+same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
+`finish_inner_method`, `bind_phase1_certificate`, `authenticated_identity`;
+[eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs):
+`new_teap_server`, `teap_password_lookup`, `TeapIdentityRule`,
+`finish_eap_teap`).
+
+- ✅ §8.4.1 no trust in the outer identity. Named outer User-Name: the inner
+  Basic-Password-Auth username must equal it, checked before the password
+  lookup and again at completion (`inner_identity_mismatch`); the request
+  User-Name, now equal to the authenticated identity, is authorized.
+  Anonymous outer identity (below): the inner identity is authorized. In
+  both cases attribute lookup, the policy context, the success and
+  policy-deny audit records and the Access-Accept User-Name use the
+  authenticated identity (`AuthResult::Accept.authorized_identity`, shared
+  with EAP-TLS); the `AuthAttempt` audit record keeps the outer identity. A
+  policy rule keyed on a realm-only User-Name such as `@usg.test` no longer
+  matches TEAP users; a rule on the inner identity does (test
+  `eap_teap_anonymous_policy_keys_on_inner_identity`, through
+  `RadiusServer::process_request` with an audit file)
+- ✅ An anonymous-form outer name never authenticates: a user record named
+  `@realm` or `anonymous@realm` is refused with the option off
+  (`anonymous_identity_disabled`) and as an inner identity with it on
+  (`inner_identity_invalid`) (test
+  `eap_teap_anonymous_disabled_never_authorizes_outer_name`)
+- ✅ §3.7 / RFC 5216 §5.2 Phase 1 certificate binding: when the effective
+  TEAP configuration requires a client certificate
+  (`eap.teap_tls.require_client_cert`, or `eap.tls.require_client_cert` when
+  `eap.teap_tls` is absent) or the peer presented one, the end-entity
+  certificate must identify the inner identity, using the EAP-TLS matcher
+  (`match_peer_identity`: the SubjectAltName and Subject CN rules and reason
+  codes of the EAP-TLS Peer Identity Binding above; no second matcher). Only
+  a match passes; a required certificate that is missing fails closed
+  (`no_peer_certificate`). Binding to the inner identity, not the outer NAI,
+  keeps one principal per conversation, so the single exported identity is
+  accurate and a certificate for one user cannot be combined with another
+  user's password
+- ✅ §3.6.6 / §6.4 ordering: the binding runs when the inner method
+  completes and before the Crypto-Binding Request, whether or not the
+  password was right (the two results are combined without short-circuit,
+  so certificate parsing reveals nothing about the password). A failed
+  binding or identity refusal ends with a protected Result=Failure, no
+  Crypto-Binding Request and no MSK. `authenticated_identity()` and
+  `get_msk()` both require a verified Crypto-Binding and both Results
+  Success, and the RADIUS handler applies the identity rule before deriving
+  the MSK, so a reject on the identity path derives none (tests
+  `phase1_binding_required_without_certificate_sends_failure`,
+  `phase1_binding_runs_on_wrong_password`,
+  `authenticated_identity_only_after_verified_binding`,
+  `eap_teap_binding_runs_on_wrong_password`)
+- ✅ §2 anonymous outer identity, **opt-in**:
+  `eap.teap_tls.allow_anonymous_identity` (default `false`; requires
+  `eap.enable_teap`; does not require client certificates, because the
+  authorized identity comes from Phase 2). It is never inherited from
+  `eap.tls.allow_anonymous_identity`, which keeps its EAP-TLS meaning.
+  Recognised forms and realm syntax are those of the EAP-TLS anonymous mode
+  (`@realm`, `anonymous@realm`; RFC 7542 §2.2 / §2.4; `anonymous_realm_missing`,
+  `anonymous_realm_invalid`)
+- ✅ Realm rule on the anonymous path (RFC 7542 §2.6, RFC 9930 §4.2.6 code
+  1021 anticipates it): the inner identity must be a `local@domain` mailbox
+  (one `@`, a non-empty local part that is not `anonymous`, 1–253 octets, no
+  control characters; `mailbox_realm` in
+  [peer_identity.rs](../../../crates/radius-proto/src/eap/peer_identity.rs))
+  whose domain equals the outer realm, ASCII case-insensitive, no subdomains
+  (`inner_identity_invalid`, `anonymous_realm_mismatch`). The inner username
+  as sent is the authorized identity and becomes the single Access-Accept
+  User-Name (RFC 2865 §5.1)
+- ✅ No enumeration: a refused inner identity, an unknown user, an empty
+  stored password and a wrong password give the same Result TLV after
+  exactly one SHA-384 comparison; the password lookup runs at most once per
+  conversation (tests `basic_password_lookup_refusal_does_same_work`,
+  `basic_password_lookup_called_once`)
+- ✅ Logging: reject lines carry a static reason code (`inner_identity_mismatch`,
+  `inner_identity_invalid`, `inner_identity_missing`, the EAP-TLS binding
+  codes and the `anonymous_*` codes) and the outer User-Name escaped
+  (CWE-117); never the inner identity, certificate SAN/CN/DN values or
+  passwords (test `eap_teap_identity_reject_log_escapes_username`). On
+  success `server.rs` logs an anonymous conversation's authorized identity
+  escaped; its `Authentication received` / `Authentication successful`
+  lines still log the request User-Name unescaped (pre-existing; see
+  Security Considerations)
+- ✅ Configuration selection: a TEAP conversation uses the default TEAP
+  registration, otherwise the only TEAP registration, and fails closed
+  (`not_registered`, `ambiguous_without_default`) otherwise; it never uses an
+  EAP-TLS registration, and EAP-TLS never uses a TEAP one (`select_realm_config`;
+  tests `select_realm_config_is_deterministic_and_kind_scoped`,
+  `new_teap_server_without_default_requires_a_sole_registration`,
+  `start_eap_tls_never_uses_a_teap_config`)
+- ✅ Evidence: unit tests in `eap_teap.rs`, `peer_identity.rs`
+  (`mailbox_realm_forms`) and `config.rs`; handler tests in `eap_auth.rs`
+  (`eap_tls_mppe_tests`, real rustls handshakes with rcgen P-384 client
+  certificates) covering the named, anonymous, optional-certificate,
+  missing-certificate, malformed-certificate, UPN, CN-only and `eap.tls`
+  fallback cases; interop scenarios 24a (anonymous `@usg.test` with an
+  OpenSSL-issued rfc822Name certificate, Accept with exactly one User-Name,
+  the inner identity, and matching MS-MPPE keys), 24b (certificate naming
+  another user, rejected, `san_mismatch`), 24c (inner identity in another
+  realm, rejected), 24d (`anonymous@usg.test` through the proxy, no
+  certificate, Accept as the inner identity, keys re-keyed by the proxy) and
+  24e (no certificate, inner identity in another realm with its correct
+  password, so only the realm rule can refuse it; rejected,
+  `anonymous_realm_mismatch`), with host-side checks of the reason codes and
+  that no refusal line names an inner or certificate identity; the harness
+  passed 242/0 on 2026-12-21. The configuration-selection tests ran within
+  the same passing workspace test run
+- ⚠️ No Error TLV with the Failure (RFC 9930 §4.2.6, for example 1021
+  "Realm mismatch between inner and outer identity" or the client-certificate
+  codes): realm mismatches, certificate mismatches and missing required
+  certificates end with a bare Result=Failure, and the reason is in the
+  server log only. Deliberate: distinct codes would tell a peer why an
+  attempt failed and make the server a realm and certificate oracle, the
+  same reason a refused identity looks like a wrong password. A supplicant
+  sees only "Server rejected authentication". `// TODO(gap)` in
+  `send_failure_result` ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs))
+- ⚠️ Certificate-only TEAP (§3.6 MAY: straight to the Crypto-Binding/Result
+  exchange without an inner method) is not supported: an inner method always
+  runs, so a peer with a Phase 1 certificate must also complete
+  Basic-Password-Auth. `// TODO(gap)` in `open_phase2`
+- ⚠️ **Breaking**: EAP chaining of a machine certificate (Phase 1) with a
+  user password (Phase 2) is rejected (`san_mismatch` / `cn_mismatch`),
+  because the certificate must name the inner identity. Supporting it needs
+  Identity-Type Machine and several Peer-Ids per conversation (§3.7). Keep
+  `require_client_cert = false` for password-only TEAP. `// TODO(gap)` in
+  `bind_phase1_certificate`
+- ⚠️ Deviation from §8.4.1 "should not attempt to compare" the outer and
+  Phase 2 identities: on a named outer identity the inner identity must equal
+  it octet for octet, so the realm is compared case-sensitively there
+  (`alice@USG.TEST` outer with `alice@usg.test` inner is rejected,
+  `inner_identity_mismatch`), while the anonymous path compares the realm
+  case-insensitively. Reason: the EAP State binding, NAS accounting and CoA
+  are keyed by the outer User-Name; privacy NAIs use the anonymous mode
+- ⚠️ The Identity-Type Outer TLV is not required with a Phase 1 certificate
+  (§8.4.1 puts that MUST on the peer; wpa_supplicant 2.12 does not send it)
+- ⚠️ On the anonymous path, realm-less inner identities (`alice`) and an
+  inner `anonymous@realm` are refused (`inner_identity_invalid`), subdomains
+  of the outer realm do not match, and other privacy-NAI forms (`anon@realm`,
+  encrypted usernames) are named identities
+- ⚠️ Over TLS 1.2 the Phase 1 client certificate travels in clear, and the
+  binding guarantees that it names exactly the identity the anonymous outer
+  NAI is meant to hide: with `require_client_cert`,
+  `allow_anonymous_identity` and a TLS 1.2 peer, the anonymous NAI gives no
+  privacy. Such conversations are not rejected (unlike EAP-TLS's
+  `anonymous_requires_tls13`; security does not depend on it, because the
+  authorized identity comes from the encrypted Phase 2) and are not tested.
+  Anonymity with a client certificate needs TLS 1.3. TLS renegotiation to
+  protect the client certificate (§3.2 SHOULD support it; §3.4.1 describes
+  it) is not supported (pre-existing)
+- ⚠️ The User-Name realm does not select the TEAP configuration (RFC 7542 §3):
+  only the default or a sole registration is used, and several realms
+  without a default fail closed. Library API only; the shipped binary
+  registers only the default. `// TODO(gap)` in `new_teap_server`
+- ⚠️ Re-binding on a resumed Phase 1 TLS session is not tested
+- ⚠️ As with EAP-TLS anonymous NAIs, privacy covers the access link only: the
+  inner identity crosses RADIUS hops in the Access-Accept User-Name (in clear
+  on UDP) and is logged and audited on success; accounting by it depends on
+  the NAS reusing that User-Name (no Chargeable-User-Identity); `strip_realm`
+  on `anonymous@realm` leaves `anonymous`, which is rejected
+  (`anonymous_realm_missing`)
+- ⚠️ Library contract: `EapTeapServer::authenticated_identity` trusts
+  `InnerMethodHandler::get_identity`. Both shipped inner handlers return only
+  a checked identity; a third-party inner handler must do the same
 
 ---
 
@@ -1323,6 +1492,7 @@ A request that fails these checks is silently discarded (no reply).
 - ✅ Unit and integration tests across the workspace (counts below)
 - ✅ Integration tests for accounting (library handlers)
 - ✅ EAP-TLS unit tests (`eap_tls_tests` in `eap.rs`, `eap_auth.rs`), including peer identity binding and anonymous NAI tests (`peer_identity.rs`, `eap_tls_mppe_tests` in `eap_auth.rs`) *(unreleased)*
+- ✅ EAP-TEAP identity binding tests: Phase 1 certificate bound to the inner identity, inner-identity authorization and the anonymous outer identity (`eap_teap.rs`, `eap_tls_mppe_tests` in `eap_auth.rs`, `config.rs`), plus an end-to-end policy and audit test through `RadiusServer::process_request` *(unreleased)*
 - ✅ Rate limiting tests (41 tests in `ratelimit.rs`: cap under many sources and concurrent inserts, sweep, fail-closed `tracker_full`, slot release on error, panic and cancellation; plus admission tests in `server.rs` and `radsec.rs` over real sockets: unauthorized sources create no state, silent discard on UDP, RadSec backpressure and close, connection caps, handshake, idle and write timeouts) *(unreleased)*
 - ✅ Cache tests
 - ✅ Configuration validation tests
@@ -1346,7 +1516,7 @@ The 8 ignored tests are six PostgreSQL accounting tests that need a live databas
 - Load testing (manual; a Criterion benchmark suite exists in `benches/`)
 - LDAP backend: no test against a real directory. PostgreSQL: the `PGTEST_*` live-database tests in the workspace stay ignored; the TLS transport, SCRAM-SHA-256 login and accounting `migrate()` are exercised against PostgreSQL 18 by interop scenario 18 only *(unreleased)*
 
-**Interoperability**: ✅ automated harness (`tests/interop/run.sh`) against FreeRADIUS 3.2.7 and eapol_test / radclient from wpa_supplicant 2.12, covering UDP, RadSec, the proxy, EAP-TLS (including SubjectAltName identity binding and anonymous NAI, scenarios 19–23, *unreleased*), EAP-TEAP, CRL revocation, Status-Server and the accounting port: 128 in-container assertions in scenarios 1–17 and 19–23 plus 27 host-side checks; and, against PostgreSQL 18, the PostgreSQL TLS bridge (scenario 18: 30 in-container assertions plus 10 host-side checks, *unreleased*), 195 checks in all (run passed 195/0 on 2026-12-21); runs in CI (`.github/workflows/interop.yml`). See [INTEROP_TESTING.md](../development/INTEROP_TESTING.md)
+**Interoperability**: ✅ automated harness (`tests/interop/run.sh`) against FreeRADIUS 3.2.7 and eapol_test / radclient from wpa_supplicant 2.12, covering UDP, RadSec, the proxy, EAP-TLS (including SubjectAltName identity binding and anonymous NAI, scenarios 19–23, *unreleased*), EAP-TEAP (including the Phase 1 certificate bound to the inner identity and the anonymous outer identity, scenarios 24a–24e, *unreleased*), CRL revocation, Status-Server and the accounting port: 165 in-container assertions in scenarios 1–17 and 19–24 plus 37 host-side checks (including that the `usg-home-teapcert` server runs as UID/GID 65534); and, against PostgreSQL 18, the PostgreSQL TLS bridge (scenario 18: 30 in-container assertions plus 10 host-side checks, *unreleased*), 242 checks in all (run passed 242/0 on 2026-12-21, including scenario 24e and the three UID/GID checks); runs in CI (`.github/workflows/interop.yml`). See [INTEROP_TESTING.md](../development/INTEROP_TESTING.md)
 
 ---
 
@@ -1417,7 +1587,9 @@ The 8 ignored tests are six PostgreSQL accounting tests that need a live databas
    (no stored password, empty password → Result=Failure; constant-time
    comparison of SHA-384 digests, independent of the password length,
    unreleased), Phase 2 rounds are bounded, and TEAP is off by default
-   (`eap.enable_teap`).
+   (`eap.enable_teap`). The inner identity is the authorized identity, a
+   Phase 1 client certificate must name it, and anonymous outer identities
+   are opt-in (`eap.teap_tls.allow_anonymous_identity`; unreleased).
 3. ✅ **Proxy-State** - Echoed unmodified and in order in every reply;
    ordering tests on Access-Accept/Reject/Challenge, Accounting-Response and
    Status-Server
@@ -1471,7 +1643,7 @@ The 8 ignored tests are six PostgreSQL accounting tests that need a live databas
 | Accounting Port 1813 | 2866 | ✅ Bound | v0.13.0 | - | `accounting_port`: 1813 (default) / `"shared"` / `"disabled"`; replies from 1813; wrong-port codes discarded |
 | Proxy-State | 2865 | ✅ Complete | v0.x | MEDIUM | Echoed unmodified and in order in every reply; ordering tests on all reply codes; proxy strips only its own |
 | Hot Reload | - | ❌ Deferred | - | MEDIUM | Only mgmt access policy reloads on SIGHUP; authorization policy replaceable via `PUT /api/v1/policy` |
-| EAP-TEAP | 9930 (obsoletes 7170) | ✅ Basic-Password-Auth, off by default | v0.7.x / v0.13.0 | MEDIUM | §4.2.13 Crypto-Binding TLV, §6.2–§6.4 key schedule (KATs + eapol_test interop over TLS 1.3 and 1.2, direct and via proxy), §3.3 fragmentation both ways (L only on fragmented messages), §3.6.6 protected termination, EAP-Nak switching; Basic-Password-Auth fails closed, Phase 2 rounds bounded; inner methods with real IMSK pending; library `EapPayloadHandler` (inner EAP-MD5) verifies the response per RFC 3748 §5.4 (KATs, not interop-tested, unreleased; unused by the server) |
+| EAP-TEAP | 9930 (obsoletes 7170) | ✅ Basic-Password-Auth, off by default; §2 opt-in | v0.7.x / v0.13.0 / unreleased (identity binding) | MEDIUM | §4.2.13 Crypto-Binding TLV, §6.2–§6.4 key schedule (KATs + eapol_test interop over TLS 1.3 and 1.2, direct and via proxy), §3.3 fragmentation both ways (L only on fragmented messages), §3.6.6 protected termination, EAP-Nak switching; Basic-Password-Auth fails closed, Phase 2 rounds bounded; inner methods with real IMSK pending; library `EapPayloadHandler` (inner EAP-MD5) verifies the response per RFC 3748 §5.4 (KATs, not interop-tested, unreleased; unused by the server). Unreleased: inner identity authorized (§8.4.1), Phase 1 certificate bound to it (§3.7) before the Crypto-Binding Request, anonymous outer identity opt-in (§2, `eap.teap_tls.allow_anonymous_identity`) with the inner identity in the outer realm (interop 24a–24e). ⚠️ No Error TLV with the Failure (deliberate, no oracle); no certificate-only TEAP; machine certificate + user password rejected; named path requires inner = outer (deviation from §8.4.1); no privacy for anonymous + client certificate over TLS 1.2 |
 
 ---
 
@@ -1666,7 +1838,15 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
    - ⚠️ Every CA in `eap.tls.ca_path` is trusted to assert any user identity, on the named and the anonymous path. Name constraints do not bound the Subject CN fallback, and DNS-only name constraints do not restrict rfc822Name or UPN entries; keep only CAs trusted for every identity (and, with anonymous NAIs, every realm) in the bundle
    - ⚠️ Domain parts and dNSNames compare ASCII case-insensitively, and on the named path the User-Name is passed on as sent: backends keyed by User-Name should compare case-insensitively. The anonymous path canonicalizes the Peer-Id domain to lowercase
    - ⚠️ Anonymous NAI privacy covers the access link only; the Peer-Id crosses RADIUS hops in the Access-Accept User-Name (in clear on UDP) and is logged on success and audited
-   - ⚠️ Other `username` log fields in `eap_auth.rs` (identity dispatch, Nak and session-claim warnings) are not yet escaped (CWE-117)
+   - ⚠️ Other `username` log fields in `eap_auth.rs` (identity dispatch, Nak and session-claim warnings) and the request User-Name on `server.rs`'s `Authentication received` / `Authentication successful` lines are not yet escaped (CWE-117). On a named EAP-TEAP or EAP-TLS conversation that User-Name is the authorized identity (pre-existing)
+
+9. **EAP-TEAP Identity** *(unreleased)*
+   - ✅ The inner (Phase 2) identity is authorized; the outer User-Name is never authorized unless it equals the authenticated inner identity, and an anonymous-form outer name never authenticates. A Phase 1 client certificate must name the inner identity, checked before the Crypto-Binding Request and whatever the password result; every reject ends with Result=Failure, no MSK and Access-Reject + EAP-Failure
+   - ✅ A refused inner identity is indistinguishable on the wire from a wrong password (one SHA-384 comparison, same Result TLV); reject lines carry a static reason and the escaped outer User-Name, never the inner identity or certificate values
+   - ⚠️ No Error TLV with the Failure, by design (no realm or certificate oracle); peers cannot tell the user why an attempt failed
+   - ⚠️ A machine certificate in Phase 1 with a user password in Phase 2 is rejected (breaking for such deployments); certificate-only TEAP is not supported
+   - ⚠️ `eap.teap_tls.allow_anonymous_identity` with `require_client_cert` gives no identity privacy to TLS 1.2 peers: the certificate, sent in clear, names the hidden identity. Such conversations are accepted, not rejected
+   - ⚠️ The inner identity crosses RADIUS hops in the Access-Accept User-Name (in clear on UDP) and is logged and audited on success
 
 ---
 
@@ -1729,6 +1909,8 @@ Versions before v0.8.0 are not tagged in git. Labels follow CHANGELOG.md where i
 - **Unreleased**: **Rate limits enforced on both transports**: UDP authorizes the client before any rate-limiter state (RFC 2865 §3), then applies the per-source and global request rate and an in-flight cap per source IP (`max_concurrent_connections`), silently discarding on a hit; the per-source map is bounded (`rate_limit_max_tracked_sources`, sweep of refilled buckets, fail closed when full). RadSec gains a global and a per-peer-IP connection cap taken at accept before TLS, configurable handshake and idle timeouts (RFC 6613 §2.6.7), a 30 s write bound, an idle-close hold while a CoA/Disconnect is pending, and a per-peer-IP request rate limit with TCP backpressure then discard-and-close (RFC 6613 §2.6.1, §2.6.4); CoA/Disconnect ACK/NAK exempt. Drop logging and audit sampled per event type (new event `connection_limit_exceeded`), exact Prometheus counters. `max_bandwidth_bps` deprecated (accepted, ignored, warned about at load)
 - **Unreleased**: **TLS for every PostgreSQL connection** (authentication backend and accounting store, library API): an in-process bridge sends the `SSLRequest` and runs a TLS 1.3 / `TLS13_AES_256_GCM_SHA384` / ML-KEM-1024 handshake through rustls with the `usg-fips-tls` provider (the LDAP `ClientConfig`, now shared as `tls_certs::cnsa_client_config`), re-checks the negotiated parameters with `enforce_fips_parameters`, verifies the server against `ca_path` only with host-name matching (RFC 9525), and relays for sqlx over a private Unix socket (0700 directory, 0600 socket, peer uid and PID checked, `socket_dir` canonicalized and vetted); single unbuffered `SSLRequest` answer byte, no cleartext fallback; MD5 and cleartext password requests refused before sqlx answers, SCRAM-SHA-256 forwarded, ErrorResponse ends the relay; close_notify on every exit after the handshake, 2 s drain on pool close. Breaking: `postgres.url` and `accounting_database_url` removed in favour of `postgres.connection` and `accounting_database.connection` (refused with a migration message), cleartext only with `allow_cleartext`, PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 required; `PostgresAccountingHandler::from_url` replaced by `connect`. `${VAR}` expansion made single-pass and extended to both PostgreSQL `password` fields. Accounting `migrate()` fixed for multi-statement DDL. Interop scenario 18 against PostgreSQL 18.7 / OpenSSL 3.5.10 (40 checks)
 - **Unreleased**: **EAP-TLS peer identity bound to the SubjectAltName** (RFC 5216 §5.2, RFC 9190 §2.2): rfc822Name and UPN (local part exact, domain ASCII case-insensitive) and dNSName (ASCII case-insensitive, A-labels, no wildcards), Subject CN only for certificates without such a SAN and only with exactly one CN, fail closed on duplicate or unrecognised critical extensions and malformed SANs (RFC 5280 §4.2, §4.2.1.6), checked before the RFC 9190 §2.5 commitment and key export; a required client certificate enforced on the binding (`no_peer_certificate`); TLS 1.3 resumption re-binding tested. **Anonymous NAI (RFC 9190 §2.1.8), opt-in** (`eap.tls.allow_anonymous_identity`, TLS 1.3 only, `@realm` / `anonymous@realm`): the certificate's single in-realm rfc822Name/UPN is the Peer-Id that is authorized and returned as the Access-Accept User-Name (RFC 2865 §5.1). `strip_realm` no longer forwards an empty User-Name. Interop scenarios 19–23 (195 checks in all)
+- **Unreleased**: **EAP-TEAP authorizes the inner identity** (RFC 9930 §8.4.1, §3.7): attribute lookup, policy, audit and the Access-Accept User-Name use the identity that authenticated in Phase 2, never an unauthenticated outer name; on a named outer identity the inner identity must equal it. **Phase 1 client certificate bound to the inner identity** with the EAP-TLS SubjectAltName/CN matcher, on the `eap.teap_tls` and the `eap.tls` fallback paths, before the Crypto-Binding Request and regardless of the password result. **Anonymous outer identity (RFC 9930 §2), opt-in** (`eap.teap_tls.allow_anonymous_identity`, requires `eap.enable_teap`, never inherited from `eap.tls`), the inner identity required in the outer realm and returned as the Access-Accept User-Name. **Breaking**: a Phase 1 certificate that does not name the inner identity (for example a machine certificate with a user password) is rejected; anonymous-form outer names never authenticate. EAP-TLS and EAP-TEAP configuration selection made deterministic and fail closed (default, else sole registration of the method). Interop scenarios 24a–24e (242 checks in all)
+- **Document 3.14** (2026-12-21): EAP-TEAP identity recorded. The two TEAP ⚠️ items (Phase 1 certificate bound to no identity; outer User-Name authorized) replaced by an "Identity binding" list in the RFC 9930 section with ✅ items and its limitations (no Error TLV, by design; no certificate-only TEAP; machine certificate + user password rejected; named-path equality and realm case; Identity-Type Outer TLV not required; anonymous-path inner-identity rules; no privacy over TLS 1.2 with a client certificate; no realm-based configuration selection; resumption re-binding untested). Summary Implemented/Partial lines, RFC 2865 §5.1, the EAP-TLS anonymous item (key no longer refused under `eap.teap_tls`; never inherited) and configuration-selection item, Basic-Password-Auth zeroization note, Testing, Priority 3, the Compliance Summary Matrix and Security Considerations updated; interop totals 242 (165 + 37 + 40), run passed 242/0 on 2026-12-21
 - **Document 3.13** (2026-12-21): EAP-TLS peer identity recorded. "Subject CN only" removed from the summary, the EAP-TLS and RFC 5216 sections, the Compliance Summary Matrix, Security Posture and the Conclusion; "Peer Identity Binding" and "Anonymous outer identity" lists added to the EAP-TLS section with their limitations (no Unicode comparison, case-sensitive UPN local part, binding only with `require_client_cert = true`, CA bundle trusted for every identity, User-Name passed on uncanonicalized, no TLS alert on an identity reject, opt-in default off, other privacy-NAI forms named, U-label realms rejected, no CUI, privacy on the access link only); RFC 5216 §5.2 deviation and §2.1.3 no-alert recorded; RFC 5216 §2.1.2 corrected (resumption is not disabled; TLS 1.3 re-binding tested); RFC 9190 matrix row qualified with the §2.1.8 opt-in; RFC 2865 §5.1 Access-Accept User-Name; TEAP Phase 1 certificate not bound and TEAP authorized by the outer User-Name; proxy realm matching case-sensitive and `strip_realm` behaviour; interop totals 195. Test totals in Testing not re-measured
 - **Document 3.12** (2026-12-20): PostgreSQL TLS recorded. "PostgreSQL connections have no TLS" removed from the summary, the accounting and authentication-backend sections, the Implementation Status Summary, the Compliance Summary Matrix, Production Readiness and Security Considerations; new "PostgreSQL transport and credential handling" and "PostgreSQL limitations" lists (no SCRAM channel binding, no revocation check of the database certificate, sqlx-held password not zeroized, PostgreSQL ≥ 18 required, `allow_cleartext` without the authentication gate, in-process plaintext hop, `PGOPTIONS`, classical server certificates); `${VAR}` scope and single-pass rule; `accounting_database` replaces `accounting_database_url` in the keys parsed but not read; interop totals 142. Test totals in Testing not re-measured. The full interop run (142/0) predates the last bridge fix round; the PostgreSQL suite (40/0) was re-run after it
 - **Document 3.11** (2026-12-19): rate-limit enforcement recorded. Overall-status blocker removed; Rate Limiting, RFC 5997, RFC 6614, RFC 6613, Security Features, Implementation Status Summary and Compliance Summary Matrix updated; residual risks recorded (UDP spoofing of an authorized NAS address, per-event-type audit sampling, pre-handshake connections sharing the global RadSec cap and the IPv6 /64 bypass of the per-IP cap, one per-IP budget across transports, Status-Server sharing the request budget, no State preference under overload, retransmissions dropped before the duplicate-cache replay, per-frame backpressure bound, queued CoA sent after its caller's timeout, no TCP keepalive / new-connection rate limit / connection-lifetime limit). RFC 5997 rate-limiting citation corrected from §6 to §4.2. Test totals in Testing not re-measured
@@ -1738,4 +1920,4 @@ Versions before v0.8.0 are not tagged in git. Labels follow CHANGELOG.md where i
 ---
 
 *Last Updated: 2026-12-21*
-*Document Version: 3.13 (EAP-TLS peer identity bound to the SubjectAltName with a strict Subject CN fallback, opt-in RFC 9190 §2.1.8 anonymous NAI, Access-Accept User-Name, proxy `strip_realm` and realm-case notes, resumption claim corrected; limitations recorded). 3.12 (PostgreSQL connections over TLS 1.3 / ML-KEM-1024 through the in-process bridge, URL keys replaced by structured `connection` blocks, `${VAR}` single-pass and extended to the PostgreSQL passwords; residual gaps recorded). 3.11 (rate-limit enforcement on UDP and RadSec, bounded source tracking, RadSec connection caps and timeouts, bandwidth throttling deprecated; residual risks recorded). 3.10 (TEAP inner EAP-MD5 library handler verifies the response; zero-IMSK warning extended to inner EAP-MD5); 3.9 (audit against the code at 276b8cc: scoped the overall status; connection and bandwidth limits marked unenforced and rate limiting UDP-only; LDAP/PostgreSQL authentication and file/PostgreSQL accounting marked library-only, PostgreSQL without TLS; proxy only behind a UDP NAS hop; EAP-TLS identity by CN only; TEAP inner EAP-MD5 library defect recorded; Proxy-State, packet-size, authenticator and policy-reload gaps closed; tunnel VLAN attributes, NAS-IPv6-Address gap, accounting no-reply cases recorded; version labels aligned with CHANGELOG; code links fixed; test counts from a test run)*
+*Document Version: 3.14 (EAP-TEAP inner identity authorized, Phase 1 certificate bound to it, opt-in RFC 9930 §2 anonymous outer identity; limitations recorded). 3.13 (EAP-TLS peer identity bound to the SubjectAltName with a strict Subject CN fallback, opt-in RFC 9190 §2.1.8 anonymous NAI, Access-Accept User-Name, proxy `strip_realm` and realm-case notes, resumption claim corrected; limitations recorded). 3.12 (PostgreSQL connections over TLS 1.3 / ML-KEM-1024 through the in-process bridge, URL keys replaced by structured `connection` blocks, `${VAR}` single-pass and extended to the PostgreSQL passwords; residual gaps recorded). 3.11 (rate-limit enforcement on UDP and RadSec, bounded source tracking, RadSec connection caps and timeouts, bandwidth throttling deprecated; residual risks recorded). 3.10 (TEAP inner EAP-MD5 library handler verifies the response; zero-IMSK warning extended to inner EAP-MD5); 3.9 (audit against the code at 276b8cc: scoped the overall status; connection and bandwidth limits marked unenforced and rate limiting UDP-only; LDAP/PostgreSQL authentication and file/PostgreSQL accounting marked library-only, PostgreSQL without TLS; proxy only behind a UDP NAS hop; EAP-TLS identity by CN only; TEAP inner EAP-MD5 library defect recorded; Proxy-State, packet-size, authenticator and policy-reload gaps closed; tunnel VLAN attributes, NAS-IPv6-Address gap, accounting no-reply cases recorded; version labels aligned with CHANGELOG; code links fixed; test counts from a test run)*

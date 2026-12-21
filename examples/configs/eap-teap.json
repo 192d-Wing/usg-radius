@@ -1,0 +1,56 @@
+{
+  "_comment": "USG RADIUS - EAP-TEAP (RFC 9930) with a Phase 1 client certificate bound to the inner identity",
+  "_description": "802.1X with EAP-TEAP: a TLS tunnel (Phase 1, client certificate verified against ca_path) followed by Basic-Password-Auth inside it (Phase 2). The inner method always runs; the inner username's cleartext password must come from the in-memory users list.",
+  "_teap_notes": [
+    "eap.teap_tls.require_client_cert = true: the supplicant's certificate must identify the inner Basic-Password-Auth username (rfc822Name or UPN mailbox, dNSName for an identity without '@', the Subject CN only when the certificate has none of those; the same rules as EAP-TLS). A certificate for another user ends the tunnel with Result=Failure and an Access-Reject (log reason san_mismatch / cn_mismatch). A machine certificate paired with a user password is therefore rejected. Set require_client_cert = false for password-only TEAP.",
+    "Named outer identity (wpa_supplicant: anonymous_identity unset): the inner username must equal the outer User-Name exactly (log reason inner_identity_mismatch otherwise).",
+    "eap.teap_tls.allow_anonymous_identity (default false) opts in to anonymous outer identities ('@realm' or 'anonymous@realm', wpa_supplicant: anonymous_identity). The inner username must then be 'local@realm' in the same realm (case-insensitive, no subdomains; anonymous_realm_mismatch / inner_identity_invalid otherwise). That inner identity is authorized: attribute lookup, policy and audit use it, and it is returned to the NAS as User-Name in the Access-Accept. With the option off, an anonymous outer identity never authenticates over EAP-TEAP (anonymous_identity_disabled). It requires enable_teap but not client certificates.",
+    "eap.tls.allow_anonymous_identity is EAP-TLS only; EAP-TEAP never inherits it, even when teap_tls is omitted.",
+    "Certificate-only TEAP (no inner method) is not supported."
+  ],
+
+  "listen_address": "::",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "secret": "${RADIUS_DEFAULT_SECRET}",
+
+  "clients": [
+    {
+      "address": "10.20.0.0/16",
+      "secret": "${RADIUS_WIRELESS_SECRET}",
+      "name": "Wireless Controllers",
+      "enabled": true
+    }
+  ],
+
+  "users": [
+    {
+      "username": "alice@example.org",
+      "password": "${RADIUS_ALICE_PASSWORD}",
+      "attributes": {}
+    }
+  ],
+
+  "verbose": false,
+  "log_level": "info",
+  "audit_log_path": "/var/log/radius/audit.log",
+  "strict_rfc_compliance": true,
+
+  "eap": {
+    "enable_tls": false,
+    "enable_teap": true,
+    "session_idle_timeout_secs": 120,
+    "max_sessions": 4096,
+    "tls": {
+      "cert_path": "/etc/radius/eap/server.pem",
+      "key_path": "/etc/radius/eap/server.key"
+    },
+    "teap_tls": {
+      "cert_path": "/etc/radius/eap/server.pem",
+      "key_path": "/etc/radius/eap/server.key",
+      "ca_path": "/etc/radius/eap/supplicant-ca.pem",
+      "require_client_cert": true,
+      "allow_anonymous_identity": false
+    }
+  }
+}

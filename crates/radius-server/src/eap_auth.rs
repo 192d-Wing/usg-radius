@@ -19,11 +19,13 @@ use tracing::{debug, error, warn};
 use crate::server::{AuthHandler, AuthResult};
 
 #[cfg(feature = "tls")]
-use radius_proto::eap::eap_teap::TeapPacket;
+use radius_proto::eap::eap_teap::{
+    BasicPasswordAuthHandler, EapTeapServer, PasswordLookup, TeapPacket,
+};
 #[cfg(feature = "tls")]
 use radius_proto::eap::eap_tls::{
     EapTlsPacket, EapTlsServer, NoMatchReason, OuterIdentity, PeerIdentity, TlsCertificateConfig,
-    TlsFlags, TlsHandshakeState, build_server_config, classify_outer_identity,
+    TlsFlags, TlsHandshakeState, build_server_config, classify_outer_identity, mailbox_realm,
 };
 
 #[cfg(feature = "tls")]
@@ -54,15 +56,50 @@ pub const DEFAULT_MAX_FRAGMENT_SIZE: usize = 1020;
 struct TlsRealmConfig {
     server_config: StdArc<rustls::ServerConfig>,
     /// The configuration requires a client certificate (`require_client_cert`).
-    /// EAP-TLS then rejects a completed handshake that carries none instead of
-    /// skipping the identity binding.
+    /// EAP-TLS, and EAP-TEAP for its Phase 1 certificate, then reject a
+    /// completed handshake that carries none instead of skipping the identity
+    /// binding.
     client_cert_required: bool,
-    /// EAP-TLS accepts an anonymous outer identity (RFC 9190 §2.1.8) and
-    /// authorizes the certificate Peer-Id. Only settable through
-    /// [`EapAuthHandler::set_tls_allow_anonymous_identity`], which requires
-    /// `client_cert_required`. Always false for TEAP entries, which never
-    /// read it.
+    /// The method accepts an anonymous outer identity. EAP-TLS entries
+    /// (RFC 9190 §2.1.8) authorize the certificate Peer-Id; only settable
+    /// through [`EapAuthHandler::set_tls_allow_anonymous_identity`], which
+    /// requires `client_cert_required`. `teap_` entries (RFC 9930 §2)
+    /// authorize the inner method's identity; only settable through
+    /// [`EapAuthHandler::set_teap_allow_anonymous_identity`].
     allow_anonymous_identity: bool,
+}
+
+/// Key prefix of EAP-TEAP entries in `tls_configs`; EAP-TLS entries are keyed
+/// by the bare realm.
+#[cfg(feature = "tls")]
+const TEAP_KEY_PREFIX: &str = "teap_";
+
+/// Pick the registration a new conversation uses from `configs`: the entry
+/// at `default_key` when present, otherwise the only entry for which
+/// `of_kind` holds. With no default and several candidates the choice would
+/// depend on `HashMap` iteration order (and carry another realm's
+/// `client_cert_required` / `allow_anonymous_identity`), so it fails closed
+/// instead. The User-Name realm is not consulted.
+///
+/// # Errors
+///
+/// A static reason for the log: no entry of the kind, or no default and
+/// more than one candidate.
+#[cfg(feature = "tls")]
+fn select_realm_config<'a, V>(
+    configs: &'a HashMap<String, V>,
+    default_key: &str,
+    of_kind: impl Fn(&str) -> bool,
+) -> Result<&'a V, &'static str> {
+    if let Some(config) = configs.get(default_key) {
+        return Ok(config);
+    }
+    let mut candidates = configs.iter().filter(|(k, _)| of_kind(k));
+    match (candidates.next(), candidates.next()) {
+        (Some((_, config)), None) => Ok(config),
+        (None, _) => Err("not_registered"),
+        (Some(_), Some(_)) => Err("ambiguous_without_default"),
+    }
 }
 
 /// EAP Authentication Handler
@@ -438,21 +475,75 @@ impl EapAuthHandler {
     }
 
     /// Configure EAP-TEAP for a realm from an already-built rustls `ServerConfig`.
+    ///
+    /// The Phase 1 client certificate is treated as optional: when the peer
+    /// presents one it is bound to the inner identity. Use
+    /// [`Self::configure_teap_with_client_auth`] when the configuration
+    /// requires client certificates.
     #[cfg(feature = "tls")]
     pub fn configure_teap_with_server_config(
         &mut self,
         realm: &str,
         server_config: StdArc<rustls::ServerConfig>,
     ) {
+        self.configure_teap_with_client_auth(realm, server_config, false);
+    }
+
+    /// Configure EAP-TEAP for a realm from an already-built rustls
+    /// `ServerConfig`, stating whether the tunnel requires a client
+    /// certificate.
+    ///
+    /// A Phase 1 client certificate, required or presented, must identify
+    /// the inner (Phase 2) identity (RFC 5216 §5.2 rules, the EAP-TLS
+    /// matcher); otherwise the server ends the tunnel with Result=Failure.
+    /// With `client_cert_required`, a tunnel without a certificate fails
+    /// (`no_peer_certificate`) rather than running server-authenticated,
+    /// whatever the verifier in `server_config` enforces.
+    #[cfg(feature = "tls")]
+    pub fn configure_teap_with_client_auth(
+        &mut self,
+        realm: &str,
+        server_config: StdArc<rustls::ServerConfig>,
+        client_cert_required: bool,
+    ) {
         let mut configs = self.tls_configs.write().unwrap();
         configs.insert(
             format!("teap_{}", realm),
             TlsRealmConfig {
                 server_config,
-                client_cert_required: false,
+                client_cert_required,
                 allow_anonymous_identity: false,
             },
         );
+    }
+
+    /// Allow (or disallow) an anonymous outer identity (`@realm`,
+    /// `anonymous@realm`; RFC 7542 §2.4) on EAP-TEAP conversations that use
+    /// the TEAP config registered for `realm`.
+    ///
+    /// RFC 9930 §2: the outer identity SHOULD be an anonymous NAI. When
+    /// allowed, the conversation is authorized as the inner
+    /// Basic-Password-Auth identity, which must be `local@<outer realm>`
+    /// (RFC 9930 §4.2.6 code 1021, RFC 7542 §2.6) and is returned as
+    /// User-Name in the Access-Accept. Named identities are unaffected.
+    /// Unlike EAP-TLS this does not require client certificates: the
+    /// authorized identity comes from Phase 2.
+    ///
+    /// # Errors
+    ///
+    /// No EAP-TEAP config is registered for `realm`.
+    #[cfg(feature = "tls")]
+    pub fn set_teap_allow_anonymous_identity(
+        &mut self,
+        realm: &str,
+        allow: bool,
+    ) -> Result<(), String> {
+        let mut configs = self.tls_configs.write().unwrap();
+        let Some(config) = configs.get_mut(&format!("teap_{realm}")) else {
+            return Err("no EAP-TEAP configuration registered for this realm".to_string());
+        };
+        config.allow_anonymous_identity = allow;
+        Ok(())
     }
 
     /// Configure EAP-TLS and/or EAP-TEAP (default realm) from the server's
@@ -471,17 +562,47 @@ impl EapAuthHandler {
     ) -> Result<(), String> {
         let server_config = StdArc::new(build_eap_server_config(&eap_cfg.tls)?);
         if eap_cfg.enable_teap {
-            let teap_config = match &eap_cfg.teap_tls {
-                Some(teap_tls) => StdArc::new(build_eap_server_config(teap_tls)?),
-                None => server_config.clone(),
-            };
-            self.configure_teap_with_server_config("", teap_config);
+            self.configure_teap_from_config(eap_cfg, &server_config)?;
         }
         if eap_cfg.enable_tls {
             self.configure_tls_with_client_auth("", server_config, eap_cfg.tls.require_client_cert);
             self.set_tls_allow_anonymous_identity("", eap_cfg.tls.allow_anonymous_identity)?;
         }
         self.set_session_limits(eap_cfg.session_idle_timeout_secs, eap_cfg.max_sessions);
+        Ok(())
+    }
+
+    /// Register the default-realm EAP-TEAP config: `eap.teap_tls` when
+    /// present, `eap.tls` (and its already built `server_config`) otherwise.
+    /// `require_client_cert` follows the block in use; the anonymous-identity
+    /// option is read from `eap.teap_tls` only and is never inherited from
+    /// `eap.tls`, whose option means EAP-TLS's certificate-derived Peer-Id.
+    #[cfg(feature = "tls")]
+    fn configure_teap_from_config(
+        &mut self,
+        eap_cfg: &crate::config::EapConfig,
+        server_config: &StdArc<rustls::ServerConfig>,
+    ) -> Result<(), String> {
+        let (teap_config, require_client_cert, allow_anonymous) = match &eap_cfg.teap_tls {
+            Some(teap_tls) => (
+                StdArc::new(build_eap_server_config(teap_tls)?),
+                teap_tls.require_client_cert,
+                teap_tls.allow_anonymous_identity,
+            ),
+            None => (
+                StdArc::clone(server_config),
+                eap_cfg.tls.require_client_cert,
+                false,
+            ),
+        };
+        self.configure_teap_with_client_auth("", teap_config, require_client_cert);
+        self.set_teap_allow_anonymous_identity("", allow_anonymous)?;
+        if eap_cfg.tls.allow_anonymous_identity && eap_cfg.teap_tls.is_none() {
+            tracing::info!(
+                "EAP-TEAP does not inherit eap.tls.allow_anonymous_identity; \
+                 set eap.teap_tls.allow_anonymous_identity to allow anonymous outer identities on EAP-TEAP"
+            );
+        }
         Ok(())
     }
 
@@ -776,9 +897,14 @@ impl EapAuthHandler {
     #[cfg(feature = "tls")]
     fn start_eap_tls(&self, _username: &str, session_id: &str) -> AuthResult {
         let configs = self.tls_configs.read().unwrap();
-        let Some(config) = configs.get("").or_else(|| configs.values().next()) else {
-            error!(session_id, "start_eap_tls: no TLS config registered");
-            return AuthResult::Reject;
+        // Never an EAP-TEAP entry: its anonymous flag has TEAP semantics and
+        // no client-certificate precondition (RFC 9190 §2.1.8 vs RFC 9930 §2).
+        let config = match select_realm_config(&configs, "", |k| !k.starts_with(TEAP_KEY_PREFIX)) {
+            Ok(config) => config,
+            Err(reason) => {
+                error!(session_id, reason, "start_eap_tls: no usable TLS config");
+                return AuthResult::Reject;
+            }
         };
         let client_cert_required = config.client_cert_required;
         let allow_anonymous_identity = config.allow_anonymous_identity;
@@ -835,106 +961,140 @@ impl EapAuthHandler {
     /// Start EAP-TEAP authentication
     #[cfg(feature = "tls")]
     fn start_eap_teap(&self, username: &str, session_id: &str) -> AuthResult {
-        // Get TEAP TLS config for user's realm (or default)
-        let configs = self.tls_configs.read().unwrap();
-        let tls_config = configs.get("teap_").or_else(|| {
-            // Fallback to checking for teap_<realm> configs
-            configs
-                .keys()
-                .find(|k| k.starts_with("teap_"))
-                .and_then(|k| configs.get(k))
-        });
-
-        if let Some(config) = tls_config {
-            // Inner authentication handler for Phase 2 (Basic-Password-Auth).
-            // When the inner handler has no password for this user (the
-            // backend does not supply cleartext passwords, or the user is
-            // unknown) the inner method fails closed: it never compares
-            // against a substituted empty password, and the tunnel still
-            // runs to completion so the peer learns nothing about whether
-            // the user exists.
-            use radius_proto::eap::eap_teap::BasicPasswordAuthHandler;
-            let inner_method: Box<BasicPasswordAuthHandler> =
-                match self.inner_handler.get_user_password(username) {
-                    Some(password) => Box::new(BasicPasswordAuthHandler::new(
-                        username.to_string(),
-                        password,
-                    )),
-                    None => {
-                        warn!(
-                            session_id,
-                            username,
-                            "start_eap_teap: inner handler has no password for this user; \
-                             Basic-Password-Auth will fail"
-                        );
-                        Box::new(BasicPasswordAuthHandler::without_password(
-                            username.to_string(),
-                        ))
-                    }
-                };
-
-            // Create EAP-TEAP server for this session
-            let mut teap_server = radius_proto::eap::eap_teap::EapTeapServer::with_inner_method(
-                StdArc::clone(&config.server_config),
-                inner_method,
-            );
-            if let Some(rounds) = self.teap_max_phase2_rounds {
-                teap_server.set_max_phase2_rounds(rounds);
-            }
-            if let Err(e) = teap_server.initialize_connection() {
-                error!(session_id, error = ?e, "start_eap_teap: initialize_connection failed");
-                return AuthResult::Reject;
-            }
-
-            // Store TEAP session
-            let mut teap_sessions = self.teap_sessions.write().unwrap();
-            teap_sessions.insert(session_id.to_string(), teap_server);
-
-            // Create the TEAP/Start packet (RFC 9930 §3.2: S bit, version 1).
-            let start_packet = TeapPacket::start();
-            let identifier = {
-                let mut manager = self.session_manager.write().unwrap();
-                if let Some(session) = manager.get_session_mut(session_id) {
-                    session.next_identifier()
-                } else {
-                    0
-                }
-            };
-
-            // Create EAP packet with TEAP type (55)
-            let eap_data = start_packet.to_eap_data();
-            let eap_packet = radius_proto::eap::EapPacket::new(
-                radius_proto::eap::EapCode::Request,
-                identifier,
-                Some(radius_proto::eap::EapType::Teap),
-                eap_data,
-            );
-
-            // Convert EAP packet to RADIUS attributes
-            match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
-                Ok(eap_attrs) => {
-                    debug!(
-                        session_id,
-                        identifier, "start_eap_teap: sending EAP-TEAP Start"
-                    );
-                    return AuthResult::Challenge {
-                        message: Some("EAP-TEAP authentication".to_string()),
-                        state: Self::state_for(session_id),
-                        attributes: eap_attrs,
-                    };
-                }
-                Err(e) => {
-                    error!(session_id, error = ?e, "start_eap_teap: eap_to_radius_attributes failed");
-                }
-            }
-        } else {
-            error!(
-                session_id,
-                "start_eap_teap: no TEAP TLS config registered (configure_teap was never called)"
-            );
+        let Some(mut teap_server) = self.new_teap_server(username, session_id) else {
+            return AuthResult::Reject;
+        };
+        if let Some(rounds) = self.teap_max_phase2_rounds {
+            teap_server.set_max_phase2_rounds(rounds);
         }
+        if let Err(e) = teap_server.initialize_connection() {
+            error!(session_id, error = ?e, "start_eap_teap: initialize_connection failed");
+            return AuthResult::Reject;
+        }
+        self.teap_sessions
+            .write()
+            .unwrap()
+            .insert(session_id.to_string(), teap_server);
 
-        AuthResult::Reject
+        // Create the TEAP/Start packet (RFC 9930 §3.2: S bit, version 1).
+        let start_packet = TeapPacket::start();
+        let identifier = {
+            let mut manager = self.session_manager.write().unwrap();
+            if let Some(session) = manager.get_session_mut(session_id) {
+                session.next_identifier()
+            } else {
+                0
+            }
+        };
+
+        // Create EAP packet with TEAP type (55)
+        let eap_packet = EapPacket::new(
+            EapCode::Request,
+            identifier,
+            Some(EapType::Teap),
+            start_packet.to_eap_data(),
+        );
+
+        // Convert EAP packet to RADIUS attributes
+        match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
+            Ok(eap_attrs) => {
+                debug!(
+                    session_id,
+                    identifier, "start_eap_teap: sending EAP-TEAP Start"
+                );
+                AuthResult::Challenge {
+                    message: Some("EAP-TEAP authentication".to_string()),
+                    state: Self::state_for(session_id),
+                    attributes: eap_attrs,
+                }
+            }
+            Err(e) => {
+                error!(session_id, error = ?e, "start_eap_teap: eap_to_radius_attributes failed");
+                AuthResult::Reject
+            }
+        }
+    }
+
+    /// The EAP-TEAP server for a new conversation with outer identity
+    /// `username`, from the default TEAP config, or the only one registered
+    /// ([`select_realm_config`]); `None` when none is registered or several
+    /// are registered without a default.
+    ///
+    /// The inner Basic-Password-Auth handler looks the password up for the
+    /// inner username the peer sends, after the outer identity's rule
+    /// admits it ([`TeapIdentityRule`]). A refused or unknown identity fails
+    /// inside the tunnel exactly like a wrong password (no enumeration), and
+    /// the password never sits in session memory during Phase 1.
+    #[cfg(feature = "tls")]
+    fn new_teap_server(&self, username: &str, session_id: &str) -> Option<EapTeapServer> {
+        let configs = self.tls_configs.read().unwrap();
+        // TODO(gap): the User-Name realm does not select a `teap_<realm>`
+        // entry (RFC 7542 §3); only the default, or a sole registration, is
+        // used, and several realms without a default fail closed.
+        let config = match select_realm_config(&configs, TEAP_KEY_PREFIX, |k| {
+            k.starts_with(TEAP_KEY_PREFIX)
+        }) {
+            Ok(config) => config,
+            Err(reason) => {
+                error!(
+                    session_id,
+                    reason, "start_eap_teap: no usable TEAP TLS config"
+                );
+                return None;
+            }
+        };
+        let rule = teap_identity_rule(username, config.allow_anonymous_identity);
+        let inner_method = BasicPasswordAuthHandler::with_password_lookup(
+            self.teap_password_lookup(rule, username, session_id),
+        );
+        let mut teap_server = EapTeapServer::with_inner_method(
+            StdArc::clone(&config.server_config),
+            Box::new(inner_method),
+        );
+        teap_server.set_client_cert_required(config.client_cert_required);
+        teap_server.set_allow_anonymous_identity(config.allow_anonymous_identity);
+        Some(teap_server)
+    }
+
+    /// The Basic-Password-Auth password lookup for one conversation: admit
+    /// the inner identity under `rule`, then fetch its password from the
+    /// inner handler. Runs once, on the peer's Basic-Password-Auth-Resp.
+    /// Refusals are logged with a static reason and the escaped outer
+    /// User-Name only: never the inner identity (attacker-supplied here, and
+    /// possibly the permanent identity an anonymous NAI hides).
+    #[cfg(feature = "tls")]
+    fn teap_password_lookup(
+        &self,
+        rule: TeapIdentityRule,
+        outer: &str,
+        session_id: &str,
+    ) -> PasswordLookup {
+        let inner_handler = Arc::clone(&self.inner_handler);
+        let outer = outer.to_owned();
+        let session_id = session_id.to_owned();
+        Box::new(move |inner: &str| {
+            if let Err(reason) = rule.admit(inner) {
+                warn!(
+                    session_id = %session_id,
+                    reason,
+                    username = %LogEscaped(&outer),
+                    "continue_eap_teap: inner identity refused"
+                );
+                return None;
+            }
+            // The password is moved, not copied, into the handler's
+            // `Zeroizing` buffer.
+            let password = inner_handler.get_user_password(inner);
+            if password.is_none() {
+                warn!(
+                    session_id = %session_id,
+                    username = %LogEscaped(&outer),
+                    "continue_eap_teap: inner handler has no password for this identity; \
+                     Basic-Password-Auth will fail"
+                );
+            }
+            password
+        })
     }
 
     /// Continue EAP-TLS authentication.
@@ -1273,6 +1433,130 @@ impl EapAuthHandler {
         }
     }
 
+    /// Conclude a completed EAP-TEAP conversation: Access-Accept with the
+    /// MSK and the authorized identity, or Access-Reject.
+    ///
+    /// RFC 9930 §6.4: the MSK is present only when the inner method
+    /// succeeded, the Phase 1 certificate binding passed or did not apply,
+    /// the Crypto-Binding verified and the peer acknowledged Result=Success.
+    /// A "complete" conversation without key material did not authenticate
+    /// the peer.
+    #[cfg(feature = "tls")]
+    fn finish_eap_teap(
+        &self,
+        username: &str,
+        session_id: &str,
+        teap_server: &EapTeapServer,
+        last_eap_identifier: u8,
+    ) -> AuthResult {
+        let anonymous = matches!(
+            teap_identity_rule(username, teap_server.allow_anonymous_identity()),
+            TeapIdentityRule::Anonymous { .. }
+        );
+        log_teap_identity_binding(teap_server, username, session_id, anonymous);
+        if !teap_server.is_authenticated() {
+            warn!(
+                session_id,
+                username = %LogEscaped(username),
+                "continue_eap_teap: conversation complete without a verified crypto-binding"
+            );
+            return AuthResult::Reject;
+        }
+        // The identity decision comes before the MSK is derived, so a reject
+        // path never materialises key material.
+        let Some(authorized_identity) =
+            Self::teap_authorized_identity(username, session_id, teap_server)
+        else {
+            return AuthResult::Reject;
+        };
+        let Some(msk) = teap_server.get_msk() else {
+            // Unreachable: `is_authenticated` implies an MSK. Fail closed.
+            return AuthResult::Reject;
+        };
+        self.finish_eap_teap_success(
+            username,
+            session_id,
+            msk,
+            authorized_identity,
+            last_eap_identifier,
+        )
+    }
+
+    /// The identity to authorize for a successful conversation: `Some(None)`
+    /// for a named outer identity (the request's User-Name, which equals the
+    /// inner identity), `Some(Some(inner))` for an anonymous one, `None` to
+    /// reject. Re-applies the rule the password lookup applied (defence in
+    /// depth; the User-Name is fixed for the conversation by the State
+    /// binding, so both reads agree).
+    #[cfg(feature = "tls")]
+    fn teap_authorized_identity(
+        username: &str,
+        session_id: &str,
+        teap_server: &EapTeapServer,
+    ) -> Option<Option<String>> {
+        let rule = teap_identity_rule(username, teap_server.allow_anonymous_identity());
+        let outcome = match teap_server.authenticated_identity() {
+            Some(inner) => rule.authorized_identity(&inner),
+            None => Err(INNER_IDENTITY_MISSING),
+        };
+        match outcome {
+            Ok(authorized) => Some(authorized),
+            Err(reason) => {
+                warn!(
+                    session_id,
+                    reason,
+                    username = %LogEscaped(username),
+                    "continue_eap_teap: inner identity refused"
+                );
+                None
+            }
+        }
+    }
+
+    /// Build the EAP-Success Access-Accept for an authenticated EAP-TEAP
+    /// conversation. `authorized_identity` is `Some` on the anonymous path:
+    /// `server.rs` then authorizes, audits and returns that identity as the
+    /// Access-Accept User-Name (RFC 2865 §5.1) instead of the outer one.
+    #[cfg(feature = "tls")]
+    fn finish_eap_teap_success(
+        &self,
+        username: &str,
+        session_id: &str,
+        msk: Vec<u8>,
+        authorized_identity: Option<String>,
+        last_eap_identifier: u8,
+    ) -> AuthResult {
+        {
+            let mut manager = self.session_manager.write().unwrap();
+            if let Some(session) = manager.get_session_mut(session_id) {
+                let _ = session.transition(EapState::Success);
+            }
+        }
+
+        // RFC 3748 §4.2: the EAP-Success Identifier matches the peer's last
+        // EAP-Response (its Result TLV acknowledgement).
+        let success_packet = EapPacket::success(last_eap_identifier);
+        match radius_proto::eap::eap_to_radius_attributes(&success_packet) {
+            Ok(eap_attrs) => {
+                debug!(
+                    session_id,
+                    username = %LogEscaped(username),
+                    identifier = last_eap_identifier,
+                    "continue_eap_teap: success (MSK emitted)"
+                );
+                AuthResult::Accept {
+                    attributes: eap_attrs,
+                    msk: Some(msk),
+                    authorized_identity,
+                }
+            }
+            Err(e) => {
+                error!(session_id, error = ?e, "continue_eap_teap: failed to wrap EAP-Success");
+                AuthResult::Reject
+            }
+        }
+    }
+
     /// Continue EAP-TEAP authentication (RFC 9930).
     ///
     /// Same shape as [`Self::continue_eap_tls`]: the peer's packet is either
@@ -1401,48 +1685,7 @@ impl EapAuthHandler {
                     return AuthResult::Reject;
                 }
 
-                // RFC 9930 §6.4 MSK, present only when the inner method
-                // succeeded, the Crypto-Binding verified and the peer
-                // acknowledged Result=Success. A "complete" TEAP conversation
-                // without key material did not authenticate the peer.
-                let Some(msk) = teap_server.get_msk() else {
-                    warn!(
-                        session_id,
-                        username,
-                        "continue_eap_teap: conversation complete without a verified crypto-binding"
-                    );
-                    return AuthResult::Reject;
-                };
-
-                {
-                    let mut manager = self.session_manager.write().unwrap();
-                    if let Some(session) = manager.get_session_mut(session_id) {
-                        let _ = session.transition(EapState::Success);
-                    }
-                }
-
-                // RFC 3748 §4.2: the EAP-Success Identifier matches the
-                // peer's last EAP-Response (its Result TLV acknowledgement).
-                let success_packet = EapPacket::success(eap_response.identifier);
-                match radius_proto::eap::eap_to_radius_attributes(&success_packet) {
-                    Ok(eap_attrs) => {
-                        debug!(
-                            session_id,
-                            username,
-                            identifier = eap_response.identifier,
-                            "continue_eap_teap: success (MSK emitted)"
-                        );
-                        AuthResult::Accept {
-                            attributes: eap_attrs,
-                            msk: Some(msk),
-                            authorized_identity: None,
-                        }
-                    }
-                    Err(e) => {
-                        error!(session_id, error = ?e, "continue_eap_teap: failed to wrap EAP-Success");
-                        AuthResult::Reject
-                    }
-                }
+                self.finish_eap_teap(username, session_id, teap_server, eap_response.identifier)
             }
 
             Err(e) => {
@@ -1451,6 +1694,124 @@ impl EapAuthHandler {
             }
         }
     }
+}
+
+/// EAP-TEAP refusal reason: the inner identity differs from the named outer
+/// User-Name.
+#[cfg(feature = "tls")]
+const INNER_IDENTITY_MISMATCH: &str = "inner_identity_mismatch";
+/// EAP-TEAP refusal reason: on the anonymous path, the inner identity is not
+/// a `local@domain` NAI usable as User-Name ([`mailbox_realm`]).
+#[cfg(feature = "tls")]
+const INNER_IDENTITY_INVALID: &str = "inner_identity_invalid";
+/// EAP-TEAP refusal reason: an authenticated conversation without an inner
+/// identity (defensive; never expected).
+#[cfg(feature = "tls")]
+const INNER_IDENTITY_MISSING: &str = "inner_identity_missing";
+
+/// What the outer (RADIUS User-Name) identity of an EAP-TEAP conversation
+/// allows the inner (Phase 2) identity to be. The outer identity is never
+/// authorized by itself (RFC 9930 §8.4.1: no trust in the outer identity).
+#[cfg(feature = "tls")]
+enum TeapIdentityRule {
+    /// A named outer identity: the inner identity must equal it octet for
+    /// octet. Local policy, stricter than RFC 9930 §8.4.1 ("should not
+    /// attempt to compare"): NAS accounting, CoA and the State binding are
+    /// keyed by the outer User-Name.
+    Named(String),
+    /// An anonymous outer identity (opt-in): the inner identity must be
+    /// `local@<realm>`.
+    Anonymous { realm: String },
+    /// No inner identity is admitted.
+    Refused(NoMatchReason),
+}
+
+/// The rule for outer identity `outer` (RFC 7542 §2.4 classification, the
+/// same as EAP-TLS's).
+#[cfg(feature = "tls")]
+fn teap_identity_rule(outer: &str, allow_anonymous: bool) -> TeapIdentityRule {
+    match classify_outer_identity(outer) {
+        OuterIdentity::Named => TeapIdentityRule::Named(outer.to_owned()),
+        _ if !allow_anonymous => {
+            TeapIdentityRule::Refused(NoMatchReason::AnonymousIdentityDisabled)
+        }
+        OuterIdentity::Anonymous { realm } => TeapIdentityRule::Anonymous {
+            realm: realm.to_owned(),
+        },
+        OuterIdentity::AnonymousWithoutRealm => {
+            TeapIdentityRule::Refused(NoMatchReason::AnonymousRealmMissing)
+        }
+        // AnonymousRealmInvalid, and any future classification: fail closed.
+        _ => TeapIdentityRule::Refused(NoMatchReason::AnonymousRealmInvalid),
+    }
+}
+
+#[cfg(feature = "tls")]
+impl TeapIdentityRule {
+    /// `Ok` if `inner` may authenticate under this outer identity, else a
+    /// static reason code for the log.
+    fn admit(&self, inner: &str) -> Result<(), &'static str> {
+        match self {
+            // Identities are not secrets; plain equality is fine.
+            TeapIdentityRule::Named(outer) if inner == outer => Ok(()),
+            TeapIdentityRule::Named(_) => Err(INNER_IDENTITY_MISMATCH),
+            // RFC 9930 §4.2.6 (Error code 1021, realm mismatch between
+            // inner and outer identity) and RFC 7542 §2.6: the inner
+            // identity lies in the realm that routed the request here.
+            // Realms compare ASCII case-insensitively (RFC 4343).
+            TeapIdentityRule::Anonymous { realm } => match mailbox_realm(inner) {
+                Some(domain) if domain.eq_ignore_ascii_case(realm) => Ok(()),
+                Some(_) => Err(NoMatchReason::AnonymousRealmMismatch.as_str()),
+                None => Err(INNER_IDENTITY_INVALID),
+            },
+            TeapIdentityRule::Refused(reason) => Err(reason.as_str()),
+        }
+    }
+
+    /// The identity to authorize for authenticated inner identity `inner`:
+    /// `None` on the named path (the request's User-Name), `Some(inner as
+    /// sent)` on the anonymous path (RFC 9930 §3.7: the Peer-Id comes from
+    /// the inner method).
+    fn authorized_identity(&self, inner: &str) -> Result<Option<String>, &'static str> {
+        self.admit(inner)?;
+        Ok(match self {
+            TeapIdentityRule::Anonymous { .. } => Some(inner.to_owned()),
+            _ => None,
+        })
+    }
+}
+
+/// Log the outcome of the Phase 1 certificate binding of a completed
+/// EAP-TEAP conversation, if it ran: `matched_by` on success; a static
+/// reason and the escaped outer User-Name on failure. Never certificate
+/// contents or the inner identity.
+#[cfg(feature = "tls")]
+fn log_teap_identity_binding(
+    teap_server: &EapTeapServer,
+    username: &str,
+    session_id: &str,
+    anonymous: bool,
+) {
+    let reason = match teap_server.phase1_identity_binding() {
+        None => return,
+        Some(Ok(PeerIdentity::Matched(by))) => {
+            debug!(
+                session_id,
+                matched_by = by.as_str(),
+                anonymous,
+                "continue_eap_teap: peer identity verified"
+            );
+            return;
+        }
+        Some(Ok(PeerIdentity::NoMatch(r))) => r.as_str(),
+        Some(Err(e)) => e.as_str(),
+    };
+    warn!(
+        session_id,
+        reason,
+        username = %LogEscaped(username),
+        "continue_eap_teap: peer identity verification failed"
+    );
 }
 
 /// Build the rustls `ServerConfig` for the `eap.tls` block.
@@ -2853,7 +3214,8 @@ mod eap_tls_mppe_tests {
     }
 
     /// `configure_from_config` carries `eap.tls.require_client_cert` into
-    /// the EAP-TLS registration; TEAP never binds a Phase 1 certificate.
+    /// the EAP-TLS registration, and into the TEAP one when `eap.teap_tls`
+    /// is absent (the Phase 1 certificate is then bound too).
     #[test]
     fn configure_from_config_records_client_cert_requirement() {
         use crate::config::{EapConfig, EapTlsConfig};
@@ -2880,7 +3242,7 @@ mod eap_tls_mppe_tests {
             handler.configure_from_config(&cfg).unwrap();
             let configs = handler.tls_configs.read().unwrap();
             assert_eq!(configs[""].client_cert_required, required);
-            assert!(!configs["teap_"].client_cert_required);
+            assert_eq!(configs["teap_"].client_cert_required, required);
         }
     }
 
@@ -3444,7 +3806,7 @@ mod eap_tls_mppe_tests {
     }
 
     /// `configure_from_config` carries `eap.tls.allow_anonymous_identity`
-    /// into the EAP-TLS registration; TEAP is always false.
+    /// into the EAP-TLS registration; TEAP never inherits it.
     #[test]
     fn configure_from_config_records_anonymous_flag() {
         use crate::config::{EapConfig, EapTlsConfig};
@@ -3546,11 +3908,36 @@ mod eap_tls_mppe_tests {
     /// RFC 9190 commitment, although the CN equals the User-Name.
     #[test]
     fn eap_tls_rejects_cert_with_malformed_upn_san() {
-        use rcgen::{CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair};
-
         let pki = gen_pki();
         let handler = client_auth_handler(&pki);
         let user = user_identity("upnbad");
+        let (cert, key) = malformed_upn_cert(&pki, &user);
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert!(
+            peer.app_data.is_empty(),
+            "no RFC 9190 commitment may be sent to a rejected peer"
+        );
+        // The reject came from the identity check, not the handshake.
+        let failed = lines_with(&log, "peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("upn_malformed"));
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+    }
+
+    /// A CA-signed P-384 client certificate with CN `user` and a SAN whose
+    /// only entry is a UPN otherName wrapping an IA5String instead of a
+    /// UTF8String (malformed), plus its PKCS#8 key.
+    fn malformed_upn_cert(
+        pki: &TestPki,
+        user: &str,
+    ) -> (
+        CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rcgen::{CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair};
 
         // SAN ::= SEQUENCE { [0] otherName { OID 1.3.6.1.4.1.311.20.2.3,
         //   [0] EXPLICIT IA5String <user> } }, hand-encoded.
@@ -3573,29 +3960,14 @@ mod eap_tls_mppe_tests {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let mut params = CertificateParams::default();
         params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, user.as_str());
+        params.distinguished_name.push(DnType::CommonName, user);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.custom_extensions = vec![CustomExtension::from_oid_content(&[2, 5, 29, 17], san)];
         let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
-        let mut peer = Supplicant::with_client_cert(
-            &pki,
+        (
             cert.der().clone(),
             rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        );
-
-        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
-        assert!(matches!(result, AuthResult::Reject), "expected Reject");
-        assert!(
-            peer.app_data.is_empty(),
-            "no RFC 9190 commitment may be sent to a rejected peer"
-        );
-        // The reject came from the identity check, not the handshake.
-        let failed = lines_with(&log, "peer identity verification failed");
-        assert_eq!(failed.len(), 1);
-        assert!(failed[0].contains("upn_malformed"));
-        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+        )
     }
 
     /// A device certificate whose dNSName equals a host-style User-Name is
@@ -3828,21 +4200,46 @@ mod eap_tls_mppe_tests {
         answer_password_request_with_identity_type: bool,
         /// The server's Result TLV, once received; the peer echoes it.
         server_result: Option<TeapResult>,
+        /// Basic-Password-Auth username the peer sends (`None` = TEAP_USER).
+        inner_username: Option<String>,
     }
 
     impl TeapPeer {
         fn new(pki: &TestPki, fragment_size: usize) -> Self {
+            Self::build(pki, fragment_size, None)
+        }
+
+        /// A peer that presents `cert` (signed by the test CA) in Phase 1.
+        fn with_client_cert(
+            pki: &TestPki,
+            cert: CertificateDer<'static>,
+            key: rustls::pki_types::PrivateKeyDer<'static>,
+        ) -> Self {
+            Self::build(pki, 4096, Some((cert, key)))
+        }
+
+        fn build(
+            pki: &TestPki,
+            fragment_size: usize,
+            client_auth: Option<(
+                CertificateDer<'static>,
+                rustls::pki_types::PrivateKeyDer<'static>,
+            )>,
+        ) -> Self {
             let mut roots = RootCertStore::empty();
             roots.add(pki.ca_der.clone()).unwrap();
             let provider = rustls::crypto::CryptoProvider {
                 kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
                 ..rustls::crypto::aws_lc_rs::default_provider()
             };
-            let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            let builder = ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                .with_root_certificates(roots);
+            let config = match client_auth {
+                Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
+                None => builder.with_no_client_auth(),
+            };
             let conn =
                 ClientConnection::new(Arc::new(config), ServerName::try_from(SERVER_NAME).unwrap())
                     .unwrap();
@@ -3860,6 +4257,7 @@ mod eap_tls_mppe_tests {
                 password: None,
                 answer_password_request_with_identity_type: false,
                 server_result: None,
+                inner_username: None,
             }
         }
 
@@ -3932,8 +4330,9 @@ mod eap_tls_mppe_tests {
                     return vec![IdentityType::User.to_tlv()];
                 }
                 // RFC 9930 §4.2.15: one-octet Userlen / Passlen.
-                let mut value = vec![TEAP_USER.len() as u8];
-                value.extend_from_slice(TEAP_USER.as_bytes());
+                let user = self.inner_username.as_deref().unwrap_or(TEAP_USER);
+                let mut value = vec![user.len() as u8];
+                value.extend_from_slice(user.as_bytes());
                 let password = self
                     .password
                     .clone()
@@ -4092,11 +4491,24 @@ mod eap_tls_mppe_tests {
     /// Drive a whole TEAP conversation. Returns the final result and the
     /// Identifier of the peer's last EAP-Response.
     fn run_teap(handler: &EapAuthHandler, peer: &mut TeapPeer) -> (AuthResult, u8) {
+        run_teap_as(handler, peer, "alice")
+    }
+
+    /// [`run_teap`] with outer identity `outer` (User-Name and
+    /// EAP-Response/Identity).
+    fn run_teap_as(handler: &EapAuthHandler, peer: &mut TeapPeer, outer: &str) -> (AuthResult, u8) {
         let _ = tracing_subscriber::fmt()
             .with_env_filter("debug")
             .with_test_writer()
             .try_init();
-        let mut request = identity_request();
+        let mut request = access_request_from_nas(
+            1,
+            &EapPacket::identity_response(1, outer),
+            None,
+            outer,
+            "test-nas",
+            None,
+        );
         let mut last_response_id = 1u8;
         for _ in 0..512 {
             match handler.authenticate_request(&request, secret()) {
@@ -4110,7 +4522,7 @@ mod eap_tls_mppe_tests {
                     let eap_request = eap_from_radius_packet(&challenge).unwrap().unwrap();
                     let eap_response = peer.respond(&eap_request);
                     last_response_id = eap_response.identifier;
-                    request = access_request(
+                    request = access_request_from_nas(
                         challenge.identifier.wrapping_add(1),
                         &eap_response,
                         Some(
@@ -4119,6 +4531,9 @@ mod eap_tls_mppe_tests {
                                 .unwrap()
                                 .value,
                         ),
+                        outer,
+                        "test-nas",
+                        None,
                     );
                 }
                 terminal => return (terminal, last_response_id),
@@ -5457,5 +5872,1074 @@ mod eap_tls_mppe_tests {
             Err(crate::server::ServerError::DuplicateRequest)
         ));
         assert_eq!(handler.active_session_count(), 1);
+    }
+
+    // ---- EAP-TEAP identity binding (inner identity, Phase 1 certificate) ----
+
+    /// A TEAP handler whose tunnel verifies client certificates against the
+    /// test CA (`required` recorded as the config's `require_client_cert`)
+    /// and whose inner handler knows `users`.
+    fn teap_client_auth_handler(
+        pki: &TestPki,
+        users: &[(&str, &str)],
+        required: bool,
+        allow_anonymous: bool,
+    ) -> EapAuthHandler {
+        use radius_proto::eap::eap_tls::{
+            build_client_cert_verifier, build_server_config_with_client_verifier,
+        };
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let verifier = build_client_cert_verifier(&pki.ca_path).unwrap();
+        let server_config = build_server_config_with_client_verifier(
+            &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+            Some(verifier),
+        )
+        .unwrap();
+        let mut inner = SimpleAuthHandler::new();
+        for (user, password) in users {
+            inner.add_user(*user, *password);
+        }
+        let mut handler = EapAuthHandler::new(Arc::new(inner));
+        handler.configure_teap_with_client_auth("", Arc::new(server_config), required);
+        handler
+            .set_teap_allow_anonymous_identity("", allow_anonymous)
+            .unwrap();
+        handler
+    }
+
+    /// A server-authenticated TEAP handler (no client certificates).
+    fn teap_anonymous_handler(users: &[(&str, &str)], pki: &TestPki) -> EapAuthHandler {
+        let mut handler = teap_handler_with_users(pki, users);
+        handler.set_teap_allow_anonymous_identity("", true).unwrap();
+        handler
+    }
+
+    /// RFC 9930 §3.7 / RFC 5216 §5.2: a Phase 1 certificate whose SAN names
+    /// the inner identity is accepted on the named path; the outer User-Name
+    /// is authorized (it equals the inner identity) and the MSK matches.
+    #[test]
+    fn eap_teap_binds_phase1_cert_to_inner_identity() {
+        let pki = gen_pki();
+        let user = user_identity("sanuser");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
+        let (cert, key) = client_cert(&pki, "usg teap device", vec![email_san(&user)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &user));
+        match result {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(authorized_identity.is_none());
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+        let verified = lines_with(&log, "continue_eap_teap: peer identity verified");
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].contains("rfc822_name"));
+    }
+
+    /// A Phase 1 certificate naming another user is rejected although the
+    /// inner password is right; the reject line carries a reason code and no
+    /// certificate value or inner identity.
+    #[test]
+    fn eap_teap_rejects_phase1_cert_naming_other_user() {
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let other = user_identity("certowner");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
+        let (cert, key) = client_cert(&pki, "usg teap other device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert_eq!(peer.server_result, Some(TeapResult::Failure));
+        let failed = lines_with(&log, "continue_eap_teap: peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("san_mismatch"));
+        assert!(
+            !log.contains(other.as_str()),
+            "SAN value must not be logged"
+        );
+        assert!(
+            !log.contains("usg teap other device"),
+            "CN must not be logged"
+        );
+    }
+
+    /// The binding runs even when the inner password is wrong, so its
+    /// outcome (and its cost) does not depend on password correctness.
+    #[test]
+    fn eap_teap_binding_runs_on_wrong_password() {
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let other = user_identity("certowner");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
+        let (cert, key) = client_cert(&pki, "usg teap other device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        peer.password = Some(format!("{}x", teap_password()));
+
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let failed = lines_with(&log, "continue_eap_teap: peer identity verification failed");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("san_mismatch"));
+    }
+
+    /// Named outer identity: an inner identity that differs is refused even
+    /// with that user's correct password.
+    #[test]
+    fn eap_teap_named_outer_inner_mismatch_rejected() {
+        let pki = gen_pki();
+        let alice = user_identity("alice");
+        let bob = user_identity("bob");
+        let handler = teap_handler_with_users(&pki, &[(&bob, teap_password())]);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(bob.clone());
+
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &alice));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("inner_identity_mismatch"));
+        assert!(
+            !refused[0].contains(bob.as_str()),
+            "inner identity not logged"
+        );
+    }
+
+    /// RFC 9930 §2 anonymous outer identity (opt-in): the inner identity is
+    /// authorized and returned for the Access-Accept User-Name.
+    #[test]
+    fn eap_teap_anonymous_authorizes_inner_identity() {
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let handler = teap_anonymous_handler(&[(&user, teap_password())], &pki);
+        for outer in ["@usg.test", "anonymous@usg.test"] {
+            let mut peer = TeapPeer::new(&pki, 4096);
+            peer.inner_username = Some(user.clone());
+            match run_teap_as(&handler, &mut peer, outer).0 {
+                AuthResult::Accept {
+                    msk,
+                    authorized_identity,
+                    ..
+                } => {
+                    assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                    assert_eq!(authorized_identity.as_deref(), Some(user.as_str()));
+                }
+                _ => panic!("expected Access-Accept"),
+            }
+        }
+    }
+
+    /// With a Phase 1 certificate on the anonymous path, the certificate
+    /// must name the inner identity.
+    #[test]
+    fn eap_teap_anonymous_with_cert_binds_inner() {
+        let pki = gen_pki();
+        let user = user_identity("sanuser");
+        let other = user_identity("certowner");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, true);
+
+        let (cert, key) = client_cert(&pki, "usg teap device", vec![email_san(&user)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        match run_teap_as(&handler, &mut peer, "@usg.test").0 {
+            AuthResult::Accept {
+                authorized_identity,
+                ..
+            } => assert_eq!(authorized_identity.as_deref(), Some(user.as_str())),
+            _ => panic!("expected Access-Accept"),
+        }
+
+        let (cert, key) = client_cert(&pki, "usg teap device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, _) = run_teap_as(&handler, &mut peer, "@usg.test");
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+    }
+
+    /// With the option off, an anonymous-form outer identity never
+    /// authenticates, even if a user record is literally named like it; with
+    /// it on, such a record is not a valid inner identity.
+    #[test]
+    fn eap_teap_anonymous_disabled_never_authorizes_outer_name() {
+        let pki = gen_pki();
+        let outer = "@usg.test";
+        let handler = teap_handler_with_users(&pki, &[(outer, teap_password())]);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(outer.to_string());
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, outer));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("anonymous_identity_disabled"));
+
+        let handler = teap_anonymous_handler(&[(outer, teap_password())], &pki);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(outer.to_string());
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, outer));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("inner_identity_invalid"));
+    }
+
+    /// Anonymous path: an inner identity outside the outer realm is refused
+    /// even with its correct password (RFC 9930 §4.2.6 code 1021).
+    #[test]
+    fn eap_teap_anonymous_inner_wrong_realm_rejected() {
+        let pki = gen_pki();
+        let user = "realmuser@other.test";
+        let handler = teap_anonymous_handler(&[(user, teap_password())], &pki);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.to_string());
+        let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, "@usg.test"));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("anonymous_realm_mismatch"));
+        assert!(!log.contains(user), "inner identity not logged");
+    }
+
+    /// The outer/inner identity rule (behaviour table rows 2, 9–15).
+    #[test]
+    fn teap_identity_rule_admits_per_outer_identity() {
+        let named = teap_identity_rule("alice@x.test", true);
+        assert_eq!(named.authorized_identity("alice@x.test"), Ok(None));
+        assert_eq!(named.admit("bob@x.test"), Err(INNER_IDENTITY_MISMATCH));
+        assert_eq!(named.admit(""), Err(INNER_IDENTITY_MISMATCH));
+
+        let anon = teap_identity_rule("@x.test", true);
+        assert_eq!(
+            anon.authorized_identity("alice@x.test"),
+            Ok(Some("alice@x.test".to_string()))
+        );
+        // Realm compared ASCII case-insensitively; identity kept as sent.
+        assert_eq!(
+            anon.authorized_identity("alice@X.TEST"),
+            Ok(Some("alice@X.TEST".to_string()))
+        );
+        assert_eq!(anon.admit("alice@y.test"), Err("anonymous_realm_mismatch"));
+        assert_eq!(
+            anon.admit("alice@sub.x.test"),
+            Err("anonymous_realm_mismatch")
+        );
+        for invalid in [
+            "alice",
+            "anonymous@x.test",
+            "@x.test",
+            "a@b@x.test",
+            "",
+            "al\nice@x.test",
+        ] {
+            assert_eq!(anon.admit(invalid), Err(INNER_IDENTITY_INVALID));
+        }
+
+        let cases = [
+            ("@x.test", false, "anonymous_identity_disabled"),
+            ("anonymous@x.test", false, "anonymous_identity_disabled"),
+            ("anonymous", true, "anonymous_realm_missing"),
+            ("@", true, "anonymous_realm_missing"),
+            ("anonymous@", true, "anonymous_realm_missing"),
+            ("@x_bad", true, "anonymous_realm_invalid"),
+            ("@x", true, "anonymous_realm_invalid"),
+        ];
+        for (outer, allow, reason) in cases {
+            let rule = teap_identity_rule(outer, allow);
+            assert_eq!(rule.admit("alice@x.test"), Err(reason));
+            assert_eq!(rule.admit(outer), Err(reason));
+        }
+    }
+
+    /// `configure_from_config` wiring for TEAP: `require_client_cert` follows
+    /// the block in use; the anonymous flag comes from `eap.teap_tls` only.
+    #[test]
+    fn configure_from_config_records_teap_client_cert_and_anonymous() {
+        use crate::config::{EapConfig, EapTlsConfig};
+
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let block = |require: bool, allow: bool| EapTlsConfig {
+            cert_path: pki.cert_path.clone(),
+            key_path: pki.key_path.clone(),
+            ca_path: Some(pki.ca_path.clone()),
+            require_client_cert: require,
+            revocation: None,
+            allow_anonymous_identity: allow,
+        };
+        for require in [true, false] {
+            for allow in [true, false] {
+                // teap_tls present: both flags come from it; eap.tls's
+                // anonymous option (on) is not inherited.
+                let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+                let cfg = EapConfig {
+                    enable_tls: true,
+                    enable_teap: true,
+                    session_idle_timeout_secs: 120,
+                    max_sessions: 4096,
+                    tls: block(true, true),
+                    teap_tls: Some(block(require, allow)),
+                };
+                handler.configure_from_config(&cfg).unwrap();
+                let configs = handler.tls_configs.read().unwrap();
+                assert_eq!(configs["teap_"].client_cert_required, require);
+                assert_eq!(configs["teap_"].allow_anonymous_identity, allow);
+            }
+        }
+        // teap_tls absent: eap.tls.allow_anonymous_identity never sets it.
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        let cfg = EapConfig {
+            enable_tls: true,
+            enable_teap: true,
+            session_idle_timeout_secs: 120,
+            max_sessions: 4096,
+            tls: block(true, true),
+            teap_tls: None,
+        };
+        handler.configure_from_config(&cfg).unwrap();
+        let configs = handler.tls_configs.read().unwrap();
+        assert!(configs["teap_"].client_cert_required);
+        assert!(!configs["teap_"].allow_anonymous_identity);
+    }
+
+    #[test]
+    fn set_teap_allow_anonymous_identity_requires_registration() {
+        let pki = gen_pki();
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        assert!(handler.set_teap_allow_anonymous_identity("", true).is_err());
+        // An EAP-TLS registration is not a TEAP one.
+        let mut handler_tls = eap_handler(&pki);
+        assert!(
+            handler_tls
+                .set_teap_allow_anonymous_identity("", true)
+                .is_err()
+        );
+        handler = teap_handler(&pki);
+        handler.set_teap_allow_anonymous_identity("", true).unwrap();
+        assert!(handler.tls_configs.read().unwrap()["teap_"].allow_anonymous_identity);
+    }
+
+    /// SEC-001 / RFC-002: the config a new conversation uses is the default
+    /// entry, else the sole entry of the method's kind; never one of the
+    /// other kind, and never an arbitrary pick among several.
+    #[test]
+    fn select_realm_config_is_deterministic_and_kind_scoped() {
+        let is_teap = |k: &str| k.starts_with(TEAP_KEY_PREFIX);
+        let is_tls = |k: &str| !k.starts_with(TEAP_KEY_PREFIX);
+        let map = |entries: &[(&str, u8)]| -> HashMap<String, u8> {
+            entries.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+
+        // The default wins over any other entry.
+        let configs = map(&[("teap_", 1), ("teap_a.test", 2), ("", 3), ("b.test", 4)]);
+        assert_eq!(select_realm_config(&configs, "teap_", is_teap), Ok(&1));
+        assert_eq!(select_realm_config(&configs, "", is_tls), Ok(&3));
+
+        // No default: a sole entry of the kind is used.
+        let configs = map(&[("teap_a.test", 2), ("b.test", 4)]);
+        assert_eq!(select_realm_config(&configs, "teap_", is_teap), Ok(&2));
+        assert_eq!(select_realm_config(&configs, "", is_tls), Ok(&4));
+
+        // EAP-TLS never falls back to a TEAP entry, nor TEAP to an EAP-TLS one.
+        let configs = map(&[("teap_", 1), ("teap_a.test", 2)]);
+        assert_eq!(
+            select_realm_config(&configs, "", is_tls),
+            Err("not_registered")
+        );
+        let configs = map(&[("a.test", 2)]);
+        assert_eq!(
+            select_realm_config(&configs, "teap_", is_teap),
+            Err("not_registered")
+        );
+
+        // No default and several candidates: fail closed, whatever the order.
+        let configs = map(&[("teap_a.test", 2), ("teap_b.test", 5), ("", 3)]);
+        assert_eq!(
+            select_realm_config(&configs, "teap_", is_teap),
+            Err("ambiguous_without_default")
+        );
+        let configs = map(&[("a.test", 2), ("b.test", 5), ("teap_", 1)]);
+        assert_eq!(
+            select_realm_config(&configs, "", is_tls),
+            Err("ambiguous_without_default")
+        );
+    }
+
+    /// SEC-001: EAP-TLS with only a TEAP registration (anonymous on) is
+    /// rejected at Start instead of running under the TEAP config and flag.
+    #[test]
+    fn start_eap_tls_never_uses_a_teap_config() {
+        let pki = gen_pki();
+        let mut handler = teap_handler(&pki);
+        handler.set_teap_allow_anonymous_identity("", true).unwrap();
+        assert!(matches!(
+            handler.start_eap_tls("@usg.test", "sec001"),
+            AuthResult::Reject
+        ));
+        assert!(handler.tls_sessions.read().unwrap().is_empty());
+    }
+
+    /// RFC-002: two TEAP realms and no default fail closed; one realm and
+    /// no default still works.
+    #[test]
+    fn new_teap_server_without_default_requires_a_sole_registration() {
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server_config = Arc::new(
+            build_server_config(&TlsCertificateConfig::simple(
+                pki.cert_path.clone(),
+                pki.key_path.clone(),
+            ))
+            .unwrap(),
+        );
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler.configure_teap_with_client_auth("a.test", Arc::clone(&server_config), false);
+        assert!(handler.new_teap_server("@a.test", "rfc002-1").is_some());
+
+        handler.configure_teap_with_client_auth("b.test", Arc::clone(&server_config), true);
+        assert!(handler.new_teap_server("@b.test", "rfc002-2").is_none());
+        assert!(matches!(
+            handler.start_eap_teap("@b.test", "rfc002-3"),
+            AuthResult::Reject
+        ));
+
+        // A default restores a deterministic choice.
+        handler.configure_teap_with_client_auth("", server_config, true);
+        let teap = handler.new_teap_server("@b.test", "rfc002-4").unwrap();
+        assert!(teap.client_cert_required());
+    }
+
+    // ---- EAP-TEAP identity binding: QA additions (plan §8, U6) ----
+
+    /// A TEAP handler whose tunnel uses `verifier` (none: server-only TLS)
+    /// and records `required` as `require_client_cert`; the inner handler
+    /// knows `users`. Lets a test pair a verifier with a requirement flag
+    /// the shipped config never combines (rows 6 and 7).
+    fn teap_handler_with_verifier(
+        pki: &TestPki,
+        users: &[(&str, &str)],
+        verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+        required: bool,
+    ) -> EapAuthHandler {
+        use radius_proto::eap::eap_tls::build_server_config_with_client_verifier;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server_config = build_server_config_with_client_verifier(
+            &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+            verifier,
+        )
+        .unwrap();
+        let mut inner = SimpleAuthHandler::new();
+        for (user, password) in users {
+            inner.add_user(*user, *password);
+        }
+        let mut handler = EapAuthHandler::new(Arc::new(inner));
+        handler.configure_teap_with_client_auth("", Arc::new(server_config), required);
+        handler
+    }
+
+    /// A WebPKI client verifier over the test CA that lets a peer without a
+    /// certificate through (a library caller's optional client auth).
+    fn optional_client_verifier(
+        pki: &TestPki,
+    ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut roots = RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .allow_unauthenticated()
+            .build()
+            .unwrap()
+    }
+
+    /// Run one TEAP conversation as `outer` and return the result with the
+    /// captured log.
+    fn run_teap_logged(
+        handler: &EapAuthHandler,
+        peer: &mut TeapPeer,
+        outer: &str,
+    ) -> (AuthResult, String) {
+        let ((result, _), log) = capture_logs(|| run_teap_as(handler, peer, outer));
+        (result, log)
+    }
+
+    /// `result` is an Accept whose MSK equals the peer's; returns its
+    /// authorized identity.
+    fn expect_teap_accept(result: AuthResult, peer: &TeapPeer) -> Option<String> {
+        match result {
+            AuthResult::Accept {
+                msk,
+                authorized_identity,
+                ..
+            } => {
+                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                authorized_identity
+            }
+            _ => panic!("expected Access-Accept"),
+        }
+    }
+
+    /// `result` is a Reject after a protected Result=Failure, with all
+    /// conversation state released and exactly one `marker` log line that
+    /// carries `reason`.
+    fn expect_teap_reject(
+        handler: &EapAuthHandler,
+        result: &AuthResult,
+        peer: &TeapPeer,
+        log: &str,
+        marker: &str,
+        reason: &str,
+    ) {
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert_eq!(peer.server_result, Some(TeapResult::Failure));
+        assert_eq!(handler.active_session_count(), 0, "session released");
+        assert!(
+            handler.teap_sessions.read().unwrap().is_empty(),
+            "TEAP state released"
+        );
+        let lines = lines_with(log, marker);
+        assert_eq!(lines.len(), 1, "one {marker} line");
+        assert!(lines[0].contains(reason), "reason code {reason} logged");
+    }
+
+    const BINDING_FAILED: &str = "continue_eap_teap: peer identity verification failed";
+    const INNER_REFUSED: &str = "continue_eap_teap: inner identity refused";
+
+    /// Known-answer decisions: a Phase 1 certificate that names the inner
+    /// identity only by a UPN otherName (CN differs), or only by its CN (no
+    /// SAN), is accepted and logged with the matching `matched_by`.
+    #[test]
+    fn eap_teap_accepts_upn_and_cn_only_certs() {
+        let pki = gen_pki();
+        let user = user_identity("teapcert");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
+        let cases = [
+            (
+                client_cert(&pki, "usg teap upn device", vec![upn_san(&user)]),
+                "\"upn\"",
+            ),
+            (client_cert(&pki, &user, Vec::new()), "\"subject_cn\""),
+        ];
+        for ((cert, key), matched_by) in cases {
+            let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+            peer.inner_username = Some(user.clone());
+            let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+            assert!(expect_teap_accept(result, &peer).is_none());
+            let verified = lines_with(&log, "continue_eap_teap: peer identity verified");
+            assert_eq!(verified.len(), 1);
+            assert!(verified[0].contains(matched_by) || verified[0].contains(&matched_by[1..]));
+            assert!(verified[0].contains("anonymous=false"));
+            assert!(
+                !log.contains("usg teap upn device"),
+                "CN must not be logged"
+            );
+        }
+    }
+
+    /// Row 17: on the anonymous path a Phase 1 certificate naming another
+    /// user is rejected although the inner identity and password are right;
+    /// the reject line carries `san_mismatch` and neither the SAN value nor
+    /// the inner identity.
+    #[test]
+    fn eap_teap_anonymous_cert_naming_other_user_rejected() {
+        let pki = gen_pki();
+        let user = user_identity("sanuser");
+        let other = user_identity("certowner");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, true);
+        let (cert, key) = client_cert(&pki, "usg teap other device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+
+        let (result, log) = run_teap_logged(&handler, &mut peer, "@usg.test");
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            BINDING_FAILED,
+            "san_mismatch",
+        );
+        assert!(
+            !log.contains(other.as_str()),
+            "SAN value must not be logged"
+        );
+        assert!(!log.contains(user.as_str()), "inner identity not logged");
+        assert!(lines_with(&log, "success (MSK emitted)").is_empty());
+    }
+
+    /// Gap 1 on the fallback path: with `eap.teap_tls` absent, TEAP uses
+    /// `eap.tls` and its `require_client_cert`; the Phase 1 certificate is
+    /// bound to the inner identity (mismatch → Reject, match → Accept), and
+    /// a peer without a certificate never completes Phase 1.
+    #[test]
+    fn eap_teap_eap_tls_fallback_binds_phase1_cert() {
+        use crate::config::{EapConfig, EapTlsConfig};
+
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let user = user_identity("fallback");
+        let other = user_identity("certowner");
+        let mut inner = SimpleAuthHandler::new();
+        inner.add_user(&user, teap_password());
+        let mut handler = EapAuthHandler::new(Arc::new(inner));
+        handler
+            .configure_from_config(&EapConfig {
+                enable_tls: true,
+                enable_teap: true,
+                session_idle_timeout_secs: 120,
+                max_sessions: 4096,
+                tls: EapTlsConfig {
+                    cert_path: pki.cert_path.clone(),
+                    key_path: pki.key_path.clone(),
+                    ca_path: Some(pki.ca_path.clone()),
+                    require_client_cert: true,
+                    revocation: None,
+                    allow_anonymous_identity: false,
+                },
+                teap_tls: None,
+            })
+            .unwrap();
+
+        let (cert, key) = client_cert(&pki, "usg fallback device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            BINDING_FAILED,
+            "san_mismatch",
+        );
+
+        let (cert, key) = client_cert(&pki, "usg fallback device", vec![email_san(&user)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, _) = run_teap_logged(&handler, &mut peer, &user);
+        assert!(expect_teap_accept(result, &peer).is_none());
+    }
+
+    /// Row 6: `require_client_cert` recorded but the tunnel completed without
+    /// a client certificate (here: a server config without a verifier,
+    /// standing in for a verifier or resumption regression). The binding
+    /// fails closed with `no_peer_certificate`; no server-only fallback.
+    #[test]
+    fn eap_teap_required_cert_missing_rejected() {
+        let pki = gen_pki();
+        let user = user_identity("nocert");
+        let handler = teap_handler_with_verifier(&pki, &[(&user, teap_password())], None, true);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            BINDING_FAILED,
+            "no_peer_certificate",
+        );
+    }
+
+    /// Row 7: a library caller's optional verifier. A presented certificate
+    /// is bound even though none is required (naming another user →
+    /// Reject); a peer that presents none authenticates by password alone
+    /// and no binding runs.
+    #[test]
+    fn eap_teap_optional_cert_bound_when_presented() {
+        let pki = gen_pki();
+        let user = user_identity("optional");
+        let other = user_identity("certowner");
+        let handler = teap_handler_with_verifier(
+            &pki,
+            &[(&user, teap_password())],
+            Some(optional_client_verifier(&pki)),
+            false,
+        );
+
+        let (cert, key) = client_cert(&pki, "usg optional device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            BINDING_FAILED,
+            "san_mismatch",
+        );
+
+        let (cert, key) = client_cert(&pki, "usg optional device", vec![email_san(&user)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+        assert!(expect_teap_accept(result, &peer).is_none());
+        assert_eq!(
+            lines_with(&log, "continue_eap_teap: peer identity verified").len(),
+            1
+        );
+
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+        assert!(expect_teap_accept(result, &peer).is_none());
+        assert!(lines_with(&log, "continue_eap_teap: peer identity").is_empty());
+    }
+
+    /// Row 8: a CA-signed certificate with a malformed UPN otherName passes
+    /// the handshake but fails the binding with `upn_malformed` (the
+    /// `PeerIdentityError` branch), although its CN equals the identity.
+    #[test]
+    fn eap_teap_rejects_malformed_phase1_cert() {
+        let pki = gen_pki();
+        let user = user_identity("upnbad");
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, true);
+        for outer in [user.as_str(), "@usg.test"] {
+            let (cert, key) = malformed_upn_cert(&pki, &user);
+            let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+            peer.inner_username = Some(user.clone());
+            let (result, log) = run_teap_logged(&handler, &mut peer, outer);
+            expect_teap_reject(
+                &handler,
+                &result,
+                &peer,
+                &log,
+                BINDING_FAILED,
+                "upn_malformed",
+            );
+        }
+    }
+
+    /// Row 15 through the handler: on the anonymous path an inner identity
+    /// without a realm, or a second anonymous NAI, is refused with
+    /// `inner_identity_invalid` although its password is right.
+    #[test]
+    fn eap_teap_anonymous_inner_without_realm_rejected() {
+        let pki = gen_pki();
+        let realmless = "teapuser";
+        let anon_inner = "anonymous@usg.test";
+        let handler = teap_anonymous_handler(
+            &[(realmless, teap_password()), (anon_inner, teap_password())],
+            &pki,
+        );
+        for inner in [realmless, anon_inner] {
+            let mut peer = TeapPeer::new(&pki, 4096);
+            peer.inner_username = Some(inner.to_string());
+            let (result, log) = run_teap_logged(&handler, &mut peer, "@usg.test");
+            expect_teap_reject(
+                &handler,
+                &result,
+                &peer,
+                &log,
+                INNER_REFUSED,
+                "inner_identity_invalid",
+            );
+        }
+    }
+
+    /// Row 10 through the handler: anonymous outer forms without a realm
+    /// are refused (`anonymous_realm_missing`) with the option on; the inner
+    /// identity never authenticates, though it exists with this password.
+    #[test]
+    fn eap_teap_anonymous_realmless_outer_rejected() {
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let handler = teap_anonymous_handler(&[(&user, teap_password())], &pki);
+        for outer in ["anonymous", "@", "anonymous@"] {
+            let mut peer = TeapPeer::new(&pki, 4096);
+            peer.inner_username = Some(user.clone());
+            let (result, log) = run_teap_logged(&handler, &mut peer, outer);
+            expect_teap_reject(
+                &handler,
+                &result,
+                &peer,
+                &log,
+                INNER_REFUSED,
+                "anonymous_realm_missing",
+            );
+        }
+    }
+
+    /// Row 11 through the handler: an anonymous outer identity whose realm
+    /// is not a valid NAI realm is refused (`anonymous_realm_invalid`),
+    /// whatever the inner identity.
+    #[test]
+    fn eap_teap_anonymous_invalid_realm_rejected() {
+        let pki = gen_pki();
+        let inner = "teapuser@x_bad";
+        let handler = teap_anonymous_handler(&[(inner, teap_password())], &pki);
+        for outer in ["@x_bad", "@x"] {
+            let mut peer = TeapPeer::new(&pki, 4096);
+            peer.inner_username = Some(inner.to_string());
+            let (result, log) = run_teap_logged(&handler, &mut peer, outer);
+            expect_teap_reject(
+                &handler,
+                &result,
+                &peer,
+                &log,
+                INNER_REFUSED,
+                "anonymous_realm_invalid",
+            );
+        }
+    }
+
+    /// Row 13 through the handler: the realm comparison is ASCII
+    /// case-insensitive and the authorized identity is the inner one as
+    /// sent (the exact key the user store matched).
+    #[test]
+    fn eap_teap_anonymous_realm_case_insensitive() {
+        let pki = gen_pki();
+        let user = format!("{}@{}", "teapuser", "USG.Test");
+        let handler = teap_anonymous_handler(&[(&user, teap_password())], &pki);
+        for outer in ["@usg.test", "anonymous@USG.TEST"] {
+            let mut peer = TeapPeer::new(&pki, 4096);
+            peer.inner_username = Some(user.clone());
+            let (result, _) = run_teap_logged(&handler, &mut peer, outer);
+            assert_eq!(
+                expect_teap_accept(result, &peer).as_deref(),
+                Some(user.as_str())
+            );
+        }
+    }
+
+    /// A User-Name with an embedded line break cannot forge a log line from
+    /// the TEAP refusal or binding-failure warn lines: both are written
+    /// with the User-Name escaped.
+    #[test]
+    fn eap_teap_identity_reject_log_escapes_username() {
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let other = user_identity("certowner");
+        let forged = format!("{user}\nFORGED line");
+
+        // Named outer identity with a line break: inner identity mismatch.
+        let handler = teap_handler_with_users(&pki, &[(&user, teap_password())]);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &forged);
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            INNER_REFUSED,
+            "inner_identity_mismatch",
+        );
+        assert!(lines_with(&log, INNER_REFUSED)[0].contains("\\nFORGED line"));
+
+        // Binding failure line for the same outer identity.
+        let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
+        let (cert, key) = client_cert(&pki, "usg teap other device", vec![email_san(&other)]);
+        let mut peer = TeapPeer::with_client_cert(&pki, cert, key);
+        peer.inner_username = Some(user.clone());
+        let (result, log) = run_teap_logged(&handler, &mut peer, &forged);
+        expect_teap_reject(
+            &handler,
+            &result,
+            &peer,
+            &log,
+            BINDING_FAILED,
+            "san_mismatch",
+        );
+        assert!(lines_with(&log, BINDING_FAILED)[0].contains("\\nFORGED line"));
+    }
+
+    /// Drive a whole TEAP conversation with outer User-Name `outer` through
+    /// `RadiusServer::process_request` (policy, audit, reply building), with
+    /// `policy` installed and an audit log. Returns the final reply, the
+    /// Access-Request it answers and the audit records.
+    async fn teap_through_server(
+        handler: EapAuthHandler,
+        peer: &mut TeapPeer,
+        outer: &str,
+        policy: crate::policy::PolicyConfig,
+    ) -> (Packet, Packet, Vec<serde_json::Value>) {
+        let audit = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit.path().to_str().unwrap().to_string();
+        let config = Config {
+            strict_rfc_compliance: false,
+            audit_log_path: Some(audit_path.clone()),
+            ..Config::default()
+        };
+        let cfg = Arc::new(
+            ServerConfig::from_config(config, Arc::new(handler))
+                .unwrap()
+                .with_policy(Arc::new(std::sync::RwLock::new(policy))),
+        );
+        let nas_ip = "10.0.0.1:1812".parse().unwrap();
+        let mut request = access_request_from_nas(
+            1,
+            &EapPacket::identity_response(1, outer),
+            None,
+            outer,
+            "test-nas",
+            None,
+        );
+        let reply = loop {
+            assert!(
+                request.identifier < 64,
+                "EAP-TEAP conversation did not converge"
+            );
+            let bytes = RadiusServer::process_request(
+                &request.encode().unwrap(),
+                nas_ip,
+                secret(),
+                PortRole::Auth,
+                &cfg,
+            )
+            .await
+            .unwrap()
+            .expect("Access-Request warrants a reply");
+            let reply = Packet::decode(&bytes).unwrap();
+            if reply.code != Code::AccessChallenge {
+                break reply;
+            }
+            // No Challenge may carry key material.
+            assert!(
+                reply
+                    .find_vendor_attributes(MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY)
+                    .is_empty()
+            );
+            let state = reply
+                .find_attribute(AttributeType::State as u8)
+                .expect("Access-Challenge must carry State")
+                .value
+                .clone();
+            let eap_request = eap_from_radius_packet(&reply).unwrap().unwrap();
+            let eap_response = peer.respond(&eap_request);
+            request = access_request_from_nas(
+                reply.identifier.wrapping_add(1),
+                &eap_response,
+                Some(&state),
+                outer,
+                "test-nas",
+                None,
+            );
+        };
+        let records = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (reply, request, records)
+    }
+
+    fn reply_user_names(reply: &Packet) -> Vec<String> {
+        reply
+            .attributes
+            .iter()
+            .filter(|a| a.attr_type == AttributeType::UserName as u8)
+            .map(|a| String::from_utf8(a.value.clone()).unwrap())
+            .collect()
+    }
+
+    fn audit_usernames(records: &[serde_json::Value], event: &str) -> Vec<String> {
+        records
+            .iter()
+            .filter(|r| r["event_type"] == event)
+            .map(|r| r["username"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// End to end through `ServerConfig` (anonymous outer `@usg.test`, no
+    /// client certificate): the policy engine, attribute lookup, audit and
+    /// the Access-Accept User-Name use the authenticated inner identity. A
+    /// `User-Name == "@usg.test"` reject rule does not fire; a rule on the
+    /// inner identity does (accept: its reply attribute; reject: Access-Reject
+    /// without keys, audited under the inner identity).
+    #[tokio::test]
+    async fn eap_teap_anonymous_policy_keys_on_inner_identity() {
+        use crate::policy::{Effect, user_name_equals_policy};
+
+        const OUTER: &str = "@usg.test";
+        let pki = gen_pki();
+        let user = user_identity("teapuser");
+        let handler = || teap_anonymous_handler(&[(&user, teap_password())], &pki);
+
+        // Reject rule on the outer anonymous NAI: does not fire.
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (accept, request, records) = teap_through_server(
+            handler(),
+            &mut peer,
+            OUTER,
+            user_name_equals_policy(OUTER, Effect::Reject),
+        )
+        .await;
+        assert_eq!(accept.code, Code::AccessAccept);
+        assert!(accept.find_attribute(AttributeType::Class as u8).is_none());
+        // RFC 2865 §5.1: exactly one User-Name, the inner identity.
+        assert_eq!(reply_user_names(&accept), vec![user.clone()]);
+        assert!(verify_response_authenticator(
+            &accept,
+            &request.authenticator,
+            secret()
+        ));
+        let keys = MppeKeys::from_packet(&accept, secret(), &request.authenticator)
+            .unwrap()
+            .expect("Access-Accept must carry MS-MPPE keys");
+        let msk = peer.msk();
+        assert_eq!(keys.recv_key, msk[..32], "Recv-Key = MSK[0..32]");
+        assert_eq!(keys.send_key, msk[32..64], "Send-Key = MSK[32..64]");
+        assert_eq!(
+            audit_usernames(&records, "auth_success"),
+            vec![user.clone()]
+        );
+        assert!(
+            audit_usernames(&records, "auth_attempt")
+                .iter()
+                .all(|u| u == OUTER)
+        );
+
+        // Accept rule on the inner identity: fires.
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (accept, _, _) = teap_through_server(
+            handler(),
+            &mut peer,
+            OUTER,
+            user_name_equals_policy(&user, Effect::Accept),
+        )
+        .await;
+        assert_eq!(accept.code, Code::AccessAccept);
+        let class = accept
+            .find_attribute(AttributeType::Class as u8)
+            .expect("policy reply attribute");
+        assert_eq!(class.value, b"policy-matched");
+
+        // Reject rule on the inner identity: fires, no keys, no inner
+        // identity on the wire, audited under the inner identity.
+        let mut peer = TeapPeer::new(&pki, 4096);
+        peer.inner_username = Some(user.clone());
+        let (reject, _, records) = teap_through_server(
+            handler(),
+            &mut peer,
+            OUTER,
+            user_name_equals_policy(&user, Effect::Reject),
+        )
+        .await;
+        assert_eq!(reject.code, Code::AccessReject);
+        assert!(reply_user_names(&reject).is_empty());
+        assert!(
+            reject
+                .find_vendor_attributes(MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY)
+                .is_empty()
+        );
+        assert!(
+            reject
+                .find_vendor_attributes(MICROSOFT_VENDOR_ID, MS_MPPE_SEND_KEY)
+                .is_empty()
+        );
+        assert_eq!(audit_usernames(&records, "auth_failure"), vec![user]);
     }
 }

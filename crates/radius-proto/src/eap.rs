@@ -513,8 +513,8 @@ pub mod eap_tls {
 
     pub use super::peer_identity::{
         AnonymousPeerIdentity, AuthenticatedPeerId, MatchedBy, NoMatchReason, OuterIdentity,
-        PeerIdentity, PeerIdentityError, classify_outer_identity, match_anonymous_peer_identity,
-        match_peer_identity,
+        PeerIdentity, PeerIdentityError, classify_outer_identity, mailbox_realm,
+        match_anonymous_peer_identity, match_peer_identity,
     };
 
     /// EAP-TLS flags (first byte of Type-Data)

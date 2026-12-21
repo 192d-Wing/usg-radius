@@ -418,6 +418,31 @@ fn eligible_mailbox(entry: &str) -> Option<(&str, &str)> {
     Some((local, domain))
 }
 
+/// The domain of an identity usable as an authorized NAI: `local@domain`
+/// with exactly one `@`, a non-empty local part that is not `anonymous`
+/// (ASCII case-insensitive), a non-empty domain, 1–253 octets and no control
+/// characters. `None` otherwise.
+///
+/// Does not validate the domain's syntax: callers compare it with a realm
+/// that [`classify_outer_identity`] already validated (ASCII
+/// case-insensitive). Used where the authorized identity comes from an inner
+/// method rather than a certificate (EAP-TEAP, RFC 9930 §3.7) and must lie
+/// in the anonymous outer identity's realm (RFC 7542 §2.6).
+pub fn mailbox_realm(identity: &str) -> Option<&str> {
+    if !identity_is_valid(identity) {
+        return None;
+    }
+    let (local, domain) = identity.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.eq_ignore_ascii_case(ANONYMOUS_LOCAL_PART)
+    {
+        return None;
+    }
+    Some(domain)
+}
+
 /// A matchable SubjectAltName entry, already validated.
 enum SanId<'a> {
     Rfc822(&'a str),
@@ -1944,6 +1969,32 @@ mod tests {
             // The same verdict as the named matcher.
             assert_eq!(match_peer_identity(&der, "alice@usg.test"), Err(err));
         }
+    }
+
+    #[test]
+    fn mailbox_realm_forms() {
+        assert_eq!(mailbox_realm("alice@x.test"), Some("x.test"));
+        // The domain is returned as sent; callers compare case-insensitively.
+        assert_eq!(mailbox_realm("alice@X.Test"), Some("X.Test"));
+        let too_long = format!("{}@x.test", "a".repeat(254 - "@x.test".len()));
+        assert_eq!(too_long.len(), 254);
+        let refused = [
+            "alice",
+            "@x.test",
+            "anonymous@x.test",
+            "ANONYMOUS@x.test",
+            "a@b@x.test",
+            "alice@",
+            "",
+            "al\nice@x.test",
+            too_long.as_str(),
+        ];
+        for id in refused {
+            assert_eq!(mailbox_realm(id), None);
+        }
+        // 253 octets is still a valid User-Name.
+        let longest = format!("{}@x.test", "a".repeat(253 - "@x.test".len()));
+        assert_eq!(mailbox_realm(&longest), Some("x.test"));
     }
 
     #[test]

@@ -21,6 +21,8 @@ serde_json = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 pki-types = { workspace = true, optional = true }
+# Wipes the EAP-TEAP inner password looked up for a single comparison.
+zeroize = { workspace = true, optional = true }
 
 # Revocation checking (CRL/OCSP)
 reqwest = { workspace = true, optional = true }
@@ -36,5 +38,5 @@ rcgen = "0.14"
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json"]
-tls = ["dep:rustls", "dep:x509-parser", "dep:pki-types"]
+tls = ["dep:rustls", "dep:x509-parser", "dep:pki-types", "dep:zeroize"]
 revocation = ["tls", "serde", "dep:reqwest", "dep:url", "dep:chrono", "dep:dashmap"]

@@ -438,6 +438,52 @@ pub fn dictionary() -> Dictionary {
     }
 }
 
+/// Test fixture: a policy whose one rule `User-Name == value` selects a
+/// profile with `effect` that adds `Class = policy-matched`; every other
+/// request falls through to an Accept profile without attributes.
+#[cfg(test)]
+pub(crate) fn user_name_equals_policy(value: &str, effect: Effect) -> PolicyConfig {
+    PolicyConfig {
+        policy_sets: vec![PolicySet {
+            id: "set".into(),
+            name: "set".into(),
+            enabled: true,
+            condition: Condition::Always,
+            rules: vec![Rule {
+                id: "rule".into(),
+                name: "rule".into(),
+                enabled: true,
+                condition: Condition::Attr {
+                    attribute: "User-Name".into(),
+                    operator: Operator::Equals,
+                    value: value.to_string(),
+                },
+                profile: "matched".into(),
+            }],
+        }],
+        authz_profiles: vec![
+            AuthzProfile {
+                id: "matched".into(),
+                name: "matched".into(),
+                effect,
+                attributes: vec![ReplyAttribute {
+                    name: "Class".into(),
+                    value: "policy-matched".into(),
+                }],
+                reply_message: None,
+            },
+            AuthzProfile {
+                id: "fallback".into(),
+                name: "fallback".into(),
+                effect: Effect::Accept,
+                attributes: Vec::new(),
+                reply_message: None,
+            },
+        ],
+        default_profile: Some("fallback".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

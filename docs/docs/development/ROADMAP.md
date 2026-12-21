@@ -16,6 +16,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ❌ No certificate hot-rotation for RadSec (listener or proxy client certificate) or EAP-TLS
 - ⚠️ Revocation: no delta or Issuing Distribution Point CRLs, static CRLs not hot-reloaded (CRL and OCSP signatures are verified since the unreleased revocation-signature change, for the inbound listeners and the proxy's outbound RadSec link alike)
 - ⚠️ EAP-TEAP has only the Basic-Password-Auth inner method (zero IMSK); no EAP-MSCHAPv2 or inner EAP-TLS
+- ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
 
@@ -59,15 +60,37 @@ Follow-ups:
 - Case-insensitive proxy realm matching (`exact` and `suffix` compare
   octets today)
 - Escaping the remaining `username` log fields in `eap_auth.rs` (identity
-  dispatch, Nak and session-claim warnings; CWE-117)
+  dispatch, Nak and session-claim warnings) and on `server.rs`'s
+  `Authentication received` / `Authentication successful` lines (CWE-117)
 - Deriving the client-certificate requirement from the rustls verifier
   instead of a caller-supplied flag (`configure_tls_with_server_config`
-  always registers "optional"), and limiting the `start_eap_tls` realm
-  fallback to the default registration
+  always registers "optional")
 - Optional: a realm-less anonymous mode, per-realm TLS configuration
-  selection, a switch to disable the Subject CN fallback, Unicode (U-label)
-  comparison, binding the EAP-TEAP Phase 1 certificate or surfacing the TEAP
-  inner identity as the authorized identity
+  selection by the User-Name realm (EAP-TLS and EAP-TEAP), a switch to
+  disable the Subject CN fallback, Unicode (U-label) comparison
+
+Also closed (unreleased): EAP-TEAP authorizes the inner (Phase 2) identity
+instead of the outer User-Name, binds a Phase 1 client certificate to it with
+the EAP-TLS SubjectAltName/CN matcher (on the `eap.teap_tls` and `eap.tls`
+fallback paths, before the Crypto-Binding Request), and supports anonymous
+outer identities (RFC 9930 §2), opt-in through
+`eap.teap_tls.allow_anonymous_identity` with the inner identity required in
+the outer realm. EAP-TLS and EAP-TEAP pick their configuration
+deterministically (default, else the only registration of the method, else
+fail closed), and EAP-TLS no longer falls back to an arbitrary registration.
+Interop scenarios 24a–24e. Follow-ups:
+
+- Certificate-only EAP-TEAP (RFC 9930 §3.6: no inner method, identity from
+  the certificate)
+- EAP chaining of a machine certificate with a user password (Identity-Type
+  Machine, several Peer-Ids per conversation, RFC 9930 §3.7), which is
+  rejected today
+- Optionally a generic Error TLV (RFC 9930 §4.2.6, code 1003) with every
+  Failure; specific codes such as 1021 stay off, so the server does not
+  reveal why an attempt failed
+- Refusing, or logging, anonymous EAP-TEAP with a client certificate over
+  TLS 1.2, where the certificate in clear names the hidden identity
+- A test of Phase 1 certificate re-binding on a resumed TEAP TLS session
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
