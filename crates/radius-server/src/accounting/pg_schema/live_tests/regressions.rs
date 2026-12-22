@@ -431,7 +431,7 @@ async fn writer_cannot_divert_records_to_its_own_schema() {
         for allow in [false, true] {
             assert!(matches!(
                 restarted.verify_store(allow).await,
-                Err(StoreCheckError::Schema(v)) if v.contains(&SHAPE[2].1)
+                Err(StoreCheckError::Schema(v)) if v.contains(&SHAPE[3].1)
             ));
         }
         store.admin("DROP SCHEMA @decoy CASCADE").await;
@@ -641,7 +641,7 @@ async fn resent_start_and_stop_are_answered_and_stored() {
 }
 
 /// Wait until `count` of the writer's statements are blocked on a lock.
-async fn wait_for_blocked(store: &Store, count: usize) {
+pub(super) async fn wait_for_blocked(store: &Store, count: usize) {
     let blocked = "SELECT count(*)::text FROM pg_stat_activity \
          WHERE usename = '@writer' AND wait_event_type = 'Lock'";
     for _ in 0..150 {
@@ -827,44 +827,72 @@ async fn quoted_identifiers_do_not_change_the_startup_check() {
 
             for (index, active) in [
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip, session_id) WHERE is_active",
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     true,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (session_id, nas_ip) WHERE is_active",
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id) WHERE is_active",
                     false,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip, username) WHERE is_active",
-                    false,
-                ),
-                ("UNIQUE INDEX @i ON @t (nas_ip) WHERE is_active", false),
-                (
-                    "UNIQUE INDEX @i ON @t (nas_ip) INCLUDE (session_id) WHERE is_active",
+                    "UNIQUE INDEX @i ON @t (nas_ip, session_id) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     false,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip) INCLUDE (session_id, username) WHERE is_active",
+                    "UNIQUE INDEX @i ON @t (session_id, nas_id, nas_ip) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     false,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip, session_id, username) WHERE is_active",
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, username) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     false,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip, lower(session_id)) WHERE is_active",
-                    false,
-                ),
-                ("UNIQUE INDEX @i ON @t (nas_ip, session_id)", false),
-                (
-                    "UNIQUE INDEX @i ON @t (nas_ip, session_id) WHERE NOT is_active",
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     false,
                 ),
                 (
-                    "UNIQUE INDEX @i ON @t (nas_ip, session_id) WHERE is_active AND id > 0",
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id) INCLUDE (session_id) NULLS NOT DISTINCT \
+                         WHERE is_active",
                     false,
                 ),
-                ("INDEX @i ON @t (nas_ip, session_id) WHERE is_active", false),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id) INCLUDE (session_id, username) NULLS NOT DISTINCT \
+                         WHERE is_active",
+                    false,
+                ),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id, username) NULLS NOT DISTINCT \
+                         WHERE is_active",
+                    false,
+                ),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, lower(session_id)) NULLS NOT DISTINCT \
+                         WHERE is_active",
+                    false,
+                ),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id) NULLS NOT DISTINCT",
+                    false,
+                ),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id) NULLS NOT DISTINCT \
+                         WHERE NOT is_active",
+                    false,
+                ),
+                (
+                    "UNIQUE INDEX @i ON @t (nas_ip, nas_id, session_id) NULLS NOT DISTINCT \
+                         WHERE is_active AND id > 0",
+                    false,
+                ),
+                (
+                    "INDEX @i ON @t (nas_ip, nas_id, session_id) WHERE is_active",
+                    false,
+                ),
             ] {
                 let create = index
                     .replace("@i", NAME)
@@ -877,15 +905,15 @@ async fn quoted_identifiers_do_not_change_the_startup_check() {
                     assert!(result.is_ok(), "{setting}: {index}");
                 } else {
                     assert!(
-                        matches!(result, Err(StoreCheckError::Schema(v)) if v == [SHAPE[1].1]),
+                        matches!(result, Err(StoreCheckError::Schema(v)) if v == [SHAPE[2].1]),
                         "{setting}: {index}"
                     );
                 }
             }
             let restore = format!(
                 "DROP INDEX @s.{NAME};
-                 CREATE UNIQUE INDEX {NAME} ON @s.radius_sessions (nas_ip, session_id)
-                     WHERE is_active"
+                 CREATE UNIQUE INDEX {NAME} ON @s.radius_sessions
+                     (nas_ip, nas_id, session_id) NULLS NOT DISTINCT WHERE is_active"
             );
             store.admin(&restore).await;
 
@@ -911,12 +939,14 @@ async fn quoted_identifiers_do_not_change_the_startup_check() {
     .await;
 }
 
-// SEC-013: the same for 0002, on a new store and applied again.
+// SEC-013: the same for 0002 and 0003, on a new store and applied again.
 #[tokio::test]
 #[ignore] // Requires running PostgreSQL instance
 async fn quoted_identifiers_do_not_change_the_migration() {
     run(Store::empty().await, |store| async move {
-        let quoted = format!("SET LOCAL quote_all_identifiers = on; {MIGRATION_APPEND_ONLY}");
+        let quoted = format!(
+            "SET LOCAL quote_all_identifiers = on; {MIGRATION_APPEND_ONLY} {MIGRATION_NAS_IDENTITY}"
+        );
         store.migrate_as_owner(MIGRATION_TABLES).await;
         for run in ["new", "again"] {
             ok(run, store.as_role(OWNER, &quoted).await);

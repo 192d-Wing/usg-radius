@@ -265,6 +265,7 @@ struct SessionDto {
     session_id: String,
     username: String,
     nas_ip: String,
+    nas_id: Option<String>,
     framed_ip: Option<String>,
     start_time: u64,
     last_update: u64,
@@ -282,6 +283,7 @@ impl From<&crate::accounting::Session> for SessionDto {
             session_id: s.session_id.clone(),
             username: s.username.clone(),
             nas_ip: s.nas_ip.to_string(),
+            nas_id: s.nas_id.clone(),
             framed_ip: s.framed_ip.map(|ip| ip.to_string()),
             start_time: s.start_time,
             last_update: s.last_update,
@@ -1525,6 +1527,7 @@ mod tests {
         assert_eq!(list[0].session_id, "sess-2");
         assert_eq!(list[0].username, "bob");
         assert_eq!(list[0].nas_ip, "10.0.0.1");
+        assert_eq!(list[0].nas_id, None, "the packet names no NAS");
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@
 #   backend-tests.sh up              # directory and database running (25, 26, 29a-d, 29p, 30a)
 #   backend-tests.sh acct-refused    # run.sh made the events table refuse ACCT_FAIL_USER (29j)
 #   backend-tests.sh acct-recovered  # run.sh dropped that CHECK again (29n); a closed session's id reused (29ac)
+#   backend-tests.sh acct-nas        # three NASes behind this address: identity, Acct-Delay-Time, On and Off (29af-29aj)
 #   backend-tests.sh outage          # after run.sh stopped both (28): Reject, never Accept, never silence;
 #                                    # no Accounting-Response without the database (28c)
 #
@@ -37,6 +38,12 @@ ACCT_PG_NUL_SESSION=acct-pg-3
 ACCT_NUL_USER=acct-nul
 ACCT_FILE_SESSION=acct-file-1
 ACCT_FRAMED_IP=192.0.2.10
+# NAS-IP-Address of the three NASes of 29af-29aj (RFC 5737), all sent from
+# this container's one address. run.sh reads their rows.
+ACCT_NAS_A=198.51.100.1
+ACCT_NAS_B=198.51.100.2
+ACCT_NAS_C=198.51.100.3
+ACCT_FILE_DELAY=5
 for v in LDAP_USER_PASSWORD PG_USER_PASSWORD; do
     eval "val=\${$v:-}"
     [ -n "$val" ] || { echo "ERROR: $v is not set" >&2; exit 2; }
@@ -282,6 +289,7 @@ acct_file_checks() {
         local extra=$common
         if [ "$status" != "$STATUS_START" ]; then
             extra+=$(int_attr 46 30)$(int_attr 42 1000)$(int_attr 52 1)$(int_attr 43 2000)
+            extra+=$(int_attr 41 "$ACCT_FILE_DELAY") # Acct-Delay-Time, read back in 30g
         fi
         raw_acct_twice "$USG_HOME_LDAP" $((220 + n)) "acct-file-$n" \
             "$(raw_acct_attrs "$status" "$ACCT_FILE_SESSION" "$user" "$extra")"
@@ -314,12 +322,35 @@ acct_recovered_checks() { # 29n: no sticky failure once the store accepts again
         grep -qF "$PAT_ACCT_RESPONSE" "$log"
 }
 
+# nas_event <label> <NAS-IP-Address> <status> <session id> <Acct-Delay-Time>
+nas_event() {
+    local label=$1 nas=$2 status=$3 session=$4 delay=$5
+    local log=$LOGDIR/acct-nas-$nas-$status-$session-$delay.log
+    radius_acct "$log" "$USG_HOME_PG" 5 "$(acct_attrs "$status" "$session" "nas-$nas" "NAS-IP-Address = $nas
+Acct-Delay-Time = $delay")"
+    check "$label: $MSG_ACCT_RESPONSE" grep -qF "$PAT_ACCT_RESPONSE" "$log"
+}
+acct_nas_checks() { # 29af-29aj: run.sh checks the rows these leave
+    section "29af-29aj. Three NASes behind one address -> usg-radius -> PostgreSQL (RFC 2866 5.1, 5.2, 5.5)"
+    wait_ready usg-home-pg "$USG_HOME_PG" || exit 2
+    nas_event "29af NAS A starts nas-shared" "$ACCT_NAS_A" Start nas-shared 0
+    nas_event "29af NAS B starts nas-shared" "$ACCT_NAS_B" Start nas-shared 0
+    nas_event "29af NAS A stops nas-shared" "$ACCT_NAS_A" Stop nas-shared 0
+    nas_event "29ah NAS A's Start of the stopped nas-shared arrives 30 s late" "$ACCT_NAS_A" Start nas-shared 30
+    nas_event "29ag NAS A started nas-old 120 s ago" "$ACCT_NAS_A" Start nas-old 120
+    nas_event "29ag NAS A starts nas-new" "$ACCT_NAS_A" Start nas-new 0
+    nas_event "29ag NAS A's Accounting-On arrives 60 s late" "$ACCT_NAS_A" Accounting-On nas-boot 60
+    nas_event "29ai NAS C starts nas-off" "$ACCT_NAS_C" Start nas-off 0
+    nas_event "29ai NAS C's Accounting-Off" "$ACCT_NAS_C" Accounting-Off nas-boot 0
+}
+
 case $MODE in
     up) up_checks ;;
     acct-refused) acct_refused_checks ;;
     acct-recovered) acct_recovered_checks ;;
+    acct-nas) acct_nas_checks ;;
     outage) outage_checks ;;
-    *) echo "usage: backend-tests.sh up|acct-refused|acct-recovered|outage" >&2; exit 2 ;;
+    *) echo "usage: backend-tests.sh up|acct-refused|acct-recovered|acct-nas|outage" >&2; exit 2 ;;
 esac
 
 section "result"

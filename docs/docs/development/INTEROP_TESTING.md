@@ -182,10 +182,10 @@ ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 host-side checks of the directory's, the database's and the servers' logs,
 9 startup-refusal checks against classical-only peers and 4 outage
 assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
-and 30 add 66: 24 in the `nas` container (`backend-tests.sh up`,
-`acct-refused`, `acct-recovered` and `outage`) and 42 host-side checks of the
+and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
+`acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 465 in all.
+startup of over-privileged roles and the not-stored metric: 481 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -196,8 +196,9 @@ scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
 the tree merged with the log-escaping and secret-wiping changes. With the
 alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
-and 16): 451/0 on 2026-12-22. With scenarios 32–34, on the tree merged with
-those: 465/0 on 2026-12-22.
+and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (29af–29aj, 30g): 467/0 on
+2026-12-22 on the tree merged with those alerts. With scenarios 32–34, on the
+tree merged with all of the above: 481/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -941,7 +942,7 @@ with its own RFC 2866 §3 Request Authenticator over the exact octets, sends
 each packet twice from one socket, checks code 5, verifies the Response
 Authenticator itself and compares the two replies byte for byte.
 
-In the `nas` container (24 assertions):
+In the `nas` container (33 assertions):
 
 - **29a–c**: radclient Start, Interim-Update and Stop to usg-home-pg, each
   answered.
@@ -960,11 +961,17 @@ In the `nas` container (24 assertions):
   answered.
 - **29ac** (`acct-recovered`): a Start that reuses the id of the stopped session
   acct-pg-1 is answered.
+- **29af–29ai** (`acct-nas`, 9 assertions): radclient as three NASes behind the
+  container's one address, told apart by NAS-IP-Address. NAS A and NAS B start
+  the same id and NAS A stops it; NAS A's Start of that id arrives again with
+  Acct-Delay-Time 30; NAS A starts `nas-old` (Acct-Delay-Time 120) and
+  `nas-new`, then sends an Accounting-On with Acct-Delay-Time 60; NAS C sends a
+  Start and an Accounting-Off. Each is answered.
 - **28c** (`outage`, with `postgres` stopped): an Accounting-Request gets no
   Accounting-Response, radclient reports no reply, and usg-home-pg still
   answers Status-Server.
 
-Host-side in `run.sh` (42 checks), with `psql` over the database's local
+Host-side in `run.sh` (49 checks), with `psql` over the database's local
 socket and from the servers' own logs:
 
 - **29e**: the `radius_sessions` row of acct-pg-1 is stopped, with `nas_ip`
@@ -1016,10 +1023,23 @@ socket and from the servers' own logs:
   ownership and `allow_privileged_role`, and prints no password.
 - **29ae** (3 checks): `usg-pg-acct-optout`, the same role with
   `allow_privileged_role: true`, starts, logs the warning and prints no password.
+- **29af**: NAS A's Stop closed NAS A's session; NAS B's, with the same id and
+  source address, is still active.
+- **29ag**: the delayed Accounting-On closed `nas-old`, with its own event time as
+  the stop time, and left `nas-new` active.
+- **29ah**: the Start that arrived after the Stop is a third event and no second
+  session row.
+- **29ai**: the Accounting-Off closed NAS C's session and left those of NAS A and
+  NAS B active.
+- **29aj**: the delayed Start's event has the source address, `nas_id`,
+  `acct_delay_time` 120 and an `event_time` 120 s before `timestamp`, which is
+  also the session's start time.
+- **30g** (2 checks): every line of the file has `nas_id` `id:interop-nas`; the
+  stop line has `acct_delay_time` 5 and an `event_time` 5 s before `timestamp`.
 
 Not exercised here: RadSec accounting (the close on an unrecorded request and
-the cache purge on close are covered by unit tests in `radsec.rs`), Accounting-On
-and Accounting-Off, the file store's failure path (`/dev/full`, a Linux unit
+the cache purge on close are covered by unit tests in `radsec.rs`),
+NAS-IPv6-Address as the NAS identity (unit tests), the live session view, the file store's failure path (`/dev/full`, a Linux unit
 test), the PostgreSQL reporting queries, the upgrade script and its rollback
 (covered by the live tests, which the `PostgreSQL Live Tests` job of `ci.yml`
 runs, and by hand), `pg_cron`, and PostgreSQL

@@ -629,7 +629,12 @@ startup: a symlink, a non-regular file, a hard link, an existing file with any
 group or other permission bit (`run chmod 600`), and the `audit_log_path` file
 under another name. Each line holds `timestamp`, `event` (`start`,
 `interim_update`, `stop`, `accounting_on`, `accounting_off`), `session_id`,
-`username`, `nas_ip`, `framed_ip` and the counters; control characters,
+`username`, `nas_ip` (the packet's source address), `framed_ip` and the
+counters. *(unreleased)* It also holds `nas_id`, the NAS the packet names
+(`ip:…`, `ipv6:…`, `id:…` or `idhex:…`, left out if it names none),
+`acct_delay_time` as sent, and `event_time`, which is `timestamp` (the
+arrival) minus that delay. Lines written before have none of the three.
+Control characters,
 U+2028 and U+2029 are escaped, so a value cannot add a line. The server never
 rotates or truncates the file: rotate it externally, for example with
 `logrotate` and `copytruncate`.
@@ -678,7 +683,7 @@ PostgreSQL; see [Retention](../backends/POSTGRES_INTEGRATION.md#retention).
 
 Accounting is at-least-once: a record whose write or commit reached storage
 but reported an error is recorded again when the NAS retransmits. Limitations
-(Acct-Delay-Time ignored, NAS identified by source address) are listed under RFC 2866 in
+are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ## EAP Settings
