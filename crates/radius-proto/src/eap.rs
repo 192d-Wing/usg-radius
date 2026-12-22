@@ -1541,8 +1541,52 @@ pub mod eap_tls {
 
         // Enable TLS 1.2 and 1.3
         server_config.alpn_protocols = vec![];
+        disable_resumption(&mut server_config);
 
         Ok(server_config)
+    }
+
+    /// Turn off every way a rustls server can resume a session: no session
+    /// store (TLS 1.2 session IDs, TLS 1.3 stateful tickets), no ticketer
+    /// (TLS 1.2 and 1.3 stateless tickets), and no NewSessionTicket, neither
+    /// by default nor when the client asks for some (RFC 9149).
+    ///
+    /// rustls calls no certificate verifier on a resumed session, so a
+    /// certificate revoked or expired since the full handshake would still
+    /// be accepted, and an identity reject could send no TLS alert (RFC 9190
+    /// §2.1.4). A full handshake every time re-checks the chain, validity,
+    /// revocation and identity; RFC 9190 §5.7 lets the server require one.
+    /// Without a PSK there is no 0-RTT either (RFC 8446 §4.2.10).
+    #[cfg(feature = "tls")]
+    fn disable_resumption(config: &mut rustls::ServerConfig) {
+        config.session_storage = std::sync::Arc::new(rustls::server::NoServerSessionStorage {});
+        config.ticketer = std::sync::Arc::new(NoTickets);
+        config.send_tls13_tickets = 0;
+        config.max_tls13_tickets = 0;
+    }
+
+    /// A ticketer that issues and accepts no ticket. rustls's own is private.
+    #[cfg(feature = "tls")]
+    #[derive(Debug)]
+    struct NoTickets;
+
+    #[cfg(feature = "tls")]
+    impl rustls::server::ProducesTickets for NoTickets {
+        fn enabled(&self) -> bool {
+            false
+        }
+
+        fn lifetime(&self) -> u32 {
+            0
+        }
+
+        fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
     }
 
     /// The EAP-TLS server configuration plus the client-certificate verifier
@@ -1553,8 +1597,8 @@ pub mod eap_tls {
     /// rustls keeps `ServerConfig`'s verifier private, so a per-conversation
     /// configuration cannot be a clone with the verifier swapped; it is
     /// rebuilt from [`Self::base`] with the same CryptoProvider, protocol
-    /// versions, certificate resolver, session storage and ticketer. No file
-    /// is read and no key is parsed per conversation.
+    /// versions and certificate resolver. No file is read and no key is parsed
+    /// per conversation. Neither configuration resumes sessions.
     ///
     /// EAP-TEAP uses [`Self::base`] unchanged: its identity is only known in
     /// Phase 2.
@@ -1637,7 +1681,8 @@ pub mod eap_tls {
         ///
         /// Pinned to rustls 0.23.46's `ServerConfig`: the provider, versions
         /// and certificate resolver go through the builder, and every other
-        /// public field is copied below. `session_config_copies_template_fields`
+        /// public field is copied below, except the resumption settings, which
+        /// are always off. `session_config_copies_template_fields`
         /// fails when a rustls upgrade adds a field this does not carry over.
         pub(crate) fn session_config(
             &self,
@@ -1658,23 +1703,19 @@ pub mod eap_tls {
                     .with_cert_resolver(Arc::clone(&base.cert_resolver));
             config.ignore_client_order = base.ignore_client_order;
             config.max_fragment_size = base.max_fragment_size;
-            // Shared stores: resumption works across conversations, and the
-            // post-handshake binding re-checks every resumed session.
-            config.session_storage = Arc::clone(&base.session_storage);
-            config.ticketer = Arc::clone(&base.ticketer);
             config.alpn_protocols = base.alpn_protocols.clone();
             config.key_log = Arc::clone(&base.key_log);
             // Never extract traffic secrets, whatever the base says.
             config.enable_secret_extraction = false;
             config.max_early_data_size = base.max_early_data_size;
             config.send_half_rtt_data = base.send_half_rtt_data;
-            config.send_tls13_tickets = base.send_tls13_tickets;
-            config.max_tls13_tickets = base.max_tls13_tickets;
             config.require_ems = base.require_ems;
             config.time_provider = Arc::clone(&base.time_provider);
             config.cert_compressors = base.cert_compressors.clone();
             config.cert_compression_cache = Arc::clone(&base.cert_compression_cache);
             config.cert_decompressors = base.cert_decompressors.clone();
+            // Every conversation is a full handshake, so `verifier` always runs.
+            disable_resumption(&mut config);
             Ok(Arc::new(config))
         }
     }
@@ -1810,8 +1851,17 @@ pub mod eap_tls {
 
     #[cfg(feature = "tls")]
     impl EapTlsServer {
-        /// Create a new EAP-TLS server handler
-        pub fn new(config: std::sync::Arc<rustls::ServerConfig>) -> Self {
+        /// Create a new EAP-TLS server handler (also the EAP-TEAP Phase 1
+        /// tunnel).
+        ///
+        /// Session resumption is turned off whatever `config` says: its
+        /// session store, ticketer and ticket counts are ignored, so every
+        /// conversation is a full handshake that runs the certificate
+        /// verifier.
+        pub fn new(mut config: std::sync::Arc<rustls::ServerConfig>) -> Self {
+            // Copies the configuration (handles, no key material) when the
+            // caller keeps it.
+            disable_resumption(std::sync::Arc::make_mut(&mut config));
             EapTlsServer {
                 connection: None,
                 context: EapTlsContext::new(),
@@ -2427,11 +2477,9 @@ pub mod eap_tls {
         }
 
         /// Bind the peer's end-entity certificate to `rule` once the
-        /// handshake has completed (full or resumed): the post-handshake
-        /// check, which runs even when the in-handshake
-        /// [`TlsIdentityBindingVerifier`] already passed (defence in depth),
-        /// and is the only check on resumption, where rustls calls no
-        /// verifier. Same rule, same matchers.
+        /// handshake has completed: the post-handshake check, which runs even
+        /// when the in-handshake [`TlsIdentityBindingVerifier`] already
+        /// passed (defence in depth). Same rule, same matchers.
         ///
         /// `None` when the binding does not apply (named path, certificate
         /// optional and none presented: server-only authentication). Any

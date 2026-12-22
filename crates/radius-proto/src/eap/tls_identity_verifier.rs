@@ -810,7 +810,7 @@ mod tests {
     /// Everything but the client verifier of the per-conversation
     /// configuration is the template's: same CryptoProvider (no second
     /// provider), same versions and suites (no widening), shared resolver,
-    /// session store and ticketer, and secret extraction off.
+    /// and secret extraction and resumption off.
     #[test]
     fn session_config_copies_template_fields() {
         let pki = pki();
@@ -835,8 +835,12 @@ mod tests {
         ));
         assert_eq!(base.fips(), session.fips());
         assert!(Arc::ptr_eq(&base.cert_resolver, &session.cert_resolver));
-        assert!(Arc::ptr_eq(&base.session_storage, &session.session_storage));
-        assert!(Arc::ptr_eq(&base.ticketer, &session.ticketer));
+        for config in [&base, &session] {
+            assert!(!config.session_storage.can_cache(), "no session store");
+            assert!(!config.ticketer.enabled(), "no ticketer");
+            assert_eq!(config.send_tls13_tickets, 0);
+            assert_eq!(config.max_tls13_tickets, 0);
+        }
         assert!(Arc::ptr_eq(&base.key_log, &session.key_log));
         assert!(Arc::ptr_eq(&base.time_provider, &session.time_provider));
         assert!(Arc::ptr_eq(
@@ -850,8 +854,6 @@ mod tests {
         assert!(!session.enable_secret_extraction);
         assert_eq!(base.max_early_data_size, session.max_early_data_size);
         assert_eq!(base.send_half_rtt_data, session.send_half_rtt_data);
-        assert_eq!(base.send_tls13_tickets, session.send_tls13_tickets);
-        assert_eq!(base.max_tls13_tickets, session.max_tls13_tickets);
         assert_eq!(base.require_ems, session.require_ems);
         assert_eq!(base.cert_compressors.len(), session.cert_compressors.len());
         assert_eq!(
@@ -883,27 +885,79 @@ mod tests {
         );
     }
 
-    /// Resumption works across per-conversation configurations: they
-    /// share the template's session store.
+    /// One raw rustls handshake, outside EAP, returning the kind the client
+    /// saw. The client reads any NewSessionTicket the server sends.
+    fn raw_handshake(
+        server: &Arc<rustls::ServerConfig>,
+        config: &Arc<ClientConfig>,
+    ) -> Option<rustls::HandshakeKind> {
+        let mut server = rustls::ServerConnection::new(Arc::clone(server)).unwrap();
+        let mut client = client(Arc::clone(config));
+        for _ in 0..4 {
+            let (mut up, mut down) = (Vec::new(), Vec::new());
+            while client.wants_write() {
+                client.write_tls(&mut up).unwrap();
+            }
+            while !up.is_empty() && server.read_tls(&mut &up[..]).unwrap() < up.len() {
+                panic!("flight larger than one read");
+            }
+            server.process_new_packets().unwrap();
+            while server.wants_write() {
+                server.write_tls(&mut down).unwrap();
+            }
+            if !down.is_empty() {
+                assert_eq!(client.read_tls(&mut &down[..]).unwrap(), down.len());
+            }
+            client.process_new_packets().unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        client.handshake_kind()
+    }
+
+    /// A caller's `ServerConfig` with every form of resumption on does not
+    /// turn it on for EAP: a client holding a session that this very
+    /// configuration does resume outside EAP gets a full handshake and no
+    /// NewSessionTicket. TLS 1.3 and 1.2, session store and ticketer.
     #[test]
-    fn session_config_shares_session_storage() {
+    fn caller_config_cannot_enable_resumption() {
         let pki = pki();
-        let template = template(&pki);
         let user = mailbox("resumeuser");
-        let config = client_config(
-            &pki,
-            client_cert(&pki, "device", vec![email_san(&user)]),
-            &[&rustls::version::TLS13],
-            &[],
-        );
-        let rule = TlsIdentityRule::for_outer(&user, false);
-        for expected in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
-            let mut server =
-                EapTlsServer::with_identity_binding(&template, rule.clone(), true).unwrap();
-            let mut peer = client(Arc::clone(&config));
-            handshake(&mut server, &mut peer).unwrap();
-            assert!(server.is_handshake_complete());
-            assert_eq!(peer.handshake_kind(), Some(expected));
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            for stateless in [false, true] {
+                let case = format!("{:?} stateless={stateless}", version.version);
+                let mut config = (**template(&pki).base()).clone();
+                config.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+                if stateless {
+                    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().unwrap();
+                }
+                config.send_tls13_tickets = 4;
+                config.max_tls13_tickets = 4;
+                let config = Arc::new(config);
+                let peer_config = client_config(
+                    &pki,
+                    client_cert(&pki, "device", vec![email_san(&user)]),
+                    &[version],
+                    &[],
+                );
+                // Control: outside EAP this pair resumes.
+                for kind in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+                    assert_eq!(raw_handshake(&config, &peer_config), Some(kind), "{case}");
+                }
+
+                let mut server = EapTlsServer::new(Arc::clone(&config));
+                let mut peer = client(Arc::clone(&peer_config));
+                handshake(&mut server, &mut peer).unwrap();
+                assert!(server.is_handshake_complete(), "{case}");
+                assert_eq!(
+                    peer.handshake_kind(),
+                    Some(rustls::HandshakeKind::Full),
+                    "{case}"
+                );
+                assert_eq!(peer.tls13_tickets_received(), 0, "{case}");
+                // The caller's own configuration is left as it was.
+                assert!(config.session_storage.can_cache(), "{case}");
+                assert_eq!(config.send_tls13_tickets, 4, "{case}");
+            }
         }
     }
 
