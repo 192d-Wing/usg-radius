@@ -63,7 +63,16 @@ pub enum BackendInitError {
 
 impl From<StoreCheckError> for BackendInitError {
     fn from(e: StoreCheckError) -> Self {
-        let text = LogEscaped(&e.to_string()).to_string();
+        // Only the query error holds text from the database. The others are
+        // static, and LogEscaped would cut a long list of causes before the
+        // remedy at its end (LOG_FIELD_MAX_BYTES).
+        let text = match &e {
+            StoreCheckError::Query(_) => LogEscaped(&e.to_string()).to_string(),
+            StoreCheckError::Schema(_)
+            | StoreCheckError::Unexpected(_)
+            | StoreCheckError::MissingGrants(_)
+            | StoreCheckError::Privileged(_) => e.to_string(),
+        };
         match e {
             StoreCheckError::Schema(_) | StoreCheckError::Unexpected(_) => {
                 Self::AccountingSchema(text)
@@ -687,6 +696,40 @@ mod tests {
                 "the static text needs no escaping"
             );
             assert!(text.contains(want), "{text}");
+        }
+    }
+
+    /// However many causes there are, the operator sees all of them and the
+    /// remedy after them.
+    #[test]
+    fn long_store_refusals_are_not_cut() {
+        use crate::accounting::pg_schema::FORBIDDEN;
+        use crate::log_escape::LOG_FIELD_MAX_BYTES;
+        let labels: Vec<_> = FORBIDDEN.iter().map(|(_, label)| *label).collect();
+        for (error, remedy) in [
+            (
+                StoreCheckError::Privileged(labels.clone()),
+                "allow_privileged_role = true",
+            ),
+            (
+                StoreCheckError::Schema(labels.clone()),
+                "upgrade_single_role.sql",
+            ),
+            (
+                StoreCheckError::Unexpected(labels.clone()),
+                "drop it as the owner role",
+            ),
+            (StoreCheckError::MissingGrants(labels.clone()), "grants.sql"),
+        ] {
+            let text = BackendInitError::from(error).to_string();
+            assert!(
+                text.len() > LOG_FIELD_MAX_BYTES,
+                "too short to test the limit"
+            );
+            assert!(text.contains(remedy), "the remedy is missing");
+            for label in &labels {
+                assert!(text.contains(label), "a cause is missing");
+            }
         }
     }
 

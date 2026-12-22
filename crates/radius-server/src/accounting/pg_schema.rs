@@ -312,7 +312,7 @@ const REQUIRED: &[Check] = &[
 
 /// Ways the role could change, erase, divert or misdate records (must be
 /// false).
-const FORBIDDEN: &[Check] = &[
+pub(crate) const FORBIDDEN: &[Check] = &[
     ("is_superuser", "is a superuser"),
     ("bypass_rls", "has BYPASSRLS"),
     ("create_role", "has CREATEROLE"),
