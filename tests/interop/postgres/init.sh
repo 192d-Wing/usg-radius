@@ -115,6 +115,7 @@ SET ROLE radius_acct_owner;
 SET search_path = radius_acct;
 \i /migrations/accounting/0001_accounting_tables.sql
 \i /migrations/accounting/0002_append_only.sql
+\i /migrations/accounting/0003_nas_identity.sql
 RESET ROLE;
 \i /migrations/accounting/grants.sql
 COMMIT;

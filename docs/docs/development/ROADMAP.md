@@ -19,9 +19,9 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
-- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; event times ignore Acct-Delay-Time; the NAS is identified by source address and PostgreSQL sessions by Acct-Session-Id alone; Accounting-On closes no sessions; exports remain library API
-- ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
-- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
+- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
+- ⚠️ The proxy runs only under the `udp-insecure` NAS listener and does not verify the home server's Message-Authenticator on a proxied response
+- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
@@ -159,27 +159,11 @@ printable ASCII (U-labels, controls, spaces) match no rule and take
 `evilexample.com` no longer reaches the `example.com` pool. The User-Name is
 forwarded unchanged. Configuration load refuses empty, non-ASCII / control
 and `@`-bearing patterns and rules or names that differ only in case.
-Interop scenarios 3a–3b. Follow-ups:
+Interop scenarios 3a–3b. Also done (unreleased): `default_realm` names a pool
+in validation and routing; `DOM\user@` is routed and stripped on the same
+split; single-label `suffix` patterns and regex escapes above U+007F are
+refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
-- `default_realm` is validated against pool names but looked up among realm
-  entry names, exactly (case-sensitively): a value that names a pool but no
-  realm entry, or names an entry in another case (`"FreeRADIUS.test"` for an
-  entry `freeradius.test`), loads and then rejects every request that falls
-  to it. Validate and look it up the same way
-- `extract_realm` and `strip_realm` disagree on `DOM\user@`: routing uses
-  the prefix realm `DOM`, while stripping cuts at the last `@` and forwards
-  `DOM\user`. Derive the stripped name from the same split that chose the
-  realm
-- Regex realm rules are not anchored for the operator (`example\.com$` also
-  matches `evilexample.com`); the proxy guide tells operators to anchor.
-  Consider anchoring implicitly or warning at load on an unanchored pattern
-- Refuse single-label (TLD) `suffix` rules such as `edu` or `.edu`, which
-  RFC 7542 §3 forbids routing on (keep `exact`, which also serves the
-  `DOMAIN\user` prefix form), and update the `^.*\.edu$` example in
-  `examples/proxy_config.json` to a two-label rule
-- Refuse regex patterns that name a code point above U+007F through an
-  escape (`\x{...}`, `\u...`), which folds onto ASCII realms under the
-  case-insensitive matcher (QA-001); documented today
 - Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
   without Unicode case folding
 
@@ -227,26 +211,23 @@ Interop scenarios 3a–3b. Follow-ups:
 
 **Accounting follow-ups** (accepted gaps of part 2):
 
-- [ ] Accounting-On closes the NAS's stale sessions, as Accounting-Off does
-  (RFC 2866 §5.1; a NAS that reboots without Accounting-Off leaves its
-  sessions active)
-- [ ] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
-  when present (falling back to the source address). Active sessions are keyed
-  by source address and Acct-Session-Id today, so NASes behind one proxy still
-  share a key, and a session whose source address changes is never closed. Add
-  an owner procedure that closes stale active rows
+- [x] Accounting-On closes the NAS's stale sessions, as Accounting-Off does
+  (RFC 2866 §5.1), but not those that started after it
+- [x] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
+  when present, within the authenticated source address (SQL migration 3)
+- [ ] An owner procedure that closes stale active rows: a session whose source
+  address changes, or whose NAS never sends Accounting-On, stays active
 - [ ] Repeat the PostgreSQL role check after startup (periodically or per
   connection): a privilege granted later is noticed only at the next restart
 - [ ] Compare the columns, NOT NULL and row security of the accounting tables
   with the shipped schema at startup: a change made by hand can make PostgreSQL
   refuse a record on every resend
-- [ ] Key the live session view (`/api/v1/sessions`) by NAS and Acct-Session-Id;
-  it uses Acct-Session-Id alone, so it shows one of two sessions with the same id
-- [ ] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
-  store only the event of a Start that belongs to an already stopped session
-  (today it adds a second session row, so usage can be counted twice)
-  (RFC 2866 §5.2); optionally refuse an Event-Timestamp (RFC 2869 §5.3)
-  outside a window to bound replay after the cache TTL
+- [x] Key the live session view (`/api/v1/sessions`) by NAS and Acct-Session-Id
+- [x] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
+  store only the event of a delayed Start that belongs to an already stopped
+  session (RFC 2866 §5.2)
+- [ ] Optionally refuse an Event-Timestamp (RFC 2869 §5.3) outside a window, to
+  bound replay after the cache TTL
 - [ ] Record Calling-Station-Id and Called-Station-Id in both stores (an
   additive JSON Lines key; a new SQL migration for PostgreSQL)
 - [ ] Owner check on the accounting file's parent directory (refuse a
@@ -257,7 +238,7 @@ Interop scenarios 3a–3b. Follow-ups:
 - [ ] Accounting exports: neutralize spreadsheet formulas in the CSV exports
   (CWE-1236); expose exports through the management API
 - [x] Run the `#[ignore]`d PostgreSQL live tests in CI (job `PostgreSQL Live
-  Tests`, PostgreSQL 18, 54 tests; it fails unless all of them ran)
+  Tests`, PostgreSQL 18, 62 tests; it fails unless all of them ran)
 - [x] Ship the accounting SQL files in the container image
   (`/usr/share/usg-radius/migrations/accounting/`) and the release tarball
   (`migrations/accounting/`)
@@ -311,8 +292,11 @@ Interop scenarios 3a–3b. Follow-ups:
   peer's password, and the packet and cached-reply buffers on RadSec hops
 - [ ] Read secrets from files (for example a `password_file` key) instead of
   the environment, and protect against core dumps and swap
-- [ ] Re-encrypt a proxied User-Password as octets, so that passwords that are
+- [x] Re-encrypt a proxied User-Password as octets, so that passwords that are
   not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
+  (unreleased; interop scenario 34)
+- [ ] Verify the home server's Message-Authenticator on proxied responses
+  before re-signing them (RFC 3579 §3.2)
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
   key held in `Zeroizing` instead of SHA-256(user, password)
 - [ ] Readiness tied to backend health (today the backend is checked only at
@@ -1551,7 +1535,7 @@ let config = RevocationConfig::disabled();
 - [x] TLS 1.3 support (TLS 1.2 intentionally excluded by the FIPS posture; ML-KEM-1024-only key exchange)
 - [x] Certificate-based authentication (NAS client certificate is the authenticated identity)
 - [x] RADIUS over TLS (RadSec) on 2083/tcp, default transport for config files
-- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (unreleased): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog, Identifier tracking, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
+- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (unreleased): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
 - [ ] DTLS support (RFC 7360) - **not shipped**
 - [x] Perfect Forward Secrecy (ephemeral ML-KEM key exchange)
 
@@ -1563,7 +1547,7 @@ let config = RevocationConfig::disabled();
 - [ ] Certificate pinning / fingerprint trust - **not shipped** (inbound and outbound)
 - [x] CRL/OCSP checks on NAS certificates (`radsec.revocation`, v0.12.0) and on home-server certificates (`proxy.pools[].servers[].tls.revocation`, unreleased)
 
-**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, Identifier rewriting on the proxy's upstream hop (RFC 6613 §2.6), proxying under the inbound RadSec listener, TCP keepalive on outbound links, revocation fetches off the handshake path
+**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, proxying under the inbound RadSec listener, TCP keepalive on outbound links, revocation fetches off the handshake path
 
 ---
 

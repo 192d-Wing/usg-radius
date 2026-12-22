@@ -19,8 +19,8 @@
 //! stands in for the source-address check. There the probe is also the
 //! **application-layer watchdog** RFC 6613 §2.4/§2.6 require for RADIUS over
 //! TCP (RFC 3539 §3.4 algorithm, Status-Server as the watchdog message, RFC
-//! 5997 §4.3): the probe's Identifier is one the connection has free when it
-//! is sent, a reply that fails the Response Authenticator or
+//! 5997 §4.3): the probe has Identifier 0, reserved for it on the connection
+//! (RFC 6613 §2.6.5), a reply that fails the Response Authenticator or
 //! Message-Authenticator check closes the connection (RFC 6613 §2.6.4), and
 //! two consecutive unanswered probes on the same connection close it too (RFC
 //! 3539 §3.4: not before that connection's watchdog timer has expired twice),
@@ -29,6 +29,8 @@
 
 use crate::proxy::error::ProxyResult;
 use crate::proxy::home_server::{HomeServer, HomeServerState, HomeServerTransport};
+#[cfg(feature = "tls")]
+use crate::proxy::identifiers::STATUS_SERVER_IDENTIFIER;
 use crate::server::{MessageAuthenticatorCheck, check_message_authenticator};
 use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::{generate_request_authenticator, verify_response_authenticator};
@@ -438,16 +440,12 @@ impl HealthChecker {
     }
 
     /// The probe over a RadSec link — the RFC 6613 §2.6 watchdog message
-    /// (RFC 3539 §3.4, RFC 5997 §4.3). Its Identifier is one the connection
-    /// has free when the probe is sent (RFC 6613 §2.6: one Identifier per
-    /// connection is reserved for the watchdog, so the probe never goes out
-    /// under an Identifier a forwarded request holds; a request forwarded
-    /// *later* may still carry the probe's Identifier because NAS Identifiers
-    /// are not rewritten — replies are told apart by Proxy-State presence and
-    /// verified by Request Authenticator, so only the home server's duplicate
-    /// detection can notice). When every Identifier is taken the probe is
-    /// skipped and **not** counted: nothing was sent, so nothing was learnt
-    /// about the peer. The probe registers for its Identifier **before**
+    /// (RFC 3539 §3.4, RFC 5997 §4.3). Its Identifier is always 0, which no
+    /// forwarded request on the link ever has (RFC 6613 §2.6.5 SHOULD).
+    /// RFC 5997 §4.2 lets the client reuse it once a probe is answered or has
+    /// timed out. Each probe has a new Request Authenticator, by which a late
+    /// reply to an earlier probe is recognised and skipped. The
+    /// probe registers for its Identifier **before**
     /// sending so a fast reply cannot be missed. A link that is down fails the
     /// probe at once (nothing to wait for); a link lost while waiting fails it
     /// as soon as the link task says so. A reply with the wrong Identifier or
@@ -466,20 +464,7 @@ impl HealthChecker {
     ) {
         let stats = server.health_stats();
 
-        let Some(identifier) = link.free_identifier() else {
-            // Not a watchdog miss and not a health-check failure: no probe was
-            // sent, so this is no evidence about the peer. Counting it would
-            // let a burst of unanswered forwarded requests (256 distinct
-            // Identifiers within `identifier_ttl`) reset a healthy
-            // connection; the TTL bounds how long the skip can last.
-            warn!(
-                server = %server.name,
-                in_flight = link.in_flight(),
-                "Status-Server probe skipped: every Identifier on the RadSec connection is in \
-                 flight (RFC 6613 §2.6.5); not counted as a watchdog miss"
-            );
-            return;
-        };
+        let identifier = STATUS_SERVER_IDENTIFIER;
         let request_auth = generate_request_authenticator();
         let request_data = match build_probe_with(server.secret(), identifier, request_auth) {
             Ok(bytes) => bytes,
@@ -509,6 +494,7 @@ impl HealthChecker {
         // The connection this probe goes out on: a miss is counted against it
         // and a reset for it is dropped once the link has moved on.
         let generation = link.connections();
+        let earlier_auths = link.probe_sent(generation, request_auth);
         if let Err(e) = link.send(request_data) {
             warn!(
                 server = %server.name,
@@ -533,6 +519,15 @@ impl HealthChecker {
                 match verify_probe_packet(&server, &reply, identifier, &request_auth) {
                     Ok(code) => return Outcome::Verified(code),
                     Err(reject) if reject.closes_connection() => {
+                        if earlier_auths.iter().any(|auth| {
+                            verify_probe_packet(&server, &reply, identifier, auth).is_ok()
+                        }) {
+                            debug!(
+                                server = %server.name,
+                                "Skipping a late reply to an earlier Status-Server probe"
+                            );
+                            continue;
+                        }
                         return Outcome::PeerFault(reject);
                     }
                     Err(_) => {} // wrong Identifier / code: not ours, keep waiting
@@ -548,6 +543,7 @@ impl HealthChecker {
                     code = ?code,
                     "Status-Server check successful"
                 );
+                link.probe_answered(&request_auth);
                 stats.record_success();
             }
             Ok(Outcome::LinkLost) => {
@@ -1638,7 +1634,6 @@ mod tests {
                 initial_backoff: Duration::from_millis(40),
                 max_backoff: Duration::from_millis(160),
                 stable_after: Duration::from_secs(10),
-                identifier_ttl: Duration::from_secs(60),
             }
         }
 
@@ -1861,65 +1856,65 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn probe_identifier_avoids_identifiers_in_flight_on_the_link() {
-            // RFC 6613 §2.6: one Identifier of the connection's 256 is
-            // reserved for the watchdog. With Identifiers 0..=254 in flight
-            // (unanswered forwarded requests), every probe must go out as 255.
+        async fn probes_use_identifier_0_even_when_every_other_one_is_in_flight() {
+            // RFC 6613 §2.6.5: Identifier 0 is reserved for the watchdog, so a
+            // full connection can still be probed. Forwarded requests hold all
+            // the others.
             let chain = gen_chain();
             let paths = chain.write_to_tempdir();
             let probe_ids: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
             let seen = Arc::clone(&probe_ids);
             let addr = spawn_fake_tls_home(&chain, move |_, request| {
-                if request.code == Code::StatusServer {
-                    seen.lock().unwrap().push(request.identifier);
-                    FakeAction::Reply(vec![probe_reply(request)])
-                } else {
-                    FakeAction::Reply(vec![]) // never answered: stays in flight
-                }
+                seen.lock().unwrap().push(request.identifier);
+                FakeAction::Reply(vec![probe_reply(request)])
+            })
+            .await;
+            let server = radsec_home_server(addr, &paths);
+            let link = attach_connected_link(&server).await;
+            let leases: Vec<_> = std::iter::from_fn(|| server.identifiers().allocate()).collect();
+            assert_eq!(leases.len(), 255);
+            assert!(leases.iter().all(|l| l.identifier() != 0));
+
+            for _ in 0..3 {
+                probe(&server).await;
+            }
+            assert_eq!(server.health_stats().consecutive_successes(), 3);
+            assert_eq!(*probe_ids.lock().unwrap(), vec![0, 0, 0]);
+            assert_eq!(link.connections(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_late_reply_to_an_earlier_probe_does_not_close_the_connection() {
+            // Every probe has Identifier 0, so a reply that comes after its
+            // probe timed out arrives while the next one waits. It fails the
+            // Response Authenticator check for that one but is no fault
+            // (RFC 6613 §2.6.4): it is skipped and the right reply counts.
+            let chain = gen_chain();
+            let paths = chain.write_to_tempdir();
+            // The first probe's reply comes with the third's; the second is
+            // answered in time.
+            let replies: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let addr = spawn_fake_tls_home(&chain, move |_, request| {
+                let mut replies = replies.lock().unwrap();
+                replies.push(probe_reply(request));
+                FakeAction::Reply(match replies.as_slice() {
+                    [_] => vec![],
+                    [_, second] => vec![second.clone()],
+                    [first, .., last] => vec![first.clone(), last.clone()],
+                    [] => unreachable!(),
+                })
             })
             .await;
             let server = radsec_home_server(addr, &paths);
             let link = attach_connected_link(&server).await;
 
-            for id in 0..=254u8 {
-                let request =
-                    Packet::new(Code::AccessRequest, id, generate_request_authenticator());
-                link.send(request.encode().unwrap()).unwrap();
-            }
-            // Let the link task drain the outbound queue (the test runtime is
-            // single-threaded; the queue holds exactly `max_outstanding`).
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            for _ in 0..3 {
-                probe(&server).await;
-            }
-            assert_eq!(server.health_stats().consecutive_successes(), 3);
-            assert_eq!(*probe_ids.lock().unwrap(), vec![255, 255, 255]);
-
-            // With the whole space taken the probe is skipped rather than
-            // colliding with a forwarded request — and a skipped probe is no
-            // evidence about the peer: not a failure, not a watchdog miss, no
-            // reset, the connection is kept (SEC-007).
-            let request = Packet::new(Code::AccessRequest, 255, generate_request_authenticator());
-            link.send(request.encode().unwrap()).unwrap();
-            assert_eq!(link.in_flight(), 256);
-            let checks_before = server.health_stats().total_checks();
             probe_expecting_failure(&server).await;
-            probe_expecting_failure(&server).await;
-            assert_eq!(probe_ids.lock().unwrap().len(), 3, "no probe was sent");
-            assert_eq!(server.health_stats().consecutive_failures(), 0);
-            assert_eq!(server.health_stats().consecutive_successes(), 3);
-            assert_eq!(
-                server.health_stats().total_checks(),
-                checks_before,
-                "a skipped probe is not a check"
-            );
+            assert_eq!(server.health_stats().consecutive_failures(), 1);
+            probe(&server).await;
+            probe(&server).await;
+            assert_eq!(server.health_stats().consecutive_successes(), 2);
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                link.connections(),
-                1,
-                "two skipped probes must not reset the connection"
-            );
-            assert!(link.is_connected());
+            assert_eq!(link.connections(), 1, "the connection is kept");
         }
 
         #[tokio::test]

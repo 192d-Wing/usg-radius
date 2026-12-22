@@ -3,6 +3,7 @@
 use crate::config::{RevocationConfig, SecretString};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::health::HealthCheckStats;
+use crate::proxy::identifiers::{IdentifierSpace, UdpIdentifiers};
 use crate::radsec_frame::RADSEC_SECRET;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -372,6 +373,8 @@ pub struct HomeServer {
     transport: HomeServerTransport,
     /// TLS client settings (RadSec only)
     tls: Option<HomeServerTlsConfig>,
+    /// The proxy's Identifiers on the path to this server.
+    identifiers: Arc<IdentifierSpace>,
     /// The RadSec link once the server has started it (RadSec only).
     #[cfg(feature = "tls")]
     link: OnceLock<RadsecLinkHandle>,
@@ -404,6 +407,10 @@ impl HomeServer {
             max_outstanding: config.max_outstanding,
             transport: config.transport,
             tls: config.tls,
+            identifiers: match config.transport {
+                HomeServerTransport::Udp => IdentifierSpace::udp(),
+                HomeServerTransport::Radsec => IdentifierSpace::radsec(),
+            },
             #[cfg(feature = "tls")]
             link: OnceLock::new(),
             state: Arc::new(RwLock::new(HomeServerState::Up)),
@@ -427,9 +434,23 @@ impl HomeServer {
         matches!(self.state(), HomeServerState::Up)
     }
 
-    /// Check if server has capacity for more requests
+    /// Check if server has capacity for more requests: fewer than
+    /// `max_outstanding` in flight and a free Identifier for the next one.
     pub fn has_capacity(&self) -> bool {
-        self.stats.outstanding() < self.max_outstanding as u64
+        self.stats.outstanding() < self.max_outstanding as u64 && self.identifiers.available() > 0
+    }
+
+    /// Use the Identifiers `spaces` holds for this server's address. Only for
+    /// UDP; a RadSec link has its own.
+    pub(crate) fn share_identifiers(&mut self, spaces: &mut UdpIdentifiers) {
+        if self.transport == HomeServerTransport::Udp {
+            self.identifiers = spaces.for_address(self.address);
+        }
+    }
+
+    /// The Identifiers of the path to this server.
+    pub fn identifiers(&self) -> &Arc<IdentifierSpace> {
+        &self.identifiers
     }
 
     /// Get server statistics

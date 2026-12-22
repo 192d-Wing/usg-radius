@@ -629,7 +629,12 @@ startup: a symlink, a non-regular file, a hard link, an existing file with any
 group or other permission bit (`run chmod 600`), and the `audit_log_path` file
 under another name. Each line holds `timestamp`, `event` (`start`,
 `interim_update`, `stop`, `accounting_on`, `accounting_off`), `session_id`,
-`username`, `nas_ip`, `framed_ip` and the counters; control characters,
+`username`, `nas_ip` (the packet's source address), `framed_ip` and the
+counters. *(unreleased)* It also holds `nas_id`, the NAS the packet names
+(`ip:…`, `ipv6:…`, `id:…` or `idhex:…`, left out if it names none),
+`acct_delay_time` as sent, and `event_time`, which is `timestamp` (the
+arrival) minus that delay. Lines written before have none of the three.
+Control characters,
 U+2028 and U+2029 are escaped, so a value cannot add a line. The server never
 rotates or truncates the file: rotate it externally, for example with
 `logrotate` and `copytruncate`.
@@ -678,7 +683,7 @@ PostgreSQL; see [Retention](../backends/POSTGRES_INTEGRATION.md#retention).
 
 Accounting is at-least-once: a record whose write or commit reached storage
 but reported an error is recorded again when the NAS retransmits. Limitations
-(Acct-Delay-Time ignored, NAS identified by source address) are listed under RFC 2866 in
+are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ## EAP Settings
@@ -966,7 +971,8 @@ server stops the server before it binds a socket.
 - `max_outstanding > 255` is rejected for `radsec`: one RadSec connection carries at most 256 outstanding requests, with one Identifier reserved for the Status-Server watchdog.
 - `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two unanswered probes close and reopen it).
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.
-- `proxy.realms[]` *(unreleased)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
+- `proxy.default_realm` *(unreleased)*: `"local"`, or the exact name of a pool to proxy unmatched requests to. Any other value is refused, and so is a pool name that is also the `name` of a realm entry with a different pool; see [Default Realm](../proxy/README.md#default-realm).
+- `proxy.realms[]` *(unreleased)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. A `suffix` pattern needs at least two labels (`edu` is refused, RFC 7542 §3), and a `regex` pattern must not name a code point above U+007F through an escape; a regex not anchored with `^...$` loads with a warning. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
 - Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request a `retry.retry_interval` of latency.
 
 Typical errors:

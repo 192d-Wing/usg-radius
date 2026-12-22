@@ -28,7 +28,7 @@
 //! );
 //!
 //! // Add encrypted User-Password
-//! let encrypted_pwd = encrypt_user_password("password", b"secret", &req_auth);
+//! let encrypted_pwd = encrypt_user_password("password", b"secret", &req_auth).unwrap();
 //! packet.add_attribute(
 //!     Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd).unwrap()
 //! );
@@ -59,7 +59,7 @@ pub use attributes::{Attribute, AttributeType, VendorSpecific};
 pub use auth::{
     calculate_accounting_request_authenticator, calculate_response_authenticator,
     decrypt_user_password, encrypt_user_password, generate_request_authenticator,
-    verify_accounting_request_authenticator, verify_response_authenticator,
+    rekey_user_password, verify_accounting_request_authenticator, verify_response_authenticator,
 };
 pub use chap::{
     ChapChallenge, ChapError, ChapResponse, compute_chap_response, verify_chap_response,

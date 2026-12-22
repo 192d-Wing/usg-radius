@@ -661,9 +661,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The PostgreSQL accounting schema ships with the server.** The four SQL
-  files (`0001_accounting_tables.sql`, `0002_append_only.sql`, `grants.sql`
-  and `upgrade_single_role.sql`) are in the container image under
+- **Accounting records the NAS and the event time (RFC 2866 §5.2, §5.13).**
+  `nas_id` is the NAS-IP-Address (`ip:…`), NAS-IPv6-Address (`ipv6:…`) or
+  NAS-Identifier (`id:…`, or `idhex:…` for other octets) of the request, and
+  `event_time` the arrival minus Acct-Delay-Time, which is stored as
+  `acct_delay_time`. They are new keys in the JSON Lines file and new columns
+  in PostgreSQL; `GET /api/v1/sessions` and the Sessions page of the UI show
+  the NAS. A delay over 7 days is stored but not subtracted.
+- **The PostgreSQL accounting schema ships with the server.** The five SQL
+  files (`0001_accounting_tables.sql`, `0002_append_only.sql`,
+  `0003_nas_identity.sql`, `grants.sql` and `upgrade_single_role.sql`) are in the container image under
   `/usr/share/usg-radius/migrations/accounting/`, owned by root and not
   writable by the `radius` user, and in the Linux tarball under
   `migrations/accounting/`. The image has no `psql`; the PostgreSQL guide
@@ -830,9 +837,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proxy logs that the connection negotiated TLS 1.3, `TLS_AES_256_GCM_SHA384`
   and ML-KEM-1024 (`group=Some(MLKEM1024)`), that FreeRADIUS verified the
   proxy's client certificate, and that the RadSec realm never reached UDP
-  1812. Known gaps: the NAS's Identifier is forwarded unchanged on the one
-  connection (no Identifier rewriting on the upstream hop, as on the UDP
-  socket); a stapled OCSP response is ignored (revocation is decided by
+  1812. Known gaps: a stapled OCSP response is ignored (revocation is decided by
   `tls.revocation` alone); CRL-DP/OCSP fetches run inside the handshake; the
   proxy is active only under the `udp-insecure` NAS listener, as before.
 
@@ -937,6 +942,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first 4096 octets of a reassembled client message reached the TLS stack, so
   a supplicant with a long certificate chain or large RSA certificates could
   not authenticate.
+- **Two NASes using the same Identifier no longer collide behind the proxy
+  (RFC 2865 §3, RFC 6613 §2.6.5).** The proxy forwarded the NAS's Identifier,
+  so a home server could take a second NAS's request for a conflicting
+  duplicate and drop one of them. Each forwarded request now has an Identifier
+  of the proxy's own on that UDP path or RadSec connection, and the NAS's is
+  restored in the reply. Retransmissions keep theirs. A reply under another
+  Identifier is dropped. When no Identifier is free (256 per UDP home server
+  address, 255 per RadSec connection) the request is not forwarded and not
+  authenticated locally.
+- **Status-Server probes on RadSec links always use Identifier 0**, which no
+  forwarded request uses (RFC 6613 §2.6.5), so a busy link is still probed.
+- **A request the proxy could not forward is processed when the NAS
+  retransmits it.** This is the case when no server of the pool is up with
+  room, or the proxy's cache is full. The request used to stay in the
+  duplicate cache, which dropped the retransmissions.
+- **A request too large to forward with the proxy's Proxy-State no longer
+  waits in the proxy cache** until it expires.
+- **A User-Password that is not UTF-8 can be proxied (RFC 2865 §5.2).** It is
+  re-encrypted as octets with its padding. The maximum of 128 octets is
+  enforced.
+- **`proxy.default_realm` proxies to the pool it names.** It was checked
+  against pool names but looked up among realm entries, so a pool without a
+  realm entry of the same name rejected every request that fell to it. Such
+  requests are now sent to that pool.
+- **`DOM\user@` is stripped to `user@`**, matching the realm `DOM` it is routed
+  on. It was forwarded as `DOM\user`.
 - **PostgreSQL usage reports no longer panic, and the JSON report is valid
   JSON.** The usage totals, session statistics, daily and hourly usage, top
   users, `export_user_usage_csv` and `generate_usage_report_json` read
@@ -1057,6 +1088,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deviation; RFC 9427 §4 lets a server forbid it by policy. Library: `EapTlsServer::new`
   ignores the session store, ticketer and ticket counts of the
   `ServerConfig` it is given.
+- **Proxy realm rules refused at load (breaking).** A configuration with one
+  of these no longer starts; `--validate` reports it:
+  - a `suffix` pattern with fewer than two labels, such as `edu` or `.edu`
+    (RFC 7542 §3 forbids routing on a single label). Write the partner's
+    domain (`example.edu`), or use `default_realm` for a roaming federation;
+  - a `regex` pattern that names a code point above U+007F through an escape
+    (`\x{212A}`), which matched ASCII realms by case folding. Use A-labels;
+  - a `default_realm` that is also the `name` of a realm entry with a
+    different `pool`. It used to mean that entry's pool and now means the pool
+    of that name. Set it to the pool you mean and rename the entry.
+- **A proxy regex rule that is not anchored with `^...$` logs a warning at
+  startup** naming the realm entry. Its meaning is unchanged.
+- **A UDP home server with `max_outstanding` above 256 logs a warning at
+  startup**: 256 requests can be in flight to it.
+- **Library API (breaking).** `encrypt_user_password` takes octets
+  (`impl AsRef<[u8]>`) and returns a `Result`; `decrypt_user_password` refuses
+  more than 128 octets; `rekey_user_password` is new. `Router::new` takes a
+  `DefaultRoute`. `ProxyCacheEntry` has the fields `nas_identifier` and
+  `identifier`. `LinkParams::identifier_ttl`,
+  `RadsecLinkHandle::free_identifier` and `RadsecLinkHandle::in_flight` are
+  removed. `RoutingDecision` has the variant `NoServer`, returned where an
+  exhausted pool gave `Reject`. `ServerError` has the variant
+  `ProxyAtCapacity` and `ProxyError` the variant `IdentifiersExhausted`.
 - **Management access policies with `request:SourceIp` conditions start to
   work as written (check them before upgrading).** You are affected if
   `mgmt.access_policy_file` has such a condition, with any operator, and the
@@ -1112,8 +1166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:
   create the three roles and the schema as the header of `grants.sql` shows,
-  run `0001_accounting_tables.sql` and `0002_append_only.sql` as the owner
-  role, then `grants.sql`. Without them the server exits 1 and names what is
+  run `0001_accounting_tables.sql`, `0002_append_only.sql` and
+  `0003_nas_identity.sql` as the owner role, then `grants.sql`. Without them the server exits 1 and names what is
   missing. The writer needs its own role that owns nothing in the database
   and has no `CREATE` on the database or any schema. A cluster upgraded from
   PostgreSQL 14 or earlier may need `REVOKE CREATE ON SCHEMA public FROM
@@ -1134,7 +1188,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left on them would run with that role's privileges. The file's header has
   the steps, including how to go back before the drop; going back gives up
   the append-only protection.
-- **PostgreSQL accounting sessions are identified by NAS source address
+- **The PostgreSQL accounting schema is now version 3 (breaking for a
+  database set up from an earlier build of `main`).** No release up to 0.13.0
+  is affected. The server refuses to start on version 2. Stop every server
+  that uses the database, run `0001`, `0002`, the new `0003_nas_identity.sql`
+  and `grants.sql` again as in the header of `grants.sql`, then start the new
+  server; no stored row changes. An older server cannot store a Start in the
+  new schema. The first Accounting-On or Accounting-Off after the upgrade
+  closes every session of its source address that was open before it.
+- **Accounting-On closes the sessions the NAS had before it (RFC 2866
+  §5.1)**, as Accounting-Off does, in PostgreSQL and the live view. Sessions
+  that started after it stay open, also when it arrives late with an
+  Acct-Delay-Time. NASes behind one source address no longer close each
+  other's sessions if they name themselves differently, and a client can still
+  not reach the sessions of another source address.
+- **Session start and stop times are the times of the events**, not of their
+  arrival, when the NAS sends Acct-Delay-Time. A delayed Start of a session
+  that is already closed is stored as an event and adds no session. The
+  `timestamp` of a record is still its arrival.
+- **PostgreSQL accounting sessions are identified by NAS (see above)
   and Acct-Session-Id (breaking for readers of `radius_sessions`).** The id
   alone was the primary key, so two NASes using the same id overwrote each
   other's session, and a reused id overwrote the closed record. A Stop or
@@ -1143,8 +1215,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `closed_at` column, and one `session_id` can have several rows, so
   update reports that assume it is unique.
   `PostgresAccountingHandler::get_session` returns the active row, else the
-  latest. `/api/v1/sessions` still shows the in-memory view, which is keyed
-  by the id alone. A NAS whose source address changes during a session no
+  latest. `/api/v1/sessions` still shows the in-memory view. A NAS whose source address changes during a session no
   longer matches its row; its events are still recorded.
 - **Peer-supplied log fields are now always quoted (breaking for log
   parsers).** In the RADIUS, EAP and proxy log lines a structured field
@@ -1655,25 +1726,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Known-answer vector for both legs of the proxy
+  (`crates/radius-server/testdata/proxy-hop.txt`), and interop scenarios 31 to
+  33: two NASes with the same Identifier at once over UDP and RadSec, and a
+  User-Password that is not UTF-8.
+
 - CI lints the tests of the build without default features
   (`cargo clippy -p radius-server --no-default-features --all-targets`).
 - **The live PostgreSQL tests run in CI.** The new job `PostgreSQL Live
-  Tests` runs the 54 ignored tests that need a database against PostgreSQL
-  18: 46 for the accounting schema, roles and upgrade, six for the
+  Tests` runs the 62 ignored tests that need a database against PostgreSQL
+  18: 54 for the accounting schema, roles and upgrade, six for the
   accounting store and its reports, and two for authentication. They used to
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
-- Interop scenarios 32a–32d (`nas` suite; 486 checks in all): `eapol_test`
+- Interop scenarios 35a–35d (`nas` suite; 516 checks in all): `eapol_test`
   reauthenticates and usg-radius runs a full handshake, for EAP-TLS over TLS
   1.3 and 1.2 and for EAP-TEAP. FreeRADIUS, with its session cache on, is the
   control that resumes.
-- Interop scenarios 31a–31e (`nas` suite; 451 checks in all): the alert of a
+- Interop scenarios 31a–31e (`nas` suite; 467 checks in all): the alert of a
   handshake the TLS stack refuses reaches wpa_supplicant before the
   EAP-Failure, for EAP-TLS over TLS 1.3 and 1.2, after a fragmented client
   flight, through the proxy, and for EAP-TEAP Phase 1. Scenarios 5, 7 and 16
   check their alert too.
-- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 393
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 467
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
   Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit

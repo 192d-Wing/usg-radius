@@ -167,11 +167,11 @@ image build (default 2).
 
 ## What is checked
 
-286 assertions inside the `nas` container across scenarios 1–17, 19–24, 31 and 32
+296 assertions inside the `nas` container across scenarios 1–17, 19–24, 31 and 31–35
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31; 35 in scenario 32), plus 41
+19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 35 in scenario 35), plus 45
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
-§14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+§14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23 and §31; and the EAP-TEAP
 identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
@@ -182,10 +182,10 @@ ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 host-side checks of the directory's, the database's and the servers' logs,
 9 startup-refusal checks against classical-only peers and 4 outage
 assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
-and 30 add 66: 24 in the `nas` container (`backend-tests.sh up`,
-`acct-refused`, `acct-recovered` and `outage`) and 42 host-side checks of the
+and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
+`acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 486 in all.
+startup of over-privileged roles and the not-stored metric: 516 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -196,8 +196,9 @@ scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
 the tree merged with the log-escaping and secret-wiping changes. With the
 alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
-and 16): 451/0 on 2026-12-22. With the reauthentication scenarios 32a–32d:
-486/0 on 2026-12-22.
+and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (29af–29aj, 30g): 467/0 on
+2026-12-22 on the tree merged with those alerts. With scenarios 32–34, on the
+tree merged with all of the above: 481/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -450,6 +451,27 @@ Message-Authenticator under the home secret; the unit tests in
 `crates/radius-server/src/proxy/health.rs` additionally run the probe against
 a fake home server that verifies the Message-Authenticator and signs its
 reply.
+
+### 32, 33 & 34 — The proxy's own Identifiers and User-Password octets (RFC 2865 §3, §5.2; RFC 6613 §2.6.5)
+
+`eapol_test/proxy-tests.sh` is a raw NAS in bash (helpers in `rawnas.sh`), because
+radclient chooses its own Identifiers and takes text passwords.
+
+- **31** (UDP, `freeradius.test`) and **32** (RadSec, `radsec.test`): two
+  sockets send an Access-Request with the same Identifier, 77. The first has a
+  wrong password; FreeRADIUS holds its Access-Reject back for `reject_delay`
+  (1 s), so it is still in progress when the second arrives. Each socket must
+  get its own answer (Access-Reject, Access-Accept) under Identifier 77 with a
+  valid Response Authenticator and Message-Authenticator (four assertions per
+  transport). With the NAS's Identifier forwarded unchanged, FreeRADIUS takes
+  the second UDP request for a conflicting packet and never answers the first
+  (checked against the code before this change); over RadSec it answers both,
+  so there the Identifiers in its log are what shows the change. `run.sh` then
+  checks FreeRADIUS's log: different Identifiers for the two, no conflicting
+  packet, and on the RadSec connection Identifier 0 for Status-Server only
+  (four host checks).
+- **33**: a User-Password of 20 octets that is not UTF-8 (two blocks) is
+  accepted by FreeRADIUS after re-keying (two assertions).
 
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 
@@ -717,7 +739,7 @@ ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
 the option switched off, and TLS 1.2 named identities.
 The same applies to the TLS alert on a TLS 1.2 named reject, the alert
 fragmented at a small MTU, and the replies to the alert other than an ACK.
-Reauthentication is covered by scenario 32. An identity reject through the proxy,
+Reauthentication is covered by scenario 35. An identity reject through the proxy,
 and one after a client Certificate flight sent in several fragments, are not
 tested at all. The peer's missing commitment ACK shows that it never received
 the commitment message. That no key is exported is shown by the end-to-end
@@ -791,7 +813,7 @@ realm-less and invalid anonymous outer identities, realm case, the option
 switched off, a named outer identity with a different inner identity, and
 the policy and audit records (`eap_teap_*` tests in `eap_auth.rs`). TLS 1.2
 with a Phase 1 certificate and an anonymous outer identity is not tested at
-all. TEAP reauthentication is covered by scenario 32d.
+all. TEAP reauthentication is covered by scenario 35d.
 
 ### 31 — TLS alerts of failed handshakes (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930 §3.9.2)
 
@@ -822,7 +844,7 @@ Host side: usg-home logged exactly four `access_denied` alerts (20, 23a–23c)
 and five of rustls's own (5, 7, 31a–31c) and none on EAP-TEAP; usg-home-teapcert
 logged exactly two (31d, 31e).
 
-### 32 — Reauthentication without session resumption (RFC 9190 §2.1.3, RFC 9930 §3.5)
+### 35 — Reauthentication without session resumption (RFC 9190 §2.1.3, RFC 9930 §3.5)
 
 `eapol_test -r 1` authenticates and then reauthenticates in the same process.
 usg-radius must run a full handshake both times. wpa_supplicant keeps an
@@ -831,19 +853,19 @@ resumable.
 
 | Scenario | Path | Expected second handshake |
 |----------|------|---------------------------|
-| 32a (control) | nas → usg-proxy → FreeRADIUS, EAP-TLS, TLS 1.3 | Resumed; FreeRADIUS sent a NewSessionTicket |
-| 32b | nas → usg-home, EAP-TLS, TLS 1.3 | Full |
-| 32c | nas → usg-home, EAP-TLS, TLS 1.2, session tickets on at the peer | Full |
-| 32d | nas → usg-home, EAP-TEAP, TLS 1.3 | Full |
+| 35a (control) | nas → usg-proxy → FreeRADIUS, EAP-TLS, TLS 1.3 | Resumed; FreeRADIUS sent a NewSessionTicket |
+| 35b | nas → usg-home, EAP-TLS, TLS 1.3 | Full |
+| 35c | nas → usg-home, EAP-TLS, TLS 1.2, session tickets on at the peer | Full |
+| 35d | nas → usg-home, EAP-TEAP, TLS 1.3 | Full |
 
 The checks (35 assertions) read OpenSSL's `Handshake finished - resumed=` line,
 the peer's second verification of the server certificate and its log of a
 NewSessionTicket. Every scenario also requires exit 0 and
-`MPPE keys OK: 2  mismatch: 0`, that is, matching keys both times. 32a exists to
+`MPPE keys OK: 2  mismatch: 0`, that is, matching keys both times. 35a exists to
 show that these patterns do tell a resumed handshake from a full one; the
 FreeRADIUS session cache is on for it.
 
-Limits: with no ticket the peer has nothing to offer, so 32b–32d show that no
+Limits: with no ticket the peer has nothing to offer, so 35b–35d show that no
 session is handed out, not that an offered one is refused. wpa_supplicant never
 offers an EAP-TEAP session at all. The unit tests
 `eap_tls_offered_session_gets_full_handshake` and
@@ -948,7 +970,7 @@ with its own RFC 2866 §3 Request Authenticator over the exact octets, sends
 each packet twice from one socket, checks code 5, verifies the Response
 Authenticator itself and compares the two replies byte for byte.
 
-In the `nas` container (24 assertions):
+In the `nas` container (33 assertions):
 
 - **29a–c**: radclient Start, Interim-Update and Stop to usg-home-pg, each
   answered.
@@ -967,11 +989,17 @@ In the `nas` container (24 assertions):
   answered.
 - **29ac** (`acct-recovered`): a Start that reuses the id of the stopped session
   acct-pg-1 is answered.
+- **29af–29ai** (`acct-nas`, 9 assertions): radclient as three NASes behind the
+  container's one address, told apart by NAS-IP-Address. NAS A and NAS B start
+  the same id and NAS A stops it; NAS A's Start of that id arrives again with
+  Acct-Delay-Time 30; NAS A starts `nas-old` (Acct-Delay-Time 120) and
+  `nas-new`, then sends an Accounting-On with Acct-Delay-Time 60; NAS C sends a
+  Start and an Accounting-Off. Each is answered.
 - **28c** (`outage`, with `postgres` stopped): an Accounting-Request gets no
   Accounting-Response, radclient reports no reply, and usg-home-pg still
   answers Status-Server.
 
-Host-side in `run.sh` (42 checks), with `psql` over the database's local
+Host-side in `run.sh` (49 checks), with `psql` over the database's local
 socket and from the servers' own logs:
 
 - **29e**: the `radius_sessions` row of acct-pg-1 is stopped, with `nas_ip`
@@ -1023,10 +1051,23 @@ socket and from the servers' own logs:
   ownership and `allow_privileged_role`, and prints no password.
 - **29ae** (3 checks): `usg-pg-acct-optout`, the same role with
   `allow_privileged_role: true`, starts, logs the warning and prints no password.
+- **29af**: NAS A's Stop closed NAS A's session; NAS B's, with the same id and
+  source address, is still active.
+- **29ag**: the delayed Accounting-On closed `nas-old`, with its own event time as
+  the stop time, and left `nas-new` active.
+- **29ah**: the Start that arrived after the Stop is a third event and no second
+  session row.
+- **29ai**: the Accounting-Off closed NAS C's session and left those of NAS A and
+  NAS B active.
+- **29aj**: the delayed Start's event has the source address, `nas_id`,
+  `acct_delay_time` 120 and an `event_time` 120 s before `timestamp`, which is
+  also the session's start time.
+- **30g** (2 checks): every line of the file has `nas_id` `id:interop-nas`; the
+  stop line has `acct_delay_time` 5 and an `event_time` 5 s before `timestamp`.
 
 Not exercised here: RadSec accounting (the close on an unrecorded request and
-the cache purge on close are covered by unit tests in `radsec.rs`), Accounting-On
-and Accounting-Off, the file store's failure path (`/dev/full`, a Linux unit
+the cache purge on close are covered by unit tests in `radsec.rs`),
+NAS-IPv6-Address as the NAS identity (unit tests), the live session view, the file store's failure path (`/dev/full`, a Linux unit
 test), the PostgreSQL reporting queries, the upgrade script and its rollback
 (covered by the live tests, which the `PostgreSQL Live Tests` job of `ci.yml`
 runs, and by hand), `pg_cron`, and PostgreSQL

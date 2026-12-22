@@ -33,7 +33,7 @@ fn create_pap_request(username: &str, password: &str, secret: &[u8], id: u8) -> 
             .expect("Failed to create User-Name"),
     );
 
-    let encrypted_pwd = encrypt_user_password(password, secret, &req_auth);
+    let encrypted_pwd = encrypt_user_password(password, secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password"),

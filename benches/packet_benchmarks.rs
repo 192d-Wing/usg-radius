@@ -3,7 +3,15 @@ use radius_proto::auth::{
     decrypt_user_password, encrypt_user_password, generate_request_authenticator,
 };
 use radius_proto::{Attribute, AttributeType, Code, Packet};
+use rand::RngExt;
 use std::hint::black_box;
+
+/// A password of `len` printable characters, new on every call.
+fn random_password(len: usize) -> String {
+    (0..len)
+        .map(|_| char::from(rand::rng().random_range(b'a'..=b'z')))
+        .collect()
+}
 
 fn create_test_packet(num_attributes: usize) -> Packet {
     let req_auth = generate_request_authenticator();
@@ -16,7 +24,8 @@ fn create_test_packet(num_attributes: usize) -> Packet {
     );
 
     // Add encrypted password
-    let encrypted_pwd = encrypt_user_password("testpassword", b"testing123", &req_auth);
+    let encrypted_pwd =
+        encrypt_user_password(random_password(12), b"testing123", &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),
@@ -90,6 +99,7 @@ fn bench_password_encryption(c: &mut Criterion) {
                         black_box(secret),
                         black_box(&req_auth),
                     )
+                    .unwrap()
                 });
             },
         );
@@ -114,7 +124,7 @@ fn bench_password_decryption(c: &mut Criterion) {
             |b, &password| {
                 let secret = b"testing123";
                 let req_auth = generate_request_authenticator();
-                let encrypted = encrypt_user_password(password, secret, &req_auth);
+                let encrypted = encrypt_user_password(password, secret, &req_auth).unwrap();
                 b.iter(|| {
                     decrypt_user_password(
                         black_box(&encrypted),
@@ -158,6 +168,7 @@ fn bench_attribute_creation(c: &mut Criterion) {
 }
 
 fn bench_full_request_cycle(c: &mut Criterion) {
+    let password = random_password(12);
     c.bench_function("full_request_encode_decode", |b| {
         b.iter(|| {
             // Create packet
@@ -170,7 +181,7 @@ fn bench_full_request_cycle(c: &mut Criterion) {
                     .expect("Failed to create User-Name"),
             );
 
-            let encrypted_pwd = encrypt_user_password("testpassword", b"testing123", &req_auth);
+            let encrypted_pwd = encrypt_user_password(&password, b"testing123", &req_auth).unwrap();
             packet.add_attribute(
                 Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
                     .expect("Failed to create User-Password"),

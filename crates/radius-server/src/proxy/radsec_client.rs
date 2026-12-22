@@ -51,35 +51,19 @@
 //! Disconnect-NAK carrying `Error-Cause 406` (RFC 6614 §2.5, RFC 5176 §3.5);
 //! the proxy does not relay dynamic authorization to the NAS.
 //!
-//! **Identifier space.** RFC 6613 §2.6 / §2.6.5 give one connection a single
-//! 256-value Identifier space, with one Identifier reserved for the watchdog
-//! and no more than 256 requests outstanding. The link tracks the Identifiers
-//! of the requests it has written on the current connection
-//! ([`RadsecLinkHandle::send`] records them, a frame coming back with that
-//! Identifier releases it, a reconnect clears them) and the Status-Server
-//! probe takes its Identifier from the ones that are free
-//! ([`RadsecLinkHandle::free_identifier`]), so a probe is never *sent* under
-//! an Identifier that is in flight. The reservation is one-directional: a
-//! NAS request forwarded while the probe is waiting may still carry the
-//! probe's Identifier, because NAS Identifiers are forwarded unchanged (the
-//! gap below). Integrity does not depend on it — replies are demultiplexed
-//! by Proxy-State presence, not Identifier, and each is verified under its
-//! own random Request Authenticator — so a collision only matters to the home
-//! server's duplicate detection. `max_outstanding` is bounded to 255 for a
-//! RadSec home server at config load.
-//! TODO(gap): the proxy forwards the NAS Identifier unchanged over the link
-//! (as it does over the UDP socket) — there is no Identifier rewriting on the
-//! upstream hop. Two NASes using the same Identifier at the same time
-//! therefore collide on the one connection exactly as they would on the UDP
-//! socket; correlation on our side is by Proxy-State, not Identifier, so the
-//! collision only matters to a home server that deduplicates on
-//! (connection, Identifier) and may discard the older of the two requests
-//! (RFC 6613 §2.6.1 "Servers SHOULD still perform duplicate detection"). An
-//! accepted gap for this release.
+//! **Identifier space.** RFC 6613 §2.6.5: one connection has 256 Identifiers,
+//! hence at most 256 requests in flight, and Identifier 0 is reserved for
+//! Status-Server so the watchdog can always be sent. The proxy gives each
+//! forwarded request an Identifier of its own from the home server's
+//! [`IdentifierSpace`], which never hands out 0; the link tells that space
+//! which Identifiers come back and when a new connection starts. The probe
+//! always uses [`STATUS_SERVER_IDENTIFIER`](crate::proxy::identifiers::STATUS_SERVER_IDENTIFIER).
+//! `max_outstanding` is bounded to 255 for a RadSec home server at config load.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -88,7 +72,6 @@ use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::calculate_response_authenticator;
 use radius_proto::{Code, ErrorCause, Packet, PacketError, calculate_message_authenticator};
 use rand::RngExt;
-use rand::seq::IndexedRandom;
 use rustls::ClientConfig;
 use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
@@ -103,6 +86,7 @@ use tracing::{debug, info, warn};
 use crate::log_escape::LogEscaped;
 use crate::proxy::error::ProxyError;
 use crate::proxy::home_server::{HomeServer, HomeServerTlsConfig};
+use crate::proxy::identifiers::IdentifierSpace;
 use crate::radsec_frame::{FrameError, RADIUS_MAX_LEN, RADSEC_SECRET, take_frame};
 use crate::server_verifier::ServerVerifierError;
 
@@ -203,12 +187,6 @@ pub struct LinkParams {
     pub max_backoff: Duration,
     /// A connection that lived at least this long resets the backoff.
     pub stable_after: Duration,
-    /// How long an Identifier written on the connection counts as in flight
-    /// when no frame with that Identifier comes back (a request the home
-    /// server never answers). Keeps the free-Identifier pool for the watchdog
-    /// from draining one unanswered request at a time; a reconnect clears
-    /// the pool outright.
-    pub identifier_ttl: Duration,
 }
 
 impl Default for LinkParams {
@@ -219,7 +197,6 @@ impl Default for LinkParams {
             initial_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(30),
             stable_after: Duration::from_secs(10),
-            identifier_ttl: Duration::from_secs(60),
         }
     }
 }
@@ -228,10 +205,13 @@ impl Default for LinkParams {
 /// token so a probe deregisters only its own registration.
 type ProbeTable = DashMap<u8, (u64, mpsc::Sender<Packet>)>;
 
-/// Identifiers of requests written on the current connection and not yet
-/// answered, with the time they were written (RFC 6613 §2.6 / §2.6.5: one
-/// Identifier space per connection).
-type InFlight = DashMap<u8, Instant>;
+/// The Request Authenticators of the last [`MAX_UNANSWERED_PROBES`] probes
+/// without an answer, with the connection generation they were written on.
+type UnansweredProbes = Mutex<VecDeque<(u64, [u8; 16])>>;
+
+/// Two misses in a row close the connection, so few can be waiting for a late
+/// reply; the bound is for a home server that answers every other probe.
+const MAX_UNANSWERED_PROBES: usize = 8;
 
 /// Handle to a running link: send frames, register Status-Server probes, read
 /// the connection state. Cheap to clone; the `HomeServer` holds one.
@@ -243,29 +223,21 @@ pub struct RadsecLinkHandle {
     reset: mpsc::Sender<(u64, String)>,
     connected: Arc<AtomicBool>,
     probes: Arc<ProbeTable>,
-    in_flight: Arc<InFlight>,
-    identifier_ttl: Duration,
+    unanswered_probes: Arc<UnansweredProbes>,
     connections: Arc<AtomicU64>,
 }
 
 impl RadsecLinkHandle {
     /// Queue one RADIUS frame for the connection. Fails immediately when the
     /// link is down (nothing is queued) or the bounded outbound queue is full.
-    /// The frame's Identifier (octet 1) is recorded as in flight on this
-    /// connection until a frame with that Identifier comes back.
     pub fn send(&self, frame: Vec<u8>) -> Result<(), LinkSendError> {
         if !self.connected.load(Ordering::Acquire) {
             return Err(LinkSendError::Down);
         }
-        let identifier = frame.get(1).copied();
         self.outbound.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => LinkSendError::Busy,
             mpsc::error::TrySendError::Closed(_) => LinkSendError::Down,
-        })?;
-        if let Some(identifier) = identifier {
-            self.in_flight.insert(identifier, Instant::now());
-        }
-        Ok(())
+        })
     }
 
     /// Whether the TLS connection is currently established.
@@ -294,33 +266,7 @@ impl RadsecLinkHandle {
             token,
             rx,
             probes: Arc::clone(&self.probes),
-            in_flight: Arc::clone(&self.in_flight),
         })
-    }
-
-    /// An Identifier not in flight on the current connection and not held by
-    /// a waiting probe, chosen at random among the free ones; `None` when all
-    /// 256 are taken (RFC 6613 §2.6: one Identifier per connection is
-    /// reserved for the watchdog, so the probe is never sent under an
-    /// Identifier a forwarded request holds — a request forwarded *after*
-    /// the probe may still reuse it, see the module docs). An Identifier
-    /// unanswered for longer than [`LinkParams::identifier_ttl`] counts as
-    /// free again.
-    pub fn free_identifier(&self) -> Option<u8> {
-        let now = Instant::now();
-        let free: Vec<u8> = (0..=u8::MAX)
-            .filter(|id| !self.identifier_busy(*id, now))
-            .collect();
-        free.choose(&mut rand::rng()).copied()
-    }
-
-    fn identifier_busy(&self, identifier: u8, now: Instant) -> bool {
-        if self.probes.contains_key(&identifier) {
-            return true;
-        }
-        self.in_flight
-            .get(&identifier)
-            .is_some_and(|sent| now.duration_since(*sent) < self.identifier_ttl)
     }
 
     /// Close connection `generation` and reconnect with backoff, because the
@@ -346,11 +292,34 @@ impl RadsecLinkHandle {
         self.connections.load(Ordering::Relaxed)
     }
 
-    /// Identifiers currently recorded as in flight on the connection (for
-    /// the watchdog's log line and stats). Includes Identifiers past
-    /// [`LinkParams::identifier_ttl`] that no frame has released yet.
-    pub fn in_flight(&self) -> usize {
-        self.in_flight.len()
+    /// Record that a probe with Request Authenticator `request_auth` goes out
+    /// on connection `generation`, and return those of the earlier probes on
+    /// that connection that got no answer.
+    ///
+    /// Every probe has Identifier 0, so a late reply arrives while a later
+    /// probe is waiting and does not verify under that one's Request
+    /// Authenticator. Knowing the earlier ones tells a slow home server from
+    /// a reply that fails verification, which closes the connection.
+    pub(crate) fn probe_sent(&self, generation: u64, request_auth: [u8; 16]) -> Vec<[u8; 16]> {
+        let mut probes = self
+            .unanswered_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        probes.retain(|(sent_on, _)| *sent_on == generation);
+        let earlier = probes.iter().map(|(_, auth)| *auth).collect();
+        if probes.len() == MAX_UNANSWERED_PROBES {
+            probes.pop_front();
+        }
+        probes.push_back((generation, request_auth));
+        earlier
+    }
+
+    /// The probe with this Request Authenticator was answered.
+    pub(crate) fn probe_answered(&self, request_auth: &[u8; 16]) {
+        self.unanswered_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, auth)| auth != request_auth);
     }
 }
 
@@ -359,7 +328,6 @@ impl std::fmt::Debug for RadsecLinkHandle {
         f.debug_struct("RadsecLinkHandle")
             .field("connected", &self.is_connected())
             .field("connections", &self.connections())
-            .field("in_flight", &self.in_flight.len())
             .finish()
     }
 }
@@ -370,7 +338,6 @@ pub struct ProbeReceiver {
     token: u64,
     rx: mpsc::Receiver<Packet>,
     probes: Arc<ProbeTable>,
-    in_flight: Arc<InFlight>,
 }
 
 impl ProbeReceiver {
@@ -383,15 +350,8 @@ impl ProbeReceiver {
 
 impl Drop for ProbeReceiver {
     fn drop(&mut self) {
-        if self
-            .probes
-            .remove_if(&self.identifier, |_, (token, _)| *token == self.token)
-            .is_some()
-        {
-            // The probe owned this Identifier (it was free when chosen); an
-            // unanswered probe must not keep it busy until the TTL.
-            self.in_flight.remove(&self.identifier);
-        }
+        self.probes
+            .remove_if(&self.identifier, |_, (token, _)| *token == self.token);
     }
 }
 
@@ -461,8 +421,7 @@ pub fn spawn_link(
         reset: reset_tx,
         connected: Arc::new(AtomicBool::new(false)),
         probes: Arc::new(DashMap::new()),
-        in_flight: Arc::new(DashMap::new()),
-        identifier_ttl: params.identifier_ttl,
+        unanswered_probes: Arc::default(),
         connections: Arc::new(AtomicU64::new(0)),
     };
 
@@ -478,7 +437,7 @@ pub fn spawn_link(
         responses,
         connected: Arc::clone(&handle.connected),
         probes: Arc::clone(&handle.probes),
-        in_flight: Arc::clone(&handle.in_flight),
+        identifiers: Arc::clone(home_server.identifiers()),
         connections: Arc::clone(&handle.connections),
         outbound: outbound_rx,
         reset: reset_rx,
@@ -519,7 +478,7 @@ struct Link {
     responses: mpsc::Sender<LinkResponse>,
     connected: Arc<AtomicBool>,
     probes: Arc<ProbeTable>,
-    in_flight: Arc<InFlight>,
+    identifiers: Arc<IdentifierSpace>,
     connections: Arc<AtomicU64>,
     outbound: mpsc::Receiver<Vec<u8>>,
     reset: mpsc::Receiver<(u64, String)>,
@@ -539,11 +498,11 @@ impl Link {
                 Ok((tls, negotiated)) => {
                     // A fresh connection starts clean: nothing queued during
                     // the backoff rides it (the retry manager owns resends),
-                    // no reset aimed at the old connection, and an empty
-                    // Identifier space (RFC 6613 §2.6: per connection).
+                    // no reset aimed at the old connection, and only the
+                    // Identifiers of requests still waiting are taken.
                     self.drain_outbound();
                     while self.reset.try_recv().is_ok() {}
-                    self.in_flight.clear();
+                    self.identifiers.new_connection();
                     self.connections.fetch_add(1, Ordering::Relaxed);
                     self.connected.store(true, Ordering::Release);
                     info!(
@@ -735,9 +694,9 @@ impl Link {
             return Ok(None);
         }
 
-        // Whatever comes back under an Identifier answers the request written
-        // under it: that Identifier is free again on this connection.
-        self.in_flight.remove(&packet.identifier);
+        // A late reply to a request the proxy gave up on: its Identifier is
+        // no longer in flight on this connection.
+        self.identifiers.frame_received(packet.identifier);
 
         // RFC 2865 §5.33: the last Proxy-State is the one we appended, so any
         // Proxy-State marks a proxied response. Its length and cache hit are
@@ -892,7 +851,6 @@ mod tests {
             initial_backoff: Duration::from_millis(40),
             max_backoff: Duration::from_millis(160),
             stable_after: Duration::from_secs(10),
-            identifier_ttl: Duration::from_secs(60),
         }
     }
 
@@ -967,7 +925,7 @@ mod tests {
         p.add_attribute(
             Attribute::new(
                 AttributeType::UserPassword as u8,
-                encrypt_user_password(password, RADSEC_SECRET, &auth),
+                encrypt_user_password(password, RADSEC_SECRET, &auth).unwrap(),
             )
             .unwrap(),
         );
@@ -1137,11 +1095,6 @@ mod tests {
             link.probes.get(&7).is_some(),
             "the refused registration must not remove the live one"
         );
-        assert_eq!(
-            link.free_identifier().map(|id| id == 7),
-            Some(false),
-            "an Identifier held by a waiting probe is not free"
-        );
         drop(first);
         assert!(link.probes.get(&7).is_none());
         // Free again, and registrable again.
@@ -1150,108 +1103,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_identifier_is_never_one_in_flight_on_the_connection() {
-        // RFC 6613 §2.6 / §2.6.5: one Identifier space per connection, one
-        // Identifier reserved for the watchdog. With 0..=254 written and
-        // unanswered, the only free Identifier is 255 — every time. A reply
-        // under an Identifier releases it; a reconnect releases them all; an
-        // Identifier unanswered for longer than `identifier_ttl` is free again.
+    async fn frames_and_reconnects_end_the_quarantine_of_unanswered_identifiers() {
+        // RFC 6613 §2.6.5: an Identifier whose request was given up is still
+        // in flight on the connection. A late reply under it frees it, and so
+        // does a new connection.
         let chain = gen_chain();
         let paths = chain.write_to_tempdir();
-        // Answers Status-Server (no Proxy-State) and Access-Request 254 only.
-        let addr = spawn_fake_tls_home(&chain, |_, request| match request.code {
-            Code::StatusServer => {
-                let mut reply = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
-                reply.authenticator =
-                    calculate_response_authenticator(&reply, &request.authenticator, RADSEC_SECRET);
-                FakeAction::Reply(vec![reply.encode().unwrap()])
-            }
-            _ if request.identifier == 254 => FakeAction::Reply(vec![echo_accept(request)]),
-            _ => FakeAction::Reply(vec![]),
+        let addr = spawn_fake_tls_home(&chain, |_, request| {
+            FakeAction::Reply(vec![echo_accept(request)])
         })
         .await;
-        let hs = Arc::new(
-            HomeServer::new(HomeServerConfig {
-                name: Some("home-ids".to_string()),
-                timeout: 2,
-                max_outstanding: 255,
-                ..HomeServerConfig::radsec(addr.to_string(), tls_block(&paths, "localhost"))
-            })
-            .unwrap(),
-        );
+        let hs = home_server(addr, tls_block(&paths, "localhost"));
         let (tx, mut rx) = mpsc::channel(4);
-        let params = LinkParams {
-            identifier_ttl: Duration::from_millis(400),
-            ..fast()
-        };
-        let link = connected_link(&hs, tx, params).await;
+        let link = connected_link(&hs, tx, fast()).await;
+        let ids = hs.identifiers();
 
-        let pw = password();
-        for id in 0..=253u8 {
-            link.send(forwarded_access_request(id, &pw)).unwrap();
-        }
-        for _ in 0..32 {
-            assert!(
-                matches!(link.free_identifier(), Some(254) | Some(255)),
-                "only 254 and 255 are free"
-            );
-        }
-        link.send(forwarded_access_request(254, &pw)).unwrap();
-        // 254 is answered: its Identifier is released when the reply is demuxed.
-        let response = time::timeout(Duration::from_secs(5), rx.recv())
+        let late = ids.allocate().unwrap();
+        let identifier = late.identifier();
+        late.mark_sent();
+        drop(late);
+        assert_eq!(ids.available(), 254);
+        link.send(forwarded_access_request(identifier, &password()))
+            .unwrap();
+        time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("response within 5 s")
             .expect("channel open");
-        assert_eq!(response.packet.identifier, 254);
-        wait_for(
-            || !link.in_flight.contains_key(&254),
-            Duration::from_secs(2),
-        )
-        .await;
-        for _ in 0..32 {
-            assert!(matches!(link.free_identifier(), Some(254) | Some(255)));
-        }
+        assert_eq!(ids.available(), 255, "the frame ended the quarantine");
 
-        // The probe takes a free Identifier and holds it while waiting.
-        let probe_id = 255;
-        let mut probe = link.register_probe(probe_id).unwrap();
-        link.send(status_server(probe_id)).unwrap();
-        assert_eq!(link.free_identifier(), Some(254), "255 is the probe's");
-        let reply = time::timeout(Duration::from_secs(5), probe.recv())
-            .await
-            .expect("probe reply within 5 s")
-            .expect("link up");
-        assert_eq!(reply.identifier, probe_id);
-        drop(probe);
-        assert!(matches!(link.free_identifier(), Some(254) | Some(255)));
-
-        // Unanswered requests expire from the in-flight set after the TTL ...
-        time::sleep(Duration::from_millis(500)).await;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..64 {
-            seen.insert(link.free_identifier().unwrap());
-        }
-        assert!(
-            seen.len() > 2,
-            "after the TTL the whole space is free again: {seen:?}"
-        );
-
-        // ... and a reconnect clears it outright.
-        for id in 0..=253u8 {
-            link.send(forwarded_access_request(id, &pw)).unwrap();
-        }
-        assert!(link.in_flight() >= 250);
+        let lost = ids.allocate().unwrap();
+        lost.mark_sent();
+        drop(lost);
+        assert_eq!(ids.available(), 254);
         link.reset(link.connections(), "test");
         wait_for(
             || link.connections() == 2 && link.is_connected(),
             Duration::from_secs(5),
         )
         .await;
-        assert_eq!(link.connections(), 2);
-        assert!(
-            link.in_flight.is_empty(),
-            "a new connection starts with an empty Identifier space"
-        );
+        assert_eq!(ids.available(), 255, "a new connection starts empty");
     }
 
     #[tokio::test]
@@ -1492,10 +1382,6 @@ mod tests {
              (sent {sent} frames)"
         );
         assert!(link.is_connected());
-        assert!(
-            link.in_flight.is_empty(),
-            "the new connection starts with an empty Identifier space"
-        );
     }
 
     #[tokio::test]
@@ -1933,10 +1819,6 @@ mod tests {
         }
         assert!(link.is_connected());
         assert_eq!(link.connections(), 1, "a NAK keeps the connection");
-        assert!(
-            link.in_flight.get(&200).is_none() && link.in_flight.get(&201).is_none(),
-            "a NAK is a response, not a request in flight"
-        );
     }
 
     #[tokio::test]

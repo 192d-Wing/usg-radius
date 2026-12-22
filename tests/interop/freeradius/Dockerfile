@@ -11,7 +11,7 @@
 # Dockerfile for why).
 #
 # /var/lib/freeradius-tlscache is the TLS session cache for the control of
-# scenario 32 (persist_dir in the eap file).
+# scenario 35 (persist_dir in the eap file).
 FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

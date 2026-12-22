@@ -131,8 +131,8 @@
       {
         "name": "eduroam",
         "match": {
-          "type": "regex",
-          "pattern": "^.*\\.edu$"
+          "type": "suffix",
+          "pattern": "university.example"
         },
         "pool": "eduroam_pool",
         "strip_realm": false

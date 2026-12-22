@@ -22,6 +22,9 @@ tracing-subscriber.workspace = true
 ipnetwork.workspace = true
 dashmap.workspace = true
 regex.workspace = true
+# The parser inside `regex` (already in the lock): realm patterns are checked
+# for non-ASCII escapes and missing anchors at load.
+regex-syntax.workspace = true
 rand.workspace = true
 chrono.workspace = true
 clap.workspace = true
