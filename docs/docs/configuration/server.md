@@ -55,6 +55,60 @@ requests with Access-Reject. See [EAP Settings](#eap-settings). The optional
 `proxy` block forwards realms to home servers over UDP or RadSec; see
 [Proxy Settings](#proxy-settings).
 
+### Unknown keys and comments
+
+*(unreleased, breaking)* The server refuses a key it does not know, anywhere in
+the file: it prints the error, exits 1 and leaves the file unchanged. Earlier
+versions ignored most unknown keys, so a misspelled `client_ca_path` left the
+management API without client certificates.
+
+```plain
+Error: Unknown configuration keys: mgmt.tls.client_ca, clients[0].secrett (remove or correct them; a key that starts with _ is a comment)
+```
+
+The error gives the block path and the key, never the value, and lists at most
+20 keys. A syntax error, or a value of the wrong type before the unknown key,
+is reported first, so check again after each fix. Before an upgrade, run the
+**new** binary against the existing file:
+
+```bash
+usg-radius --validate /etc/radius/config.json
+```
+
+Two kinds of extra key are allowed:
+
+- A key that starts with `_` is a comment, in any block. A setting renamed to
+  `_name` therefore has no effect, and its default applies.
+- `$schema` at the root of the file, for editor support with
+  [`config.schema.json`](../../../config.schema.json).
+
+```json
+{
+  "$schema": "./config.schema.json",
+  "_comment": "Lab server",
+  "clients": [
+    {
+      "_comment": "Core switch",
+      "address": "192.0.2.10",
+      "secret": "${SWITCH_SECRET}"
+    }
+  ]
+}
+```
+
+`users[].attributes` and `ldap.group_attribute_mapping` are maps whose keys you
+choose. Any key is an entry there, also one that starts with `_`, so do not put
+comments directly in them.
+
+The same rules apply to the authorization policy (the file named by the
+`POLICY_FILE` environment variable) and to the
+[management access policy](../security/mgmt-api-auth.md)
+(`mgmt.access_policy_file`). `--validate` checks the contents of both and exits
+1 if one is invalid. If it cannot read a file, for example because the path
+exists only in the container, it prints a warning that the file `was not
+checked` and the exit status does not change. `POLICY_FILE` is checked only if
+it is set in the environment of the `--validate` command.
+
 ## Server Settings
 
 ### listen_address
@@ -903,9 +957,8 @@ choose this by policy; it costs more CPU and round trips per reauthentication.
 The server logs the effective value at startup, and `--validate` prints it. See
 [Session resumption](../protocol/EAP-TLS.md#session-resumption).
 
-An unknown key directly in the `eap` block, such as a misspelled
-`tls_session_resumption`, is ignored with a warning at startup and in
-`--validate`. Resumption then stays at its default, on.
+A misspelled `tls_session_resumption` is refused at load, like every
+[unknown key](#unknown-keys-and-comments); it does not leave resumption on.
 
 ### eap.max_sessions
 
@@ -1323,8 +1376,7 @@ cargo run --release
 3. **Validation**: Test config changes before deploying
 
    ```bash
-   # Dry-run validation (future feature)
-   usg_radius --validate config.json
+   usg-radius --validate config.json
    ```
 
 ### Performance
@@ -1375,6 +1427,13 @@ The server prints the load or validation error and exits 1; it never modifies an
 ls -l config.json
 # Ensure file exists and is readable
 ```
+
+---
+
+**Problem**: `Error: Unknown configuration keys: ...`
+
+**Solution**: Correct the spelling or remove the key. See
+[Unknown keys and comments](#unknown-keys-and-comments).
 
 ---
 

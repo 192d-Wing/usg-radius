@@ -338,6 +338,10 @@ Validate config before starting:
 usg-radius --validate config.json
 ```
 
+An unknown key is an error that names the key and its block. Keys that start with `_`, such
+as `_comment` in these files, are comments. See
+[Unknown keys and comments](../docs/docs/configuration/server.md#unknown-keys-and-comments).
+
 ### Common Issues
 
 **Environment variable not found:**

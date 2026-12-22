@@ -87,11 +87,30 @@ it blocks. Conditions on `tls:*` keys are not checked: without `client_ca_path` 
 that names a certificate blocks nothing, and the server does not warn about it.
 
 `SIGHUP` applies the same refusal: the server keeps the current policy and logs an error.
-The warnings are logged only at startup. `usg-radius --validate` does not read the access
-policy file, so it does not report any of this.
+The warnings are logged only at startup. `usg-radius --validate` reads the access policy
+file *(unreleased)* and reports the refusals, but not these warnings. It exits 1 if the
+policy is invalid or refused. If it cannot read the file it only prints a warning that the
+file `was not checked`.
 
 A configured-but-unreadable/invalid access policy file is **fatal at startup** (the
 server refuses to run rather than enforce a partially-parsed policy).
+
+### Unknown keys and comments in the policy files
+
+*(unreleased, breaking)* An unknown key makes the access policy file invalid, and likewise
+the authorization policy file (`POLICY_FILE`). The error names the key by its path, for
+example `statements[0].contition`. Before, a misspelled `condition` on an `Allow` was
+ignored and the statement applied to every caller.
+
+A key that starts with `_` is a comment. **Renaming `condition` to `_condition` removes the
+condition: an `Allow` then grants its actions to every caller.** To switch a statement off,
+delete it.
+
+**The management API is less strict than the files.** `PUT /api/v1/policy` and
+`POST /api/v1/policy/dry-run` still ignore unknown keys. A policy set sent with a
+misspelled `condition` is stored without it and matches every request, so check the policy
+that the `PUT` response returns. Both answer `422` if a condition has a field that belongs to
+another condition type (for example `value` on `always`) *(unreleased; it was dropped)*.
 
 ### Hot-reload (SIGHUP)
 
@@ -103,7 +122,7 @@ kill -HUP "$(pidof usg-radius)"     # or: kubectl exec … -- kill -HUP 1
 ```
 
 The file is re-read, parsed, and validated **before** swapping. If the new file is
-unreadable or invalid the **currently-enforced policy is kept** and an error is
+unreadable or invalid (an unknown key included) the **currently-enforced policy is kept** and an error is
 logged — a bad edit can never disable authorization or fail open. Typical flow:
 update the mounted ConfigMap, then signal the pod.
 

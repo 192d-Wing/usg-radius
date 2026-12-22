@@ -56,11 +56,11 @@ This guide helps you migrate from FreeRADIUS 3.x to USG RADIUS with minimal down
 | **Accounting** |
 | Start/Stop/Interim | ✅ | ✅ |
 | File logging | ✅ | ✅ |
-| SQL accounting | ✅ | ⚠️ (PostgreSQL, library API; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
+| SQL accounting | ✅ | ⚠️ (PostgreSQL only; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
 | **Backends** |
 | Files | ✅ | ✅ (JSON config) |
 | LDAP | ✅ | ✅ (LDAPS, failover) |
-| SQL | ✅ | ⚠️ (PostgreSQL, library API; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
+| SQL | ✅ | ⚠️ (PostgreSQL only, PAP only; TLS 1.3 / ML-KEM-1024, PostgreSQL ≥ 18) |
 | PAM | ✅ | ❌ |
 | **Proxy** |
 | Realm routing | ✅ | ✅ |
@@ -216,6 +216,7 @@ DEFAULT Auth-Type := Reject
 **USG RADIUS** (PostgreSQL with attributes):
 ```json
 {
+  "auth_backend": "postgres",
   "postgres": {
     "connection": {
       "host": "db.example.mil",
@@ -225,13 +226,13 @@ DEFAULT Auth-Type := Reject
       "ca_path": "/etc/radius/pg-ca.pem"
     },
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt",
+    "password_hash": "pbkdf2",
     "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   }
 }
 ```
 
-The PostgreSQL backend is library API: the `usg-radius` binary validates the `postgres` block but does not build a handler from it. Connections always use TLS 1.3 with ML-KEM-1024, so the database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with `scram-sha-256` authentication (FreeRADIUS's `rlm_sql` `md5` pg_hba setups must move to SCRAM). There is no connection URL or `sslmode`. See [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md).
+`password_hash` must be `"pbkdf2"`; any other value is refused at load, and the table must hold PBKDF2-HMAC-SHA-512 verifiers (see [User Database Migration](#user-database-migration)). This backend serves PAP only: remove the `users` list and any `eap` block. Connections always use TLS 1.3 with ML-KEM-1024, so the database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with `scram-sha-256` authentication (FreeRADIUS's `rlm_sql` `md5` pg_hba setups must move to SCRAM). There is no connection URL or `sslmode`. See [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md).
 
 ### 3. LDAP Configuration
 
@@ -462,34 +463,22 @@ realm example.com {
 
 ### From Files to PostgreSQL
 
-1. **Export FreeRADIUS users**:
+1. **Export FreeRADIUS users** to `users.csv` (`username,password`). This handles
+   simple entries only: no spaces, commas or quotes in a password.
 
 ```bash
-# Parse users file to SQL
-cat /etc/raddb/users | grep -v '^#' | grep Cleartext-Password | \
-  awk '{print "INSERT INTO radius_users (username, password) VALUES (" \
-       "'"'"'" $1 "'"'"', '"'"'" $4 "'"'"');"}' > users.sql
+umask 077
+awk '!/^#/ && $2 == "Cleartext-Password" {gsub(/[",]/, "", $4); print $1 "," $4}' \
+  /etc/raddb/users > users.csv
 ```
 
-2. **Hash passwords**:
+2. **Hash and import**: follow
+   [Hash passwords](../backends/POSTGRES_INTEGRATION.md#2-hash-passwords) and
+   [Import into PostgreSQL](../backends/POSTGRES_INTEGRATION.md#3-import-into-postgresql).
+   The server accepts only PBKDF2-HMAC-SHA-512 verifiers; bcrypt and plain text
+   get Access-Reject.
 
-```python
-import bcrypt
-
-with open('users.sql', 'r') as f:
-    for line in f:
-        # Extract plaintext password
-        password = extract_password(line)
-        # Hash with bcrypt
-        hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
-        # Update SQL with hashed version
-```
-
-3. **Import to PostgreSQL**:
-
-```bash
-psql "host=db.example.mil dbname=radiusdb user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" < users_hashed.sql
-```
+3. **Delete `users.csv`**: it holds cleartext passwords.
 
 ### From LDAP to LDAP (Config Migration)
 
@@ -497,19 +486,10 @@ No user migration needed - just update configuration as shown above.
 
 ### Maintaining Both Systems
 
-During transition:
-
-```bash
-# Sync changes to both systems
-cat > sync_users.sh <<'EOF'
-#!/bin/bash
-# When user added to FreeRADIUS, also add to USG RADIUS DB
-USER=$1
-PASS=$2
-HASHED=$(python3 -c "import bcrypt; print(bcrypt.hashpw('$PASS'.encode(), bcrypt.gensalt()).decode())")
-psql -U radius -d radiusdb -c "INSERT INTO radius_users (username, password) VALUES ('$USER', '$HASHED');"
-EOF
-```
+During the transition, add each new user to both systems. For USG RADIUS, make the
+verifier with the script in
+[Password Hashing](../backends/POSTGRES_INTEGRATION.md#password-hashing) and
+insert it into `users.password_hash`.
 
 ---
 
@@ -670,10 +650,10 @@ radiusd -X
 ```
 
 **Common Causes**:
-1. **Password hashing mismatch**: FreeRADIUS uses plaintext, USG expects bcrypt
-   - Solution: Hash passwords during migration
+1. **Password hashing mismatch**: FreeRADIUS uses plaintext, the PostgreSQL backend accepts only PBKDF2-HMAC-SHA-512 verifiers
+   - Solution: [Hash passwords](../backends/POSTGRES_INTEGRATION.md#password-hashing) during migration
 2. **Attribute differences**: Check returned attributes match
-   - Solution: Configure accept_attributes in auth_handler
+   - Solution: Set `postgres.attributes_query` or `ldap.group_attribute_mapping`; `users[].attributes` is not sent
 3. **CHAP implementation**: Verify challenge generation
    - Solution: Ensure authenticator is properly randomized
 
