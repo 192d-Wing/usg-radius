@@ -64,17 +64,19 @@ Follow-ups:
   alert (TLS 1.3 and 1.2), then EAP-Failure. EAP-TEAP sends none by design
   (Result=Failure, RFC 9930 §3.6.6). With it:
   - ~~A TLS alert, and revocation and expiry checks, on **resumed** sessions~~ —
-    **done** *(unreleased)* by disabling TLS session resumption for EAP-TLS and
-    EAP-TEAP: every authentication is a full handshake. This departs from the
-    RFC 9190 §2.1.3 RECOMMENDED, the RFC 9427 §4 MUST and, for EAP-TEAP, the
-    RFC 9930 §3.5 MUST. If
-    re-authentication load calls for resumption, it needs a session store that
-    re-verifies the stored chain, revocation status and identity before it
-    offers a session, keeps EAP-TLS and EAP-TEAP sessions apart (RFC 9427 §4),
-    and for EAP-TEAP skips Phase 2 (RFC 9930 §3.5) only when the inner
-    authentication of the original session succeeded (RFC 9427 §5.1; otherwise
-    Phase 2 MUST run) and then sends the protected success octet 0x00
-    (RFC 9427 §4)
+    **done** *(unreleased)*: the stored chain, revocation status, identity and
+    age are checked before a session is resumed; otherwise the handshake is a
+    full one. Open:
+    - EAP-TEAP never bypasses Phase 2 after a resumption (RFC 9930 §3.5), and
+      therefore does not resume over TLS 1.2 at all. Bypassing it needs the inner identity and its status
+      stored with the session, and the protected success octet (RFC 9427 §4,
+      §5.1)
+    - Interop evidence for EAP-TEAP resumption: `eapol_test` offers no TEAP
+      session
+    - The EAP session maps stay locked while the certificate verifier runs, so
+      a slow CRL or OCSP responder delays other conversations of the method
+    - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
+      handshakes too (RFC 7627 §5.4)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
     **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a
