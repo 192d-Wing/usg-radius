@@ -2,10 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/anthropics/usg-radius/config.schema.json",
   "title": "USG RADIUS Server Configuration",
-  "description": "Configuration schema for the USG RADIUS authentication server",
+  "description": "Configuration schema for the USG RADIUS authentication server. The server refuses a file with an unknown key at load. A key that starts with _ is a comment and is allowed in every block",
   "type": "object",
-  "required": ["listen_address", "listen_port", "secret"],
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Location of this schema, for editors. The server ignores it; it is allowed here only, not inside a block"
+    },
     "listen_address": {
       "type": "string",
       "description": "IP address the server binds to. Use :: for dual-stack (IPv4+IPv6), 0.0.0.0 for IPv4-only, or specific IP for single interface",
@@ -78,7 +81,7 @@
             "examples": ["ClientSpecificSecret123!"]
           },
           "name": {
-            "type": "string",
+            "type": ["string", "null"],
             "description": "Human-readable name/description for this client",
             "examples": ["Internal Network", "VPN Gateway", "Wireless Access Points"]
           },
@@ -88,11 +91,12 @@
             "default": true
           },
           "nas_identifier": {
-            "type": "string",
+            "type": ["string", "null"],
             "description": "Expected NAS-Identifier for this client (RFC 2865). If specified, incoming requests must include a matching NAS-Identifier attribute for authentication",
             "examples": ["switch01.example.com", "vpn-gateway.example.com", "wireless-controller-01.example.com"]
           }
         },
+        "patternProperties": { "^_": {} },
         "additionalProperties": false
       }
     },
@@ -125,6 +129,7 @@
             }
           }
         },
+        "patternProperties": { "^_": {} },
         "additionalProperties": false
       }
     },
@@ -141,10 +146,10 @@
       "deprecated": true
     },
     "log_level": {
-      "type": "string",
+      "type": ["string", "null"],
       "description": "Structured logging level. Can be overridden with RUST_LOG environment variable",
       "default": "info",
-      "enum": ["trace", "debug", "info", "warn", "error"],
+      "enum": ["trace", "debug", "info", "warn", "error", null],
       "examples": ["info", "debug"]
     },
     "audit_log_path": {
@@ -166,7 +171,7 @@
       "examples": ["/var/log/radius/accounting/accounting.jsonl"]
     },
     "accounting_database": {
-      "type": "object",
+      "type": ["object", "null"],
       "description": "PostgreSQL database for accounting storage, read only when accounting_backend is 'postgres' (refused otherwise). The server never runs DDL: the schema comes from crates/radius-server/migrations/accounting, and the role is checked at startup (it must be able to add records but not change or erase them). Replaces the removed accounting_database_url key, which is refused at load",
       "required": ["connection"],
       "properties": {
@@ -192,6 +197,7 @@
           "default": false
         }
       },
+      "patternProperties": { "^_": {} },
       "additionalProperties": false
     },
     "strict_rfc_compliance": {
@@ -200,7 +206,7 @@
       "default": true
     },
     "request_cache_ttl": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Request deduplication cache time-to-live in seconds. Prevents replay attacks",
       "default": 60,
       "minimum": 1,
@@ -208,7 +214,7 @@
       "examples": [60, 120, 300]
     },
     "request_cache_max_entries": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Maximum number of cached requests for deduplication",
       "default": 10000,
       "minimum": 100,
@@ -216,7 +222,7 @@
       "examples": [10000, 50000, 100000]
     },
     "rate_limit_per_client_rps": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Maximum requests per second per source IP, on UDP and RadSec alike (a RadSec peer that aggregates many NASes, such as a proxy, counts as one source). Set to 0 for unlimited",
       "default": 100,
       "minimum": 0,
@@ -224,7 +230,7 @@
       "examples": [100, 200, 0]
     },
     "rate_limit_per_client_burst": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Burst capacity for per-client rate limiting. Should be >= rate_limit_per_client_rps",
       "default": 200,
       "minimum": 0,
@@ -232,7 +238,7 @@
       "examples": [200, 400, 1000]
     },
     "rate_limit_global_rps": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Maximum requests per second globally (all clients, UDP and RadSec). Set to 0 for unlimited",
       "default": 1000,
       "minimum": 0,
@@ -240,7 +246,7 @@
       "examples": [1000, 5000, 10000]
     },
     "rate_limit_global_burst": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Burst capacity for global rate limiting. Should be >= rate_limit_global_rps",
       "default": 2000,
       "minimum": 0,
@@ -248,41 +254,42 @@
       "examples": [2000, 10000, 20000]
     },
     "max_concurrent_connections": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Concurrent units of work per source IP: UDP requests in flight, or RadSec TCP/TLS connections counted from accept. Set to 0 for unlimited",
       "default": 100,
       "minimum": 0,
+      "maximum": 4294967295,
       "examples": [100, 500, 0]
     },
     "max_bandwidth_bps": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Deprecated, has no effect: accepted so existing files still load, and a warning is logged at load. The per-client request rate limits already bound a client's traffic. Remove the key",
       "minimum": 0,
       "deprecated": true
     },
     "rate_limit_max_tracked_sources": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Maximum number of source IPs the request rate limiter tracks at once. A new source beyond it is dropped (UDP) or its RadSec connection closed until idle sources are swept",
       "default": 65536,
       "minimum": 1,
       "examples": [65536, 262144]
     },
     "radsec_handshake_timeout_secs": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "RadSec: seconds from TCP accept to a completed TLS handshake before the connection is closed. CRL/OCSP fetches for the NAS certificate run inside the handshake, so keep it above their worst-case total",
       "default": 30,
       "minimum": 1,
       "examples": [30, 60]
     },
     "radsec_idle_timeout_secs": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "RadSec: seconds an established connection may go without an inbound RADIUS frame before it is closed (RFC 6613 section 2.6.7). Keep it above the NAS's Status-Server watchdog interval",
       "default": 300,
       "minimum": 1,
       "examples": [300, 600]
     },
     "radsec_max_connections": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "RadSec: maximum concurrent TCP connections across all peers, counted from accept; further connections are closed at accept",
       "default": 4096,
       "minimum": 1,
@@ -296,7 +303,7 @@
       "examples": ["radsec", "udp-insecure"]
     },
     "radsec": {
-      "type": "object",
+      "type": ["object", "null"],
       "description": "RadSec listener settings. Required when transport is 'radsec'. The listener terminates TLS 1.3 and requires a NAS client certificate (mTLS)",
       "required": ["cert_path", "key_path", "client_ca_path"],
       "properties": {
@@ -325,17 +332,19 @@
         "client_ca_path": {
           "type": "string",
           "description": "Path to the CA bundle (PEM) used to verify NAS client certificates (mTLS)"
+        },
+        "revocation": {
+          "description": "CRL/OCSP revocation checking of NAS client certificates. Omit it for chain validation only",
+          "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
         }
       },
+      "patternProperties": { "^_": {} },
       "additionalProperties": false
     },
     "postgres": {
-      "type": "object",
+      "type": ["object", "null"],
       "description": "PostgreSQL authentication backend, used when auth_backend is 'postgres' (the block is refused otherwise). The removed url key is refused at load; use the connection block",
       "required": ["connection", "password_hash"],
-      "not": {
-        "required": ["url"]
-      },
       "properties": {
         "connection": {
           "$ref": "#/definitions/pgConnection"
@@ -386,10 +395,636 @@
           "default": 1000,
           "minimum": 0
         }
-      }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "ldap": {
+      "type": ["object", "null"],
+      "description": "LDAP / Active Directory authentication backend, used when auth_backend is 'ldap' (the block is refused otherwise). One of url or urls is required. TLS is required unless allow_cleartext_bind is true: use ldaps://, or ldap:// with starttls",
+      "required": ["base_dn"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Directory URL: ldaps://host[:port], or ldap://host[:port] with starttls. Used when urls is empty. It must not contain user information",
+          "default": "",
+          "examples": ["ldaps://ldap.example.com:636"]
+        },
+        "urls": {
+          "type": "array",
+          "description": "Directory URLs for failover, tried in order. When it is not empty it is used instead of url. TLS and cleartext URLs cannot be mixed",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "base_dn": {
+          "type": "string",
+          "description": "Base DN for user searches",
+          "examples": ["dc=example,dc=com"]
+        },
+        "bind_dn": {
+          "type": ["string", "null"],
+          "description": "DN of the service account that searches for users. Requires bind_password. Omit both for an anonymous search",
+          "default": null,
+          "minLength": 1,
+          "examples": ["cn=radius,ou=services,dc=example,dc=com"]
+        },
+        "bind_password": {
+          "type": ["string", "null"],
+          "description": "Password of the service account; requires bind_dn. Supply it as ${VAR}; references are expanded from the environment at load",
+          "default": null,
+          "minLength": 1,
+          "examples": ["${LDAP_BIND_PASSWORD}"]
+        },
+        "search_filter": {
+          "type": "string",
+          "description": "Filter that finds the user. {username} is replaced with the escaped User-Name",
+          "default": "(uid={username})",
+          "examples": ["(sAMAccountName={username})"]
+        },
+        "attributes": {
+          "type": "array",
+          "description": "Attributes to read from the user's entry",
+          "default": ["dn", "cn", "memberOf"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Seconds allowed for connecting (TCP, StartTLS and the TLS handshake) and for each LDAP operation",
+          "default": 10,
+          "minimum": 1
+        },
+        "starttls": {
+          "type": "boolean",
+          "description": "Upgrade ldap:// connections with StartTLS (RFC 4511 section 4.14) before any Bind. Refused together with an ldaps:// URL",
+          "default": false
+        },
+        "allow_cleartext_bind": {
+          "type": "boolean",
+          "description": "LAB USE ONLY: allow a Bind over ldap:// without StartTLS, which sends passwords in cleartext",
+          "default": false
+        },
+        "ca_path": {
+          "type": ["string", "null"],
+          "description": "PEM bundle of the CA(s) that issue the directory certificate; the only trust anchors. Required when a URL uses TLS",
+          "default": null,
+          "examples": ["/etc/radius/ldap-ca.pem"]
+        },
+        "verify_tls": {
+          "type": "boolean",
+          "description": "Kept so that existing files load. Certificate verification cannot be turned off: false is refused at load",
+          "default": true
+        },
+        "max_connections": {
+          "type": "integer",
+          "description": "Maximum number of concurrent LDAP connections",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "acquire_timeout": {
+          "type": "integer",
+          "description": "Seconds to wait for a pooled connection",
+          "default": 10,
+          "minimum": 1
+        },
+        "group_attribute": {
+          "type": "string",
+          "description": "Attribute of the user's entry that lists the groups",
+          "default": "memberOf"
+        },
+        "group_attribute_mapping": {
+          "type": "object",
+          "description": "RADIUS attributes to return for each LDAP group. The key is the group's DN exactly as the directory returns it; here a key that starts with _ is a group, not a comment",
+          "default": {},
+          "examples": [
+            {
+              "CN=VPN,OU=Groups,DC=example,DC=com": [
+                {
+                  "attr_type": 27,
+                  "attr_value": "3600"
+                }
+              ]
+            }
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "One RADIUS attribute",
+              "required": ["attr_type", "attr_value"],
+              "properties": {
+                "attr_type": {
+                  "type": "integer",
+                  "description": "RADIUS attribute type number. It must be one the server lets a backend set; another number is refused at load",
+                  "minimum": 1,
+                  "maximum": 255
+                },
+                "attr_value": {
+                  "type": "string",
+                  "description": "Value as text, encoded by the attribute's data type (for example 3600 for Session-Timeout)",
+                  "minLength": 1
+                }
+              },
+              "patternProperties": { "^_": {} },
+              "additionalProperties": false
+            }
+          }
+        },
+        "attribute_cache_ttl_secs": {
+          "type": "integer",
+          "description": "Seconds a user's directory attributes stay cached after a successful authentication",
+          "default": 60,
+          "minimum": 1
+        },
+        "attribute_cache_max_entries": {
+          "type": "integer",
+          "description": "Maximum number of users whose attributes are cached",
+          "default": 10000,
+          "minimum": 1
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "proxy": {
+      "type": ["object", "null"],
+      "description": "RADIUS proxy: forwards requests to home servers by realm. The block is checked in full only when enabled is true",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Turn the proxy on. At least one pool is then required",
+          "default": false
+        },
+        "cache_ttl": {
+          "type": "integer",
+          "description": "Seconds a forwarded request is remembered so that its response can be matched",
+          "default": 30,
+          "minimum": 1
+        },
+        "max_outstanding": {
+          "type": "integer",
+          "description": "Maximum forwarded requests waiting for a response, over all home servers",
+          "default": 1000,
+          "minimum": 1
+        },
+        "proxy_timeout": {
+          "type": "integer",
+          "description": "Seconds to wait for a home server's response before a retry",
+          "default": 30,
+          "minimum": 1
+        },
+        "pools": {
+          "type": "array",
+          "description": "Home server pools",
+          "default": [],
+          "items": {
+            "type": "object",
+            "description": "One pool of home servers",
+            "required": ["name", "servers"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Pool name, used by realms[].pool and default_realm",
+                "minLength": 1
+              },
+              "strategy": {
+                "type": "string",
+                "description": "How a home server is chosen. 'failover' takes the first available one in list order",
+                "enum": ["round_robin", "least_outstanding", "failover", "random"],
+                "default": "round_robin"
+              },
+              "servers": {
+                "type": "array",
+                "description": "Home servers of this pool. At least one is required when the proxy is enabled",
+                "items": {
+                  "type": "object",
+                  "description": "One home server",
+                  "required": ["address"],
+                  "properties": {
+                    "address": {
+                      "type": "string",
+                      "description": "Address as ip:port. A host name or a missing port is refused when the proxy is enabled",
+                      "examples": ["10.0.0.1:1812", "[2001:db8::1]:2083"]
+                    },
+                    "secret": {
+                      "type": "string",
+                      "description": "Shared secret of this home server. Required with transport 'udp'. It must be absent with 'radsec', where RFC 6614 fixes it. ${VAR} is expanded at load"
+                    },
+                    "timeout": {
+                      "type": "integer",
+                      "description": "With transport 'radsec', seconds allowed for the TCP connect and for the TLS handshake. Requests are timed by proxy_timeout, not by this key",
+                      "default": 30,
+                      "minimum": 1
+                    },
+                    "max_outstanding": {
+                      "type": "integer",
+                      "description": "Maximum requests in flight to this server. More than 255 is refused with transport 'radsec'; over UDP at most 256 can be in flight, whatever the value",
+                      "default": 100,
+                      "minimum": 1
+                    },
+                    "name": {
+                      "type": ["string", "null"],
+                      "description": "Name for logs and statistics. The address is used when it is omitted",
+                      "default": null
+                    },
+                    "transport": {
+                      "type": "string",
+                      "description": "'udp' is RADIUS over UDP with the shared secret; 'radsec' is RADIUS over mutually authenticated TLS 1.3 (RFC 6614)",
+                      "enum": ["udp", "radsec"],
+                      "default": "udp"
+                    },
+                    "tls": {
+                      "type": ["object", "null"],
+                      "description": "TLS client settings of a home server with transport 'radsec'. Required for 'radsec' and refused with 'udp'",
+                      "required": ["ca_path", "cert_path", "key_path", "server_name"],
+                      "properties": {
+                        "ca_path": {
+                          "type": "string",
+                          "description": "CA bundle (PEM) that the home server's certificate must chain to",
+                          "minLength": 1
+                        },
+                        "cert_path": {
+                          "type": "string",
+                          "description": "Client certificate chain (PEM, leaf first) presented to the home server",
+                          "minLength": 1
+                        },
+                        "key_path": {
+                          "type": "string",
+                          "description": "Client private key (PEM)",
+                          "minLength": 1
+                        },
+                        "server_name": {
+                          "type": "string",
+                          "description": "DNS name or IP address that the home server's certificate must be valid for; also sent as SNI",
+                          "minLength": 1
+                        },
+                        "revocation": {
+                          "description": "CRL/OCSP revocation checking of the home server's certificate. Omit it for chain validation only",
+                          "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
+                        }
+                      },
+                      "patternProperties": { "^_": {} },
+                      "additionalProperties": false
+                    }
+                  },
+                  "patternProperties": { "^_": {} },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "patternProperties": { "^_": {} },
+            "additionalProperties": false
+          }
+        },
+        "realms": {
+          "type": "array",
+          "description": "Realm routing rules; the first match is used",
+          "default": [],
+          "items": {
+            "type": "object",
+            "description": "One realm rule",
+            "required": ["name", "match", "pool"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Name of the rule, for logs. Names must differ by more than case",
+                "minLength": 1
+              },
+              "match": {
+                "type": "object",
+                "description": "Which realms the rule selects",
+                "required": ["type", "pattern"],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "description": "'exact' compares the whole realm, 'suffix' a domain and its subdomains, 'regex' a regular expression. None is case-sensitive",
+                    "enum": ["exact", "suffix", "regex"]
+                  },
+                  "pattern": {
+                    "type": "string",
+                    "description": "Realm, domain or regular expression. A suffix needs at least two labels. Write IDN realms as A-labels (xn--...)",
+                    "minLength": 1,
+                    "examples": ["example.com"]
+                  }
+                },
+                "patternProperties": { "^_": {} },
+                "additionalProperties": false
+              },
+              "pool": {
+                "type": "string",
+                "description": "Name of the pool that serves the realm",
+                "minLength": 1
+              },
+              "strip_realm": {
+                "type": "boolean",
+                "description": "Remove the realm from User-Name before forwarding",
+                "default": false
+              }
+            },
+            "patternProperties": { "^_": {} },
+            "additionalProperties": false
+          }
+        },
+        "default_realm": {
+          "type": ["string", "null"],
+          "description": "What to do with a request that no realm rule matches: 'local' (or omitted) authenticates it here; a pool name forwards it to that pool",
+          "default": null,
+          "examples": ["local"]
+        },
+        "health_check": {
+          "type": "object",
+          "description": "Status-Server probes (RFC 5997) of the home servers",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Probe the home servers. false is refused when a home server uses transport 'radsec', where the probe is the connection's watchdog (RFC 6613 section 2.6)",
+              "default": true
+            },
+            "interval": {
+              "type": "integer",
+              "description": "Seconds between probes. Keep it below a RadSec home server's TLS idle timeout",
+              "default": 30,
+              "minimum": 1
+            },
+            "timeout": {
+              "type": "integer",
+              "description": "Seconds to wait for the answer to a probe",
+              "default": 10,
+              "minimum": 1
+            },
+            "failures_before_down": {
+              "type": "integer",
+              "description": "Consecutive failed probes before a server is marked down",
+              "default": 3,
+              "minimum": 1,
+              "maximum": 255
+            },
+            "successes_before_up": {
+              "type": "integer",
+              "description": "Consecutive answered probes before a server that is down is marked up",
+              "default": 2,
+              "minimum": 1,
+              "maximum": 255
+            }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        },
+        "retry": {
+          "type": "object",
+          "description": "Handling of requests that a home server does not answer",
+          "properties": {
+            "max_retries": {
+              "type": "integer",
+              "description": "Retries before the client gets an Access-Reject. 0 rejects at the first timeout",
+              "default": 3,
+              "minimum": 0,
+              "maximum": 255
+            },
+            "retry_interval": {
+              "type": "integer",
+              "description": "Seconds between scans for requests that timed out",
+              "default": 5,
+              "minimum": 1
+            },
+            "failover_on_timeout": {
+              "type": "boolean",
+              "description": "Reserved for failover to another home server. It has no effect in this version: a retry goes to the same home server",
+              "default": true
+            }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "eap": {
+      "type": ["object", "null"],
+      "description": "EAP (EAP-TLS and EAP-TEAP). Needs a build with the tls feature. At least one of enable_tls and enable_teap must be true",
+      "required": ["tls"],
+      "properties": {
+        "tls": { "$ref": "#/definitions/eapTls" },
+        "teap_tls": {
+          "description": "TLS settings of the EAP-TEAP tunnel when they differ from tls, typically the same certificate without require_client_cert. When omitted, EAP-TEAP uses tls, except allow_anonymous_identity, which it never inherits",
+          "anyOf": [{ "$ref": "#/definitions/eapTls" }, { "type": "null" }]
+        },
+        "enable_tls": {
+          "type": "boolean",
+          "description": "Enable EAP-TLS (type 13)",
+          "default": false
+        },
+        "enable_teap": {
+          "type": "boolean",
+          "description": "Enable EAP-TEAP (type 55, RFC 9930). Its inner method is Basic-Password-Auth and needs auth_backend 'users'. When both methods are enabled EAP-TEAP is offered first",
+          "default": false
+        },
+        "session_idle_timeout_secs": {
+          "type": "integer",
+          "description": "Seconds an EAP conversation may wait for the peer's next packet before its state is removed. A later packet of that conversation is rejected",
+          "default": 120,
+          "minimum": 1
+        },
+        "max_sessions": {
+          "type": "integer",
+          "description": "Maximum number of live EAP conversations. When it is reached the least recently used one is removed",
+          "default": 4096,
+          "minimum": 1
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "mgmt": {
+      "type": ["object", "null"],
+      "description": "Security of the management API. Without this block the API is plain HTTP and open to every caller, and a warning is logged",
+      "properties": {
+        "tls": {
+          "type": ["object", "null"],
+          "description": "TLS of the management listener. When omitted the listener is plain HTTP. Needs a build with the tls feature",
+          "required": ["cert_path", "key_path"],
+          "properties": {
+            "cert_path": {
+              "type": "string",
+              "description": "Server certificate chain (PEM, leaf first)",
+              "minLength": 1
+            },
+            "key_path": {
+              "type": "string",
+              "description": "Server private key (PEM)",
+              "minLength": 1
+            },
+            "client_ca_path": {
+              "type": ["string", "null"],
+              "description": "CA bundle (PEM) for client certificates. When set, every client must present a certificate that chains to it (mTLS). When omitted, no client certificate is requested",
+              "default": null
+            }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        },
+        "access_policy_file": {
+          "type": ["string", "null"],
+          "description": "Path to the access policy (JSON). When set, every request is authorized against it and denied by default. Reloaded on SIGHUP",
+          "default": null,
+          "examples": ["/etc/radius/access-policy.json"]
+        },
+        "trust_forwarded_identity": {
+          "type": "boolean",
+          "description": "Trust X-Auth-Request-* identity headers from a caller without a verified client certificate. With true and no mTLS any caller can claim any identity: use it only behind something that authenticates every caller",
+          "default": false
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
     }
   },
   "definitions": {
+    "eapTls": {
+      "type": "object",
+      "description": "TLS settings of an EAP method. Under eap.tls they serve EAP-TLS, and the EAP-TEAP tunnel unless eap.teap_tls is set",
+      "required": ["cert_path", "key_path"],
+      "properties": {
+        "cert_path": {
+          "type": "string",
+          "description": "Server certificate chain (PEM, leaf first)"
+        },
+        "key_path": {
+          "type": "string",
+          "description": "Server private key (PEM)"
+        },
+        "ca_path": {
+          "type": ["string", "null"],
+          "description": "CA bundle (PEM) for supplicant certificates. Required when require_client_cert is true",
+          "default": null
+        },
+        "require_client_cert": {
+          "type": "boolean",
+          "description": "Require a supplicant certificate that chains to ca_path",
+          "default": false
+        },
+        "revocation": {
+          "description": "CRL/OCSP revocation checking of supplicant certificates. Requires require_client_cert and ca_path. Omit it for chain validation only",
+          "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
+        },
+        "allow_anonymous_identity": {
+          "type": "boolean",
+          "description": "Accept an anonymous outer identity (@realm or anonymous@realm). Under eap.tls it applies to EAP-TLS only, authorizes the identity in the client certificate (RFC 9190 section 2.1.8), and requires require_client_cert and ca_path. Under eap.teap_tls it applies to EAP-TEAP, authorizes the inner identity (RFC 9930 section 2), and requires enable_teap",
+          "default": false
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "revocation": {
+      "type": "object",
+      "description": "Certificate revocation checking during the TLS handshake. Needs a build with the revocation feature; another build refuses the block at load. The limits of the crl block apply when mode uses CRLs, those of the ocsp block when it uses OCSP",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "description": "Sources to consult. 'crl_only': CRLs. 'ocsp_only': the OCSP responder named in the certificate. 'prefer_ocsp': OCSP, then CRLs when OCSP cannot answer. 'both': a certificate that either one reports as revoked is rejected",
+          "enum": ["crl_only", "ocsp_only", "prefer_ocsp", "both"],
+          "default": "crl_only"
+        },
+        "on_error": {
+          "type": "string",
+          "description": "What to do when the status cannot be determined. 'fail_closed' rejects the peer; 'fail_open' accepts it and logs a warning. A revoked certificate is always rejected",
+          "enum": ["fail_closed", "fail_open"],
+          "default": "fail_closed"
+        },
+        "crl": {
+          "type": "object",
+          "description": "CRL settings",
+          "properties": {
+            "static_files": {
+              "type": "array",
+              "description": "CRL files (PEM or DER) loaded at startup. Required when fetch is false",
+              "default": [],
+              "items": {
+                "type": "string",
+                "description": "Path to a CRL file",
+                "minLength": 1
+              }
+            },
+            "fetch": {
+              "type": "boolean",
+              "description": "Fetch CRLs from the certificate's CRL Distribution Points when no current static CRL covers its issuer",
+              "default": true
+            },
+            "fetch_timeout_secs": {
+              "type": "integer",
+              "description": "HTTP timeout of one fetch, in seconds",
+              "default": 5,
+              "minimum": 1
+            },
+            "cache_ttl_secs": {
+              "type": "integer",
+              "description": "Seconds a fetched CRL is reused, at most until its nextUpdate",
+              "default": 3600,
+              "minimum": 1
+            },
+            "max_cache_entries": {
+              "type": "integer",
+              "description": "Maximum number of fetched CRLs kept in memory",
+              "default": 100,
+              "minimum": 1
+            },
+            "max_size_bytes": {
+              "type": "integer",
+              "description": "Largest CRL accepted from a distribution point, in bytes",
+              "default": 10485760,
+              "minimum": 1
+            }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        },
+        "ocsp": {
+          "type": "object",
+          "description": "OCSP settings",
+          "properties": {
+            "fetch_timeout_secs": {
+              "type": "integer",
+              "description": "HTTP timeout of one responder query, in seconds",
+              "default": 5,
+              "minimum": 1
+            },
+            "cache_ttl_secs": {
+              "type": "integer",
+              "description": "Seconds a response is reused, at most until its nextUpdate",
+              "default": 3600,
+              "minimum": 1
+            },
+            "max_cache_entries": {
+              "type": "integer",
+              "description": "Maximum number of responses kept in memory",
+              "default": 100,
+              "minimum": 1
+            },
+            "nonce": {
+              "type": "boolean",
+              "description": "Send a nonce (RFC 8954) and require the responder to return it",
+              "default": true
+            },
+            "max_response_size_bytes": {
+              "type": "integer",
+              "description": "Largest OCSP response accepted, in bytes",
+              "default": 1048576,
+              "minimum": 1
+            }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
     "pgConnection": {
       "type": "object",
       "description": "Connection to one PostgreSQL server. TLS is the default: ca_path is required unless allow_cleartext is true, and the two are mutually exclusive",
@@ -446,6 +1081,7 @@
           "minLength": 1
         }
       },
+      "patternProperties": { "^_": {} },
       "additionalProperties": false,
       "if": {
         "required": ["allow_cleartext"],
@@ -473,6 +1109,7 @@
       }
     }
   },
+  "patternProperties": { "^_": {} },
   "additionalProperties": false,
   "examples": [
     {

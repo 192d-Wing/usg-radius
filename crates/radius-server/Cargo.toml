@@ -17,6 +17,8 @@ tokio.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Reports the keys no field reads, for `strict_json`.
+serde_ignored.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ipnetwork.workspace = true

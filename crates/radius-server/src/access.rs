@@ -221,6 +221,22 @@ pub struct AccessDecision {
 }
 
 impl AccessPolicy {
+    /// Parse and [`validate`](Self::validate) an access policy file. Unknown
+    /// keys are refused (see [`crate::strict_json`]): a misspelled
+    /// `condition` would otherwise leave an `Allow` unconditional.
+    ///
+    /// With `identity_available` false (see
+    /// [`crate::config::MgmtConfig::identity_available`]) the policy must also
+    /// pass [`validate_without_identity`](Self::validate_without_identity).
+    pub fn from_json(json: &str, identity_available: bool) -> Result<Self, String> {
+        let policy: Self = crate::strict_json::from_str(json).map_err(|e| e.policy_text())?;
+        policy.validate()?;
+        if !identity_available {
+            policy.validate_without_identity()?;
+        }
+        Ok(policy)
+    }
+
     /// Validate the policy: every statement must name ≥1 action and ≥1 resource,
     /// and every IpAddress condition value must be a valid CIDR.
     pub fn validate(&self) -> Result<(), String> {
@@ -818,5 +834,42 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(p.validate_without_identity(), Ok(()));
+    }
+
+    /// A misspelled `condition` would leave the `Allow` unconditional.
+    #[test]
+    fn from_json_refuses_a_misspelled_condition() {
+        let policy = |key: &str| {
+            format!(
+                r#"{{"statements":[{{"effect":"Allow","action":["*"],"resource":["*"],
+                    "{key}":[{{"operator":"IpAddress","key":"request:SourceIp","values":["10.0.0.0/8"]}}]}}]}}"#
+            )
+        };
+        let parsed = AccessPolicy::from_json(&policy("condition"), true).unwrap();
+        assert_eq!(parsed.statements[0].condition.len(), 1);
+        let err = AccessPolicy::from_json(&policy("contition"), true).unwrap_err();
+        assert!(
+            err.starts_with("unknown keys: statements[0].contition ("),
+            "{err}"
+        );
+        // A comment by the documented rule, so the statement has no condition.
+        let parsed = AccessPolicy::from_json(&policy("_condition"), true).unwrap();
+        assert!(parsed.statements[0].condition.is_empty());
+    }
+
+    #[test]
+    fn from_json_runs_both_validations() {
+        let err = AccessPolicy::from_json(
+            r#"{"statements":[{"effect":"Allow","action":[],"resource":["*"]}]}"#,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("has no actions"), "{err}");
+
+        let deny = r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],
+            "condition":[{"operator":"StringEquals","key":"identity:Group","values":["x"]}]}]}"#;
+        assert!(AccessPolicy::from_json(deny, true).is_ok());
+        let err = AccessPolicy::from_json(deny, false).unwrap_err();
+        assert!(err.contains("block nothing"), "{err}");
     }
 }

@@ -11,6 +11,7 @@ fn run(path: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_usg-radius"))
         .arg(path)
         .env("RUST_LOG", "info")
+        .env_remove("POLICY_FILE")
         .output()
         .expect("run usg-radius")
 }
@@ -84,6 +85,7 @@ fn run_args(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_usg-radius"))
         .args(args)
         .env("RUST_LOG", "info")
+        .env_remove("POLICY_FILE")
         .output()
         .expect("run usg-radius")
 }
@@ -153,6 +155,7 @@ fn qa_more_invalid_existing_files_are_untouched() {
         let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
             .arg(&path)
             .env("RUST_LOG", "info")
+            .env_remove("POLICY_FILE")
             .env(&empty_var, "")
             .env_remove(&unset_var)
             .output()
@@ -397,6 +400,7 @@ fn try_mgmt_startup_log(trust_forwarded_identity: Option<bool>) -> (bool, String
     let mut child = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
         .arg(&config)
         .env("RUST_LOG", "info")
+        .env_remove("POLICY_FILE")
         .env("HEALTH_PORT", "0")
         .env("METRICS_PORT", "0")
         .env("MGMT_PORT", "0")
@@ -478,6 +482,7 @@ fn mgmt_policy_that_opens_up_without_identity_stops_the_start() {
         let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
             .arg(&config)
             .env("RUST_LOG", "info")
+            .env_remove("POLICY_FILE")
             .env("HEALTH_PORT", "0")
             .env("METRICS_PORT", "0")
             .env("MGMT_PORT", "0")
@@ -488,4 +493,152 @@ fn mgmt_policy_that_opens_up_without_identity_stops_the_start() {
         assert!(log.contains("NoContractors"), "{trust:?}:\n{log}");
         assert!(!log.contains("Starting management API on"), "{log}");
     }
+}
+
+/// stdout and stderr of a finished run.
+fn all_output(out: &Output) -> String {
+    [out.stdout.as_slice(), out.stderr.as_slice()]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b))
+        .collect()
+}
+
+/// An unknown key stops the start and `--validate` alike: exit 1, the key
+/// named by its path, no value shown, and the file left as it was.
+#[test]
+fn unknown_key_is_refused_by_path_at_start_and_by_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let secret = runtime_secret("unknown-key");
+    let contents = serde_json::json!({
+        "secret": secret,
+        "clients": [{"address": "192.0.2.1", "secret": secret, "secrett": secret}],
+        "mgmt": {"tls": {"cert_path": "c", "key_path": "k", "client_ca": "ca"}},
+    })
+    .to_string();
+    std::fs::write(&path, &contents).unwrap();
+    for extra in [None, Some("--validate")] {
+        let mut args = vec![path.as_os_str()];
+        args.extend(extra.map(std::ffi::OsStr::new));
+        let out = run_args(&args);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}");
+        let all = all_output(&out);
+        assert!(!all.contains(&secret), "{extra:?}: output echoes a secret");
+        for key in ["clients[0].secrett", "mgmt.tls.client_ca"] {
+            assert!(all.contains(key), "{extra:?}: {key} is not named");
+        }
+        assert!(!all.contains("validated successfully"), "{extra:?}");
+    }
+    assert!(
+        std::fs::read_to_string(&path).unwrap() == contents,
+        "the existing file was modified"
+    );
+}
+
+/// Run `--validate` on a minimal configuration with these policy files.
+fn validate_with(
+    dir: &std::path::Path,
+    access_policy: Option<&std::path::Path>,
+    policy: Option<&std::path::Path>,
+) -> Output {
+    let path = dir.join("config.json");
+    let mut config = serde_json::json!({"secret": runtime_secret("validate")});
+    if let Some(file) = access_policy {
+        config["mgmt"] = serde_json::json!({"access_policy_file": file});
+    }
+    std::fs::write(&path, config.to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_usg-radius"));
+    command
+        .arg(&path)
+        .arg("--validate")
+        .env_remove("POLICY_FILE");
+    if let Some(file) = policy {
+        command.env("POLICY_FILE", file);
+    }
+    command.output().expect("run usg-radius")
+}
+
+/// `--validate` reads both policy files with the functions startup uses.
+#[test]
+fn validate_checks_the_contents_of_the_policy_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("access.json");
+    let policy = dir.path().join("policy.json");
+    let good_access: &[u8] =
+        br#"{"statements":[{"effect":"Allow","action":["radius:Get*"],"resource":["*"]}]}"#;
+    let good_policy: &[u8] =
+        br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"always"}}]}"#;
+    let bad_access: [(&[u8], &str); 4] = [
+        (
+            br#"{"statements":[{"effect":"Allow","action":["*"],"resource":["*"],"contition":[]}]}"#,
+            "statements[0].contition",
+        ),
+        (
+            br#"{"statements":[{"effect":"Allow","action":[],"resource":["*"]}]}"#,
+            "has no actions",
+        ),
+        // Refused because no request can carry an identity.
+        (
+            br#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{"operator":"StringEquals","key":"identity:Group","values":["g"]}]}]}"#,
+            "block nothing",
+        ),
+        (b"\xff\xfe", "mgmt.access_policy_file"),
+    ];
+    let bad_policy: [(&[u8], &str); 3] = [
+        (
+            br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"enabld":false}]}"#,
+            "policy_sets[0].enabld",
+        ),
+        (
+            br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"always","value":"x"}}]}"#,
+            "does not take `value`",
+        ),
+        (b"{", "POLICY_FILE"),
+    ];
+
+    std::fs::write(&access, good_access).unwrap();
+    std::fs::write(&policy, good_policy).unwrap();
+    let out = validate_with(dir.path(), Some(&access), Some(&policy));
+    assert_eq!(out.status.code(), Some(0), "both files are valid");
+    assert!(out.stderr.is_empty(), "no warning for valid files");
+
+    for (contents, expected) in bad_access {
+        std::fs::write(&access, contents).unwrap();
+        let out = validate_with(dir.path(), Some(&access), Some(&policy));
+        assert_refused(&out, expected);
+    }
+    std::fs::write(&access, good_access).unwrap();
+    for (contents, expected) in bad_policy {
+        std::fs::write(&policy, contents).unwrap();
+        let out = validate_with(dir.path(), Some(&access), Some(&policy));
+        assert_refused(&out, expected);
+    }
+}
+
+fn assert_refused(out: &Output, expected: &str) {
+    assert_eq!(out.status.code(), Some(1), "{expected}: exit status");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(expected), "{expected}: not reported");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("validated successfully"), "{expected}");
+}
+
+/// A policy file that cannot be read here may exist on the server, so
+/// `--validate` says that it was not checked and does not fail.
+#[test]
+fn validate_warns_about_policy_files_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("no-access.json");
+    let policy = dir.path().join("no-policy.json");
+    let out = validate_with(dir.path(), Some(&access), Some(&policy));
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for (what, file) in [
+        ("mgmt.access_policy_file", &access),
+        ("POLICY_FILE", &policy),
+    ] {
+        let line = format!("{what} {} was not checked", file.display());
+        assert!(stderr.contains(&line), "{what}: no warning");
+    }
+    assert!(stderr.contains("would start with an empty policy"));
 }

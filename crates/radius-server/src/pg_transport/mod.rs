@@ -120,7 +120,6 @@ impl fmt::Debug for LegacyDbUrl {
 ///
 /// TLS is the default and cannot be turned off without `allow_cleartext`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PgConnectionConfig {
     /// DNS name or IP literal of the server. This is also the TLS identity:
     /// it must match a SAN of the server certificate.
@@ -281,7 +280,6 @@ impl PgConnectionConfig {
 /// The accounting store's database (`accounting_database` in the server
 /// configuration).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AccountingDatabaseConfig {
     /// Server, credentials and transport.
     pub connection: PgConnectionConfig,
@@ -608,6 +606,7 @@ pub(crate) fn unconnected_pool() -> PgTransportPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strict_json::StrictJsonError;
 
     /// Runtime-built password so no credential literal appears in source.
     fn sentinel() -> String {
@@ -768,17 +767,25 @@ mod tests {
         assert!(err.to_string().contains("password"), "{err}");
 
         let pw = sentinel();
-        for extra in [
-            r#""sslmode": "disable""#.to_string(),
-            format!(r#""url": "postgresql://radius:{pw}@db/radius""#),
+        for (key, extra) in [
+            ("sslmode", r#""sslmode": "disable""#.to_string()),
+            (
+                "url",
+                format!(r#""url": "postgresql://radius:{pw}@db/radius""#),
+            ),
         ] {
             let json = format!(
                 r#"{{"host": "db", "database": "radius", "username": "radius",
                     "password": "{pw}", "ca_path": "/ca.pem", {extra}}}"#
             );
-            let err = serde_json::from_str::<PgConnectionConfig>(&json).unwrap_err();
-            assert!(err.to_string().contains("unknown field"), "{err}");
-            assert!(!err.to_string().contains(&pw), "{err}");
+            match crate::strict_json::from_str::<PgConnectionConfig>(&json) {
+                Err(e @ StrictJsonError::UnknownKeys(_)) => {
+                    let shown = format!("{e} {e:?}");
+                    assert!(shown.contains(&format!("unknown keys: {key} ")), "{key}");
+                    assert!(!shown.contains(&pw), "{key}: the error quotes the password");
+                }
+                _ => panic!("{key}: not refused as an unknown key"),
+            }
         }
     }
 
@@ -1055,17 +1062,25 @@ mod tests {
     #[test]
     fn accounting_serde_refuses_unknown_keys() {
         let pw = sentinel();
-        for extra in [
-            format!(r#""url": "postgresql://acct:{pw}@db/radius""#),
-            r#""sslmode": "require""#.to_string(),
+        for (key, extra) in [
+            (
+                "url",
+                format!(r#""url": "postgresql://acct:{pw}@db/radius""#),
+            ),
+            ("sslmode", r#""sslmode": "require""#.to_string()),
         ] {
             let json = format!(
                 r#"{{"connection": {{"host": "db", "database": "radius", "username": "acct",
                      "password": "{pw}", "ca_path": "/ca.pem"}}, {extra}}}"#
             );
-            let err = serde_json::from_str::<AccountingDatabaseConfig>(&json).unwrap_err();
-            assert!(err.to_string().contains("unknown field"), "{err}");
-            assert!(!err.to_string().contains(&pw), "{err}");
+            match crate::strict_json::from_str::<AccountingDatabaseConfig>(&json) {
+                Err(e @ StrictJsonError::UnknownKeys(_)) => {
+                    let shown = format!("{e} {e:?}");
+                    assert!(shown.contains(&format!("unknown keys: {key} ")), "{key}");
+                    assert!(!shown.contains(&pw), "{key}: the error quotes the password");
+                }
+                _ => panic!("{key}: not refused as an unknown key"),
+            }
         }
     }
 

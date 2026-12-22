@@ -102,12 +102,9 @@ alice Cleartext-Password := "password123"
       "enabled": true
     }
   ],
-  "auth_handler": {
-    "type": "simple",
-    "users": {
-      "alice": "password123"
-    }
-  }
+  "users": [
+    { "username": "alice", "password": "password123" }
+  ]
 }
 ```
 
@@ -210,12 +207,9 @@ DEFAULT Auth-Type := Reject
 **USG RADIUS** (Simple):
 ```json
 {
-  "auth_handler": {
-    "type": "simple",
-    "users": {
-      "alice": "password123"
-    }
-  }
+  "users": [
+    { "username": "alice", "password": "password123" }
+  ]
 }
 ```
 
@@ -261,8 +255,8 @@ ldap {
 **USG RADIUS**:
 ```json
 {
-  "auth_handler": {
-    "type": "ldap",
+  "auth_backend": "ldap",
+  "ldap": {
     "urls": [
       "ldaps://ldap1.example.com:636",
       "ldaps://ldap2.example.com:636"
@@ -270,16 +264,17 @@ ldap {
     "base_dn": "ou=users,dc=example,dc=com",
     "bind_dn": "cn=admin,dc=example,dc=com",
     "bind_password": "admin_pass",
+    "ca_path": "/etc/radius/ldap-ca.pem",
     "search_filter": "(uid={username})",
     "group_attribute": "memberOf",
-    "group_mappings": {
-      "cn=vpn_users,ou=groups,dc=example,dc=com": {
-        "Reply-Message": "Welcome VPN user",
-        "Framed-IP-Netmask": "255.255.255.0"
-      }
+    "group_attribute_mapping": {
+      "cn=vpn_users,ou=groups,dc=example,dc=com": [
+        { "attr_type": 18, "attr_value": "Welcome VPN user" },
+        { "attr_type": 9, "attr_value": "255.255.255.0" }
+      ]
     },
     "max_connections": 10,
-    "acquire_timeout_secs": 10
+    "acquire_timeout": 10
   }
 }
 ```
@@ -318,18 +313,22 @@ eap {
 **USG RADIUS**:
 ```json
 {
-  "auth_handler": {
-    "type": "eap",
-    "eap_methods": ["TLS", "TEAP"],
-    "session_timeout_secs": 60,
-    "tls_config": {
-      "ca_cert_path": "/etc/radius/certs/ca.pem",
-      "server_cert_path": "/etc/radius/certs/server.pem",
-      "server_key_path": "/etc/radius/certs/server-key.pem",
-      "client_cert_required": true,
-      "crl_check_enabled": true,
-      "crl_path": "/etc/radius/certs/crl.pem",
-      "fragment_size": 1020
+  "eap": {
+    "enable_tls": true,
+    "enable_teap": true,
+    "session_idle_timeout_secs": 60,
+    "tls": {
+      "ca_path": "/etc/radius/certs/ca.pem",
+      "cert_path": "/etc/radius/certs/server.pem",
+      "key_path": "/etc/radius/certs/server-key.pem",
+      "require_client_cert": true,
+      "revocation": {
+        "mode": "crl_only",
+        "crl": {
+          "static_files": ["/etc/radius/certs/crl.pem"],
+          "fetch": false
+        }
+      }
     }
   }
 }
@@ -414,40 +413,38 @@ realm example.com {
 {
   "proxy": {
     "enabled": true,
-    "home_servers": [
-      {
-        "name": "home1",
-        "address": "10.0.1.50:1812",
-        "secret": "proxy_secret",
-        "timeout_secs": 3,
-        "max_outstanding": 65536
-      },
-      {
-        "name": "home2",
-        "address": "10.0.1.51:1812",
-        "secret": "proxy_secret"
-      }
-    ],
     "pools": [
       {
         "name": "failover_pool",
-        "servers": ["home1", "home2"],
-        "load_balance_strategy": "failover"
+        "strategy": "failover",
+        "servers": [
+          {
+            "name": "home1",
+            "address": "10.0.1.50:1812",
+            "secret": "proxy_secret",
+            "max_outstanding": 256
+          },
+          {
+            "name": "home2",
+            "address": "10.0.1.51:1812",
+            "secret": "proxy_secret"
+          }
+        ]
       }
     ],
     "realms": [
       {
         "name": "example.com",
+        "match": { "type": "suffix", "pattern": "example.com" },
         "pool": "failover_pool",
-        "type": "suffix",
         "strip_realm": false
       }
     ],
     "health_check": {
       "enabled": true,
-      "interval_secs": 30,
-      "failure_threshold": 3,
-      "recovery_threshold": 2
+      "interval": 30,
+      "failures_before_down": 3,
+      "successes_before_up": 2
     }
   }
 }

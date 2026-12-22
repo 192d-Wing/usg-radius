@@ -73,6 +73,7 @@ pub mod server;
 #[cfg(feature = "tls")]
 pub mod server_verifier;
 pub mod state;
+pub mod strict_json;
 #[cfg(all(test, feature = "tls"))]
 pub(crate) mod test_pki;
 #[cfg(feature = "tls")]

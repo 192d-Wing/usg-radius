@@ -42,21 +42,15 @@ fn load_policy() -> (
                 error!("POLICY_FILE {path} could not be read: {e}");
                 process::exit(1);
             }
-            Ok(s) => match serde_json::from_str::<radius_server::PolicyConfig>(&s) {
-                // Validate on load with the SAME rules the PUT API enforces, so a
-                // structurally-invalid file can't be loaded and then enforced.
-                Ok(p) => match p.validate() {
-                    Ok(()) => {
-                        info!("Loaded authorization policy from {path}");
-                        p
-                    }
-                    Err(e) => {
-                        error!("POLICY_FILE {path} is invalid: {e}");
-                        process::exit(1);
-                    }
-                },
+            // Validated on load with the SAME rules the PUT API enforces, so a
+            // structurally-invalid file can't be loaded and then enforced.
+            Ok(s) => match radius_server::PolicyConfig::from_json(&s) {
+                Ok(p) => {
+                    info!("Loaded authorization policy from {path}");
+                    p
+                }
                 Err(e) => {
-                    error!("POLICY_FILE {path} is not valid JSON: {e}");
+                    error!("POLICY_FILE {path} is invalid: {e}");
                     process::exit(1);
                 }
             },
@@ -64,6 +58,51 @@ fn load_policy() -> (
         None => radius_server::PolicyConfig::default(),
     };
     (Arc::new(std::sync::RwLock::new(loaded)), policy_file)
+}
+
+/// `--validate`: check the two policy files with the functions startup uses.
+/// Returns whether both are usable as far as could be seen. A file that is not
+/// readable here may be readable on the server (like the certificates, which
+/// `--validate` does not open either), so that is a warning.
+fn check_policy_files(config: &Config) -> bool {
+    let mut ok = true;
+    let mut check =
+        |what: &str, path: &str, missing: &str, parse: &dyn Fn(&str) -> Result<(), String>| {
+            let problem = match std::fs::read_to_string(path) {
+                Ok(text) => parse(&text).err(),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(e.to_string()),
+                Err(e) => {
+                    let missing = if e.kind() == std::io::ErrorKind::NotFound {
+                        missing
+                    } else {
+                        ""
+                    };
+                    eprintln!("⚠️  WARNING: {what} {path} was not checked: {e}{missing}");
+                    None
+                }
+            };
+            if let Some(e) = problem {
+                eprintln!("❌ Configuration validation failed!");
+                eprintln!("   Error: {what} {path} is invalid: {e}");
+                ok = false;
+            }
+        };
+    if let Some(mgmt) = &config.mgmt
+        && let Some(path) = &mgmt.access_policy_file
+    {
+        check("mgmt.access_policy_file", path, "", &|text| {
+            radius_server::AccessPolicy::from_json(text, mgmt.identity_available()).map(|_| ())
+        });
+    }
+    if let Ok(path) = std::env::var("POLICY_FILE") {
+        check(
+            "POLICY_FILE",
+            &path,
+            "; the server would start with an empty policy",
+            &|text| radius_server::PolicyConfig::from_json(text).map(|_| ()),
+        );
+    }
+    ok
 }
 
 #[cfg(feature = "observability")]
@@ -170,20 +209,10 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
             error!("mgmt.access_policy_file {path} could not be read: {e}");
             process::exit(1);
         });
-        let parsed: AccessPolicy = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            error!("mgmt.access_policy_file {path} is not valid JSON: {e}");
-            process::exit(1);
-        });
-        if let Err(e) = parsed.validate() {
-            error!("mgmt.access_policy_file {path} is invalid: {e}");
-            process::exit(1);
-        }
-        if !mgmt.identity_available()
-            && let Err(e) = parsed.validate_without_identity()
-        {
+        let parsed = AccessPolicy::from_json(&raw, mgmt.identity_available()).unwrap_or_else(|e| {
             error!("mgmt.access_policy_file {path} is refused: {e}");
             process::exit(1);
-        }
+        });
         info!("Loaded management access policy from {path}");
         // Held in a swappable cell so SIGHUP can reload it without a restart.
         Arc::new(std::sync::RwLock::new(Arc::new(parsed)))
@@ -407,6 +436,9 @@ async fn main() {
 
     // If validate-only mode, validate and exit
     if cli.validate {
+        if !check_policy_files(&config) {
+            process::exit(1);
+        }
         println!("✓ Configuration validated successfully!");
         println!();
         println!("Configuration summary:");
