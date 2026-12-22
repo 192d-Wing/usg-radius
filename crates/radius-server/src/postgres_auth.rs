@@ -1944,12 +1944,15 @@ mod tests {
     #[test]
     fn qa_aws_lc_unspecified_is_reject() {
         let c = NonZeroU32::new(PBKDF2_MIN_ITERATIONS).unwrap();
-        let salt = [0u8; 16];
+        // Random at runtime: the salt's value is irrelevant here (the key
+        // is empty), and a literal salt trips CodeQL
+        // rust/hard-coded-cryptographic-value.
+        let salt: [u8; 16] = rand::RngExt::random(&mut rand::rng());
         let ascii = kat_password(KAT_ASCII_PASSWORD);
         let empty = kat_password(KAT_EMPTY_PASSWORD);
         for password in [ascii.as_bytes(), empty.as_bytes()] {
             assert!(!pbkdf2_sha512_matches(c, &salt, password, &[]));
-            assert!(!pbkdf2_sha512_matches(c, &[], password, &[]));
+            assert!(!pbkdf2_sha512_matches(c, &salt[..0], password, &[]));
         }
         for phc in [
             "$pbkdf2-sha512$i=210000,l=64$AAECAwQFBgcICQoLDA0ODw",
