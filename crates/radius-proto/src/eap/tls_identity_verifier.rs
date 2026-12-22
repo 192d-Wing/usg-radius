@@ -933,12 +933,18 @@ mod tests {
                 config.send_tls13_tickets = 4;
                 config.max_tls13_tickets = 4;
                 let config = Arc::new(config);
-                let peer_config = client_config(
+                let mut peer_config = client_config(
                     &pki,
                     client_cert(&pki, "device", vec![email_san(&user)]),
                     &[version],
                     &[],
                 );
+                // RFC 9149: the TLS 1.3 peer also asks for tickets.
+                Arc::make_mut(&mut peer_config).send_ticket_request =
+                    Some(rustls::client::TicketRequest {
+                        new_session_count: 2,
+                        resumption_count: 2,
+                    });
                 // Control: outside EAP this pair resumes.
                 for kind in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
                     assert_eq!(raw_handshake(&config, &peer_config), Some(kind), "{case}");

@@ -23,9 +23,13 @@ eap {
         check_crl = no
 
         # On only as the control of scenario 32: a server that does resume, so
-        # the peer-side checks are known to see a resumed handshake.
+        # the peer-side checks are known to see a resumed handshake. FreeRADIUS
+        # 3.2.7 without name and persist_dir issues tickets but was seen to
+        # answer them with a full handshake. The Dockerfile creates the directory.
         cache {
             enable = yes
+            name = "interop"
+            persist_dir = "/var/lib/freeradius-tlscache"
             lifetime = 1
             max_entries = 255
         }

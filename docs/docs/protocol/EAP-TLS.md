@@ -361,16 +361,19 @@ old session gets a full handshake, not an error, so supplicants need no change.
 - **Why.** rustls calls no certificate verifier on a resumed session and sets no
   age limit. A device whose certificate had been revoked or had expired could
   keep authenticating until the server restarted, and an identity reject could
-  carry no TLS alert (RFC 9190 §2.1.4). Now the chain, validity, revocation and
-  identity are checked every time.
+  carry no TLS alert (RFC 9190 §2.1.4). Now the chain, validity and identity
+  are checked every time, and so is revocation when `revocation` is configured.
+  That check is as current as the cached CRL or OCSP data (`cache_ttl_secs`),
+  and a fail-open policy still accepts a certificate of unknown status.
 - **Cost.** Each re-authentication takes a full handshake and a revocation
-  check. In a release build a full handshake took about 0.3 ms of server CPU,
-  against 0.02 to 0.1 ms resumed. With OCSP or CRL fetching on, the check can
-  add a network request. For EAP-TEAP the inner authentication always ran.
+  check, so more server CPU. With OCSP or CRL fetching on, the check can add a
+  network request. For EAP-TEAP the inner authentication always ran.
 - **Standards.** RFC 9190 §2.1.3 recommends that the server accept resumption
-  and says it MAY require a full handshake instead. For EAP-TEAP, RFC 9930 §3.5
-  says implementations MUST support resumption. RFC 9427 §4 lets a server
-  forbid it for policy reasons, and that is what this server does.
+  and says it MAY require a full handshake instead. EAP-TEAP deviates
+  from a MUST: RFC 9930 §3.5 and RFC 9427 §4 say implementations MUST support
+  resumption. RFC 9427 §4 lets a server forbid it for policy reasons but
+  recommends enabling it. A TEAP peer that offers a session gets a full
+  handshake and Phase 2, as RFC 9930 §3.5 describes for a declined offer.
 - **Library callers.** `EapTlsServer::new` ignores the session store, ticketer
   and ticket counts of the `ServerConfig` it is given, so a custom configuration
   cannot turn resumption back on. There is no configuration key.
@@ -520,8 +523,8 @@ EAP-Response/Identity starts a new conversation.)
 
 ### Reason codes
 
-A rejected conversation gets an Access-Reject with EAP-Failure, preceded on a
-full handshake by the TLS alert above. The server logs
+A rejected conversation gets an Access-Reject with EAP-Failure, preceded by
+the TLS alert above. The server logs
 `continue_eap_tls: peer identity verification failed` once per reject with one
 of these codes and the escaped User-Name; certificate values
 are never logged. An accept logs `peer identity verified` with `matched_by`

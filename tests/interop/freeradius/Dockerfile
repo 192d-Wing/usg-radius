@@ -16,6 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && freeradius -v | head -1 \
     && openssl list -tls-groups | grep -qw MLKEM1024
+# TLS session cache for the control of scenario 32 (persist_dir in the eap file).
+RUN install -d -m 700 -o freerad -g freerad /var/lib/freeradius-tlscache
 # Interop configuration is bind-mounted over the package defaults at run time:
 #   clients.conf, mods-available/eap, mods-config/files/authorize,
 #   sites-enabled/radsec, certs.

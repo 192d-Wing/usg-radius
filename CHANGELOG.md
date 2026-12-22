@@ -557,7 +557,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resumed session sent no TLS alert (an RFC 9190 §2.1.4 MUST). The server now
   stores no session, issues and accepts no session ID or ticket and sends no
   NewSessionTicket, over TLS 1.3 and TLS 1.2. Every authentication checks the
-  chain, expiry, revocation status and identity. See *Changed* for the cost.
+  chain, expiry and identity, and revocation when `revocation` is configured
+  (as current as the cached CRL or OCSP data). See *Changed* for the cost.
 - **EAP-TLS identity rejects send a TLS alert before EAP-Failure (RFC 5216
   §2.1.3, RFC 9190 §2.1.4).** When the certificate did not match the
   User-Name (SAN/CN mismatch, a malformed SAN or UPN) or an anonymous NAI was
@@ -1048,8 +1049,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Every EAP-TLS and EAP-TEAP re-authentication is a full handshake.** No
   configuration or supplicant change is needed: a supplicant that offers an
   old session gets a full handshake. Expect more server CPU per
-  re-authentication (about 0.3 ms instead of 0.02 to 0.1 ms) and, with
-  `revocation` set, a revocation check each time, which can be a network
+  re-authentication and, with `revocation` set, a revocation check each time, which can be a network
   request. Sites with many re-authentications and OCSP should check that the
   responder can take the load. RFC 9190 §2.1.3 recommends resumption but
   allows this. RFC 9930 §3.5 says TEAP implementations MUST support it, so

@@ -70,7 +70,10 @@ Follow-ups:
     re-authentication load calls for resumption, it needs a session store that
     re-verifies the stored chain, revocation status and identity before it
     offers a session, keeps EAP-TLS and EAP-TEAP sessions apart (RFC 9427 §4),
-    and for EAP-TEAP skips Phase 2 (RFC 9930 §3.5)
+    and for EAP-TEAP skips Phase 2 (RFC 9930 §3.5) only when the inner
+    authentication of the original session succeeded (RFC 9427 §5.1; otherwise
+    Phase 2 MUST run) and then sends the protected success octet 0x00
+    (RFC 9427 §4)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
     **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a

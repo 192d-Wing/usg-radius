@@ -1555,7 +1555,7 @@ pub mod eap_tls {
     /// certificate revoked or expired since the full handshake would still
     /// be accepted, and an identity reject could send no TLS alert (RFC 9190
     /// §2.1.4). A full handshake every time re-checks the chain, validity,
-    /// revocation and identity; RFC 9190 §5.7 lets the server require one.
+    /// revocation and identity; RFC 9190 §2.1.3 lets the server require one.
     /// Without a PSK there is no 0-RTT either (RFC 8446 §4.2.10).
     #[cfg(feature = "tls")]
     fn disable_resumption(config: &mut rustls::ServerConfig) {
