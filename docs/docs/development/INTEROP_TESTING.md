@@ -167,11 +167,11 @@ image build (default 2).
 
 ## What is checked
 
-205 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–33
+205 assertions inside the `nas` container across scenarios 1–17, 19–24 and 32–34
 (102 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 10 in scenarios 31–33), plus 43
+19–23; 38 in scenario 24; 10 in scenarios 32–34), plus 43
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
-§14; the Identifiers FreeRADIUS saw from the proxy, §31–32; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+§14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §20–23; and the EAP-TEAP identity decisions
 of usg-home-teapcert and usg-home, the absence of TLS alerts on
@@ -195,7 +195,7 @@ both, after the final review fix. On the accounting branch: 342/0 with
 scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
 the tree merged with the log-escaping and secret-wiping changes. With
-scenarios 31–33: 407/0 on 2026-12-22.
+scenarios 32–34: 407/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -446,7 +446,7 @@ Message-Authenticator under the home secret; the unit tests in
 a fake home server that verifies the Message-Authenticator and signs its
 reply.
 
-### 31, 32 & 33 — The proxy's own Identifiers and User-Password octets (RFC 2865 §3, §5.2; RFC 6613 §2.6.5)
+### 32, 33 & 34 — The proxy's own Identifiers and User-Password octets (RFC 2865 §3, §5.2; RFC 6613 §2.6.5)
 
 `eapol_test/proxy-tests.sh` is a raw NAS in bash (helpers in `rawnas.sh`), because
 radclient chooses its own Identifiers and takes text passwords.

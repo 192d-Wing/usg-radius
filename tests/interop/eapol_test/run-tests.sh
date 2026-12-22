@@ -746,7 +746,7 @@ check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EA
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 
 # ---------------------------------------------------------------------------
-# Scenarios 31 to 33 (proxy-tests.sh prints their headings): two NASes with the
+# Scenarios 32 to 34 (proxy-tests.sh prints their headings): two NASes with the
 # same Identifier at once over UDP and RadSec, and a non-UTF-8 User-Password.
 # run.sh checks the Identifiers FreeRADIUS saw.
 PROXY=$PROXY NAS_PROXY_SECRET=$NAS_PROXY_SECRET proxy-tests.sh

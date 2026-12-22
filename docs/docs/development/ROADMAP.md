@@ -292,7 +292,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   the environment, and protect against core dumps and swap
 - [x] Re-encrypt a proxied User-Password as octets, so that passwords that are
   not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
-  (unreleased; interop scenario 33)
+  (unreleased; interop scenario 34)
 - [ ] Verify the home server's Message-Authenticator on proxied responses
   before re-signing them (RFC 3579 §3.2)
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process

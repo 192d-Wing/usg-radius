@@ -1,8 +1,8 @@
 #!/bin/bash
-# Scenarios 31 to 33, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
-# UDP (31) and RadSec (32) towards FreeRADIUS, and a User-Password that is not
-# UTF-8 is re-keyed (33). The packets are built by hand (rawnas.sh). Prints
+# UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
+# UTF-8 is re-keyed (34). The packets are built by hand (rawnas.sh). Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -58,13 +58,13 @@ twins() {
     check "$2: its Response Authenticator and Message-Authenticator verify" verified "$reply_a" "$auth_a"
 }
 
-printf '\n== %s ==\n' "31. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
+printf '\n== %s ==\n' "32. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
 twins papuser@freeradius.test udp
 
-printf '\n== %s ==\n' "32. The same over one RadSec connection (RFC 6613 2.6.5)"
+printf '\n== %s ==\n' "33. The same over one RadSec connection (RFC 6613 2.6.5)"
 twins papuser@radsec.test radsec
 
-printf '\n== %s ==\n' "33. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
+printf '\n== %s ==\n' "34. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
 # "n" E9 "t-" FF "utf8-0123456789", as in freeradius/authorize.
 auth=$(random_hex 16)
 send_twice "$(pap 78 "$auth" octets@freeradius.test "6ee9742dff$(hex 'utf8-0123456789')" octets-nas)" octets

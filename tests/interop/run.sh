@@ -191,7 +191,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-33 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 32-34 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -303,10 +303,10 @@ host_check "usg-proxy logged the RadSec link to freeradius-radsec as established
 host_check "usg-proxy negotiated ML-KEM-1024 on that link (group=Some(MLKEM1024), FIPS 203)" \
     link_negotiated_mlkem1024 "$proxy_log"
 
-# The Identifiers on the upstream hop (scenarios 31 and 32), which the NAS
+# The Identifiers on the upstream hop (scenarios 32 and 33), which the NAS
 # cannot see. proxy-tests.sh names its two NASes twin-<transport>-a and -b;
 # both used Identifier 77 at once.
-echo "== checking the proxy's own Identifiers in the FreeRADIUS log (scenarios 31-32)"
+echo "== checking the proxy's own Identifiers in the FreeRADIUS log (scenarios 32-33)"
 upstream_id() { # <NAS-Identifier>: Identifier of the last request that carried it
     awk -v nas="NAS-Identifier = \"$1\"" '
         match($0, /\([0-9]+\) Received Access-Request Id [0-9]+ /) {
