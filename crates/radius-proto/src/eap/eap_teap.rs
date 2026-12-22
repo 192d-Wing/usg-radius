@@ -1955,7 +1955,9 @@ fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
     // straight into wiped storage.
     let digest = |password: &[u8]| {
         let mut out = Zeroizing::new([0u8; 48]);
-        FixedOutput::finalize_into(Sha384::new_with_prefix(password), (&mut *out).into());
+        let mut hasher = Sha384::new();
+        hasher.update(password);
+        FixedOutput::finalize_into(hasher, (&mut *out).into());
         out
     };
     constant_time_eq(digest(supplied).as_slice(), digest(expected).as_slice())

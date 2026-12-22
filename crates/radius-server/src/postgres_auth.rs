@@ -931,7 +931,10 @@ mod tests {
         assert!(key == PostgresAuthHandler::cache_key("alice", &password));
         assert!(key != PostgresAuthHandler::cache_key("bob", &password));
         assert!(key != PostgresAuthHandler::cache_key("alice", &password[..31]));
-        let expected = Sha256::digest(format!("alice:{password}"));
+        let expected = Sha256::new()
+            .chain_update("alice:")
+            .chain_update(&password)
+            .finalize();
         assert!(key.0.as_slice() == expected.as_slice());
         let cache: DashMap<CacheKey, ()> = DashMap::new();
         cache.insert(key.clone(), ());

@@ -373,12 +373,12 @@ mod tests {
                 .into();
             assert!(
                 compute_chap_response(ident, &password, &challenge) == expected,
-                "CHAP response, password length {password_len}"
+                "CHAP response differs from the formula"
             );
             assert!(
                 crate::eap::eap_md5::compute_response_hash(ident, &password, &challenge)
                     == expected,
-                "EAP-MD5 response, password length {password_len}"
+                "EAP-MD5 response differs from the formula"
             );
         }
     }

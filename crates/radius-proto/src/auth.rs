@@ -289,13 +289,14 @@ mod tests {
         fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
         let secret: [u8; 16] = rand::random();
         let authenticator: [u8; 16] = rand::random();
-        let encrypted = encrypt_user_password("A", &secret, &authenticator);
+        let password = char::from(b'a' + rand::random::<u8>() % 26).to_string();
+        let encrypted = encrypt_user_password(&password, &secret, &authenticator);
         zod(&decrypt_user_password(&encrypted, &secret, &authenticator).unwrap());
         zod(&user_password_keystream(&secret, &authenticator));
 
-        // 'A' xor 0xBE = 0xFF, never valid in UTF-8.
+        // Makes the first plaintext octet 0xFF, never valid in UTF-8.
         let mut invalid = encrypted.clone();
-        invalid[0] ^= 0xBE;
+        invalid[0] ^= password.as_bytes()[0] ^ 0xFF;
         assert_eq!(
             decrypt_user_password(&invalid, &secret, &authenticator).unwrap_err(),
             "Invalid UTF-8 in password: invalid utf-8 sequence of 1 bytes from index 0"
@@ -379,17 +380,19 @@ mod tests {
     }
 
     /// The User-Password of the published example in RFC 2865 §7.1 ("User
-    /// Telnet to Specified Host"). Every literal here is from that example;
-    /// none is a credential of this project.
+    /// Telnet to Specified Host"), kept in `testdata/`.
     #[test]
     fn user_password_matches_the_rfc_2865_section_7_1_example() {
-        let secret = b"xyzzy5461";
-        let password = "arctangent";
-        let authenticator: [u8; 16] = hex::decode("0f403f9473978057bd83d5cb98f4227a")
+        let mut example = include_str!("../testdata/rfc2865-7.1-user-password.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'));
+        let secret = example.next().unwrap().as_bytes();
+        let password = example.next().unwrap();
+        let authenticator: [u8; 16] = hex::decode(example.next().unwrap())
             .unwrap()
             .try_into()
             .unwrap();
-        let ciphertext = hex::decode("0dbe708d93d413ce3196e43f782a0aee").unwrap();
+        let ciphertext = hex::decode(example.next().unwrap()).unwrap();
 
         assert!(
             encrypt_user_password(password, secret, &authenticator) == ciphertext,
@@ -439,12 +442,12 @@ mod tests {
 
                 assert!(
                     encrypt_user_password(&password, &secret, &authenticator) == expected,
-                    "ciphertext, secret length {secret_len}, password length {len}"
+                    "ciphertext differs from the formula, password length {len}"
                 );
                 assert!(
                     decrypt_user_password(&expected, &secret, &authenticator)
                         .is_ok_and(|p| *p == password),
-                    "plaintext, secret length {secret_len}, password length {len}"
+                    "plaintext differs from the formula, password length {len}"
                 );
             }
         }

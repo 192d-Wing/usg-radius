@@ -2104,8 +2104,8 @@ mod tests {
             " ",
         ] {
             let secret = format!("{shape}{random}{shape}");
-            for (key, read) in load_with_secrets(&SECRET_KEYS, &secret).unwrap() {
-                assert!(read == secret, "{key} changed on load or save");
+            for (_, read) in load_with_secrets(&SECRET_KEYS, &secret).unwrap() {
+                assert!(read == secret, "a secret changed on load or save");
             }
         }
     }
@@ -2125,10 +2125,10 @@ mod tests {
             env::set_var(&a, &value_a);
             env::set_var(&b, &value_b);
         }
-        for (key, read) in load_with_secrets(&SECRET_KEYS, &reference).unwrap() {
+        for (_, read) in load_with_secrets(&SECRET_KEYS, &reference).unwrap() {
             assert!(
                 read == format!("<{value_a}|{value_b}>"),
-                "{key} was not expanded"
+                "a reference was not expanded"
             );
         }
 

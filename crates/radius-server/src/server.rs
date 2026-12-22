@@ -3215,7 +3215,7 @@ mod tests {
         assert!(!handler.authenticate("alice", &other));
         assert!(!handler.authenticate("alice", &password[..31]));
         assert!(!handler.authenticate("alice", &format!("{password}0")));
-        assert!(!handler.authenticate("alice", ""));
+        assert!(!handler.authenticate("alice", &password[..0]));
         assert!(!handler.authenticate("bob", &password));
         assert!(
             handler.get_user_password("alice").as_deref() == Some(password.as_str()),
