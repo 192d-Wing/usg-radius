@@ -40,7 +40,7 @@ fn create_access_request(username: &str, password: &str, secret: &[u8], identifi
     );
 
     // Add encrypted User-Password
-    let encrypted_pwd = encrypt_user_password(password, secret, &req_auth);
+    let encrypted_pwd = encrypt_user_password(password, secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),
@@ -641,7 +641,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd1 = encrypt_user_password("testpass", b"testing123", &req_auth1);
+    let encrypted_pwd1 = encrypt_user_password("testpass", b"testing123", &req_auth1).unwrap();
     packet1.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd1)
             .expect("Failed to create User-Password attribute"),
@@ -665,7 +665,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd2 = encrypt_user_password("testpass", b"testing123", &req_auth2);
+    let encrypted_pwd2 = encrypt_user_password("testpass", b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd2)
             .expect("Failed to create User-Password attribute"),
@@ -693,7 +693,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd3 = encrypt_user_password("testpass", b"testing123", &req_auth3);
+    let encrypted_pwd3 = encrypt_user_password("testpass", b"testing123", &req_auth3).unwrap();
     packet3.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd3)
             .expect("Failed to create User-Password attribute"),
@@ -1173,7 +1173,7 @@ async fn test_access_challenge() {
     );
 
     // Add encrypted PIN as User-Password
-    let encrypted_pin = encrypt_user_password("1234", b"testing123", &req_auth2);
+    let encrypted_pin = encrypt_user_password("1234", b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1251,7 +1251,7 @@ async fn test_access_challenge_wrong_pin() {
     );
 
     // Add wrong PIN
-    let encrypted_pin = encrypt_user_password("9999", b"testing123", &req_auth2);
+    let encrypted_pin = encrypt_user_password("9999", b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1628,7 +1628,7 @@ async fn test_message_authenticator_valid() {
     );
 
     // Add encrypted User-Password
-    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth);
+    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),
@@ -1715,7 +1715,7 @@ async fn test_message_authenticator_invalid() {
     );
 
     // Add encrypted User-Password
-    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth);
+    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),

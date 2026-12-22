@@ -53,6 +53,7 @@ async-trait = "0.1"
 
 # Regular expressions
 regex = "1.12"
+regex-syntax = "0.8"
 
 # Time
 chrono = "0.4"

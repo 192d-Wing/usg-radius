@@ -6,8 +6,11 @@
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::pool::HomeServerPool;
 use regex::{Regex, RegexBuilder};
+use regex_syntax::ast::{self, Ast};
+use regex_syntax::hir::Look;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tracing::warn;
 
 /// Realm match configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,8 +88,80 @@ fn validate_literal_pattern(match_type: &str, pattern: &str) -> ProxyResult<()> 
     Ok(())
 }
 
-/// Checks a `regex` pattern before it is compiled: non-empty and printable
-/// ASCII (space allowed). The message does not echo the pattern.
+/// Checks that a `suffix` pattern has at least two labels.
+///
+/// RFC 7542 §3 lets a AAA system route on part of the realm only if that part
+/// is itself a valid realm, and names routing to "com" as forbidden: a realm
+/// has at least two labels (§2.2). `exact` rules are not checked, because they
+/// also serve the single-label `DOMAIN\\user` form.
+fn validate_suffix_labels(pattern: &str) -> ProxyResult<()> {
+    let domain = pattern.strip_prefix('.').unwrap_or(pattern);
+    if domain.contains('.') && domain.split('.').all(|label| !label.is_empty()) {
+        return Ok(());
+    }
+    Err(ProxyError::InvalidRealmPattern(
+        "suffix pattern needs at least two non-empty labels, such as example.edu \
+         (RFC 7542 section 3 forbids routing on a single label such as a top-level domain)"
+            .to_string(),
+    ))
+}
+
+/// Finds a code point above U+007F that a regex names, as an escape such as
+/// `\x{212A}`, alone or as a member or range bound of a class. The pattern
+/// text is ASCII, so an escape is the only way to write one.
+struct NonAsciiLiteral;
+
+impl ast::Visitor for NonAsciiLiteral {
+    type Output = ();
+    type Err = ();
+
+    fn finish(self) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), ()> {
+        match ast {
+            Ast::Literal(literal) if !literal.c.is_ascii() => Err(()),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), ()> {
+        match item {
+            ast::ClassSetItem::Literal(literal) if !literal.c.is_ascii() => Err(()),
+            ast::ClassSetItem::Range(range)
+                if !range.start.c.is_ascii() || !range.end.c.is_ascii() =>
+            {
+                Err(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether every match of the regex has to begin at the start of the realm and
+/// stop at its end. A realm has no line breaks, so the multi-line forms of `^`
+/// and `$` count too.
+fn is_anchored(pattern: &str) -> bool {
+    let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
+        return false;
+    };
+    let (prefix, suffix) = (
+        hir.properties().look_set_prefix(),
+        hir.properties().look_set_suffix(),
+    );
+    [Look::Start, Look::StartLF, Look::StartCRLF]
+        .into_iter()
+        .any(|look| prefix.contains(look))
+        && [Look::End, Look::EndLF, Look::EndCRLF]
+            .into_iter()
+            .any(|look| suffix.contains(look))
+}
+
+/// Checks a `regex` pattern before it is compiled: non-empty, printable ASCII
+/// (space allowed), and naming no code point above U+007F through an escape,
+/// which could only match an ASCII realm by Unicode case folding (U+212A
+/// folds onto `k`). The message does not echo the pattern.
 fn validate_regex_pattern(pattern: &str) -> ProxyResult<()> {
     if pattern.is_empty() {
         return Err(ProxyError::InvalidRealmPattern(
@@ -96,6 +171,16 @@ fn validate_regex_pattern(pattern: &str) -> ProxyResult<()> {
     if !pattern.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
         return Err(ProxyError::InvalidRealmPattern(
             "regex pattern must be printable ASCII (write IDN realms as A-labels, xn--...)"
+                .to_string(),
+        ));
+    }
+    // A pattern that does not parse is reported by the regex compiler.
+    if let Ok(parsed) = ast::parse::Parser::new().parse(pattern)
+        && ast::visit(&parsed, NonAsciiLiteral).is_err()
+    {
+        return Err(ProxyError::InvalidRealmPattern(
+            "regex pattern names a character outside ASCII through an escape; realms are \
+             compared in ASCII only (write IDN realms as A-labels, xn--...)"
                 .to_string(),
         ));
     }
@@ -141,6 +226,7 @@ impl RealmMatcher {
             }
             "suffix" => {
                 validate_literal_pattern("suffix", pattern)?;
+                validate_suffix_labels(pattern)?;
                 Ok(RealmMatcher::Suffix(pattern.to_string()))
             }
             "regex" => {
@@ -243,6 +329,13 @@ impl Realm {
         config.validate()?;
 
         let matcher = RealmMatcher::from_config(&config.match_config)?;
+        if config.match_config.match_type == "regex" && !is_anchored(&config.match_config.pattern) {
+            warn!(
+                realm = %config.name,
+                "Realm regex is not anchored at both ends (^...$), so it also matches realms \
+                 that only contain a match, such as evilexample.com for example\\.com$"
+            );
+        }
 
         Ok(Realm {
             name: config.name,
@@ -256,6 +349,26 @@ impl Realm {
     pub fn matches(&self, realm: &str) -> bool {
         self.matcher.matches(realm)
     }
+}
+
+/// Split a User-Name into its realm and its user part.
+///
+/// 1. Suffix format: "user@example.com" → ("example.com", "user"), at the
+///    last `@`
+/// 2. Prefix format: "DOMAIN\\user" → ("DOMAIN", "user"), at the first `\\`
+///
+/// An empty realm is no realm, so "DOMAIN\\user@" is in prefix format with
+/// the user part "user@". `None` when neither format gives a realm.
+fn split_realm(username: &str) -> Option<(&str, &str)> {
+    username
+        .rsplit_once('@')
+        .map(|(user, realm)| (realm, user))
+        .filter(|(realm, _)| !realm.is_empty())
+        .or_else(|| {
+            username
+                .split_once('\\')
+                .filter(|(realm, _)| !realm.is_empty())
+        })
 }
 
 /// Extract realm from username
@@ -273,31 +386,13 @@ impl Realm {
 /// assert_eq!(extract_realm("plainuser"), None);
 /// ```
 pub fn extract_realm(username: &str) -> Option<String> {
-    // Check for suffix format (user@realm)
-    if let Some(at_pos) = username.rfind('@') {
-        // Found @ symbol, extract realm after it
-        let realm = &username[at_pos + 1..];
-        if !realm.is_empty() {
-            return Some(realm.to_string());
-        }
-    }
-
-    // Check for prefix format (REALM\user)
-    if let Some(backslash_pos) = username.find('\\') {
-        // Found \ symbol, extract realm before it
-        let realm = &username[..backslash_pos];
-        if !realm.is_empty() {
-            return Some(realm.to_string());
-        }
-    }
-
-    // No realm found
-    None
+    split_realm(username).map(|(realm, _)| realm.to_string())
 }
 
 /// Strip realm from username
 ///
-/// Removes the realm portion from username, leaving just the user part.
+/// Removes the realm that [`extract_realm`] finds, leaving just the user part.
+/// A username without a realm is returned unchanged.
 ///
 /// # Examples
 ///
@@ -305,21 +400,13 @@ pub fn extract_realm(username: &str) -> Option<String> {
 /// # use radius_server::proxy::realm::strip_realm;
 /// assert_eq!(strip_realm("user@example.com"), "user");
 /// assert_eq!(strip_realm("CORPORATE\\john"), "john");
+/// assert_eq!(strip_realm("CORPORATE\\john@"), "john@");
 /// assert_eq!(strip_realm("plainuser"), "plainuser");
 /// ```
 pub fn strip_realm(username: &str) -> String {
-    // Remove suffix format (@realm)
-    if let Some(at_pos) = username.rfind('@') {
-        return username[..at_pos].to_string();
-    }
-
-    // Remove prefix format (REALM\)
-    if let Some(backslash_pos) = username.find('\\') {
-        return username[backslash_pos + 1..].to_string();
-    }
-
-    // No realm, return as-is
-    username.to_string()
+    split_realm(username)
+        .map_or(username, |(_, user)| user)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -469,7 +556,7 @@ mod tests {
             assert!(!m.matches(""));
         }
         let too_long = format!("{}.test", "a".repeat(MAX_REALM_LEN));
-        assert!(!matcher("suffix", "test").matches(&too_long));
+        assert!(!matcher("suffix", "a.test").matches(&format!("{too_long}.a.test")));
     }
 
     #[test]
@@ -656,7 +743,7 @@ mod tests {
         // The helper alone sees a label boundary here; the ASCII gate in
         // `matches` is what keeps a non-ASCII realm away from every rule.
         assert!(suffix_matches("\u{212A}.test", "test"));
-        assert!(!matcher("suffix", "test").matches("\u{212A}.test"));
+        assert!(!matcher("suffix", "a.test").matches("\u{212A}.a.test"));
         assert!(!suffix_matches("", "test"));
         assert!(suffix_matches("Test", "test"), "equal under ASCII folding");
     }
@@ -680,12 +767,12 @@ mod tests {
     /// octets compare, 254 octets match nothing.
     #[test]
     fn realm_length_boundary_for_every_match_type() {
-        let at_limit = format!("{}.test", "a".repeat(MAX_REALM_LEN - 5));
+        let at_limit = format!("{}.a.test", "a".repeat(MAX_REALM_LEN - 7));
         assert_eq!(at_limit.len(), MAX_REALM_LEN);
         let over = format!("a{at_limit}");
         for m in [
             matcher("exact", &at_limit.to_ascii_uppercase()),
-            matcher("suffix", "TEST"),
+            matcher("suffix", "A.TEST"),
             matcher("regex", r"\.test$"),
         ] {
             assert!(m.matches(&at_limit));
@@ -720,15 +807,119 @@ mod tests {
         }
     }
 
-    /// Pattern-side behaviour: a regex pattern may name a non-ASCII code
-    /// point through an ASCII escape. Under the case-insensitive Unicode
-    /// matcher `\x{212A}` (KELVIN SIGN) is in the same case-fold class as
-    /// ASCII `k`, so such an admin-written pattern matches an ASCII realm.
-    /// The realm side stays ASCII; this records the behaviour.
+    /// A code point above U+007F written as an ASCII escape is refused: the
+    /// case-insensitive matcher would fold `\x{212A}` (KELVIN SIGN) onto
+    /// ASCII `k`. Escapes of ASCII characters, classes and `.` stay valid.
     #[test]
-    fn escaped_unicode_in_regex_pattern_folds_onto_ascii() {
-        assert!(matcher("regex", r"^\x{212A}elvin\.test$").matches("kelvin.test"));
-        assert!(!matcher("regex", r"(?-i)^\x{212A}elvin\.test$").matches("kelvin.test"));
+    fn regex_naming_a_non_ascii_code_point_by_escape_is_refused() {
+        for pattern in [
+            r"^\x{212A}elvin\.test$",
+            r"(?-i)^\x{212A}elvin\.test$",
+            r"^\u017F\.test$",
+            r"^\U0000212Aelvin\.test$",
+            r"^\xE9\.test$",
+            r"^[a\x{212A}]\.test$",
+            r"^[a-\x{212A}]\.test$",
+            r"^[^\x{212A}]\.test$",
+            r"^(a|(b[c[\x{212A}]]))\.test$",
+        ] {
+            let err = refusal("regex", pattern);
+            assert!(err.contains("outside ASCII"), "{err}");
+            assert!(!err.contains(pattern), "error echoes the pattern");
+        }
+        for pattern in [r"^\x61\.test$", r"^[\x61-\x7A]+\.test$", r"^\w.\.test$"] {
+            matcher("regex", pattern);
+        }
+    }
+
+    /// RFC 7542 §3: no routing on a single label such as "com".
+    #[test]
+    fn single_label_suffix_patterns_are_refused() {
+        for pattern in [
+            "edu", ".edu", "edu.", ".edu.", ".", "..", "a..edu", "..a.edu",
+        ] {
+            let err = refusal("suffix", pattern);
+            assert!(err.contains("two non-empty labels"), "{pattern}: {err}");
+        }
+        for pattern in ["example.edu", ".example.edu"] {
+            assert!(matcher("suffix", pattern).matches("a.example.edu"));
+        }
+        // `exact` also serves the single-label `DOMAIN\user` form.
+        assert!(matcher("exact", "CORP").matches("corp"));
+    }
+
+    #[test]
+    fn anchoring_is_judged_over_every_alternative() {
+        for pattern in [
+            r"^example\.com$",
+            r"^(a|b)\.example\.com$",
+            r"^a\.test$|^b\.test$",
+            r"\Aa\.test\z",
+            r"(?i)^a\.test$",
+        ] {
+            assert!(is_anchored(pattern), "{pattern}");
+        }
+        for pattern in [
+            r"example\.com$",
+            r"^example\.com",
+            r"example",
+            r"^a\.test|b\.test$",
+            r"^a\.test$|b\.test",
+        ] {
+            assert!(!is_anchored(pattern), "{pattern}");
+        }
+    }
+
+    /// An unanchored regex keeps its meaning and is warned about, naming the
+    /// realm entry and not the pattern.
+    #[test]
+    fn an_unanchored_regex_is_accepted_with_a_warning() {
+        use crate::log_escape::test_support::capture_logs;
+        use crate::proxy::home_server::HomeServerConfig;
+        use crate::proxy::pool::HomeServerPoolConfig;
+
+        let pool = Arc::new(
+            HomeServerPool::new(HomeServerPoolConfig {
+                name: "p".to_string(),
+                strategy: Default::default(),
+                servers: vec![HomeServerConfig::udp("10.0.0.1:1812", "home-secret")],
+            })
+            .unwrap(),
+        );
+        for (pattern, warned) in [(r"corp\.test$", true), (r"^corp\.test$", false)] {
+            let config = RealmConfig {
+                name: "entry-name".to_string(),
+                match_config: RealmMatchConfig {
+                    match_type: "regex".to_string(),
+                    pattern: pattern.to_string(),
+                },
+                pool: "p".to_string(),
+                strip_realm: false,
+            };
+            let (realm, log) = capture_logs(|| Realm::new(config, Arc::clone(&pool)).unwrap());
+            assert_eq!(log.contains("not anchored"), warned);
+            assert_eq!(log.contains("entry-name"), warned);
+            assert!(!log.contains(pattern), "warning echoes the pattern");
+            assert_eq!(realm.matches("evilcorp.test"), warned);
+        }
+    }
+
+    /// Both functions take the same realm out of a User-Name.
+    #[test]
+    fn extract_and_strip_realm_agree() {
+        for (username, realm, user) in [
+            ("DOM\\user@", Some("DOM"), "user@"),
+            ("DOM\\user@example.com", Some("example.com"), "DOM\\user"),
+            ("user@", None, "user@"),
+            ("\\user", None, "\\user"),
+            ("\\user@", None, "\\user@"),
+            ("@example.com", Some("example.com"), ""),
+            ("DOM\\", Some("DOM"), ""),
+            ("", None, ""),
+        ] {
+            assert_eq!(extract_realm(username).as_deref(), realm, "{username}");
+            assert_eq!(strip_realm(username), user, "{username}");
+        }
     }
 
     /// Stripping keeps the local part byte-for-byte, including its case and

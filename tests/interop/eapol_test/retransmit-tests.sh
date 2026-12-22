@@ -23,47 +23,11 @@ check() { # check <description> <command...>
     if "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
 }
 
-# hex, unhex, attr, random_hex, send_twice, find_attr, response_auth_ok,
-# same_reply, code_is (rawnas.sh, installed next to this script).
+# hex, attr, random_hex, access_request, send_twice, find_attr,
+# response_auth_ok, message_auth_ok, same_reply, code_is (rawnas.sh, installed
+# next to this script).
 # shellcheck source=rawnas.sh
 . "$(dirname "$0")/rawnas.sh"
-
-# access_request <id> <request authenticator hex> <attributes hex>: an
-# Access-Request whose last attribute is a Message-Authenticator (RFC 3579
-# §3.2) computed with the NAS secret. The secret goes on openssl's command
-# line, visible in the process list: acceptable only for this throwaway
-# interop secret, never a pattern for a real one.
-access_request() {
-    local attrs
-    attrs="$3$(attr 80 00000000000000000000000000000000)"
-    local pkt
-    pkt=$(printf '01%02x%04x%s%s' "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
-    local mac
-    mac=$(unhex "$pkt" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
-    printf '%s%s' "${pkt:0:$((${#pkt} - 32))}" "$mac"
-}
-
-# message_auth_ok <reply hex> <request authenticator hex>: RFC 3579 §3.2 /
-# RFC 2869 §5.14: HMAC-MD5 under the secret over the reply with the Request
-# Authenticator in the header and its Message-Authenticator value zeroed.
-message_auth_ok() {
-    local r=$1 i=40 t l mac=
-    local zeroed=${r:0:8}$2
-    while [ "$i" -lt "${#r}" ]; do
-        t=${r:$i:2}; l=$((16#${r:$((i + 2)):2}))
-        if [ "$t" = 50 ]; then
-            mac=${r:$((i + 4)):32}
-            zeroed+=${r:$i:4}00000000000000000000000000000000
-        else
-            zeroed+=${r:$i:$((l * 2))}
-        fi
-        i=$((i + l * 2))
-    done
-    [ -n "$mac" ] || return 1
-    local want
-    want=$(unhex "$zeroed" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
-    [ "$mac" = "$want" ]
-}
 
 common=$(attr 1 "$(hex "$USER_NAME")")$(attr 32 "$(hex "$NAS_ID")")
 

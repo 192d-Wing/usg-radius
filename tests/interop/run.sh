@@ -191,7 +191,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17 and 19-24 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-33 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -302,6 +302,36 @@ host_check "usg-proxy logged the RadSec link to freeradius-radsec as established
     link_established "$proxy_log"
 host_check "usg-proxy negotiated ML-KEM-1024 on that link (group=Some(MLKEM1024), FIPS 203)" \
     link_negotiated_mlkem1024 "$proxy_log"
+
+# The Identifiers on the upstream hop (scenarios 31 and 32), which the NAS
+# cannot see. proxy-tests.sh names its two NASes twin-<transport>-a and -b;
+# both used Identifier 77 at once.
+echo "== checking the proxy's own Identifiers in the FreeRADIUS log (scenarios 31-32)"
+upstream_id() { # <NAS-Identifier>: Identifier of the last request that carried it
+    awk -v nas="NAS-Identifier = \"$1\"" '
+        match($0, /\([0-9]+\) Received Access-Request Id [0-9]+ /) {
+            split(substr($0, RSTART, RLENGTH), f, " "); id[f[1]] = f[5]
+        }
+        index($0, nas) && match($0, /\([0-9]+\)   NAS-Identifier/) {
+            split(substr($0, RSTART, RLENGTH), f, " "); if (f[1] in id) found = id[f[1]]
+        }
+        END { print found }' <<<"$fr_log"
+}
+distinct_ids() { [[ -n "$1" && -n "$2" && "$1" != "$2" ]]; }
+for transport in udp radsec; do
+    id_a=$(upstream_id "twin-$transport-a") id_b=$(upstream_id "twin-$transport-b")
+    host_check "FreeRADIUS saw two different Identifiers for the two NASes over $transport (${id_a:-none}, ${id_b:-none})" \
+        distinct_ids "$id_a" "$id_b"
+done
+no_conflicting_packet() { ! grep -qi 'conflicting packet' <<<"$fr_log"; }
+host_check "FreeRADIUS reported no conflicting packet (RFC 2865 3)" no_conflicting_packet
+only_id_0() { # Status-Server on the RadSec connection has Identifier 0, nothing else does
+    local lines
+    lines=$(grep -E 'Received [A-Za-z-]+ Id [0-9]+ from .*:2083 length' <<<"$fr_log") || return 1
+    grep -q 'Received Status-Server Id 0 ' <<<"$lines" \
+        && ! grep -Eq 'Received Status-Server Id [1-9]|Received Access-Request Id 0 ' <<<"$lines"
+}
+host_check "on the RadSec connection Identifier 0 is Status-Server's alone (RFC 6613 2.6.5)" only_id_0
 
 # Peer identity binding (scenarios 19-21), from usg-home's side: which rule
 # admitted or refused each peer. tracing renders a &str field as

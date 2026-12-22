@@ -3,10 +3,10 @@
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
+use crate::proxy::identifiers::IdentifierLease;
 use radius_proto::attributes::{Attribute, AttributeType, VendorSpecific};
 use radius_proto::auth::{
-    calculate_response_authenticator, decrypt_user_password, encrypt_user_password,
-    verify_response_authenticator,
+    calculate_response_authenticator, rekey_user_password, verify_response_authenticator,
 };
 use radius_proto::mppe::{MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY, generate_salts};
 use radius_proto::{MppeKeys, Packet, TunnelPassword, calculate_message_authenticator};
@@ -63,8 +63,9 @@ impl ProxyHandler {
     ///
     /// # Process
     /// 1. Check for proxy loops (count existing Proxy-State attributes)
-    /// 2. Generate unique Proxy-State attribute
-    /// 3. Add Proxy-State to request
+    /// 2. Take an Identifier that is free on the path to the home server; if
+    ///    there is none, fail without forwarding or caching anything
+    /// 3. Add a unique Proxy-State to the request
     /// 4. Re-encrypt User-Password (RFC 2865 §5.2) from the client secret to
     ///    the home server secret
     /// 5. Recompute Message-Authenticator (RFC 3579 §3.2) under the home
@@ -111,6 +112,18 @@ impl ProxyHandler {
             ));
         }
 
+        // The NAS's Identifier is unique only among that NAS's requests, so
+        // the forwarded request gets one of ours (RFC 2865 §2.3 step 2).
+        let nas_identifier = request.identifier;
+        let identifier = home_server.identifiers().allocate().ok_or_else(|| {
+            warn!(
+                source = %source,
+                home_server = %home_server.name,
+                "No free Identifier towards the home server; request not forwarded"
+            );
+            ProxyError::IdentifiersExhausted(home_server.name.clone())
+        })?;
+
         // Generate unique Proxy-State
         let proxy_state = generate_proxy_state_key();
 
@@ -118,6 +131,7 @@ impl ProxyHandler {
         let request = rewrite_request_for_home_server(
             request,
             proxy_state,
+            identifier.identifier(),
             &client_secret,
             home_server.secret(),
         )
@@ -130,11 +144,18 @@ impl ProxyHandler {
             );
         })?;
 
+        // Before the cache: a request that our Proxy-State takes over 4096
+        // octets can never be sent, so it must not wait there and hold an
+        // Identifier.
+        let request_data = request.encode()?;
+
         // Create cache entry. The link generation is read here, just before
         // the send below, so the retry manager can tell whether the link is
         // still on the connection this request went out on (RFC 6613 §2.6.1).
         let entry = ProxyCacheEntry {
             original_request: request.clone(),
+            nas_identifier,
+            identifier: Arc::clone(&identifier),
             original_source: source,
             home_server: home_server.clone(),
             sent_at: Instant::now(),
@@ -152,20 +173,33 @@ impl ProxyHandler {
         // `record_request` to balance, or `outstanding` would underflow.
         home_server.stats().record_request();
 
-        // Encode and send request to home server
-        let request_data = request.encode()?;
-        self.send_to_home_server(&request_data, &home_server)
+        self.send_leased(&request_data, &home_server, &identifier)
             .await?;
 
         debug!(
             source = %source,
             home_server = %home_server.name,
-            identifier = request.identifier,
+            identifier = nas_identifier,
+            upstream_identifier = request.identifier,
             proxy_state = ?proxy_state,
             "Request forwarded to home server"
         );
 
         Ok(proxy_state)
+    }
+
+    /// [`Self::send_to_home_server`] for a forwarded request, recording on its
+    /// lease whether the Identifier is now in flight.
+    pub(crate) async fn send_leased(
+        &self,
+        bytes: &[u8],
+        home_server: &HomeServer,
+        identifier: &IdentifierLease,
+    ) -> ProxyResult<()> {
+        identifier.mark_sent();
+        self.send_to_home_server(bytes, home_server)
+            .await
+            .inspect_err(|_| identifier.mark_settled())
     }
 
     /// Write one encoded packet to `home_server` over its transport: the
@@ -211,8 +245,9 @@ impl ProxyHandler {
     /// # Process
     /// 1. Extract our Proxy-State attribute (last one added)
     /// 2. Look up original request in cache
-    /// 3. Validate response authenticator (with home server secret)
-    /// 4. Remove our Proxy-State attribute
+    /// 3. Check that the Identifier is the forwarded request's, then validate
+    ///    the Response Authenticator (with home server secret)
+    /// 4. Remove our Proxy-State attribute and restore the NAS's Identifier
     /// 5. Re-encrypt MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4) and
     ///    Tunnel-Password (RFC 2868 §3.5) from the home server secret to the
     ///    client secret
@@ -305,6 +340,20 @@ impl ProxyHandler {
             return Err(ProxyError::CorrelationFailed);
         }
 
+        // RFC 2865 §3: the Identifier matches a reply to its request. A reply
+        // under another one matches no request we have outstanding, so it is
+        // discarded and a RadSec connection stays open (RFC 6613 §2.6.4).
+        if response.identifier != entry.original_request.identifier {
+            warn!(
+                home_server = %entry.home_server.name,
+                origin = %origin,
+                expected = entry.original_request.identifier,
+                identifier = response.identifier,
+                "Response Identifier is not the forwarded request's; dropping response"
+            );
+            return Err(ProxyError::CorrelationFailed);
+        }
+
         // RFC 2865 §3 / RFC 5080 §2.2.2: authenticate the reply under the
         // home server's secret and the NAS's Request Authenticator *before*
         // the entry is consumed, so a datagram with a guessed Proxy-State and
@@ -347,6 +396,9 @@ impl ProxyHandler {
             .remove(&proxy_state)
             .ok_or(ProxyError::CorrelationFailed)?;
 
+        // Answered: the Identifier is free once the entry is dropped.
+        entry.identifier.mark_settled();
+
         // Record statistics
         entry.home_server.stats().record_response();
 
@@ -363,6 +415,7 @@ impl ProxyHandler {
             home_server = %entry.home_server.name,
             code = ?response.code,
             identifier = response.identifier,
+            upstream_identifier = entry.original_request.identifier,
             "Response forwarded to NAS"
         );
 
@@ -426,13 +479,13 @@ impl std::fmt::Display for ResponseOrigin {
 /// the proxy to re-encrypt User-Password), so it keys both hops and only the
 /// secret changes; the response leg relies on this.
 ///
-/// 1. Append our Proxy-State (RFC 2865 §5.33), so the Message-Authenticator
-///    computed below covers it.
+/// 1. Append our Proxy-State (RFC 2865 §5.33) and set our Identifier (§2.3
+///    step 2), so the Message-Authenticator computed below covers both.
 /// 2. User-Password (RFC 2865 §5.2) is `MD5(secret || Request-Authenticator)`
-///    chained over the padded password: decrypt under the client secret,
-///    re-encrypt under the home server secret. A password that does not
-///    decrypt (bad framing, non-UTF-8 plaintext from a wrong client secret)
-///    fails the forward rather than sending the home server garbage.
+///    chained over the padded password, which is octets, not text: decrypt
+///    under the client secret, re-encrypt under the home server secret, with
+///    the padding kept. A value that is not 1 to 8 blocks of 16 octets fails
+///    the forward.
 ///    CHAP-Password (RFC 2865 §5.3) is `MD5(ident || password || challenge)`
 ///    with the challenge taken from CHAP-Challenge or the Request
 ///    Authenticator; it involves no shared secret, so it is forwarded as is,
@@ -444,10 +497,12 @@ impl std::fmt::Display for ResponseOrigin {
 pub(crate) fn rewrite_request_for_home_server(
     mut request: Packet,
     proxy_state: ProxyStateKey,
+    identifier: u8,
     client_secret: &[u8],
     home_secret: &[u8],
 ) -> ProxyResult<Packet> {
-    // 1. Proxy-State.
+    // 1. Identifier and Proxy-State.
+    request.identifier = identifier;
     request.add_attribute(
         Attribute::new(AttributeType::ProxyState as u8, proxy_state.to_vec()).map_err(|e| {
             ProxyError::Configuration(format!("Failed to create Proxy-State attribute: {}", e))
@@ -461,9 +516,13 @@ pub(crate) fn rewrite_request_for_home_server(
         .iter_mut()
         .filter(|a| a.attr_type == AttributeType::UserPassword as u8)
     {
-        let password = decrypt_user_password(&attr.value, client_secret, &request_authenticator)
-            .map_err(ProxyError::InvalidUserPassword)?;
-        attr.value = encrypt_user_password(&password, home_secret, &request_authenticator);
+        attr.value = rekey_user_password(
+            &attr.value,
+            client_secret,
+            home_secret,
+            &request_authenticator,
+        )
+        .map_err(ProxyError::InvalidUserPassword)?;
     }
 
     // 3. Message-Authenticator under the home server secret.
@@ -481,9 +540,11 @@ pub(crate) fn rewrite_request_for_home_server(
 /// 16 octets (`entry.original_request.authenticator`) serve both sides and only
 /// the secret changes.
 ///
-/// 1. Verify the Response Authenticator with the home server secret — before
-///    touching any attribute, since it covers the packet as received.
-/// 2. Remove the Proxy-State we appended.
+/// 1. Verify the Identifier and the Response Authenticator with the home
+///    server secret — before touching anything, since the authenticator covers
+///    the packet as received.
+/// 2. Restore the NAS's Identifier, which both authenticators computed below
+///    cover, and remove the Proxy-State we appended.
 /// 3. MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4.2) are encrypted with
 ///    `MD5(secret || Request-Authenticator || Salt)`, so they are opaque to the
 ///    NAS unless re-encrypted: decrypt under the home server secret, re-encrypt
@@ -503,7 +564,12 @@ pub(crate) fn rewrite_response_for_nas(
     let request_authenticator = &entry.original_request.authenticator;
 
     // 1. Authenticate the home server's reply.
-    if !verify_response_authenticator(&response, request_authenticator, entry.home_server.secret())
+    if response.identifier != entry.original_request.identifier
+        || !verify_response_authenticator(
+            &response,
+            request_authenticator,
+            entry.home_server.secret(),
+        )
     {
         warn!(
             home_server = %entry.home_server.name,
@@ -513,7 +579,8 @@ pub(crate) fn rewrite_response_for_nas(
         return Err(ProxyError::InvalidResponseAuthenticator);
     }
 
-    // 2. Remove our Proxy-State attribute from response
+    // 2. The NAS's Identifier back, our Proxy-State out.
+    response.identifier = entry.nas_identifier;
     let proxy_state = entry.proxy_state;
     response.attributes.retain(|attr| {
         !(attr.attr_type == AttributeType::ProxyState as u8 && attr.value == proxy_state)
@@ -760,7 +827,9 @@ fn recompute_message_authenticator(
 mod tests {
     use super::*;
     use crate::proxy::home_server::HomeServerConfig;
+    use crate::proxy::identifiers::test_lease;
     use radius_proto::Code;
+    use radius_proto::auth::{decrypt_user_password, encrypt_user_password};
     use radius_proto::mppe::encrypt_key;
     use std::time::Duration;
 
@@ -771,6 +840,9 @@ mod tests {
         0xaf,
     ];
     const PROXY_STATE: [u8; 16] = [0x50; 16];
+    /// The Identifier the NAS chose and the one the proxy forwards under.
+    const NAS_IDENTIFIER: u8 = 0x2a;
+    const UPSTREAM_IDENTIFIER: u8 = 7;
 
     fn test_keys() -> MppeKeys {
         MppeKeys {
@@ -782,7 +854,7 @@ mod tests {
     /// Cache entry for a request the proxy forwarded: the NAS's request plus our
     /// Proxy-State, authenticated by `REQUEST_AUTH`.
     fn create_test_entry(source: SocketAddr) -> ProxyCacheEntry {
-        let mut request = Packet::new(Code::AccessRequest, 7, REQUEST_AUTH);
+        let mut request = Packet::new(Code::AccessRequest, UPSTREAM_IDENTIFIER, REQUEST_AUTH);
         request
             .add_attribute(Attribute::string(AttributeType::UserName as u8, "testuser").unwrap());
         request.add_attribute(
@@ -790,6 +862,8 @@ mod tests {
         );
         ProxyCacheEntry {
             original_request: request,
+            nas_identifier: NAS_IDENTIFIER,
+            identifier: test_lease(UPSTREAM_IDENTIFIER),
             original_source: source,
             home_server: create_test_home_server(),
             sent_at: Instant::now(),
@@ -1212,7 +1286,7 @@ mod tests {
         let relayed = Packet::decode(&buf[..len]).unwrap();
 
         assert_eq!(relayed.code, Code::AccessAccept);
-        assert_eq!(relayed.identifier, 7);
+        assert_eq!(relayed.identifier, NAS_IDENTIFIER);
         assert!(verify_response_authenticator(
             &relayed,
             &REQUEST_AUTH,
@@ -1249,12 +1323,12 @@ mod tests {
     /// Message-Authenticator under the client secret (RFC 5080 §2.2.2 BlastRADIUS
     /// mitigation makes NASes send one on every Access-Request).
     fn nas_pap_request() -> Packet {
-        let mut request = Packet::new(Code::AccessRequest, 7, REQUEST_AUTH);
+        let mut request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
         request.add_attribute(Attribute::string(AttributeType::UserName as u8, "alice").unwrap());
         request.add_attribute(
             Attribute::new(
                 AttributeType::UserPassword as u8,
-                encrypt_user_password(&pap_password(), CLIENT_SECRET, &REQUEST_AUTH),
+                encrypt_user_password(pap_password(), CLIENT_SECRET, &REQUEST_AUTH).unwrap(),
             )
             .unwrap(),
         );
@@ -1268,7 +1342,7 @@ mod tests {
     /// EAP Access-Request from the NAS (an EAP-Response/Identity) with the
     /// Message-Authenticator RFC 3579 §3.2 mandates.
     fn nas_eap_request() -> Packet {
-        let mut request = Packet::new(Code::AccessRequest, 7, REQUEST_AUTH);
+        let mut request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
         request.add_attribute(Attribute::string(AttributeType::UserName as u8, "alice").unwrap());
         request.add_attribute(
             Attribute::new(
@@ -1305,15 +1379,17 @@ mod tests {
         let forwarded = rewrite_request_for_home_server(
             nas_request.clone(),
             PROXY_STATE,
+            UPSTREAM_IDENTIFIER,
             CLIENT_SECRET,
             HOME_SECRET,
         )
         .unwrap();
 
-        // Request Authenticator, identifier and attribute order are intact, with
-        // our Proxy-State appended last.
+        // Request Authenticator and attribute order are intact, the Identifier
+        // is ours and our Proxy-State is appended last.
         assert_eq!(forwarded.authenticator, REQUEST_AUTH);
-        assert_eq!(forwarded.identifier, nas_request.identifier);
+        assert_eq!(forwarded.identifier, UPSTREAM_IDENTIFIER);
+        assert_ne!(forwarded.identifier, nas_request.identifier);
         let mut expected_types = attribute_types(&nas_request);
         expected_types.push(AttributeType::ProxyState as u8);
         assert_eq!(attribute_types(&forwarded), expected_types);
@@ -1371,6 +1447,7 @@ mod tests {
         let forwarded = rewrite_request_for_home_server(
             nas_request.clone(),
             PROXY_STATE,
+            UPSTREAM_IDENTIFIER,
             CLIENT_SECRET,
             HOME_SECRET,
         )
@@ -1416,11 +1493,11 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_request_without_password_or_authenticator_only_adds_proxy_state() {
+    fn rewrite_request_without_password_or_authenticator_only_sets_identifier_and_proxy_state() {
         // CHAP: CHAP-Password is MD5(ident || password || challenge) and involves
         // no shared secret, so the proxy must forward it (and the challenge it is
         // bound to) untouched.
-        let mut nas_request = Packet::new(Code::AccessRequest, 9, REQUEST_AUTH);
+        let mut nas_request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
         nas_request.add_attribute(Attribute::string(AttributeType::UserName as u8, "bob").unwrap());
         let mut chap = vec![0x01];
         chap.extend_from_slice(&[0xc4; 16]);
@@ -1435,12 +1512,14 @@ mod tests {
         let forwarded = rewrite_request_for_home_server(
             nas_request.clone(),
             PROXY_STATE,
+            UPSTREAM_IDENTIFIER,
             CLIENT_SECRET,
             HOME_SECRET,
         )
         .unwrap();
 
         let mut expected = nas_request.clone();
+        expected.identifier = UPSTREAM_IDENTIFIER;
         expected.add_attribute(
             Attribute::new(AttributeType::ProxyState as u8, PROXY_STATE.to_vec()).unwrap(),
         );
@@ -1449,16 +1528,244 @@ mod tests {
 
     #[test]
     fn rewrite_request_rejects_malformed_user_password() {
-        let mut nas_request = Packet::new(Code::AccessRequest, 7, REQUEST_AUTH);
+        let mut nas_request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
         // RFC 2865 §5.2: the value is a whole number of 16-octet blocks.
         nas_request.add_attribute(
             Attribute::new(AttributeType::UserPassword as u8, vec![0xab; 20]).unwrap(),
         );
 
-        match rewrite_request_for_home_server(nas_request, PROXY_STATE, CLIENT_SECRET, HOME_SECRET)
-        {
+        match rewrite_request_for_home_server(
+            nas_request,
+            PROXY_STATE,
+            UPSTREAM_IDENTIFIER,
+            CLIENT_SECRET,
+            HOME_SECRET,
+        ) {
             Err(ProxyError::InvalidUserPassword(_)) => {}
             other => panic!("expected InvalidUserPassword, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// Both legs against packets computed outside this codebase: the forwarded
+    /// request and the relayed reply match octet for octet, including a
+    /// User-Password that is not UTF-8 and ends in a zero octet.
+    #[test]
+    fn both_legs_match_the_known_answer_vector() {
+        let mut lines = include_str!("../../testdata/proxy-hop.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'));
+        let mut text = || lines.next().expect("vector line").as_bytes().to_vec();
+        let (client_secret, home_secret) = (text(), text());
+        let mut octets = || hex::decode(text()).unwrap();
+        let proxy_state: ProxyStateKey = octets().try_into().unwrap();
+        let identifier = octets()[0];
+        let (from_nas, to_home, from_home, to_nas) = (octets(), octets(), octets(), octets());
+
+        let nas_request = Packet::decode(&from_nas).unwrap();
+        let nas_identifier = nas_request.identifier;
+        let forwarded = rewrite_request_for_home_server(
+            nas_request,
+            proxy_state,
+            identifier,
+            &client_secret,
+            &home_secret,
+        )
+        .unwrap();
+        assert!(forwarded.encode().unwrap() == to_home, "forwarded request");
+
+        let entry = ProxyCacheEntry {
+            original_request: forwarded,
+            nas_identifier,
+            identifier: test_lease(identifier),
+            home_server: Arc::new(
+                HomeServer::new(HomeServerConfig::udp(
+                    "127.0.0.1:11812",
+                    String::from_utf8(home_secret).unwrap(),
+                ))
+                .unwrap(),
+            ),
+            proxy_state,
+            client_secret: client_secret.into(),
+            ..create_test_entry("192.168.1.100:12345".parse().unwrap())
+        };
+        let relayed =
+            rewrite_response_for_nas(Packet::decode(&from_home).unwrap(), &entry).unwrap();
+        assert!(relayed.encode().unwrap() == to_nas, "relayed reply");
+    }
+
+    // ---- The proxy's own Identifiers ---------------------------------------
+
+    async fn test_handler() -> ProxyHandler {
+        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn receive(socket: &UdpSocket) -> Packet {
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+            .await
+            .expect("packet within 5 s")
+            .unwrap();
+        Packet::decode(&buf[..len]).unwrap()
+    }
+
+    /// A home server's reply to `request`: our Proxy-State echoed, signed.
+    fn answer(request: &Packet, code: Code, secret: &[u8]) -> Packet {
+        let mut reply = Packet::new(code, request.identifier, [0u8; 16]);
+        reply.add_attribute(request.attributes.last().unwrap().clone());
+        reply.authenticator =
+            calculate_response_authenticator(&reply, &request.authenticator, secret);
+        reply
+    }
+
+    /// RFC 2865 §3: two NASes use the same Identifier at the same time. The
+    /// home server sees two, and each NAS gets its own answer under the
+    /// Identifier it chose, whichever is answered first.
+    #[tokio::test]
+    async fn two_nases_with_the_same_identifier_do_not_collide() {
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let home_server = home_server_at(home.local_addr().unwrap());
+        let handler = test_handler().await;
+        let nas = [
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ];
+        let auths: [[u8; 16]; 2] = [rand::random(), rand::random()];
+        let secrets: [[u8; 16]; 2] = [rand::random(), rand::random()];
+        let mut forwarded = Vec::new();
+        for i in 0..2 {
+            handler
+                .forward_request(
+                    Packet::new(Code::AccessRequest, NAS_IDENTIFIER, auths[i]),
+                    nas[i].local_addr().unwrap(),
+                    Arc::clone(&home_server),
+                    secrets[i].to_vec(),
+                )
+                .await
+                .unwrap();
+            forwarded.push(receive(&home).await);
+        }
+        assert_ne!(forwarded[0].identifier, forwarded[1].identifier);
+
+        let codes = [Code::AccessReject, Code::AccessAccept];
+        for i in [1, 0] {
+            handler
+                .handle_response(
+                    answer(&forwarded[i], codes[i], HOME_SECRET),
+                    home_server.address,
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..2 {
+            let reply = receive(&nas[i]).await;
+            assert_eq!(reply.code, codes[i]);
+            assert_eq!(reply.identifier, NAS_IDENTIFIER);
+            assert!(verify_response_authenticator(
+                &reply,
+                &auths[i],
+                &secrets[i]
+            ));
+        }
+        assert_eq!(home_server.identifiers().available(), 256);
+    }
+
+    /// A request that no longer fits in 4096 octets with our Proxy-State is
+    /// refused without holding a cache entry or an Identifier.
+    #[tokio::test]
+    async fn a_request_too_large_to_forward_holds_nothing() {
+        let handler = test_handler().await;
+        let home_server = create_test_home_server();
+        let mut request = create_test_request();
+        while request.encode().unwrap().len() + 255 <= 4096 {
+            request.add_attribute(
+                Attribute::new(AttributeType::ReplyMessage as u8, vec![b'x'; 253]).unwrap(),
+            );
+        }
+        let room = 4096 - request.encode().unwrap().len();
+        if room > 2 {
+            request.add_attribute(
+                Attribute::new(AttributeType::ReplyMessage as u8, vec![b'x'; room - 2]).unwrap(),
+            );
+        }
+        handler
+            .forward_request(
+                request,
+                "192.168.1.100:12345".parse().unwrap(),
+                Arc::clone(&home_server),
+                CLIENT_SECRET.to_vec(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(handler.cache().len(), 0);
+        assert_eq!(home_server.stats().outstanding(), 0);
+        assert_eq!(home_server.identifiers().available(), 256);
+    }
+
+    /// With 256 requests waiting there is no Identifier for another: it is
+    /// refused with nothing sent, cached or counted, until one is answered.
+    #[tokio::test]
+    async fn forwarding_fails_closed_when_every_identifier_is_in_use() {
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let home_server = home_server_at(home.local_addr().unwrap());
+        let handler = test_handler().await;
+        let source: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let forward = || {
+            handler.forward_request(
+                create_test_request(),
+                source,
+                Arc::clone(&home_server),
+                CLIENT_SECRET.to_vec(),
+            )
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut last = None;
+        for _ in 0..256 {
+            forward().await.unwrap();
+            let request = receive(&home).await;
+            seen.insert(request.identifier);
+            last = Some(request);
+        }
+        assert_eq!(seen.len(), 256);
+
+        let err = forward().await.unwrap_err();
+        assert!(matches!(err, ProxyError::IdentifiersExhausted(_)), "{err}");
+        assert_eq!(handler.cache().len(), 256);
+        assert_eq!(home_server.stats().outstanding(), 256);
+        assert!(!home_server.has_capacity());
+        assert!(
+            home.try_recv(&mut [0u8; 64]).is_err(),
+            "nothing was forwarded"
+        );
+
+        let last = last.unwrap();
+        handler
+            .handle_response(
+                answer(&last, Code::AccessAccept, HOME_SECRET),
+                home_server.address,
+            )
+            .await
+            .unwrap();
+        forward().await.unwrap();
+        assert_eq!(receive(&home).await.identifier, last.identifier);
+    }
+
+    /// A reply with a valid Response Authenticator under another Identifier,
+    /// the NAS's included, matches no request of ours.
+    #[tokio::test]
+    async fn a_reply_under_another_identifier_is_dropped_and_the_entry_kept() {
+        let handler = test_handler().await;
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let home_addr = entry.home_server.address;
+        handler.cache().insert(entry).unwrap();
+        for identifier in [NAS_IDENTIFIER, UPSTREAM_IDENTIFIER + 1] {
+            let reply =
+                finalize_home_response(Packet::new(Code::AccessAccept, identifier, [0u8; 16]));
+            let err = handler.handle_response(reply, home_addr).await.unwrap_err();
+            assert!(matches!(err, ProxyError::CorrelationFailed), "{err}");
+            assert!(handler.cache().get(&PROXY_STATE).is_some());
         }
     }
 
@@ -1892,6 +2199,7 @@ mod tests {
             let forwarded = rewrite_request_for_home_server(
                 nas_pap_request(),
                 PROXY_STATE,
+                UPSTREAM_IDENTIFIER,
                 CLIENT_SECRET,
                 hs.secret(),
             )
@@ -2064,6 +2372,36 @@ mod tests {
             ));
         }
 
+        /// RFC 6613 §2.6.5: 255 requests at most, Identifier 0 kept for
+        /// Status-Server, and no request beyond that is accepted.
+        #[tokio::test]
+        async fn a_radsec_link_takes_255_requests_and_never_identifier_0() {
+            let handler = test_handler().await;
+            let hs = radsec_home_server("127.0.0.1:12083");
+            let forward = || {
+                handler.forward_request(
+                    create_test_request(),
+                    "192.168.1.100:12345".parse().unwrap(),
+                    Arc::clone(&hs),
+                    CLIENT_SECRET.to_vec(),
+                )
+            };
+            for _ in 0..255 {
+                let err = forward().await.unwrap_err();
+                assert!(matches!(err, ProxyError::LinkDown(_)), "{err}");
+            }
+            let err = forward().await.unwrap_err();
+            assert!(matches!(err, ProxyError::IdentifiersExhausted(_)), "{err}");
+            let cached: std::collections::HashSet<u8> = handler
+                .cache()
+                .get_timed_out(Duration::ZERO)
+                .iter()
+                .map(|e| e.original_request.identifier)
+                .collect();
+            assert_eq!(cached.len(), 255);
+            assert!(!cached.contains(&0));
+        }
+
         #[tokio::test]
         async fn link_response_with_a_malformed_missing_or_unknown_proxy_state_is_rejected() {
             // The link delivers any frame carrying a Proxy-State; the handler
@@ -2178,6 +2516,21 @@ mod tests {
             entry.home_server = Arc::clone(&hs);
             entry.sent_on_connection = Some(1);
             cache.insert(entry).unwrap();
+
+            // A reply that matches no outstanding request leaves the
+            // connection open (RFC 6613 §2.6.4).
+            let stray = home_response_under_radsec(Packet::new(
+                Code::AccessAccept,
+                UPSTREAM_IDENTIFIER + 1,
+                [0u8; 16],
+            ));
+            let err = handler
+                .handle_link_response(stray, Arc::clone(&hs), 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ProxyError::CorrelationFailed), "{err}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(link.connections(), 1, "a stray reply must not reset");
 
             // Signed under some other secret, delivered as if read off the link
             // on connection 1.

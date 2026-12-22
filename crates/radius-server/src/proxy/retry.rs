@@ -165,7 +165,7 @@ impl RetryManager {
         if entry.retry_count >= config.max_retries {
             warn!(
                 nas = %entry.original_source,
-                identifier = entry.original_request.identifier,
+                identifier = entry.nas_identifier,
                 retry_count = entry.retry_count,
                 max_retries = config.max_retries,
                 "Max retries exceeded, sending Access-Reject"
@@ -188,7 +188,8 @@ impl RetryManager {
 
         info!(
             nas = %entry.original_source,
-            identifier = entry.original_request.identifier,
+            identifier = entry.nas_identifier,
+            upstream_identifier = entry.original_request.identifier,
             retry_count = entry.retry_count,
             home_server = %entry.home_server.name,
             "Retrying timed-out request"
@@ -207,8 +208,8 @@ impl RetryManager {
         // Record timeout for old server
         entry.home_server.stats().record_timeout();
 
-        // RFC 6613 §2.6.1: "Clients MUST NOT retransmit RADIUS request packets
-        // over a given TCP connection"; a request on a connection that was
+        // RFC 6613 §2.6.1: a request MUST NOT be retransmitted over the TCP
+        // connection it was sent on; a request on a connection that was
         // broken or closed MAY go out over a new one. Over UDP every retry is
         // a retransmission. Over RadSec the request is written again only
         // when the link is down (the send then fails fast and the entry just
@@ -229,6 +230,7 @@ impl RetryManager {
             entry.sent_on_connection = home_server.link_generation();
         }
         let request_data = entry.original_request.encode()?;
+        let identifier = Arc::clone(&entry.identifier);
         cache.insert(entry)?;
 
         // In the cache ⇒ in flight, whatever the send below does (and
@@ -243,10 +245,10 @@ impl RetryManager {
             return Ok(());
         }
 
-        // Re-forward the request (keeping the same Proxy-State; it is already
-        // in the packet, as is the re-keying for the home server secret).
+        // Re-forward the same bytes: Identifier, Proxy-State and the re-keying
+        // for the home server secret are already in the packet.
         if let Err(e) = handler
-            .send_to_home_server(&request_data, &home_server)
+            .send_leased(&request_data, &home_server, &identifier)
             .await
         {
             debug!(
@@ -288,7 +290,7 @@ impl RetryManager {
     async fn send_reject(socket: &Arc<UdpSocket>, entry: &ProxyCacheEntry) -> ProxyResult<()> {
         let mut reject = Packet::new(
             Code::AccessReject,
-            entry.original_request.identifier,
+            entry.nas_identifier,
             entry.original_request.authenticator,
         );
 
@@ -319,7 +321,7 @@ impl RetryManager {
 
         info!(
             nas = %entry.original_source,
-            identifier = entry.original_request.identifier,
+            identifier = entry.nas_identifier,
             "Sent Access-Reject due to timeout"
         );
 
@@ -337,11 +339,14 @@ impl Drop for RetryManager {
 mod tests {
     use super::*;
     use crate::proxy::home_server::HomeServerConfig;
+    use crate::proxy::identifiers::test_lease;
     use radius_proto::auth::verify_response_authenticator;
     use std::net::SocketAddr;
     use std::time::Instant;
 
     const CLIENT_SECRET: &[u8] = b"test_secret";
+    /// The NAS's Identifier; the request goes upstream under 7.
+    const NAS_IDENTIFIER: u8 = 0x2a;
     const REQUEST_AUTH: [u8; 16] = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
         0x10,
@@ -431,6 +436,8 @@ mod tests {
             .add_attribute(Attribute::string(AttributeType::UserName as u8, "testuser").unwrap());
         ProxyCacheEntry {
             original_request: request,
+            nas_identifier: NAS_IDENTIFIER,
+            identifier: test_lease(7),
             original_source: source,
             home_server,
             sent_at: Instant::now(),
@@ -516,7 +523,7 @@ mod tests {
         );
         let reject = retry_to_exhaustion(home_server, 2).await;
         assert_eq!(reject.code, Code::AccessReject);
-        assert_eq!(reject.identifier, 7);
+        assert_eq!(reject.identifier, NAS_IDENTIFIER);
         assert!(verify_response_authenticator(
             &reject,
             &REQUEST_AUTH,
@@ -550,7 +557,7 @@ mod tests {
         );
         let reject = retry_to_exhaustion(home_server, 3).await;
         assert_eq!(reject.code, Code::AccessReject);
-        assert_eq!(reject.identifier, 7);
+        assert_eq!(reject.identifier, NAS_IDENTIFIER);
         assert!(
             verify_response_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
             "reject must verify under the NAS's shared secret"
@@ -681,6 +688,75 @@ mod tests {
         assert_eq!(home_server.stats().outstanding(), 1);
     }
 
+    /// RFC 2865 §4.1 / RFC 5080 §2.2.1: a retransmission is the same packet,
+    /// Identifier included, and the Identifier stays taken while the request
+    /// waits. Giving the request up returns it.
+    #[tokio::test]
+    async fn a_retry_resends_the_same_bytes_and_keeps_the_identifier() {
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let home_server = Arc::new(
+            HomeServer::new(HomeServerConfig::udp(
+                home.local_addr().unwrap().to_string(),
+                "home_secret",
+            ))
+            .unwrap(),
+        );
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 100));
+        let handler = Arc::new(
+            ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+        );
+        let config = RetryConfig {
+            max_retries: 2,
+            ..create_test_config()
+        };
+        let request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
+        let proxy_state = handler
+            .forward_request(
+                request,
+                nas.local_addr().unwrap(),
+                Arc::clone(&home_server),
+                CLIENT_SECRET.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(home_server.identifiers().available(), 255);
+
+        for _ in 0..2 {
+            let entry = cache.get(&proxy_state).unwrap();
+            RetryManager::handle_timeout(&cache, &handler, &config, entry)
+                .await
+                .unwrap();
+            assert_eq!(home_server.identifiers().available(), 255);
+        }
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let mut buf = [0u8; 4096];
+            let (len, _) = tokio::time::timeout(Duration::from_secs(5), home.recv_from(&mut buf))
+                .await
+                .expect("home server receives every transmission")
+                .unwrap();
+            frames.push(buf[..len].to_vec());
+        }
+        assert!(frames.iter().all(|f| *f == frames[0]), "same bytes");
+
+        let entry = cache.get(&proxy_state).unwrap();
+        RetryManager::handle_timeout(&cache, &handler, &config, entry)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
+            .await
+            .expect("Access-Reject within 5 s")
+            .unwrap();
+        let reject = Packet::decode(&buf[..len]).unwrap();
+        assert_eq!(reject.code, Code::AccessReject);
+        assert_eq!(reject.identifier, NAS_IDENTIFIER);
+        assert_eq!(home_server.identifiers().available(), 256, "given back");
+    }
+
     #[tokio::test]
     async fn send_reject_signs_with_client_secret() {
         // A loopback socket stands in for the NAS.
@@ -700,7 +776,7 @@ mod tests {
         let reject = Packet::decode(&buf[..len]).unwrap();
 
         assert_eq!(reject.code, Code::AccessReject);
-        assert_eq!(reject.identifier, 7);
+        assert_eq!(reject.identifier, NAS_IDENTIFIER);
         assert!(
             verify_response_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
             "reject must verify under the NAS's shared secret"

@@ -41,6 +41,9 @@
 //!     RoutingDecision::Local => {
 //!         // Authenticate locally
 //!     }
+//!     RoutingDecision::NoServer => {
+//!         // Drop; a retransmission may find a server
+//!     }
 //!     RoutingDecision::Reject => {
 //!         // Send Access-Reject
 //!     }
@@ -52,6 +55,7 @@ pub mod error;
 pub mod handler;
 pub mod health;
 pub mod home_server;
+pub mod identifiers;
 pub mod pool;
 #[cfg(feature = "tls")]
 pub mod radsec_client;
@@ -71,7 +75,7 @@ pub use home_server::{
 pub use pool::{HomeServerPool, HomeServerPoolConfig, LoadBalanceStrategy};
 pub use realm::{Realm, RealmConfig, RealmMatchConfig, RealmMatcher};
 pub use retry::{RetryConfig, RetryManager};
-pub use router::{Router, RoutingDecision};
+pub use router::{DefaultRoute, Router, RoutingDecision};
 pub use stats::{PoolStatSnapshot, ProxyStats, ServerHealthStats, ServerStatSnapshot};
 
 use serde::{Deserialize, Serialize};
@@ -104,8 +108,8 @@ pub struct ProxyConfig {
     pub realms: Vec<RealmConfig>,
 
     /// Default realm for unmatched requests
-    /// "local" = authenticate locally
-    /// pool name = proxy to that pool
+    /// "local" or absent = authenticate locally
+    /// pool name = proxy to that pool (compared exactly)
     #[serde(default)]
     pub default_realm: Option<String>,
 
@@ -214,6 +218,23 @@ impl ProxyConfig {
             return Err(ProxyError::Configuration(format!(
                 "Default realm '{}' is not 'local' and does not reference a valid pool",
                 default_realm
+            )));
+        }
+
+        // Earlier releases looked the name up among the realm entries and
+        // used that entry's pool. Where the two readings differ, refuse
+        // rather than send credentials to a pool the operator did not expect.
+        if let Some(default_realm) = &self.default_realm
+            && default_realm != "local"
+            && let Some(realm) = self
+                .realms
+                .iter()
+                .find(|r| &r.name == default_realm && &r.pool != default_realm)
+        {
+            return Err(ProxyError::Configuration(format!(
+                "Default realm '{}' names a pool, but the realm entry of the same name uses \
+                 pool '{}'; set default_realm to the pool that is meant and rename the entry",
+                default_realm, realm.pool
             )));
         }
 
@@ -460,6 +481,44 @@ mod tests {
             let err = validate_err(vec![realm("a", match_type, pattern)]);
             assert!(err.contains("pattern"), "{match_type}: {err}");
         }
+    }
+
+    /// `default_realm` names a pool. A realm entry of the same name with
+    /// another pool makes the value ambiguous and is refused.
+    #[test]
+    fn default_realm_names_a_pool() {
+        let config = |default: &str, realms| ProxyConfig {
+            default_realm: Some(default.to_string()),
+            ..with_realms(realms)
+        };
+        let same_name = |pool: &str| {
+            let mut entry = realm("home", "suffix", "usg.test");
+            entry.pool = pool.to_string();
+            vec![entry]
+        };
+        assert!(config("local", vec![]).validate().is_ok());
+        assert!(config("home", vec![]).validate().is_ok());
+        assert!(config("home", same_name("home")).validate().is_ok());
+
+        // A realm entry's name is not enough.
+        let entry = vec![realm("entry", "suffix", "usg.test")];
+        let err = config("entry", entry).validate().unwrap_err().to_string();
+        assert!(err.contains("does not reference a valid pool"), "{err}");
+
+        let mut ambiguous = config("home", same_name("other"));
+        let mut other = mixed_pool();
+        other.name = "other".to_string();
+        other.servers.truncate(1);
+        ambiguous.pools.push(other);
+        let err = ambiguous.validate().unwrap_err().to_string();
+        assert!(err.contains("realm entry of the same name"), "{err}");
+    }
+
+    #[test]
+    fn single_label_suffix_is_refused_naming_the_entry() {
+        let err = validate_err(vec![realm("edu-rule", "suffix", "edu")]);
+        assert!(err.contains("realm 'edu-rule'"), "{err}");
+        assert!(err.contains("RFC 7542"), "{err}");
     }
 
     /// The duplicate check compares every pair, not only neighbours.

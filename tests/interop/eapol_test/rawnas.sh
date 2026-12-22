@@ -1,6 +1,7 @@
 #!/bin/bash
 # Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
-# (scenario 15) and backend-tests.sh (scenarios 29 and 30). radclient and
+# (scenario 15), proxy-tests.sh (scenarios 31 to 33) and backend-tests.sh
+# (scenarios 29 and 30). radclient and
 # eapol_test never resend a request that was answered and cannot put
 # arbitrary octets in a string attribute, so these build, sign and send the
 # packets themselves (openssl for MD5 / HMAC-MD5) over a bash /dev/udp
@@ -60,6 +61,58 @@ response_auth_ok() {
     local want
     want=$({ unhex "${r:0:8}$2${r:40}"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')  # NOSONAR(S4790): RFC 2865 §3 / RFC 2866 §3 mandate MD5 for the Response Authenticator; interop test only
     [ "${r:8:32}" = "$want" ]
+}
+
+# access_request <id> <request authenticator hex> <attributes hex>: an
+# Access-Request whose last attribute is a Message-Authenticator (RFC 3579
+# §3.2) computed under $SECRET.
+access_request() {
+    local attrs
+    attrs="$3$(attr 80 00000000000000000000000000000000)"
+    local pkt
+    pkt=$(printf '01%02x%04x%s%s' "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
+    local mac
+    mac=$(unhex "$pkt" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
+    printf '%s%s' "${pkt:0:$((${#pkt} - 32))}" "$mac"
+}
+
+# message_auth_ok <reply hex> <request authenticator hex>: RFC 3579 §3.2 /
+# RFC 2869 §5.14: HMAC-MD5 under the secret over the reply with the Request
+# Authenticator in the header and its Message-Authenticator value zeroed.
+message_auth_ok() {
+    local r=$1 i=40 t l mac=
+    local zeroed=${r:0:8}$2
+    while [ "$i" -lt "${#r}" ]; do
+        t=${r:$i:2}; l=$((16#${r:$((i + 2)):2}))
+        if [ "$t" = 50 ]; then
+            mac=${r:$((i + 4)):32}
+            zeroed+=${r:$i:4}00000000000000000000000000000000
+        else
+            zeroed+=${r:$i:$((l * 2))}
+        fi
+        i=$((i + l * 2))
+    done
+    [ -n "$mac" ] || return 1
+    local want
+    want=$(unhex "$zeroed" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
+    [ "$mac" = "$want" ]
+}
+
+# user_password <request authenticator hex> <password hex>: the User-Password
+# attribute under $SECRET (RFC 2865 §5.2): c(i) = p(i) xor MD5(secret + c(i-1)),
+# c(0) the Request Authenticator, over the password padded with zero octets.
+user_password() {
+    local previous=$1 plain=$2 out='' key i j
+    while [ -z "$plain" ] || [ $((${#plain} % 32)) -ne 0 ]; do plain+='00'; done
+    for ((i = 0; i < ${#plain}; i += 32)); do
+        key=$({ printf '%s' "$SECRET"; unhex "$previous"; } | openssl dgst -md5 | awk '{print $NF}')  # NOSONAR(S4790): RFC 2865 §5.2 mandates MD5 for User-Password; interop test only
+        previous=
+        for ((j = 0; j < 32; j += 2)); do
+            previous+=$(printf '%02x' $((16#${plain:$((i + j)):2} ^ 16#${key:$j:2})))
+        done
+        out+=$previous
+    done
+    attr 2 "$out"
 }
 
 # accounting_request <id> <attributes hex>: an Accounting-Request (code 4)

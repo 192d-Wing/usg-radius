@@ -124,10 +124,10 @@ fn bench_password_crypto(c: &mut Criterion) {
     let authenticator = [0x42u8; 16];
 
     group.bench_function("encrypt", |b| {
-        b.iter(|| black_box(encrypt_user_password(password, secret, &authenticator)));
+        b.iter(|| black_box(encrypt_user_password(password, secret, &authenticator).unwrap()));
     });
 
-    let encrypted = encrypt_user_password(password, secret, &authenticator);
+    let encrypted = encrypt_user_password(password, secret, &authenticator).unwrap();
     group.bench_function("decrypt", |b| {
         b.iter(|| black_box(decrypt_user_password(&encrypted, secret, &authenticator)));
     });

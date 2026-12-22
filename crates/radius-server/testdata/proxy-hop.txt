@@ -1,0 +1,14 @@
+# One exchange through the proxy, computed outside this codebase (Python hashlib
+# and hmac) from RFC 2865 sections 3 and 5.2 and RFC 3579 section 3.2. The
+# User-Password is 22 octets, is not UTF-8 and ends in a zero octet.
+# Lines: NAS secret; home server secret; Proxy-State (hex); forwarded Identifier
+# (hex); then in hex the NAS's request, the forwarded request, the home server's
+# reply and the relayed reply.
+nas-side-secret
+home-side-secret
+50505050505050505050505050505050
+07
+012a0055a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010d7540686f6d652e746573740222525d03f581f7fb61009cfe43d58342f04e67ae55d830b7680ed53108006780045012e1db31a55f228ef91eef61966eee8421
+01070067a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010d7540686f6d652e746573740222225810fe79a4660aa7fee48beb1b0f0f701c0df1d6c26f8b8afaeafdc228657b50129934099924de582e5e49b134205f1c48211250505050505050505050505050505050
+020700413e8be918d63b77a799f43c2e4e4817275012a15b337e0bdc0171d28b13a57200d549120977656c636f6d65211250505050505050505050505050505050
+022a002f2d4333625e8259b8f91df5ec8c8647d850124aa8f095b1b97b6b4280f93d09a7b003120977656c636f6d65

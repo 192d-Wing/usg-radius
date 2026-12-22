@@ -177,7 +177,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - `transport: "radsec"` needs a binary built with the `tls` cargo feature (the release binary and the container image are).
 - A RadSec home server needs a `tls` block with all four paths/names non-empty and a `server_name` that parses as a DNS name or IP address; a `tls` block on a UDP home server is an error.
 - `secret` is required for UDP and rejected for RadSec.
-- `max_outstanding` must be ≤ 255 for a RadSec home server: one TCP connection carries at most 256 outstanding requests, one Identifier being reserved for the watchdog (RFC 6613 §2.6, §2.6.5).
+- `max_outstanding` must be ≤ 255 for a RadSec home server: one TCP connection carries at most 256 outstanding requests, and Identifier 0 is reserved for the watchdog (RFC 6613 §2.6, §2.6.5).
 - `health_check.enabled` must be `true` when any home server uses RadSec: the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection.
 - `tls.revocation` is validated like the other `revocation` blocks (a binary without the `revocation` feature refuses it).
 
@@ -190,9 +190,38 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up the retry manager waits for the deadline; if the link is down or has reconnected the request is resent on the new connection. After `retry.max_retries` the NAS receives the signed Access-Reject as today.
 - **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent by the retry manager on its next tick; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down.
 - **Watchdog**: Status-Server probes travel over the same connection (see [Health Checks](#health-checks)); after two consecutive unanswered probes the link closes the connection and reconnects (RFC 3539 §3.4). There is no TCP keepalive, so this is also how a half-dead peer is detected (`2 × health_check.interval + health_check.timeout`).
-- **Identifiers**: the link tracks the Identifiers in flight on the current connection and the probe takes one that is free. NAS Identifiers are otherwise forwarded unchanged (as over UDP), so a request arriving while a probe is pending may still carry the probe's Identifier, and two NASes sending the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6 — a known gap; correlation on the proxy side is by Proxy-State and unaffected).
+- **Identifiers**: forwarded requests use Identifiers 1 to 255 of the connection and the probe always uses 0 (RFC 6613 §2.6.5); see [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 - **CoA / Disconnect from the home server** down the connection is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (RFC 6614 §2.5); the proxy does not relay dynamic authorization to the NAS.
 - **Logs**: `RadSec link established` (server, address, TLS version, suite, key-exchange group) and `RadSec link lost` (server, address, reason, frames dropped) at `info`. Neither line carries frame bytes or key material.
+
+#### Identifiers on the Upstream Hop
+
+*(Unreleased; before, the NAS's Identifier was forwarded unchanged and two
+NASes using the same one collided at the home server.)* A home server tells
+requests from one address and port apart by their Identifier (RFC 2865 §3).
+The proxy sends the requests of many NASes from one UDP socket or RadSec
+connection, so it gives each forwarded request an Identifier of its own and
+puts the NAS's Identifier back in the reply. The Request Authenticator is not
+changed.
+
+- A home server address on UDP has 256 Identifiers, shared by every pool that
+  lists it. A RadSec connection has 255; 0 is for Status-Server.
+- A retransmission by the proxy is the same packet with the same Identifier.
+- A reply must carry the forwarded request's Identifier and a valid Response
+  Authenticator. One with another Identifier is dropped, and the request keeps
+  waiting for the right one.
+- A pool skips a server without a free Identifier if it has another one.
+- **When no server of the pool has one** the request is not forwarded, not
+  answered and not authenticated locally, and the log has `No available
+  servers in pool`. The NAS's retransmission is tried again. The same applies
+  when every server is down or at its `max_outstanding`, and when the
+  `max_outstanding` of the `proxy` block is reached.
+- On RadSec, an Identifier whose request got no reply stays out of use for up
+  to 60 s, because the home server may still answer it. A late reply or a new
+  connection frees it.
+- A UDP home server's `max_outstanding` above 256 has no effect beyond 256 and
+  is warned about at startup. List the home server under a second address or
+  use more servers if 256 requests in flight are not enough.
 
 Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s in its template): the probe is what keeps the connection warm, and an idle close costs the next request a `retry_interval` of latency.
 
@@ -237,20 +266,21 @@ their meaning (`\d` is not `\D`), and a pattern that must be case-sensitive
 can opt out with `(?-i)`, for example `"(?-i)^CORP$"`. A regex matches
 anywhere in the realm unless it is anchored, so `example\.com$` also matches
 `evilexample.com`: always anchor with `^...$`, and write
-`"(^|\\.)example\\.com$"` for a domain and its subdomains (or use a `suffix`
-rule, which is label-aligned). Write patterns in ASCII and do not name
-non-ASCII code points through escapes: `\x{212A}` (KELVIN SIGN) folds onto
-`k` under the regex engine's Unicode case rules, so `"^\\x{212A}orp\\.example$"`
-matches `korp.example`.
+`"^(.*\\.)?example\\.com$"` for a domain and its subdomains (or use a `suffix`
+rule, which is label-aligned). A pattern that is not anchored at both ends
+still loads and keeps its meaning; the server logs a warning at startup that
+names the realm entry *(unreleased)*. Write patterns in ASCII. One that names a
+code point above U+007F through an escape, such as `\x{212A}` (KELVIN SIGN),
+is refused *(unreleased)*, because it would match ASCII realms under the regex
+engine's Unicode case rules.
 
 **Non-ASCII realms and IDN.** A realm is compared only if it is 1–253 octets
 of printable ASCII. A realm with a non-ASCII byte (a U-label such as
 `bücher.example`), a control character or a space matches **no rule, not even
 a catch-all regex such as `.*`**, and takes the `default_realm` path, which
 is local authentication when `default_realm` is unset or `"local"`. On a
-proxy-only node, set `default_realm` to the pool such realms are meant for
-and give a realm entry the same `name`: validation checks `default_realm`
-against pool names, but routing looks it up among realm entry names.
+proxy-only node, set `default_realm` to the pool such realms are meant for (see
+[Default Realm](#default-realm)).
 *(Unreleased; before, a catch-all regex forwarded them.)* Internationalized
 realms are supported as A-labels only (`xn--bcher-kva.example`), in the rule
 and in the User-Name; the proxy does not convert U-labels to A-labels. RFC
@@ -259,10 +289,13 @@ local restriction; it keeps Unicode look-alikes (U+212A KELVIN SIGN, U+017F
 LONG S) from folding onto ASCII realms.
 
 **Single-label rules.** RFC 7542 §3 forbids routing on a single label such as
-a top-level domain. The proxy still accepts `suffix` patterns like `edu` or
-`.edu` and TLD-wide regexes; the eduroam rule `"^.*\\.edu$"` in
-`examples/proxy_config.json` is one. Prefer a rule for the partner's own
-domain (`example.edu`).
+a top-level domain, so `suffix` patterns need at least two labels: `edu` and
+`.edu` are refused *(unreleased)*. Write the partner's own domain
+(`example.edu`), or send everything else to a roaming federation with
+`default_realm`. `exact` rules may have one label, because they also match the
+`DOMAIN\user` form; such a rule also routes `user@DOMAIN`, which RFC 7542 §3
+forbids. The proxy cannot tell which realms a regex covers, so a
+TLD-wide regex such as `"^.*\\.edu$"` still loads; do not use one.
 
 **Refused at load.** `ProxyConfig` validation (at startup and with
 `--validate`) refuses:
@@ -270,6 +303,11 @@ domain (`example.edu`).
 - an empty pattern of any type (an empty `suffix` would match every realm);
 - non-ASCII or control bytes in any pattern, and spaces in `exact` and
   `suffix` patterns (write IDN realms as A-labels);
+- a `suffix` pattern with fewer than two labels or with an empty label (`edu`,
+  `.edu`, `a..edu`);
+- a `regex` pattern that names a code point above U+007F through an escape;
+- a `default_realm` that is neither `"local"` nor a pool name, or that names a
+  pool while a realm entry of the same `name` uses a different pool;
 - `@` in an `exact` or `suffix` pattern: the realm is taken after the last
   `@`, so such a rule could never match (write `example.com`, not
   `@example.com`);
@@ -284,12 +322,29 @@ The error names the realm entry and never repeats the pattern, for example
 A configuration that loaded on an earlier release may need these entries
 fixed before it starts.
 
+### Default Realm
+
+`default_realm` decides what happens to a request whose realm matches no rule,
+or that has no realm:
+
+- `"local"` or absent: authenticate locally;
+- a **pool name**, compared exactly: proxy to that pool, with the User-Name
+  unchanged (`strip_realm` belongs to a realm entry, and none matched).
+
+*(Unreleased; before, the value was checked against pool names but looked up
+among realm entry names, so a pool without a realm entry of the same name
+rejected every such request.)*
+
 ### Username Formats
 
 The proxy supports two standard username formats:
 
 - **Suffix format**: `user@realm` (RFC 2865)
 - **Prefix format**: `REALM\user` (Windows domain format)
+
+The suffix format is tried first. A User-Name that ends in `@` has no suffix
+realm, so `DOM\user@` has the realm `DOM` and the user part `user@`; routing
+and stripping agree on this *(unreleased)*.
 
 ### Realm Stripping
 
@@ -675,7 +730,7 @@ Automatic health monitoring using RFC 5997 Status-Server packets:
 
 **How It Works**:
 
-1. Background task sends Status-Server (RFC 5997) packets at configured intervals, each with a random Request Authenticator and a Message-Authenticator computed under that home server's secret (the fixed `"radsec"` for a RadSec home server). Over UDP each probe uses an ephemeral socket and a random Identifier; over RadSec the probe travels on the home server's persistent TLS connection with an Identifier that is free on that connection
+1. Background task sends Status-Server (RFC 5997) packets at configured intervals, each with a random Request Authenticator and a Message-Authenticator computed under that home server's secret (the fixed `"radsec"` for a RadSec home server). Over UDP each probe uses an ephemeral socket and a random Identifier; over RadSec the probe travels on the home server's persistent TLS connection with Identifier 0, which no forwarded request uses
 2. Counts the probe as healthy only if the reply carries the same Identifier, its Response Authenticator (and Message-Authenticator, when present) verifies under the home server's secret, and its code is Access-Accept, Accounting-Response (accounting-port home servers) or Access-Reject (which RFC 5997 §4.2 permits). Over UDP the reply must also come from the probed address; over RadSec the TLS peer authentication stands in for that check. Any other datagram is skipped and the probe fails only when its deadline passes without a verified reply
 3. Tracks consecutive failures and successes per server
 4. Automatically transitions server states: Up ↔ Down ↔ Dead
@@ -740,12 +795,12 @@ Results:
 
 The proxy implementation follows:
 
-- **RFC 2865**: RADIUS protocol (Proxy-State handling, User-Password re-encryption per hop)
-- **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(unreleased)*; U-label realms match no rule, single-label rules are accepted, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
+- **RFC 2865**: RADIUS protocol (Proxy-State handling, an Identifier of the proxy's own per forwarded request, User-Password re-encrypted per hop as octets, 128 at most)
+- **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(unreleased)*; U-label realms match no rule, single-label `suffix` rules are refused, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
 - **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, Tunnel-Password and Message-Authenticator re-keyed per hop
 - **RFC 5997**: Status-Server probes to home servers; Status-Server to the proxy answered locally, never forwarded
 - **RFC 6614**: RadSec to `transport: "radsec"` home servers (TLS 1.3, mutual certificates, fixed `"radsec"` secret, `Length`-delimited packets, CoA/Disconnect NAK with Error-Cause 406)
-- **RFC 6613 / RFC 3539**: connection rules on those links (no retransmission over a connection, close on protocol violation, Status-Server watchdog, Identifier tracking); NAS Identifiers are forwarded unchanged (known gap, RFC 6613 §2.6)
+- **RFC 6613 / RFC 3539**: connection rules on those links (no retransmission over a connection, close on protocol violation, Status-Server watchdog on the reserved Identifier 0, at most 255 requests in flight)
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for the statement of record.
 

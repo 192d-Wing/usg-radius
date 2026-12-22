@@ -20,8 +20,8 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; event times ignore Acct-Delay-Time; the NAS is identified by source address and PostgreSQL sessions by Acct-Session-Id alone; Accounting-On closes no sessions; exports remain library API
-- ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
-- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
+- ⚠️ The proxy runs only under the `udp-insecure` NAS listener and does not verify the home server's Message-Authenticator on a proxied response
+- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
@@ -154,27 +154,11 @@ printable ASCII (U-labels, controls, spaces) match no rule and take
 `evilexample.com` no longer reaches the `example.com` pool. The User-Name is
 forwarded unchanged. Configuration load refuses empty, non-ASCII / control
 and `@`-bearing patterns and rules or names that differ only in case.
-Interop scenarios 3a–3b. Follow-ups:
+Interop scenarios 3a–3b. Also done (unreleased): `default_realm` names a pool
+in validation and routing; `DOM\user@` is routed and stripped on the same
+split; single-label `suffix` patterns and regex escapes above U+007F are
+refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
-- `default_realm` is validated against pool names but looked up among realm
-  entry names, exactly (case-sensitively): a value that names a pool but no
-  realm entry, or names an entry in another case (`"FreeRADIUS.test"` for an
-  entry `freeradius.test`), loads and then rejects every request that falls
-  to it. Validate and look it up the same way
-- `extract_realm` and `strip_realm` disagree on `DOM\user@`: routing uses
-  the prefix realm `DOM`, while stripping cuts at the last `@` and forwards
-  `DOM\user`. Derive the stripped name from the same split that chose the
-  realm
-- Regex realm rules are not anchored for the operator (`example\.com$` also
-  matches `evilexample.com`); the proxy guide tells operators to anchor.
-  Consider anchoring implicitly or warning at load on an unanchored pattern
-- Refuse single-label (TLD) `suffix` rules such as `edu` or `.edu`, which
-  RFC 7542 §3 forbids routing on (keep `exact`, which also serves the
-  `DOMAIN\user` prefix form), and update the `^.*\.edu$` example in
-  `examples/proxy_config.json` to a two-label rule
-- Refuse regex patterns that name a code point above U+007F through an
-  escape (`\x{...}`, `\u...`), which folds onto ASCII realms under the
-  case-insensitive matcher (QA-001); documented today
 - Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
   without Unicode case folding
 
@@ -306,8 +290,11 @@ Interop scenarios 3a–3b. Follow-ups:
   peer's password, and the packet and cached-reply buffers on RadSec hops
 - [ ] Read secrets from files (for example a `password_file` key) instead of
   the environment, and protect against core dumps and swap
-- [ ] Re-encrypt a proxied User-Password as octets, so that passwords that are
+- [x] Re-encrypt a proxied User-Password as octets, so that passwords that are
   not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
+  (unreleased; interop scenario 33)
+- [ ] Verify the home server's Message-Authenticator on proxied responses
+  before re-signing them (RFC 3579 §3.2)
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
   key held in `Zeroizing` instead of SHA-256(user, password)
 - [ ] Readiness tied to backend health (today the backend is checked only at
@@ -1546,7 +1533,7 @@ let config = RevocationConfig::disabled();
 - [x] TLS 1.3 support (TLS 1.2 intentionally excluded by the FIPS posture; ML-KEM-1024-only key exchange)
 - [x] Certificate-based authentication (NAS client certificate is the authenticated identity)
 - [x] RADIUS over TLS (RadSec) on 2083/tcp, default transport for config files
-- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (unreleased): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog, Identifier tracking, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
+- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (unreleased): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
 - [ ] DTLS support (RFC 7360) - **not shipped**
 - [x] Perfect Forward Secrecy (ephemeral ML-KEM key exchange)
 
@@ -1558,7 +1545,7 @@ let config = RevocationConfig::disabled();
 - [ ] Certificate pinning / fingerprint trust - **not shipped** (inbound and outbound)
 - [x] CRL/OCSP checks on NAS certificates (`radsec.revocation`, v0.12.0) and on home-server certificates (`proxy.pools[].servers[].tls.revocation`, unreleased)
 
-**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, Identifier rewriting on the proxy's upstream hop (RFC 6613 §2.6), proxying under the inbound RadSec listener, TCP keepalive on outbound links, revocation fetches off the handshake path
+**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, proxying under the inbound RadSec listener, TCP keepalive on outbound links, revocation fetches off the handshake path
 
 ---
 

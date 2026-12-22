@@ -7,13 +7,16 @@ use crate::cache::{
 use crate::config::{AccountingPort, AccountingPortMode, Config};
 use crate::log_escape::LogEscaped;
 use crate::proxy::ProxyConfig;
+use crate::proxy::error::ProxyError;
 use crate::proxy::handler::ProxyHandler;
+use crate::proxy::home_server::HomeServerTransport;
+use crate::proxy::identifiers::UdpIdentifiers;
 use crate::proxy::pool::HomeServerPool;
 #[cfg(feature = "tls")]
 use crate::proxy::radsec_client::{LinkParams, LinkResponse, spawn_link};
 use crate::proxy::realm::Realm;
 use crate::proxy::retry::RetryManager;
-use crate::proxy::router::{Router, RoutingDecision};
+use crate::proxy::router::{DefaultRoute, Router, RoutingDecision};
 use crate::ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use radius_proto::accounting::{AccountingError, AcctStatusType};
 use radius_proto::attributes::{Attribute, AttributeType};
@@ -286,6 +289,12 @@ pub enum ServerError {
     /// where it happened, and never carries user names or store text here.
     #[error("accounting record not stored")]
     AccountingNotStored,
+    /// The proxy has no room for the request now (its cache is full, no server
+    /// of the pool is up with room, or every Identifier towards the home
+    /// server is in use), so nothing was forwarded and no reply is sent. A
+    /// retransmission is tried again.
+    #[error("proxy at capacity; request not forwarded")]
+    ProxyAtCapacity,
 }
 
 /// The authorization attributes of an accepted user could not be read (a
@@ -1052,13 +1061,15 @@ impl RadiusServer {
 
         // Create home server pools
         let mut pools = std::collections::HashMap::new();
+        let mut udp_identifiers = UdpIdentifiers::default();
         for pool_config in &proxy_config.pools {
-            let pool = HomeServerPool::new(pool_config.clone()).map_err(|e| {
-                ServerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Failed to create pool '{}': {}", pool_config.name, e),
-                ))
-            })?;
+            let pool = HomeServerPool::with_identifiers(pool_config.clone(), &mut udp_identifiers)
+                .map_err(|e| {
+                    ServerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Failed to create pool '{}': {}", pool_config.name, e),
+                    ))
+                })?;
             pools.insert(pool_config.name.clone(), Arc::new(pool));
         }
 
@@ -1088,7 +1099,21 @@ impl RadiusServer {
         }
 
         // Create router
-        let router = Router::new(realms, proxy_config.default_realm.clone());
+        let default_route = match proxy_config.default_realm.as_deref() {
+            None | Some("local") => DefaultRoute::Local,
+            Some(name) => DefaultRoute::Pool(
+                pools
+                    .get(name)
+                    .ok_or_else(|| {
+                        ServerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("Default realm '{name}' does not name a pool"),
+                        ))
+                    })?
+                    .clone(),
+            ),
+        };
+        let router = Router::new(realms, default_route);
 
         // Create proxy cache
         let cache_ttl = Duration::from_secs(proxy_config.cache_ttl);
@@ -1132,6 +1157,15 @@ impl RadiusServer {
         for pool in pools.values() {
             all_pools.push(Arc::clone(pool));
             for server in &pool.servers {
+                // One UDP socket has 256 Identifiers per home server.
+                if server.transport() == HomeServerTransport::Udp && server.max_outstanding > 256 {
+                    warn!(
+                        server = %server.name,
+                        max_outstanding = server.max_outstanding,
+                        "max_outstanding is above 256; at most 256 requests can be in flight to \
+                         one UDP home server (one Identifier each, RFC 2865 §3)"
+                    );
+                }
                 all_servers.push(Arc::clone(server));
             }
         }
@@ -1142,8 +1176,6 @@ impl RadiusServer {
         // every link arrive on one bounded channel that `run` drains.
         #[cfg(feature = "tls")]
         let link_responses = {
-            use crate::proxy::home_server::HomeServerTransport;
-
             let (link_tx, link_rx) =
                 tokio::sync::mpsc::channel::<LinkResponse>(proxy_config.max_outstanding.max(1));
             let mut any_link = false;
@@ -1662,7 +1694,14 @@ impl RadiusServer {
                     // AuthResult::Discard: nothing on the wire, and nothing
                     // cached, so retransmissions are dropped as well.
                     Err(ServerError::Discarded) => return Ok(None),
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // Never forwarded, so no reply can come: let the
+                        // NAS's retransmission be processed (RFC 5080 §2.2.2).
+                        if matches!(e, ServerError::ProxyAtCapacity) {
+                            config.request_cache.release(&fingerprint, &digest);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             Code::AccountingRequest => {
@@ -1813,10 +1852,15 @@ impl RadiusServer {
                         .await
                         .map_err(|e| {
                             warn!("Proxy forwarding failed: {}", e);
-                            ServerError::Io(std::io::Error::other(format!(
-                                "Proxy forwarding failed: {}",
-                                e
-                            )))
+                            match e {
+                                ProxyError::CacheFull(_) | ProxyError::IdentifiersExhausted(_) => {
+                                    ServerError::ProxyAtCapacity
+                                }
+                                e => ServerError::Io(std::io::Error::other(format!(
+                                    "Proxy forwarding failed: {}",
+                                    e
+                                ))),
+                            }
                         })?;
 
                     // Return empty response - actual response will come from proxy handler
@@ -1827,6 +1871,9 @@ impl RadiusServer {
                     return Err(ServerError::Io(std::io::Error::other(
                         "Request forwarded to proxy - response will be sent asynchronously",
                     )));
+                }
+                RoutingDecision::NoServer => {
+                    return Err(ServerError::ProxyAtCapacity);
                 }
                 RoutingDecision::Reject => {
                     // Reject immediately
@@ -2916,7 +2963,10 @@ mod tests {
             .await
             .expect("a correctly signed request is forwarded")
             .unwrap();
-        assert_eq!(Packet::decode(&buf[..len]).unwrap().identifier, 3);
+        assert_eq!(
+            Packet::decode(&buf[..len]).unwrap().authenticator,
+            signed.authenticator
+        );
     }
 
     #[tokio::test]
@@ -2953,7 +3003,7 @@ mod tests {
         request.add_attribute(
             Attribute::new(
                 AttributeType::UserPassword as u8,
-                encrypt_user_password(&password, nas_secret.as_bytes(), &request_auth),
+                encrypt_user_password(&password, nas_secret.as_bytes(), &request_auth).unwrap(),
             )
             .unwrap(),
         );
@@ -2973,7 +3023,7 @@ mod tests {
                 .unwrap();
         assert_ne!(upstream.port(), proxy_addr.port());
         let forwarded = Packet::decode(&buf[..len]).unwrap();
-        assert_eq!(forwarded.identifier, 42);
+        assert_ne!(forwarded.identifier, 42, "the proxy's own Identifier");
         assert_eq!(forwarded.authenticator, request_auth);
         let pw = forwarded
             .find_attribute(AttributeType::UserPassword as u8)
@@ -2991,7 +3041,7 @@ mod tests {
             .clone();
 
         // Home server answers, echoing Proxy-State, signed with its secret.
-        let mut accept = Packet::new(Code::AccessAccept, 42, [0u8; 16]);
+        let mut accept = Packet::new(Code::AccessAccept, forwarded.identifier, [0u8; 16]);
         accept.add_attribute(
             Attribute::string(AttributeType::ReplyMessage as u8, "welcome").unwrap(),
         );
@@ -3029,6 +3079,93 @@ mod tests {
                 .unwrap(),
             "welcome"
         );
+    }
+
+    /// A request the proxy has no room for gets no reply and is not
+    /// authenticated locally. It must not stay in the request cache either:
+    /// the NAS's retransmission is forwarded once there is room. Here the
+    /// proxy as a whole is full.
+    #[tokio::test]
+    async fn a_request_refused_by_a_full_proxy_is_forwarded_when_retransmitted() {
+        refused_then_forwarded(|proxy| proxy.max_outstanding = 1).await;
+    }
+
+    /// The same when the pool's only home server is at its own limit, so the
+    /// router finds no server.
+    #[tokio::test]
+    async fn a_request_refused_by_a_full_home_server_is_forwarded_when_retransmitted() {
+        refused_then_forwarded(|proxy| proxy.pools[0].servers[0].max_outstanding = 1).await;
+    }
+
+    async fn refused_then_forwarded(limit: impl FnOnce(&mut ProxyConfig)) {
+        use radius_proto::auth::{
+            calculate_response_authenticator, generate_request_authenticator,
+        };
+
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let nas_secret = random_secret_hex();
+        let home_secret = random_secret_hex();
+        let mut config = proxy_config(home.local_addr().unwrap(), 0, &nas_secret, &home_secret);
+        limit(config.proxy.as_mut().unwrap());
+        let server = proxy_server(config).await.unwrap();
+        let proxy_addr = server.local_addr().unwrap();
+        tokio::spawn(async move { server.run().await });
+
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let request = |id: u8| {
+            let mut request =
+                Packet::new(Code::AccessRequest, id, generate_request_authenticator());
+            request.add_attribute(
+                Attribute::string(AttributeType::UserName as u8, "alice@home.test").unwrap(),
+            );
+            request.add_attribute(
+                Attribute::string(AttributeType::NasIdentifier as u8, "nas").unwrap(),
+            );
+            // CHAP-Password: any 17 octets, the proxy does not check them.
+            request.add_attribute(
+                Attribute::new(AttributeType::ChapPassword as u8, vec![0xc4; 17]).unwrap(),
+            );
+            request.encode().unwrap()
+        };
+        let mut buf = vec![0u8; 4096];
+        nas.send_to(&request(1), proxy_addr).await.unwrap();
+        let (len, upstream) =
+            tokio::time::timeout(Duration::from_secs(5), home.recv_from(&mut buf))
+                .await
+                .expect("the first request is forwarded")
+                .unwrap();
+        let first = Packet::decode(&buf[..len]).unwrap();
+
+        let second = request(2);
+        nas.send_to(&second, proxy_addr).await.unwrap();
+        for socket in [&home, &nas] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf))
+                    .await
+                    .is_err(),
+                "neither forwarded nor answered"
+            );
+        }
+
+        let mut accept = Packet::new(Code::AccessAccept, first.identifier, [0u8; 16]);
+        accept.add_attribute(first.attributes.last().unwrap().clone());
+        accept.authenticator =
+            calculate_response_authenticator(&accept, &first.authenticator, home_secret.as_bytes());
+        home.send_to(&accept.encode().unwrap(), upstream)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
+            .await
+            .expect("the first request is answered")
+            .unwrap();
+
+        nas.send_to(&second, proxy_addr).await.unwrap();
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), home.recv_from(&mut buf))
+            .await
+            .expect("the retransmission is forwarded")
+            .unwrap();
+        assert_eq!(buf[4..20], second[4..20], "the second request");
+        assert!(len > 20);
     }
 
     // --- Proxy: upstream over RadSec (RFC 6614) ---
@@ -3073,7 +3210,7 @@ mod tests {
             request.add_attribute(
                 Attribute::new(
                     AttributeType::UserPassword as u8,
-                    encrypt_user_password(password, nas_secret.as_bytes(), &request_auth),
+                    encrypt_user_password(password, nas_secret.as_bytes(), &request_auth).unwrap(),
                 )
                 .unwrap(),
             );
@@ -3164,6 +3301,91 @@ mod tests {
 
             assert_eq!(home_server.stats().responses_received(), 2);
             assert_eq!(home_server.stats().outstanding(), 0);
+        }
+
+        /// RFC 6613 §2.6.5: two NAS sockets use the same Identifier at once.
+        /// On the link the requests have different ones, neither of them 0,
+        /// and each NAS gets its own answer although they come in reverse.
+        #[tokio::test]
+        async fn two_nases_with_the_same_identifier_share_one_radsec_link() {
+            use crate::test_pki::{FakeAction, spawn_fake_tls_home};
+            use radius_proto::auth::calculate_response_authenticator;
+
+            let chain = gen_chain();
+            let paths = chain.write_to_tempdir();
+            let waiting: std::sync::Mutex<Vec<Packet>> = Default::default();
+            let home = spawn_fake_tls_home(&chain, move |_, request| {
+                let answer = |request: &Packet, code| {
+                    let mut reply = Packet::new(code, request.identifier, [0u8; 16]);
+                    if let Some(state) = request.find_attribute(AttributeType::ProxyState as u8) {
+                        reply.add_attribute(state.clone());
+                    }
+                    reply.authenticator =
+                        calculate_response_authenticator(&reply, &request.authenticator, b"radsec");
+                    reply.encode().unwrap()
+                };
+                if request.code == Code::StatusServer {
+                    assert_eq!(request.identifier, 0);
+                    return FakeAction::Reply(vec![answer(request, Code::AccessAccept)]);
+                }
+                let mut waiting = waiting.lock().unwrap();
+                waiting.push(request.clone());
+                let [first, second] = waiting.as_slice() else {
+                    return FakeAction::Reply(vec![]);
+                };
+                if first.identifier == second.identifier
+                    || first.identifier == 0
+                    || second.identifier == 0
+                {
+                    return FakeAction::Close;
+                }
+                FakeAction::Reply(vec![
+                    answer(second, Code::AccessReject),
+                    answer(first, Code::AccessAccept),
+                ])
+            })
+            .await;
+            let nas_secret = random_secret_hex();
+            let server = proxy_server(radsec_proxy_config(home, &nas_secret, &paths))
+                .await
+                .unwrap();
+            let proxy_addr = server.local_addr().unwrap();
+            let home_server = Arc::clone(&server.home_servers[0]);
+            tokio::spawn(async move { server.run().await });
+            for _ in 0..500 {
+                if home_server.is_connected() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let password: String = ('a'..='p').collect();
+            let mut exchanges = Vec::new();
+            for code in [Code::AccessAccept, Code::AccessReject] {
+                let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let (request, auth) = pap_request(42, "alice@home.test", &password, &nas_secret);
+                nas.send_to(&request.encode().unwrap(), proxy_addr)
+                    .await
+                    .unwrap();
+                // Keep the order the home server's answers are scripted for.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                exchanges.push((nas, auth, code));
+            }
+            for (nas, auth, code) in exchanges {
+                let mut buf = vec![0u8; 4096];
+                let (len, _) =
+                    tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
+                        .await
+                        .expect("each NAS is answered")
+                        .unwrap();
+                let reply = Packet::decode(&buf[..len]).unwrap();
+                assert_eq!((reply.code, reply.identifier), (code, 42));
+                assert!(verify_response_authenticator(
+                    &reply,
+                    &auth,
+                    nas_secret.as_bytes()
+                ));
+            }
         }
 
         #[tokio::test]
@@ -5296,7 +5518,8 @@ mod tests {
                 attrs.push(
                     Attribute::new(
                         AttributeType::UserPassword as u8,
-                        radius_proto::auth::encrypt_user_password(&pw, &secret, &[0u8; 16]),
+                        radius_proto::auth::encrypt_user_password(&pw, &secret, &[0u8; 16])
+                            .unwrap(),
                     )
                     .unwrap(),
                 );
@@ -5877,7 +6100,8 @@ mod tests {
                 p.add_attribute(
                     Attribute::new(
                         AttributeType::UserPassword as u8,
-                        radius_proto::auth::encrypt_user_password(&sent, &secret, &request_auth),
+                        radius_proto::auth::encrypt_user_password(&sent, &secret, &request_auth)
+                            .unwrap(),
                     )
                     .unwrap(),
                 );

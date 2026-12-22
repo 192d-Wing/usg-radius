@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     packet.add_attribute(Attribute::string(AttributeType::UserName as u8, username)?);
 
     // Add User-Password attribute (encrypted)
-    let encrypted_password = encrypt_user_password(password, secret, &request_auth);
+    let encrypted_password = encrypt_user_password(password, secret, &request_auth).unwrap();
     packet.add_attribute(Attribute::new(
         AttributeType::UserPassword as u8,
         encrypted_password,

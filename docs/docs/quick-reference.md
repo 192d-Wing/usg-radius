@@ -149,7 +149,7 @@ let encrypted = encrypt_user_password(
     "password",
     b"secret",
     &authenticator
-);
+).unwrap();
 ```
 
 ### Custom Auth Handler

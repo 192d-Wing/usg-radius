@@ -8,6 +8,7 @@
 
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerConfig};
+use crate::proxy::identifiers::UdpIdentifiers;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -77,15 +78,29 @@ pub struct HomeServerPool {
 }
 
 impl HomeServerPool {
-    /// Create a new pool from configuration
+    /// Create a new pool from configuration, whose UDP home servers are in no
+    /// other pool. Otherwise use [`Self::with_identifiers`] for all of them.
     pub fn new(config: HomeServerPoolConfig) -> ProxyResult<Self> {
+        Self::with_identifiers(config, &mut UdpIdentifiers::default())
+    }
+
+    /// Create one of several pools that send from the same UDP socket. Home
+    /// servers with the same address share their Identifiers through `spaces`.
+    pub fn with_identifiers(
+        config: HomeServerPoolConfig,
+        spaces: &mut UdpIdentifiers,
+    ) -> ProxyResult<Self> {
         config.validate()?;
 
         // Create HomeServer instances from configuration
         let servers: Result<Vec<_>, _> = config
             .servers
             .into_iter()
-            .map(|server_config| HomeServer::new(server_config).map(Arc::new))
+            .map(|server_config| {
+                let mut server = HomeServer::new(server_config)?;
+                server.share_identifiers(spaces);
+                Ok::<_, ProxyError>(Arc::new(server))
+            })
             .collect();
 
         let servers = servers?;
@@ -354,5 +369,36 @@ mod tests {
             LoadBalanceStrategy::default(),
             LoadBalanceStrategy::RoundRobin
         );
+    }
+
+    /// A home server sees one client address and port, whichever pool a
+    /// request was routed through: two pools share its Identifiers, and a
+    /// pool skips it when the other one holds them all.
+    #[test]
+    fn pools_with_the_same_udp_server_share_its_identifiers() {
+        let config = |name: &str, addresses: &[&str]| HomeServerPoolConfig {
+            name: name.to_string(),
+            strategy: LoadBalanceStrategy::Failover,
+            servers: addresses
+                .iter()
+                .map(|a| HomeServerConfig::udp(*a, "home_secret"))
+                .collect(),
+        };
+        let mut spaces = UdpIdentifiers::default();
+        let one = HomeServerPool::with_identifiers(config("one", &["10.0.0.1:1812"]), &mut spaces)
+            .unwrap();
+        let two = HomeServerPool::with_identifiers(
+            config("two", &["[::ffff:10.0.0.1]:1812", "10.0.0.2:1812"]),
+            &mut spaces,
+        )
+        .unwrap();
+        let leases: Vec<_> =
+            std::iter::from_fn(|| one.servers[0].identifiers().allocate()).collect();
+        assert_eq!(leases.len(), 256);
+        let selected = two.select_server().expect("the second server has room");
+        assert!(Arc::ptr_eq(&selected, &two.servers[1]));
+        drop(leases);
+        let selected = two.select_server().unwrap();
+        assert!(Arc::ptr_eq(&selected, &two.servers[0]));
     }
 }
