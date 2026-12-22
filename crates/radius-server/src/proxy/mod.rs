@@ -186,8 +186,16 @@ impl ProxyConfig {
             pool.validate()?;
         }
 
-        // Validate realms reference valid pools
+        // Validate each realm (name, pool, match pattern) and that it
+        // references a valid pool. Pattern errors do not echo the pattern,
+        // so name the entry here; the other realm errors already name it.
         for realm in &self.realms {
+            realm.validate().map_err(|e| match e {
+                ProxyError::InvalidRealmPattern(reason) => {
+                    ProxyError::InvalidRealmPattern(format!("realm '{}': {reason}", realm.name))
+                }
+                other => other,
+            })?;
             if !self.pools.iter().any(|p| p.name == realm.pool) {
                 return Err(ProxyError::Configuration(format!(
                     "Realm '{}' references unknown pool '{}'",
@@ -195,6 +203,8 @@ impl ProxyConfig {
                 )));
             }
         }
+
+        check_realm_duplicates(&self.realms)?;
 
         // Validate default realm
         if let Some(ref default_realm) = self.default_realm
@@ -209,6 +219,50 @@ impl ProxyConfig {
 
         Ok(())
     }
+}
+
+/// Whether two realm match rules select the same realms.
+///
+/// `exact` and `suffix` patterns compare ASCII case-insensitively, as the
+/// matcher does (RFC 7542 §3 MAY for all-ASCII realms, folding per
+/// RFC 4343 §3). `regex` patterns compare
+/// exactly: escape letters are case-significant (`\d` is not `\D`), so
+/// folding would refuse distinct rules.
+fn same_match_rule(a: &RealmMatchConfig, b: &RealmMatchConfig) -> bool {
+    if a.match_type != b.match_type {
+        return false;
+    }
+    if a.match_type == "regex" {
+        a.pattern == b.pattern
+    } else {
+        a.pattern.eq_ignore_ascii_case(&b.pattern)
+    }
+}
+
+/// Refuses realm entries the router could never reach: two entries with the
+/// same match rule (the first always wins), or two names equal under ASCII
+/// case folding (names key `has_realm` and the `default_realm` lookup). The
+/// message names both entries and the match type, never the pattern.
+fn check_realm_duplicates(realms: &[RealmConfig]) -> Result<(), ProxyError> {
+    for (i, a) in realms.iter().enumerate() {
+        for b in realms.iter().skip(i + 1) {
+            if a.name.eq_ignore_ascii_case(&b.name) {
+                return Err(ProxyError::Configuration(format!(
+                    "Realm entries '{}' and '{}' have the same name (names compare \
+                     ASCII case-insensitively)",
+                    a.name, b.name
+                )));
+            }
+            if same_match_rule(&a.match_config, &b.match_config) {
+                return Err(ProxyError::Configuration(format!(
+                    "Realm entries '{}' and '{}' have the same {} pattern (realms compare \
+                     ASCII case-insensitively); the second entry is unreachable",
+                    a.name, b.name, a.match_config.match_type
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,5 +363,156 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.validate().is_ok(), cfg!(feature = "tls"));
+    }
+
+    fn realm(name: &str, match_type: &str, pattern: &str) -> RealmConfig {
+        RealmConfig {
+            name: name.to_string(),
+            match_config: RealmMatchConfig {
+                match_type: match_type.to_string(),
+                pattern: pattern.to_string(),
+            },
+            pool: "home".to_string(),
+            strip_realm: false,
+        }
+    }
+
+    /// A UDP-only proxy config with the given realms.
+    fn with_realms(realms: Vec<RealmConfig>) -> ProxyConfig {
+        let mut pool = mixed_pool();
+        pool.servers.truncate(1);
+        ProxyConfig {
+            enabled: true,
+            pools: vec![pool],
+            realms,
+            ..Default::default()
+        }
+    }
+
+    fn validate_err(realms: Vec<RealmConfig>) -> String {
+        match with_realms(realms).validate() {
+            Ok(()) => panic!("config accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn duplicate_literal_patterns_differing_in_case_are_refused() {
+        for match_type in ["exact", "suffix"] {
+            for second in ["USG.Test", "usg.test"] {
+                let err = validate_err(vec![
+                    realm("a", match_type, "usg.test"),
+                    realm("b", match_type, second),
+                ]);
+                assert!(err.contains("'a' and 'b'"), "{match_type}: {err}");
+                assert!(err.contains(match_type), "{match_type}: {err}");
+                assert!(
+                    !err.contains(second),
+                    "{match_type}: error echoes the pattern"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_pattern_under_different_match_types_is_accepted() {
+        let config = with_realms(vec![
+            realm("a", "exact", "usg.test"),
+            realm("b", "suffix", "usg.test"),
+            realm("c", "regex", "usg.test"),
+        ]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn regex_duplicates_compare_exactly() {
+        let err = validate_err(vec![
+            realm("a", "regex", r"^\d+$"),
+            realm("b", "regex", r"^\d+$"),
+        ]);
+        assert!(err.contains("'a' and 'b'"), "{err}");
+
+        // `\d` and `\D` are different rules: not folded.
+        let config = with_realms(vec![
+            realm("a", "regex", r"^\d+$"),
+            realm("b", "regex", r"^\D+$"),
+        ]);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn duplicate_realm_names_differing_in_case_are_refused() {
+        let err = validate_err(vec![
+            realm("home", "suffix", "a.test"),
+            realm("HOME", "suffix", "b.test"),
+        ]);
+        assert!(err.contains("same name"), "{err}");
+    }
+
+    #[test]
+    fn invalid_realm_pattern_is_refused_by_proxy_validate() {
+        for (match_type, pattern) in [
+            ("suffix", ""),
+            ("exact", "\u{212A}elvin.test"),
+            ("suffix", "@usg.test"),
+            ("regex", "[unclosed"),
+        ] {
+            let err = validate_err(vec![realm("a", match_type, pattern)]);
+            assert!(err.contains("pattern"), "{match_type}: {err}");
+        }
+    }
+
+    /// The duplicate check compares every pair, not only neighbours.
+    #[test]
+    fn non_adjacent_case_duplicates_are_refused() {
+        let err = validate_err(vec![
+            realm("a", "suffix", "usg.test"),
+            realm("b", "exact", "other.test"),
+            realm("c", "suffix", "USG.TEST"),
+        ]);
+        assert!(err.contains("'a' and 'c'"), "{err}");
+
+        let err = validate_err(vec![
+            realm("Home", "suffix", "a.test"),
+            realm("b", "suffix", "b.test"),
+            realm("hOME", "suffix", "c.test"),
+        ]);
+        assert!(err.contains("same name"), "{err}");
+    }
+
+    /// Distinct realms stay accepted: folding must not refuse rules that
+    /// select different realms.
+    #[test]
+    fn distinct_realms_are_accepted() {
+        let config = with_realms(vec![
+            realm("a", "suffix", "usg.test"),
+            realm("b", "suffix", "usg.test2"),
+            realm("c", "suffix", ".usg.test"),
+            realm("d", "exact", "corp-1"),
+            realm("e", "exact", "corp_1"),
+            // Regex patterns differing only in letter case are both accepted
+            // (byte comparison); the first wins at routing time.
+            realm("f", "regex", "^x$"),
+            realm("g", "regex", "^X$"),
+        ]);
+        assert!(config.validate().is_ok());
+    }
+
+    /// The pattern refusals reach `ProxyConfig::validate` for a realm that
+    /// is not the first entry, and the error does not echo the pattern.
+    #[test]
+    fn invalid_pattern_in_a_later_entry_is_refused_without_echo() {
+        let pattern = "\u{212A}elvin.test";
+        let err = validate_err(vec![
+            realm("ok", "suffix", "usg.test"),
+            realm("bad", "suffix", pattern),
+        ]);
+        assert!(err.contains("ASCII"), "{err}");
+        assert!(
+            err.contains("realm 'bad'"),
+            "error does not name the entry: {err}"
+        );
+        assert!(!err.contains("'ok'"), "error names the wrong entry: {err}");
+        assert!(!err.contains(pattern), "error echoes the pattern");
     }
 }

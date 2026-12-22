@@ -21,6 +21,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting is kept in memory per pod: file and PostgreSQL accounting, exports and retention are library API (part 2 below)
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
+- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
@@ -59,8 +60,6 @@ Follow-ups:
   `@realm` and `anonymous@realm` are recognised
 - A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
   binding rejects a peer (RFC 5216 §2.1.3 SHOULD)
-- Case-insensitive proxy realm matching (`exact` and `suffix` compare
-  octets today)
 - Escaping the remaining `username` log fields in `eap_auth.rs` (identity
   dispatch, Nak and session-claim warnings) and on `server.rs`'s
   `Authentication received` / `Authentication successful` lines (CWE-117)
@@ -110,6 +109,38 @@ takes `${VAR}`, as do `users[].password` and the proxy home-server secrets, and
 gained the PostgreSQL socket-directory initContainer and the optional backend
 CA mount, ships no users and does not start until its placeholder secrets are
 replaced. Interop scenarios 25–28 against OpenLDAP 2.6 and PostgreSQL 18.
+
+Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
+`suffix` and `regex` rules compare realms ASCII case-insensitively (RFC 7542
+§3 MAY for all-ASCII realms, folding per RFC 4343 §3); realms that are not
+printable ASCII (U-labels, controls, spaces) match no rule and take
+`default_realm`. `suffix` rules match on label boundaries only, so
+`evilexample.com` no longer reaches the `example.com` pool. The User-Name is
+forwarded unchanged. Configuration load refuses empty, non-ASCII / control
+and `@`-bearing patterns and rules or names that differ only in case.
+Interop scenarios 3a–3b. Follow-ups:
+
+- `default_realm` is validated against pool names but looked up among realm
+  entry names, exactly (case-sensitively): a value that names a pool but no
+  realm entry, or names an entry in another case (`"FreeRADIUS.test"` for an
+  entry `freeradius.test`), loads and then rejects every request that falls
+  to it. Validate and look it up the same way
+- `extract_realm` and `strip_realm` disagree on `DOM\user@`: routing uses
+  the prefix realm `DOM`, while stripping cuts at the last `@` and forwards
+  `DOM\user`. Derive the stripped name from the same split that chose the
+  realm
+- Regex realm rules are not anchored for the operator (`example\.com$` also
+  matches `evilexample.com`); the proxy guide tells operators to anchor.
+  Consider anchoring implicitly or warning at load on an unanchored pattern
+- Refuse single-label (TLD) `suffix` rules such as `edu` or `.edu`, which
+  RFC 7542 §3 forbids routing on (keep `exact`, which also serves the
+  `DOMAIN\user` prefix form), and update the `^.*\.edu$` example in
+  `examples/proxy_config.json` to a two-label rule
+- Refuse regex patterns that name a code point above U+007F through an
+  escape (`\x{...}`, `\u...`), which folds onto ASCII realms under the
+  case-insensitive matcher (QA-001); documented today
+- Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
+  without Unicode case folding
 
 **Part 2: accounting persistence** (designed, not built):
 
