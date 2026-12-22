@@ -19,8 +19,8 @@ examples/
 │   ├── eap-tls-revocation.json  # EAP-TLS with the full `eap` block and CRL/OCSP revocation
 │   └── proxy-radsec-upstream.json  # Proxy forwarding to home servers over RadSec (RFC 6614)
 ├── proxy_config.json        # RADIUS proxy configuration example
-├── postgres_schema.sql      # PostgreSQL schema (auth + accounting)
-├── postgres-schema.sql      # PostgreSQL schema (alternate)
+├── postgres_schema.sql      # PostgreSQL schema (authentication)
+├── postgres-schema.sql      # PostgreSQL schema (authentication, alternate)
 ├── eap_server.rs            # EAP-TLS server example (with OCSP/CRL)
 ├── eap_teap_server.rs       # EAP-TEAP tunneled-auth server example
 ├── ocsp_check.rs            # Standalone OCSP certificate checker
@@ -138,10 +138,10 @@ RADIUS_DEFAULT_SECRET=x RADIUS_NAS_SECRET=y \
 
 ## Database Schemas
 
-PostgreSQL schemas for the auth and accounting backends are provided:
+PostgreSQL schemas for the authentication backend are provided:
 
-- [`postgres_schema.sql`](postgres_schema.sql) — performance-indexed schema for users,
-  attributes, and accounting tables.
+- [`postgres_schema.sql`](postgres_schema.sql) — performance-indexed schema for users
+  and attributes.
 - [`postgres-schema.sql`](postgres-schema.sql) — alternate schema.
 
 Load with:
@@ -149,6 +149,14 @@ Load with:
 ```bash
 psql -U radius -d radiusdb < examples/postgres_schema.sql
 ```
+
+The accounting schema is separate and the server never creates it. Apply the files in
+[`crates/radius-server/migrations/accounting/`](../crates/radius-server/migrations/accounting/)
+as the header of `grants.sql` describes: an owner role holds the tables, the server's role
+(`radius_acct` in [`configs/postgres.json`](configs/postgres.json)) can add records but not
+erase them, and a retention role runs the purge. The accounting role must own nothing in the
+database, so do not use the `radius` role above for it: the server would refuse to start. See
+the [PostgreSQL guide](../docs/docs/backends/POSTGRES_INTEGRATION.md).
 
 ## Proxy Configuration
 

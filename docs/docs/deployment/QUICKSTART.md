@@ -204,10 +204,13 @@ externally. With more than one replica, use PostgreSQL so every pod writes to on
       "ca_path": "/etc/radius-backend-ca/pg-ca.pem",
       "socket_dir": "/run/usg-radius/pg"
     }
-  },
-  "accounting_retention_days": 365
+  }
 }
 ```
+
+Install the accounting schema and its three roles before the first start: the server creates
+no tables and refuses a role that could erase records. See
+[Installing the Accounting Schema](../backends/POSTGRES_INTEGRATION.md#installing-the-accounting-schema).
 
 Remove `accounting_log_path` when you switch: a key of a store that is not selected is
 refused at load. The server answers an Accounting-Request only after the record is

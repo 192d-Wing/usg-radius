@@ -30,10 +30,11 @@ Accounting is selected separately from authentication *(unreleased)*. `accountin
 |----------------------|-------|------------|-----|
 | `"memory"` (default) | nothing | none: answered without storage, lost on restart | development; the live view `GET /api/v1/sessions` only |
 | `"file"` | `accounting_log_path` (absolute; parent directory must exist) | one JSON Lines record per event, `sync_data` before the answer; per pod | one replica, or with the file shipped off the pod |
-| `"postgres"` | `accounting_database` block | one transaction per event with `synchronous_commit = on`; shared by all replicas | several replicas, retention, reporting |
+| `"postgres"` | `accounting_database` block | one transaction per event with `synchronous_commit = on`; shared by all replicas | several replicas, append-only records, retention in the database, reporting |
 
 - A key of a store that is not selected is refused at load (`accounting_log_path` without `file`, `accounting_database` without `postgres`), as for `auth_backend`.
-- `accounting_retention_days` (≥ 1) is accepted only with `postgres`; rotate a file with an external tool such as `logrotate` with `copytruncate`.
+- With `postgres` the server creates no tables. Install the schema and roles first, and use a role that can add records but not erase them; the server refuses to start with any other unless `accounting_database.allow_privileged_role` is set. See [PostgreSQL Integration](POSTGRES_INTEGRATION.md#roles-and-privileges).
+- Retention for `postgres` runs in the database; `accounting_retention_days` is no longer accepted with any backend. Rotate a file with an external tool such as `logrotate` with `copytruncate`.
 - Connect or fail: an unusable file or database stops the start with `Accounting backend could not be started: …`.
 - The file is created mode 0600 and refused if it is a symlink, a hard link, not a regular file, readable or writable by group or others, the audit log under another name, or in a directory writable by group or others without the sticky bit. String fields are escaped so a User-Name cannot add a line.
 - Accounting is at-least-once: a record whose write or commit reached storage but reported an error is written again when the NAS retransmits.

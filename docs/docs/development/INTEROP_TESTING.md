@@ -182,10 +182,10 @@ ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 host-side checks of the directory's, the database's and the servers' logs,
 9 startup-refusal checks against classical-only peers and 4 outage
 assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
-and 30 add 46: 23 in the `nas` container (`backend-tests.sh up`,
-`acct-refused`, `acct-recovered` and `outage`) and 23 host-side checks of the
-PostgreSQL rows, the accounting file, the servers' logs and the not-stored
-metric: 373 in all.
+and 30 add 66: 24 in the `nas` container (`backend-tests.sh up`,
+`acct-refused`, `acct-recovered` and `outage`) and 42 host-side checks of the
+PostgreSQL rows and privileges, the accounting file, the servers' logs, the
+startup of over-privileged roles and the not-stored metric: 393 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -193,7 +193,8 @@ with scenarios 3a–3b and 317/0 with the TLS alert assertions (scenarios 4,
 13, 20, 23a–23c and 24b), and 326/0 on 2026-12-22 on the tree that merges
 both, after the final review fix. On the accounting branch: 342/0 with
 scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
-of the above.
+of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
+the tree merged with the log-escaping and secret-wiping changes.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -597,8 +598,9 @@ Thirty assertions inside `pg-probe`:
   (`auth_ok=true`) and a wrong one (`auth_bad=false`), over SCRAM-SHA-256
   inside TLS.
 - **P5** (`PostgresAccountingHandler::connect`): the accounting pool negotiated
-  the same three parameters, and `migrate()` plus an active-session query
-  succeed.
+  the same three parameters, and the schema and role check plus an
+  active-session query succeed. `init.sh` installed the schema from the shipped
+  migration files.
 - **N1–N5**, each refused at pool construction (probe exit 2) with the named
   reason and no session line printed: N1 `ca_path` = `pg-other-ca` →
   `invalid peer certificate: UnknownIssuer`; N2 connecting by IP (no IP SAN) →
@@ -869,8 +871,10 @@ and 30 below, alone.
 ### 28c, 29, 30 — The binary's accounting stores (RFC 2866 §2) against PostgreSQL 18 and a file
 
 `usg-home-pg` also runs `accounting_backend = "postgres"` against scenario
-18's `postgres` as role `radius_acct` (its own schema, `${PG_ACCT_PASSWORD}`,
-`accounting_retention_days: 1`), and `usg-home-ldap` runs
+18's `postgres` as role `radius_acct` (`${PG_ACCT_PASSWORD}`). `init.sh` sets up
+the owner, writer and retention roles and the `radius_acct` schema with the
+shipped files from `crates/radius-server/migrations/accounting/`, bind-mounted
+read-only. Meanwhile `usg-home-ldap` runs
 `accounting_backend = "file"` with
 `/var/log/radius/accounting/accounting.jsonl` on a 0700 tmpfs owned by its
 UID 65534. Both are reached over UDP from the `nas` container. Two
@@ -881,7 +885,7 @@ with its own RFC 2866 §3 Request Authenticator over the exact octets, sends
 each packet twice from one socket, checks code 5, verifies the Response
 Authenticator itself and compares the two replies byte for byte.
 
-In the `nas` container (23 assertions):
+In the `nas` container (24 assertions):
 
 - **29a–c**: radclient Start, Interim-Update and Stop to usg-home-pg, each
   answered.
@@ -898,11 +902,13 @@ In the `nas` container (23 assertions):
   and its retransmission get **no** reply.
 - **29n** (`acct-recovered`): after the CHECK is dropped, a new Start is
   answered.
+- **29ac** (`acct-recovered`): a Start that reuses the id of the stopped session
+  acct-pg-1 is answered.
 - **28c** (`outage`, with `postgres` stopped): an Accounting-Request gets no
   Accounting-Response, radclient reports no reply, and usg-home-pg still
   answers Status-Server.
 
-Host-side in `run.sh` (23 checks), with `psql` over the database's local
+Host-side in `run.sh` (42 checks), with `psql` over the database's local
 socket and from the servers' own logs:
 
 - **29e**: the `radius_sessions` row of acct-pg-1 is stopped, with `nas_ip`
@@ -916,8 +922,20 @@ socket and from the servers' own logs:
 - **29h**: PostgreSQL authorized `radius_acct` from usg-home-pg over TLS 1.3 /
   `TLS_AES_256_GCM_SHA384`.
 - **29i**: usg-home-pg's log holds no accounting database password.
-- **29o** (2 checks): retention ran at startup (`accounting retention:
-  deleted`), and no run failed.
+- **29o** (2 checks): usg-home-pg logged `accounting store is append-only for the
+  accounting_database role`, and no `allow_privileged_role` warning.
+- **29r–29v**: as the writer role, DELETE and TRUNCATE on both record tables and
+  UPDATE on `radius_accounting_events` are refused (`permission denied`).
+- **29w**: as the writer role, an UPDATE of the closed session acct-pg-1 is
+  refused by the trigger (`closed session record is append-only`).
+- **29x**: after 29r–29w, acct-pg-1's closed row and its three events are
+  unchanged.
+- **29y**: the writer role may not run `radius_accounting_purge()`.
+- **29z**: the retention role may not DELETE events itself.
+- **29aa**: with a period of one day, and one closed session and one event three
+  days old added as a superuser, the retention role's purge deletes exactly
+  those two.
+- **29ab**: after the purge, every other session and event is still there.
 - **30b** (3 checks): the file has exactly three lines (the retransmissions
   were replayed, not written), in the order start, interim update, stop, and
   the stop line records `input_octets` `4294968296`.
@@ -935,11 +953,20 @@ socket and from the servers' own logs:
 - **29m**: `radius_accounting_records_not_stored_total` is at least 2.
 - **29n**: after recovery, one active session and one start event for
   acct-fail-user.
+- **29ac**: the reused id acct-pg-1 has a new active row, and its closed row is
+  unchanged.
+- **29ad** (4 checks): `usg-pg-acct-priv`, whose role is a member of the owner
+  role, exits non-zero with `Accounting backend could not be started`, names the
+  ownership and `allow_privileged_role`, and prints no password.
+- **29ae** (3 checks): `usg-pg-acct-optout`, the same role with
+  `allow_privileged_role: true`, starts, logs the warning and prints no password.
 
 Not exercised here: RadSec accounting (the close on an unrecorded request and
 the cache purge on close are covered by unit tests in `radsec.rs`), Accounting-On
 and Accounting-Off, the file store's failure path (`/dev/full`, a Linux unit
-test), and the PostgreSQL reporting queries.
+test), the PostgreSQL reporting queries, the upgrade script and its rollback
+(covered by the ignored live tests and by hand), `pg_cron`, and PostgreSQL
+versions other than 18.
 
 ### Server fixes this test drove out
 

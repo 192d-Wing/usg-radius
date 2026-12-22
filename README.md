@@ -25,7 +25,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **Session Lifecycle Management**: Start, interim-update, and stop session tracking
 - **Store selection**: `accounting_backend` = `memory` (default, not durable), `file` (JSON Lines, mode 0600, safe open and escaped fields, per pod) or `postgres`; unused accounting keys are refused at load
 - **Durable before acknowledged**: Accounting-Response only after `sync_data` (file) or a committed transaction with `synchronous_commit = on` (PostgreSQL); no response on a failure, so the NAS retransmits (RFC 2866 §2); retransmissions answered from the request cache
-- **PostgreSQL Backend**: Async accounting store with connection pooling, one transaction per event, schema migration at startup and retention (`accounting_retention_days`), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
+- **PostgreSQL Backend**: Async accounting store with connection pooling, one transaction per event, versioned SQL migrations, retention inside the database, and an append-only role: the server refuses to start with a role that could change or erase accounting records (NIST SP 800-53 AU-9). Connects over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
 - **Comprehensive Attributes**: All RFC 2866 accounting attributes including gigaword counters
 - **Data Export** (library API, not reachable from the binary): CSV and JSON export functionality with automatic unit conversion
   - User usage aggregation (bandwidth and session statistics)
@@ -176,7 +176,7 @@ A complete JSON Schema is provided in [`config.schema.json`](config.schema.json)
 - `listen_address`: IP address to bind to (default: "::", dual-stack)
 - `listen_port`: UDP authentication port (default: 1812)
 - `accounting_port`: UDP accounting port (default: 1813); `"shared"` accepts accounting on the authentication socket, `"disabled"` turns UDP accounting off
-- `accounting_backend`: `memory` (default), `file` (with `accounting_log_path`) or `postgres` (with `accounting_database`, optional `accounting_retention_days`)
+- `accounting_backend`: `memory` (default), `file` (with `accounting_log_path`) or `postgres` (with `accounting_database`; install the schema and roles first, see [PostgreSQL Integration](docs/docs/backends/POSTGRES_INTEGRATION.md#accounting-store))
 - `secret`: Default shared secret for clients
 
 **Security & Logging:**

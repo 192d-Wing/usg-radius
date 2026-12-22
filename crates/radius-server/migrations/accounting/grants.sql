@@ -9,7 +9,8 @@
 --   retention_role  the role that runs radius_accounting_purge()
 --
 -- Roles, once per cluster (the owner is NOLOGIN; a DBA uses it by SET ROLE;
--- give the retention role LOGIN only if an external cron job connects as it):
+-- give the retention role LOGIN only if a scheduler connects as it: external
+-- cron does, and pg_cron does by default):
 --
 --   CREATE ROLE radius_acct_owner NOLOGIN;
 --   CREATE ROLE radius_acct LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
@@ -18,8 +19,8 @@
 --   CREATE SCHEMA radius_acct AUTHORIZATION radius_acct_owner;
 --   ALTER ROLE radius_acct SET search_path = radius_acct;
 --
--- Schema and grants: psql -1 -v ON_ERROR_STOP=1 -v acct_schema=radius_acct
---   -v writer_role=radius_acct -v retention_role=radius_acct_retention, then
+-- Schema and grants, as a superuser in this directory. psql -1 (one
+-- transaction) works only with -f or -c, so save these lines as install.sql:
 --
 --   SET ROLE radius_acct_owner;
 --   SET search_path = radius_acct;
@@ -27,6 +28,12 @@
 --   \i 0002_append_only.sql
 --   RESET ROLE;
 --   \i grants.sql
+--
+-- and run:
+--
+--   psql -X -1 -v ON_ERROR_STOP=1 -v acct_schema=radius_acct
+--        -v writer_role=radius_acct -v retention_role=radius_acct_retention
+--        -f install.sql
 --
 -- Upgrade from a single role that owns the tables: do not hand its objects to
 -- the owner role (ALTER ... OWNER TO, REASSIGN OWNED). It could have left code

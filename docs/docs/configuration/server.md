@@ -615,7 +615,7 @@ new one.
 |-------|-------|---------|
 | `"memory"` | nothing | Nothing durable: the live session view only (`GET /api/v1/sessions`), per pod, lost on restart. Every valid request is answered |
 | `"file"` | `accounting_log_path` | One JSON Lines record per event, flushed with `sync_data` before the answer. Per pod |
-| `"postgres"` | `accounting_database` ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store)) | One transaction per event, `synchronous_commit = on`, 5 s statement timeout; `migrate()` at startup |
+| `"postgres"` | `accounting_database` ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store)) | One transaction per event, `synchronous_commit = on`, 5 s statement timeout; the schema and the role are checked at startup |
 
 At startup the server opens the file or connects to the database and exits 1
 if it cannot (`Accounting backend could not be started: …`). The startup log
@@ -637,9 +637,18 @@ rotates or truncates the file: rotate it externally, for example with
 **accounting_database** (`postgres` only): see
 [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store-options-accounting_database).
 
-**accounting_retention_days** (`postgres` only): integer ≥ 1. Stopped sessions
-and events older than this are deleted at startup and then hourly. Unset means
-nothing is deleted.
+The server creates no tables: install the schema and roles first. It refuses to
+start if its role could change or erase accounting records.
+
+**accounting_database.allow_privileged_role**: boolean, default `false`. Starts
+the server even though its role could change or erase records, with a warning at
+every start. Not recommended: a compromised server could then erase its
+accounting trail (NIST SP 800-53 AU-9). It does not skip a missing schema,
+missing grants or unexpected objects on the tables. See
+[Startup Check](../backends/POSTGRES_INTEGRATION.md#startup-check).
+
+**accounting_retention_days** is no longer accepted. Retention runs in
+PostgreSQL; see [Retention](../backends/POSTGRES_INTEGRATION.md#retention).
 
 ```json
 {
@@ -656,22 +665,20 @@ nothing is deleted.
 | `postgres` without `accounting_database` | `accounting_backend is "postgres" but no accounting_database block is configured` |
 | `accounting_log_path` with another backend | `accounting_log_path is set but accounting_backend is "…"` |
 | `accounting_database` with another backend | `an accounting_database block is set but accounting_backend is "…"` |
-| `accounting_retention_days` with `file` or `memory` | `accounting_retention_days is enforced only with accounting_backend = "postgres"` |
-| `accounting_retention_days` of 0 | `accounting_retention_days must be at least 1` |
+| `accounting_retention_days` with any backend | `accounting_retention_days is no longer supported: retention runs in PostgreSQL` |
 | A relative path or one without a file name | `accounting_log_path must be an absolute path to a file` |
 | The same string as `audit_log_path` | `accounting_log_path must differ from audit_log_path` |
 | `file` on a non-Unix platform | `accounting_backend = "file" needs a Unix platform (O_NOFOLLOW)` |
 
 !!! warning "Breaking change"
-    `accounting_log_path`, `accounting_database` and
-    `accounting_retention_days` used to be parsed and ignored. A configuration
-    that sets one of them without selecting the matching `accounting_backend`
-    no longer loads, and `accounting_retention_days` is refused with `file`.
+    `accounting_log_path` and `accounting_database` used to be parsed and
+    ignored. A configuration that sets one of them without selecting the
+    matching `accounting_backend` no longer loads. `accounting_retention_days`
+    is refused with every backend.
 
 Accounting is at-least-once: a record whose write or commit reached storage
 but reported an error is recorded again when the NAS retransmits. Limitations
-(Acct-Delay-Time ignored, NAS identified by source address, sessions keyed by
-Acct-Session-Id) are listed under RFC 2866 in
+(Acct-Delay-Time ignored, NAS identified by source address) are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ## EAP Settings

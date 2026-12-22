@@ -219,8 +219,8 @@ fields; an unset or empty variable stops the start.
   file, so with several replicas select `"accounting_backend": "postgres"` with an
   `accounting_database` block: `connection.socket_dir` `/run/usg-radius/pg`, `ca_path`
   under `/etc/radius-backend-ca`, `password` `"${DB_ACCT_PASSWORD}"` from an env
-  Secret, a role that owns its schema, and optionally `accounting_retention_days`
-  (refused with `file`). See
+  Secret. Install the schema and roles first: the server creates no tables and refuses
+  a role that could erase records. Retention is a scheduled job in the database. See
   [PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store).
 - **Prepared for LDAP and PostgreSQL.** The pod has an in-memory `run` volume at
   `/run/usg-radius` with a non-root initContainer (`private-dirs`, formerly

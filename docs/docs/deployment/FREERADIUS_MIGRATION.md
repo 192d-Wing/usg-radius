@@ -371,7 +371,7 @@ accounting {
 }
 ```
 
-`PostgresAccountingHandler` uses its own schema (it creates it with `migrate()`), not FreeRADIUS's `radacct` queries. With `accounting_backend = "postgres"` the `usg-radius` binary records every event in one transaction and answers only after the commit (RFC 2866 §2); see [PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store). The same TLS and server requirements as for authentication apply. Unlike FreeRADIUS's `radacct`, the NAS is identified by the packet's source address and sessions by Acct-Session-Id alone.
+`PostgresAccountingHandler` uses its own schema, which you install from the shipped SQL files, not FreeRADIUS's `radacct` queries. With `accounting_backend = "postgres"` the `usg-radius` binary records every event in one transaction and answers only after the commit (RFC 2866 §2); see [PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store). The same TLS and server requirements as for authentication apply. Unlike FreeRADIUS's `radacct`, the NAS is identified by the packet's source address, and an active session by that address and its Acct-Session-Id. The server's role can add records but not erase them.
 
 Alternatively, file-based (one JSON Lines file, not one `detail` file per NAS):
 ```json

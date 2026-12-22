@@ -63,10 +63,11 @@ a NAS's packets to whichever pod its flow hashes to:
   the pod is deleted, rescheduled or evicted (the volume has a 2 GiB `sizeLimit`). Ship
   each pod's file to central storage before it is lost, or use PostgreSQL.
 - **`postgres`** (recommended with more than one replica): every pod writes to the same
-  database, one transaction per event, and answers only after the commit. Every replica
-  runs the retention task (`accounting_retention_days`) at startup and hourly; the
-  DELETEs are idempotent, so replicas do not conflict, and `migrate()` takes an advisory
-  lock, so replicas starting together do not race. The database becomes a dependency:
+  database, one transaction per event, and answers only after the commit. The
+  replicas neither create tables nor delete records: the schema is installed once, and
+  retention is one scheduled job in the database
+  ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#roles-and-privileges)).
+  Upgrading tables that an unreleased server created itself needs every replica stopped. The database becomes a dependency:
   while it is down, accounting gets no Accounting-Response and NASes retransmit or fail
   over. Authentication continues, but each waiting accounting request holds one of its
   NAS's in-flight slots (`max_concurrent_connections`, UDP) for up to the pool's
