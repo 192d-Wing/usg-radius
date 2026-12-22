@@ -100,6 +100,7 @@ use tokio::time;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
+use crate::log_escape::LogEscaped;
 use crate::proxy::error::ProxyError;
 use crate::proxy::home_server::{HomeServer, HomeServerTlsConfig};
 use crate::radsec_frame::{FrameError, RADIUS_MAX_LEN, RADSEC_SECRET, take_frame};
@@ -574,7 +575,7 @@ impl Link {
                     info!(
                         server = %self.name,
                         address = %self.address,
-                        reason = %reason,
+                        reason = ?LogEscaped(&reason),
                         dropped_frames = dropped,
                         "RadSec link lost"
                     );
@@ -586,7 +587,7 @@ impl Link {
                     warn!(
                         server = %self.name,
                         address = %self.address,
-                        error = %e,
+                        error = ?LogEscaped(&e.to_string()),
                         retry_in = ?backoff,
                         "RadSec link connect failed"
                     );
@@ -683,7 +684,7 @@ impl Link {
                         debug!(
                             server = %self.name,
                             generation,
-                            reason = %reason,
+                            reason = ?LogEscaped(&reason),
                             "RadSec link: ignoring reset for a previous connection"
                         );
                     }
@@ -1958,6 +1959,67 @@ mod tests {
         )
         .await;
         assert!(!connected.load(Ordering::Acquire));
+    }
+
+    /// CWE-117: `RadSec link connect failed` carries the TLS error, which
+    /// embeds the subjectAltNames of a home server certificate that does not
+    /// match `server_name`; it is written escaped.
+    #[tokio::test]
+    async fn connect_failed_log_escapes_certificate_names() {
+        use crate::log_escape::test_support::{LogCapture, assert_field_escaped_on, forged_value};
+
+        const FAILED: &str = "RadSec link connect failed";
+        let chain = gen_chain_with(&[&forged_value("home")], false);
+        let capture = LogCapture::start();
+        let (addr, _registry, paths) =
+            spawn_radsec_home(&chain, false, lenient_server_config(&[])).await;
+        let hs = home_server(addr, tls_block(&paths, "localhost"));
+        let (tx, _rx) = mpsc::channel(4);
+        let link = spawn_link(Arc::clone(&hs), tx, fast()).unwrap();
+        hs.attach_link(link.clone());
+        wait_for(|| capture.text().contains(FAILED), Duration::from_secs(5)).await;
+        assert!(!link.is_connected(), "a name mismatch fails closed");
+        assert_field_escaped_on(&capture.text(), FAILED, "error");
+    }
+
+    /// CWE-117: `RadSec link lost` writes its reason escaped.
+    #[tokio::test]
+    async fn link_lost_log_escapes_reason() {
+        use crate::log_escape::test_support::{LogCapture, assert_field_escaped_on, forged_value};
+
+        const LOST: &str = "RadSec link lost";
+        let chain = gen_chain();
+        let capture = LogCapture::start();
+        let (addr, _registry, paths) =
+            spawn_radsec_home(&chain, false, lenient_server_config(&[])).await;
+        let hs = home_server(addr, tls_block(&paths, "localhost"));
+        let (tx, _rx) = mpsc::channel(4);
+        let link = connected_link(&hs, tx, fast()).await;
+        link.reset(link.connections(), &forged_value("fault"));
+        wait_for(|| capture.text().contains(LOST), Duration::from_secs(5)).await;
+        assert_field_escaped_on(&capture.text(), LOST, "reason");
+    }
+
+    /// CWE-117: a reset for a replaced connection logs its reason escaped.
+    #[tokio::test]
+    async fn stale_reset_log_escapes_reason() {
+        use crate::log_escape::test_support::{LogCapture, assert_field_escaped_on, forged_value};
+
+        const STALE: &str = "ignoring reset for a previous connection";
+        let chain = gen_chain();
+        let capture = LogCapture::start();
+        let (addr, _registry, paths) =
+            spawn_radsec_home(&chain, false, lenient_server_config(&[])).await;
+        let hs = home_server(addr, tls_block(&paths, "localhost"));
+        let (tx, _rx) = mpsc::channel(4);
+        let link = connected_link(&hs, tx, fast()).await;
+        // Generation 0 is never a live connection. Sent on the channel, as
+        // `reset` itself refuses a generation that is not the current one.
+        link.reset
+            .try_send((0, forged_value("fault")))
+            .expect("reset channel has room");
+        wait_for(|| capture.text().contains(STALE), Duration::from_secs(5)).await;
+        assert_field_escaped_on(&capture.text(), STALE, "reason");
     }
 
     #[cfg(feature = "revocation")]

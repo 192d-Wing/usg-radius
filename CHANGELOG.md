@@ -457,7 +457,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a crafted identity cannot forge log lines. Reject lines carry only a
   static reason code (`san_mismatch`, `cn_mismatch`, `anonymous_no_peer_id`,
   ...) and the escaped User-Name; certificate SAN values and CNs are never
-  logged. Other `username` fields in `eap_auth.rs` are not yet escaped.
+  logged. The remaining peer-supplied fields in `eap_auth.rs` and
+  `server.rs` are covered by the RADIUS, EAP, RadSec and proxy entry below.
 - **EAP-TEAP authorizes the identity that authenticated, never the outer
   User-Name (RFC 9930 §3.7, §8.4.1).** TEAP used to look up the password for
   the outer User-Name, return no authorized identity, and let attribute
@@ -555,6 +556,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters in them could forge or split log lines. They are now written
   escaped. A realm that matches no rule because it is not printable ASCII
   (see *Changed*) is logged by its length only.
+- **Peer-supplied text in the RADIUS, EAP, RadSec and proxy logs is escaped
+  and bounded (CWE-117).** Several log lines in `server.rs`, `eap_auth.rs`,
+  `radsec.rs` and `proxy/` still wrote the User-Name, the NAS-Identifier, a
+  RadSec client certificate's CN or TLS error text as received, so a line
+  break or terminal escape in it could forge or split a log line. These
+  values now go through one shared escaper (`log_escape.rs`), which limits
+  each to 512 bytes and marks a cut value with `...[truncated]`. Structured
+  fields are also quoted, so a space or `=` in a User-Name cannot pass for
+  another field; see *Changed* for the format. Not covered yet: the
+  management API still logs a client certificate's CN and TLS handshake
+  errors unescaped, and the LDAP, PostgreSQL and accounting-store fields
+  are escaped but not quoted.
 
 ### Added
 
@@ -911,12 +924,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REALM\`) was stripped to an empty string, which RFC 2865 §5.1 forbids
   and home servers reject. Such a User-Name is now forwarded unchanged.
   `anonymous@realm` is still stripped to `anonymous`.
+- **`radius-server` is clippy-clean without default features.** `cargo
+  clippy -p radius-server --no-default-features -- -D warnings` failed on
+  items that only the `tls` or `observability` builds use. They are now
+  gated or annotated for those features, with no change in behaviour, and
+  the CI clippy job runs this command as well.
 - **The `eduroam` rule in `examples/proxy_config.json` could never match.**
   Its regex `^.*@.*\.edu$` required an `@`, but rules are matched against
   the realm, which never contains one. It is now `^.*\.edu$`.
 
 ### Changed
 
+- **Peer-supplied log fields are now always quoted (breaking for log
+  parsers).** In the RADIUS, EAP and proxy log lines a structured field
+  such as `username`, `realm`, `session_id`, `authorized_identity` or
+  `reason` is written as `username="alice"`, where many lines used to write
+  `username=alice`. The proxy's `Routing request` line logs `realm=""`
+  instead of `realm=None` when the User-Name has no realm, and
+  `realm="example.com"` instead of `realm=Some("example.com")` when it has
+  one. Update any parser, alert or SIEM rule that matches the old forms.
 - **Secret-bearing Rust types and PEM errors changed (breaking for users of
   the `radius-proto` and `radius-server` crates only).** No config key,
   accepted config value or wire output changes.
@@ -943,7 +969,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     public `auth::constant_time_eq`. `zeroize` is now a mandatory dependency
     of radius-proto, no longer only with `tls`; it was already in the
     lockfile.
-
 - **`accounting_log_path` and `accounting_database` are refused unless
   `accounting_backend` selects them (breaking for configs that set
   either).** Both keys used to be accepted and ignored. A file that sets

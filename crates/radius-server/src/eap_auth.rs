@@ -10,6 +10,7 @@ use radius_proto::eap::{
     EapCode, EapPacket, EapSessionManager, EapState, EapType, EvictionReason, ResponseClaim,
 };
 use radius_proto::{Attribute, AttributeType, Code, Packet};
+#[cfg(feature = "tls")]
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +32,7 @@ use radius_proto::eap::eap_tls::{
     classify_outer_identity, mailbox_realm,
 };
 
-#[cfg(feature = "tls")]
-use crate::ldap_auth::LogEscaped;
+use crate::log_escape::LogEscaped;
 #[cfg(feature = "tls")]
 use std::sync::Arc as StdArc;
 
@@ -724,6 +724,7 @@ impl EapAuthHandler {
     /// The State attribute value of session `session_id` (inverse of
     /// [`Self::session_id_for_state`]; session IDs are only ever created
     /// from State octets by [`Self::start_session`]).
+    #[cfg(feature = "tls")]
     fn state_for(session_id: &str) -> Vec<u8> {
         (0..session_id.len())
             .step_by(2)
@@ -810,7 +811,7 @@ impl EapAuthHandler {
             session.eap_method = preferred;
         } // session_manager write lock released here
 
-        debug!(username, session_id, method = ?preferred, "handle_identity dispatch");
+        debug!(username = ?LogEscaped(username), session_id, method = ?preferred, "handle_identity dispatch");
 
         match preferred {
             #[cfg(feature = "tls")]
@@ -847,7 +848,7 @@ impl EapAuthHandler {
             };
             if session.attempt_count > 0 {
                 warn!(
-                    username,
+                    username = ?LogEscaped(username),
                     session_id, "EAP-Nak after a method was already renegotiated; rejecting"
                 );
                 return AuthResult::Reject;
@@ -881,7 +882,7 @@ impl EapAuthHandler {
         };
         if method_started {
             warn!(
-                username,
+                username = ?LogEscaped(username),
                 session_id,
                 method = ?declined,
                 "EAP-Nak after the method had started; rejecting"
@@ -907,7 +908,7 @@ impl EapAuthHandler {
             });
         let Some(next) = next else {
             warn!(
-                username,
+                username = ?LogEscaped(username),
                 session_id,
                 declined = ?declined,
                 desired = ?nak.data,
@@ -927,7 +928,7 @@ impl EapAuthHandler {
             session.eap_method = Some(next);
         }
         debug!(
-            username,
+            username = ?LogEscaped(username),
             session_id,
             declined = ?declined,
             next = ?next,
@@ -1151,7 +1152,7 @@ impl EapAuthHandler {
                 warn!(
                     session_id = %session_id,
                     reason,
-                    username = %LogEscaped(&outer),
+                    username = ?LogEscaped(&outer),
                     "continue_eap_teap: inner identity refused"
                 );
                 return None;
@@ -1162,7 +1163,7 @@ impl EapAuthHandler {
             if password.is_none() {
                 warn!(
                     session_id = %session_id,
-                    username = %LogEscaped(&outer),
+                    username = ?LogEscaped(&outer),
                     "continue_eap_teap: inner handler has no password for this identity; \
                      Basic-Password-Auth will fail"
                 );
@@ -1423,7 +1424,7 @@ impl EapAuthHandler {
         warn!(
             session_id,
             reason,
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             "continue_eap_tls: peer identity verification failed"
         );
     }
@@ -1535,7 +1536,7 @@ impl EapAuthHandler {
         }
         debug!(
             session_id,
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             "continue_eap_tls: success (MSK + EAP-Key-Name emitted)"
         );
         AuthResult::Accept {
@@ -1573,7 +1574,7 @@ impl EapAuthHandler {
         if !teap_server.is_authenticated() {
             warn!(
                 session_id,
-                username = %LogEscaped(username),
+                username = ?LogEscaped(username),
                 "continue_eap_teap: conversation complete without a verified crypto-binding"
             );
             return AuthResult::Reject;
@@ -1621,7 +1622,7 @@ impl EapAuthHandler {
                 warn!(
                     session_id,
                     reason,
-                    username = %LogEscaped(username),
+                    username = ?LogEscaped(username),
                     "continue_eap_teap: inner identity refused"
                 );
                 None
@@ -1656,7 +1657,7 @@ impl EapAuthHandler {
             Ok(eap_attrs) => {
                 debug!(
                     session_id,
-                    username = %LogEscaped(username),
+                    username = ?LogEscaped(username),
                     identifier = last_eap_identifier,
                     "continue_eap_teap: success (MSK emitted)"
                 );
@@ -1925,7 +1926,7 @@ fn log_teap_identity_binding(
     warn!(
         session_id,
         reason,
-        username = %LogEscaped(username),
+        username = ?LogEscaped(username),
         "continue_eap_teap: peer identity verification failed"
     );
 }
@@ -2139,7 +2140,7 @@ impl EapAuthHandler {
         // created or consumed.
         if eap_packet.code != EapCode::Response {
             warn!(
-                username,
+                username = ?LogEscaped(&username),
                 eap_code = ?eap_packet.code,
                 "Access-Request carries an EAP packet that is not a Response; rejecting"
             );
@@ -2190,7 +2191,7 @@ impl EapAuthHandler {
                     // State cannot churn the session store.
                     (_, ResponseClaim::UnknownSession) => {
                         warn!(
-                            username,
+                            username = ?LogEscaped(&username),
                             eap_type = ?eap_packet.eap_type,
                             has_state = state.is_some(),
                             "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
@@ -2202,7 +2203,7 @@ impl EapAuthHandler {
                     // (no LRU refresh, no activity, no state change).
                     (_, ResponseClaim::BindingMismatch) => {
                         warn!(
-                            username,
+                            username = ?LogEscaped(&username),
                             client = ?client,
                             "EAP State presented by a different NAS or for a different User-Name; \
                              rejecting without touching the conversation"
@@ -2238,7 +2239,7 @@ impl EapAuthHandler {
             Some(EapType::Nak) => self.handle_nak(&username, &session_id, &eap_packet),
             other => {
                 warn!(
-                    username, session_id, eap_type = ?other,
+                    username = ?LogEscaped(&username), session_id, eap_type = ?other,
                     "Unsupported EAP type from peer"
                 );
                 AuthResult::Reject
@@ -2381,6 +2382,19 @@ mod eap_tls_mppe_tests {
     const SERVER_NAME: &str = "radius.test";
     /// The debug line of an identity reject's TLS alert.
     const ALERT_SENT: &str = "continue_eap_tls: sent TLS alert before EAP-Failure";
+    /// Every line carrying `message` (at least one) logs `username` in the
+    /// quoted `?LogEscaped` form.
+    fn assert_username_quoted(log: &str, message: &str) {
+        let lines = lines_with(log, message);
+        assert!(!lines.is_empty(), "expected log line missing: {message}");
+        assert!(
+            lines.iter().all(|l| l.contains("username=\"")),
+            "username not quoted: {message}"
+        );
+    }
+
+    /// A forged `\nFORGED line` tail as the quoted `?LogEscaped` field ends.
+    const QUOTED_FORGED_LINE: &str = "\\nFORGED line\"";
 
     struct TestPki {
         _dir: tempfile::TempDir,
@@ -3582,6 +3596,7 @@ mod eap_tls_mppe_tests {
         let verified = lines_with(&log, "peer identity verified");
         assert_eq!(verified.len(), 1);
         assert!(verified[0].contains("rfc822_name"));
+        assert_username_quoted(&log, "MSK + EAP-Key-Name emitted");
     }
 
     // ---- TLS alert on identity rejects (RFC 5216 §2.1.3, RFC 9190 §2.1.4) ----
@@ -4637,7 +4652,7 @@ mod eap_tls_mppe_tests {
         let failed = lines_with(&log, "peer identity verification failed");
         assert_eq!(failed.len(), 1);
         assert!(failed[0].contains("identity_invalid"));
-        assert!(failed[0].contains("\\nFORGED line"));
+        assert!(failed[0].contains(QUOTED_FORGED_LINE));
     }
 
     #[tokio::test]
@@ -6533,6 +6548,7 @@ mod eap_tls_mppe_tests {
         let verified = lines_with(&log, "continue_eap_teap: peer identity verified");
         assert_eq!(verified.len(), 1);
         assert!(verified[0].contains("rfc822_name"));
+        assert_username_quoted(&log, "continue_eap_teap: success (MSK emitted)");
     }
 
     /// A Phase 1 certificate naming another user is rejected although the
@@ -6739,6 +6755,7 @@ mod eap_tls_mppe_tests {
         let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
         assert_eq!(refused.len(), 1);
         assert!(refused[0].contains("inner_identity_mismatch"));
+        assert_username_quoted(&log, "continue_eap_teap: inner identity refused");
         assert!(
             !refused[0].contains(bob.as_str()),
             "inner identity not logged"
@@ -6811,6 +6828,7 @@ mod eap_tls_mppe_tests {
         let refused = lines_with(&log, "continue_eap_teap: inner identity refused");
         assert_eq!(refused.len(), 1);
         assert!(refused[0].contains("anonymous_identity_disabled"));
+        assert_username_quoted(&log, "continue_eap_teap: inner identity refused");
 
         let handler = teap_anonymous_handler(&[(outer, teap_password())], &pki);
         let mut peer = TeapPeer::new(&pki, 4096);
@@ -7465,7 +7483,7 @@ mod eap_tls_mppe_tests {
             INNER_REFUSED,
             "inner_identity_mismatch",
         );
-        assert!(lines_with(&log, INNER_REFUSED)[0].contains("\\nFORGED line"));
+        assert!(lines_with(&log, INNER_REFUSED)[0].contains(QUOTED_FORGED_LINE));
 
         // Binding failure line for the same outer identity.
         let handler = teap_client_auth_handler(&pki, &[(&user, teap_password())], true, false);
@@ -7481,7 +7499,7 @@ mod eap_tls_mppe_tests {
             BINDING_FAILED,
             "san_mismatch",
         );
-        assert!(lines_with(&log, BINDING_FAILED)[0].contains("\\nFORGED line"));
+        assert!(lines_with(&log, BINDING_FAILED)[0].contains(QUOTED_FORGED_LINE));
     }
 
     /// Drive a whole TEAP conversation with outer User-Name `outer` through
@@ -7671,5 +7689,230 @@ mod eap_tls_mppe_tests {
                 .is_empty()
         );
         assert_eq!(audit_usernames(&records, "auth_failure"), vec![user]);
+    }
+
+    // ---- CWE-117: the request User-Name on the EAP dispatch paths ----
+
+    use crate::log_escape::test_support::{assert_field_escaped_on, forged_value};
+
+    const TEST_NAS: &str = "test-nas";
+    const USERNAME_FIELD: &str = "username";
+
+    fn forged_user() -> String {
+        forged_value("alice")
+    }
+
+    fn forged_request(identifier: u8, eap: &EapPacket, state: Option<&[u8]>) -> Packet {
+        access_request_from_nas(identifier, eap, state, &forged_user(), TEST_NAS, None)
+    }
+
+    /// The State of an Access-Challenge result.
+    fn challenge_state(result: AuthResult) -> Option<Vec<u8>> {
+        match result {
+            AuthResult::Challenge { state, .. } => Some(state),
+            _ => None,
+        }
+    }
+
+    /// `handle_identity dispatch` (both builds).
+    #[test]
+    fn eap_identity_dispatch_log_escapes_username() {
+        let handler = eap_handler(&gen_pki());
+        let request = forged_request(1, &EapPacket::identity_response(1, "alice"), None);
+        let (result, log) = capture_logs(|| handler.authenticate_request(&request, secret()));
+        assert!(
+            matches!(result, AuthResult::Challenge { .. }),
+            "EAP-TLS Start"
+        );
+        assert_field_escaped_on(&log, "handle_identity dispatch", USERNAME_FIELD);
+    }
+
+    /// `... EAP packet that is not a Response` (both builds).
+    #[test]
+    fn eap_request_code_log_escapes_username() {
+        let handler = eap_handler(&gen_pki());
+        let eap = EapPacket::new(EapCode::Request, 1, Some(EapType::Identity), Vec::new());
+        let request = forged_request(1, &eap, None);
+        let (result, log) = capture_logs(|| handler.authenticate_request(&request, secret()));
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(&log, "not a Response", USERNAME_FIELD);
+    }
+
+    /// `EAP-Response for no live session` (both builds).
+    #[test]
+    fn eap_response_without_state_log_escapes_username() {
+        let handler = eap_handler(&gen_pki());
+        let eap = Supplicant::tls_response(2, vec![0x16, 0x03, 0x03]);
+        let request = forged_request(2, &eap, None);
+        let (result, log) = capture_logs(|| handler.authenticate_request(&request, secret()));
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(&log, "EAP-Response for no live session", USERNAME_FIELD);
+    }
+
+    /// `EAP State presented by a different NAS or for a different User-Name`
+    /// (both builds): a State started for `alice`, replayed for the forged name.
+    #[test]
+    fn eap_state_binding_mismatch_log_escapes_username() {
+        let handler = eap_handler(&gen_pki());
+        let state = challenge_state(handler.authenticate_request(&identity_request(), secret()))
+            .expect("EAP-TLS Start");
+        let eap = Supplicant::tls_response(2, vec![0x16, 0x03, 0x03]);
+        let request = forged_request(2, &eap, Some(&state));
+        let (result, log) = capture_logs(|| handler.authenticate_request(&request, secret()));
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(
+            &log,
+            "EAP State presented by a different NAS",
+            USERNAME_FIELD,
+        );
+    }
+
+    /// SEC-001: a User-Name carrying a space and `=` (here, a forged `client`
+    /// field on the line that also logs the real NAS address) stays inside
+    /// one quoted `username` value.
+    #[test]
+    fn eap_username_with_field_syntax_stays_one_quoted_value() {
+        const FORGED_FIELD: &str = "client=forged";
+        const MISMATCH: &str = "EAP State presented by a different NAS";
+        let handler = eap_handler(&gen_pki());
+        let state = challenge_state(handler.authenticate_request(&identity_request(), secret()))
+            .expect("EAP-TLS Start");
+        let user = format!("alice {FORGED_FIELD}");
+        let eap = Supplicant::tls_response(2, vec![0x16, 0x03, 0x03]);
+        let request = access_request_from_nas(2, &eap, Some(&state), &user, TEST_NAS, None);
+        let (result, log) = capture_logs(|| handler.authenticate_request(&request, secret()));
+        assert_eq!(result, AuthResult::Reject);
+        let lines = lines_with(&log, MISMATCH);
+        assert_eq!(lines.len(), 1);
+        let quoted = format!("username=\"alice {FORGED_FIELD}\"");
+        assert!(lines[0].contains(&quoted), "one quoted username value");
+        assert!(
+            !lines[0].contains(&format!(" {FORGED_FIELD} ")),
+            "no bare forged field"
+        );
+    }
+
+    /// `EAP-Nak after the method had started`.
+    #[test]
+    fn eap_nak_after_start_log_escapes_username() {
+        let pki = gen_pki();
+        let handler = eap_handler(&pki);
+        let mut peer = Supplicant::new(&pki);
+        let (result, log) = capture_logs(|| {
+            let start = forged_request(1, &EapPacket::identity_response(1, "alice"), None);
+            let state = challenge_state(handler.authenticate_request(&start, secret()))
+                .expect("EAP-TLS Start");
+            let hello = forged_request(
+                2,
+                &Supplicant::tls_response(2, peer.pending_tls()),
+                Some(&state),
+            );
+            let AuthResult::Challenge { attributes, .. } =
+                handler.authenticate_request(&hello, secret())
+            else {
+                panic!("expected the server flight");
+            };
+            let flight = eap_from_radius_packet(&packet_with(Code::AccessChallenge, 2, attributes))
+                .unwrap()
+                .unwrap();
+            let nak = EapPacket::new(
+                EapCode::Response,
+                flight.identifier,
+                Some(EapType::Nak),
+                vec![EapType::Teap.as_u8()],
+            );
+            handler.authenticate_request(&forged_request(3, &nak, Some(&state)), secret())
+        });
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(&log, "EAP-Nak after the method had started", USERNAME_FIELD);
+    }
+
+    /// An EAP-TEAP + EAP-TLS handler: it proposes TEAP and can fall back.
+    fn teap_and_tls_handler() -> EapAuthHandler {
+        let pki = gen_pki();
+        let mut handler = eap_handler(&pki);
+        handler
+            .configure_teap(
+                "",
+                TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+            )
+            .unwrap();
+        handler
+    }
+
+    /// The State and the EAP Identifier of an Access-Challenge result.
+    fn open_challenge(result: AuthResult) -> (Vec<u8>, u8) {
+        let AuthResult::Challenge {
+            state, attributes, ..
+        } = result
+        else {
+            panic!("expected an Access-Challenge");
+        };
+        let eap = eap_from_radius_packet(&packet_with(Code::AccessChallenge, 1, attributes))
+            .unwrap()
+            .unwrap();
+        (state, eap.identifier)
+    }
+
+    /// Start a conversation under the forged User-Name on a TEAP + TLS
+    /// handler, answer each Request with the next `(type, data)`, and return
+    /// the last result with the log.
+    fn forged_conversation(answers: &[(EapType, u8)]) -> (AuthResult, String) {
+        let handler = teap_and_tls_handler();
+        capture_logs(|| {
+            let start = forged_request(1, &EapPacket::identity_response(1, "alice"), None);
+            let first = handler.authenticate_request(&start, secret());
+            answers.iter().fold(first, |last, (eap_type, data)| {
+                let (state, id) = open_challenge(last);
+                let eap = EapPacket::new(EapCode::Response, id, Some(*eap_type), vec![*data]);
+                handler.authenticate_request(&forged_request(2, &eap, Some(&state)), secret())
+            })
+        })
+    }
+
+    /// `EAP-Nak: switching method`.
+    #[test]
+    fn eap_nak_switch_log_escapes_username() {
+        let (result, log) = forged_conversation(&[(EapType::Nak, EapType::Tls.as_u8())]);
+        assert!(
+            matches!(result, AuthResult::Challenge { .. }),
+            "EAP-TLS Start"
+        );
+        assert_field_escaped_on(&log, "EAP-Nak: switching method", USERNAME_FIELD);
+    }
+
+    /// `EAP-Nak after a method was already renegotiated`.
+    #[test]
+    fn eap_second_nak_log_escapes_username() {
+        let (result, log) = forged_conversation(&[
+            (EapType::Nak, EapType::Tls.as_u8()),
+            (EapType::Nak, EapType::Teap.as_u8()),
+        ]);
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(
+            &log,
+            "EAP-Nak after a method was already renegotiated",
+            USERNAME_FIELD,
+        );
+    }
+
+    /// `EAP-Nak: peer accepts no method configured here`.
+    #[test]
+    fn eap_nak_without_common_method_log_escapes_username() {
+        let (result, log) = forged_conversation(&[(EapType::Nak, 0)]);
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(
+            &log,
+            "EAP-Nak: peer accepts no method configured here",
+            USERNAME_FIELD,
+        );
+    }
+
+    /// `Unsupported EAP type from peer`.
+    #[test]
+    fn eap_unsupported_type_log_escapes_username() {
+        let (result, log) = forged_conversation(&[(EapType::Md5Challenge, 0)]);
+        assert_eq!(result, AuthResult::Reject);
+        assert_field_escaped_on(&log, "Unsupported EAP type from peer", USERNAME_FIELD);
     }
 }
