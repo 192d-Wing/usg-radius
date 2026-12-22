@@ -391,7 +391,26 @@ Rules for the writer role:
 
 ### Installing the Accounting Schema
 
-For a new database. The files are in [`crates/radius-server/migrations/accounting/`](../../../crates/radius-server/migrations/accounting/):
+For a new database. Use the files of the same release as the server:
+
+| Source | Directory |
+|--------|-----------|
+| Container image | `/usr/share/usg-radius/migrations/accounting/` |
+| Linux tarball | `migrations/accounting/`, next to the `usg-radius` binary |
+| Source tree | [`crates/radius-server/migrations/accounting/`](../../../crates/radius-server/migrations/accounting/) |
+
+The image has no `psql`. Copy the directory to a host that has it. Use the digest of the image you deploy, because a tag can be moved. The target must not exist yet: `docker cp` would put the new files in a subdirectory of an old copy, and `mkdir` stops that here:
+
+```bash
+mkdir usg-radius-sql-<version> &&
+  id=$(docker create ghcr.io/192d-wing/usg-radius-server@sha256:<digest>) &&
+  docker cp "$id":/usr/share/usg-radius/migrations/accounting/. usg-radius-sql-<version>/ &&
+  docker rm "$id"
+```
+
+For the tarball, run `sha256sum -c` on its `.sha256` file before you extract it. That finds a damaged download, not a release that was tampered with, because both files come from the same place.
+
+Only a trusted administrator should be able to write to the directory you run the files from: a superuser executes them. Keep the four files together, because `upgrade_single_role.sql` includes the others from its own directory.
 
 | File | Run as | Purpose |
 |------|--------|---------|
@@ -852,7 +871,16 @@ The `pg_transport` tests run the TLS bridge against an in-process mock PostgreSQ
 
 ### Integration Testing
 
-The live-database tests are ignored by default. They read `PGTEST_HOST`, `PGTEST_PORT`, `PGTEST_USER`, `PGTEST_PASSWORD`, `PGTEST_DB` and, for TLS, `PGTEST_CA` (without `PGTEST_CA` they use the `allow_cleartext` lab path):
+The live-database tests are ignored by default. The CI job `PostgreSQL Live Tests` runs all 54 against PostgreSQL 18, without TLS. To run them yourself, use a throwaway server, because they create and drop roles, schemas and databases:
+
+```bash
+PGTEST_HOST=127.0.0.1 PGTEST_USER=postgres PGTEST_DB=test_radius \
+PGTEST_PASSWORD=... PGTEST_USER_PASSWORD=... tests/postgres-live.sh
+```
+
+`PGTEST_USER` must be a superuser, and the authentication tests need a table `users` with the row `testuser`; the job in `.github/workflows/ci.yml` shows how to create it. The script fails unless exactly the expected number of tests passes, so change the number in it when you add or remove a live test.
+
+To run one group, call `cargo test` directly. The tests read `PGTEST_HOST`, `PGTEST_PORT`, `PGTEST_USER`, `PGTEST_PASSWORD`, `PGTEST_DB` and, for TLS, `PGTEST_CA` (without `PGTEST_CA` they use the `allow_cleartext` lab path):
 
 ```bash
 PGTEST_HOST=db.example.mil PGTEST_USER=radius PGTEST_DB=radius_test \
@@ -860,10 +888,11 @@ PGTEST_PASSWORD=... PGTEST_CA=/etc/radius/pg-ca.pem \
     cargo test --test postgres_tests -- --ignored
 ```
 
-The accounting role, retention and upgrade tests need a superuser in `PGTEST_USER` and a throwaway server, because they create and drop roles, schemas and databases:
-
 ```bash
-cargo test -p radius-server --lib accounting::pg_schema -- --ignored
+# Accounting roles, retention and upgrade, then the store and its reports.
+# One test at a time: they change shared tables and catalog rows.
+cargo test -p radius-server --lib accounting::pg_schema -- --ignored --test-threads=1
+cargo test -p radius-server --lib accounting::postgres -- --ignored --test-threads=1
 ```
 
 ### Interop Test Against PostgreSQL 18

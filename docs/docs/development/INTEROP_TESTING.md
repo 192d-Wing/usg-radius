@@ -965,7 +965,8 @@ Not exercised here: RadSec accounting (the close on an unrecorded request and
 the cache purge on close are covered by unit tests in `radsec.rs`), Accounting-On
 and Accounting-Off, the file store's failure path (`/dev/full`, a Linux unit
 test), the PostgreSQL reporting queries, the upgrade script and its rollback
-(covered by the ignored live tests and by hand), `pg_cron`, and PostgreSQL
+(covered by the live tests, which the `PostgreSQL Live Tests` job of `ci.yml`
+runs, and by hand), `pg_cron`, and PostgreSQL
 versions other than 18.
 
 ### Server fixes this test drove out

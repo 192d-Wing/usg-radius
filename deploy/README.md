@@ -78,9 +78,10 @@ deploy/
      `/etc/radius-backend-ca`, password `${DB_ACCT_PASSWORD}`).
      These manifests create no database, role or schema, and the server runs no
      DDL: before the first start a DBA creates the owner, writer and retention
-     roles and applies `crates/radius-server/migrations/accounting/` (order in
-     the header of `grants.sql`; the files are in the source tree of the
-     release, not in the image). `connection.username` is the writer role, which
+     roles and applies the SQL files of the same release (order in
+     the header of `grants.sql`; the image has the files, but no `psql`, in
+     `/usr/share/usg-radius/migrations/accounting/`, and the PostgreSQL guide
+     shows how to copy them out). `connection.username` is the writer role, which
      can add records but not erase them (NIST SP 800-53 AU-9). The pod exits at
      startup if the schema is missing or the role can do more; do not set
      `allow_privileged_role` to get past that. Nothing is deleted until the

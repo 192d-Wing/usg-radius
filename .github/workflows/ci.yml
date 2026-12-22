@@ -65,6 +65,82 @@ jobs:
         # `cargo test --doc` errors with "no library targets found".
         run: cargo test --workspace --doc
 
+  postgres-live:
+    name: PostgreSQL Live Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PGTEST_HOST: 127.0.0.1
+      PGTEST_PORT: 5432
+      PGTEST_USER: postgres
+      PGTEST_DB: test_radius
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-pg-live-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Generate database passwords
+        run: |
+          for name in PGTEST_PASSWORD PGTEST_USER_PASSWORD; do
+            value=$(openssl rand -hex 24)
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+
+      # Not a `services:` container: those start before any step, so they
+      # cannot get a password generated in the job. `docker run -e NAME` and
+      # psql's \getenv keep the passwords out of the command lines.
+      # Failed statements are not logged: some of them set a role password.
+      - name: Start PostgreSQL 18
+        run: |
+          POSTGRES_PASSWORD="$PGTEST_PASSWORD" docker run -d --name pg-live \
+            -e POSTGRES_PASSWORD -e PGTEST_USER_PASSWORD -e POSTGRES_DB="$PGTEST_DB" \
+            -p "127.0.0.1:$PGTEST_PORT:5432" postgres:18-trixie \
+            -c log_min_error_statement=panic
+          # Over TCP: the server that the image runs during its own setup
+          # listens on the Unix socket only.
+          for _ in $(seq 60); do
+            docker exec pg-live pg_isready -q -h 127.0.0.1 && break
+            sleep 1
+          done
+          docker exec -i pg-live psql -X -v ON_ERROR_STOP=1 -U postgres -d "$PGTEST_DB" <<'SQL'
+          \getenv user_password PGTEST_USER_PASSWORD
+          SHOW server_version;
+          CREATE EXTENSION pgcrypto;
+          CREATE TABLE users (username text PRIMARY KEY, password_hash text, enabled boolean);
+          INSERT INTO users VALUES ('testuser', crypt(:'user_password', gen_salt('bf')), true);
+          SQL
+
+      # Fails unless exactly the expected number of tests ran and passed.
+      - name: Run the live tests
+        run: tests/postgres-live.sh
+
+      - name: PostgreSQL log
+        if: failure()
+        run: docker logs --tail 200 pg-live
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

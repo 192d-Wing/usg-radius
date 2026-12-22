@@ -210,8 +210,8 @@ Interop scenarios 3a–3b. Follow-ups:
 - [x] Fix the latent PostgreSQL accounting bug: `nas_ip` and
   `framed_ip` were bound as `TEXT` into `INET` columns (no assignment cast),
   and `get_active_sessions` read `INET` as `String`; use `$n::inet` and
-  `host(...)`; shown live by interop 29e and 29f (the `#[ignore]`d live tests
-  are fixed too but not run in CI)
+  `host(...)`; shown live by interop 29e and 29f and by the live tests, which
+  CI runs
 - [x] Deploy: `accounting_backend` in the base Secret; file accounting on the
   `logs` volume (per pod, lost with the pod; PostgreSQL recommended for
   several replicas); PostgreSQL reuses the part 1 socket directory and CA mount.
@@ -251,8 +251,12 @@ Interop scenarios 3a–3b. Follow-ups:
   connection, a hung `sync_data`), without leaving a stored record unanswered
   more often than today's at-least-once semantics
 - [ ] Accounting exports: neutralize spreadsheet formulas in the CSV exports
-  (CWE-1236); expose exports through the management API; run the `#[ignore]`d
-  PostgreSQL live tests in CI
+  (CWE-1236); expose exports through the management API
+- [x] Run the `#[ignore]`d PostgreSQL live tests in CI (job `PostgreSQL Live
+  Tests`, PostgreSQL 18, 54 tests; it fails unless all of them ran)
+- [x] Ship the accounting SQL files in the container image
+  (`/usr/share/usg-radius/migrations/accounting/`) and the release tarball
+  (`migrations/accounting/`)
 - [ ] Optional: answer or close consistently over RadSec for Accounting-Requests
   refused at validation (missing Acct-Status-Type, Acct-Session-Id or
   User-Name), and store a record without an invalid integer attribute instead

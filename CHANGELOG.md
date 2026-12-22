@@ -595,6 +595,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The PostgreSQL accounting schema ships with the server.** The four SQL
+  files (`0001_accounting_tables.sql`, `0002_append_only.sql`, `grants.sql`
+  and `upgrade_single_role.sql`) are in the container image under
+  `/usr/share/usg-radius/migrations/accounting/`, owned by root and not
+  writable by the `radius` user, and in the Linux tarball under
+  `migrations/accounting/`. The image has no `psql`; the PostgreSQL guide
+  shows how to copy the files out. The `usg-radius` binary is still at the
+  top level of the tarball. Its entries, the binary included, are now owned
+  by uid and gid 0 instead of the build machine's user.
 - **Durable accounting: `accounting_backend` (`memory`, `file` or
   `postgres`).** Accounting used to stay in memory per pod; the
   `accounting_log_path` and `accounting_database` keys were validated but
@@ -976,8 +985,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing. The writer needs its own role that owns nothing in the database
   and has no `CREATE` on the database or any schema. A cluster upgraded from
   PostgreSQL 14 or earlier may need `REVOKE CREATE ON SCHEMA public FROM
-  PUBLIC`. The files are not in the container image or the Linux tarball;
-  take them from the source archive of the same release.
+  PUBLIC`. Take the files from the same release as the server: they are in
+  the container image and the Linux tarball (see Added).
 - **An accounting database written by an earlier build of `main` must be
   upgraded by an operator, with downtime (breaking).** This applies only to
   tables that the server created itself with `accounting_backend:
@@ -1474,6 +1483,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **The live PostgreSQL tests run in CI.** The new job `PostgreSQL Live
+  Tests` runs the 54 ignored tests that need a database against PostgreSQL
+  18: 46 for the accounting schema, roles and upgrade, six for the
+  accounting store and its reports, and two for authentication. They used to
+  run only by hand, so usage reports that failed on every real database went
+  unnoticed. The job fails unless exactly that many tests pass.
+  `tests/postgres-live.sh` runs the same tests locally.
 - Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 393
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
