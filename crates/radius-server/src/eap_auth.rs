@@ -767,7 +767,7 @@ impl EapAuthHandler {
         &mut self,
         eap_cfg: &crate::config::EapConfig,
     ) -> Result<(), String> {
-        let template = StdArc::new(build_eap_server_config(&eap_cfg.tls)?);
+        let template = Self::build_template(eap_cfg, &eap_cfg.tls)?;
         if eap_cfg.enable_teap {
             self.configure_teap_from_config(eap_cfg, &template)?;
         }
@@ -777,6 +777,18 @@ impl EapAuthHandler {
         }
         self.set_session_limits(eap_cfg.session_idle_timeout_secs, eap_cfg.max_sessions);
         Ok(())
+    }
+
+    /// The template of one TLS block, with `eap.tls_session_resumption`.
+    #[cfg(feature = "tls")]
+    fn build_template(
+        eap_cfg: &crate::config::EapConfig,
+        tls: &crate::config::EapTlsConfig,
+    ) -> Result<StdArc<EapTlsConfigTemplate>, String> {
+        let template = build_eap_server_config(tls)?;
+        Ok(StdArc::new(
+            template.with_session_resumption(eap_cfg.tls_session_resumption),
+        ))
     }
 
     /// Register the default-realm EAP-TEAP config: `eap.teap_tls` when
@@ -792,7 +804,7 @@ impl EapAuthHandler {
     ) -> Result<(), String> {
         let (template, require_client_cert, allow_anonymous) = match &eap_cfg.teap_tls {
             Some(teap_tls) => (
-                StdArc::new(build_eap_server_config(teap_tls)?),
+                Self::build_template(eap_cfg, teap_tls)?,
                 teap_tls.require_client_cert,
                 teap_tls.allow_anonymous_identity,
             ),
@@ -2709,6 +2721,7 @@ mod eap_tls_mppe_tests {
             enable_teap: true,
             session_idle_timeout_secs: 30,
             max_sessions: 10,
+            tls_session_resumption: true,
             tls: EapTlsConfig {
                 cert_path: pki.cert_path.clone(),
                 key_path: pki.key_path.clone(),
@@ -2741,6 +2754,7 @@ mod eap_tls_mppe_tests {
             enable_teap: false,
             session_idle_timeout_secs: 120,
             max_sessions: 4096,
+            tls_session_resumption: true,
             tls: EapTlsConfig {
                 cert_path: pki.cert_path.clone(),
                 key_path: pki.key_path.clone(),
@@ -3751,6 +3765,7 @@ mod eap_tls_mppe_tests {
                 enable_teap: true,
                 session_idle_timeout_secs: 120,
                 max_sessions: 4096,
+                tls_session_resumption: true,
                 tls: EapTlsConfig {
                     cert_path: pki.cert_path.clone(),
                     key_path: pki.key_path.clone(),
@@ -4843,9 +4858,71 @@ mod eap_tls_mppe_tests {
     enum NoResumption {
         /// A library caller's `ServerConfig`, itself with resumption on.
         RawConfig,
+        /// `eap.tls_session_resumption = false`, both methods on `eap.tls`.
+        SwitchedOff,
+        /// The same with an `eap.teap_tls` block of its own.
+        SwitchedOffOwnTeapTls,
     }
 
-    const NO_RESUMPTION: [NoResumption; 1] = [NoResumption::RawConfig];
+    const NO_RESUMPTION: [NoResumption; 3] = [
+        NoResumption::RawConfig,
+        NoResumption::SwitchedOff,
+        NoResumption::SwitchedOffOwnTeapTls,
+    ];
+
+    /// An `eap` block for `pki` with both methods enabled.
+    fn eap_config(
+        pki: &TestPki,
+        own_teap_tls: bool,
+        tls_session_resumption: bool,
+    ) -> crate::config::EapConfig {
+        crate::config::EapConfig {
+            enable_tls: true,
+            enable_teap: true,
+            session_idle_timeout_secs: 120,
+            max_sessions: 4096,
+            tls_session_resumption,
+            teap_tls: own_teap_tls.then(|| eap_tls_block(pki)),
+            tls: eap_tls_block(pki),
+        }
+    }
+
+    impl NoResumption {
+        /// Configure EAP-TEAP or EAP-TLS for `handler`.
+        fn configure(
+            self,
+            handler: &mut EapAuthHandler,
+            teap: bool,
+            pki: &TestPki,
+            raw: Arc<rustls::ServerConfig>,
+        ) {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let own_teap_tls = match self {
+                Self::RawConfig if teap => {
+                    return handler.configure_teap_with_client_auth("", raw, true);
+                }
+                Self::RawConfig => {
+                    return handler.configure_tls_with_client_auth("", raw, true);
+                }
+                Self::SwitchedOff => false,
+                Self::SwitchedOffOwnTeapTls => true,
+            };
+            let cfg = crate::config::EapConfig {
+                enable_tls: !teap,
+                enable_teap: teap,
+                ..eap_config(pki, own_teap_tls, false)
+            };
+            handler.configure_from_config(&cfg).unwrap();
+        }
+    }
+
+    /// Length of the session ID in the ServerHello that starts `flight`.
+    fn session_id_len(flight: &EapPacket) -> u8 {
+        let flight = EapTlsPacket::from_eap_data(&flight.data).unwrap();
+        // Record header 5, handshake header 4, version 2, random 32.
+        assert_eq!((flight.tls_data[0], flight.tls_data[5]), (22, 2));
+        flight.tls_data[43]
+    }
 
     /// Where resumption is off, a peer that holds a TLS session gets a full
     /// handshake on every EAP-TLS conversation and no new ticket, over TLS
@@ -4861,14 +4938,15 @@ mod eap_tls_mppe_tests {
                 let resumable = with_resumption(client_auth_template(&pki).base());
                 give_peer_a_session(&resumable, &config);
                 let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
-                match source {
-                    NoResumption::RawConfig => {
-                        handler.configure_tls_with_client_auth("", resumable, true);
-                    }
-                }
+                source.configure(&mut handler, false, &pki, resumable);
                 for _ in 0..2 {
                     let (peer, _) = assert_eap_tls_accept(&handler, &config, &user, FULL, &case);
                     assert_full_without_ticket(&peer.conn, &case);
+                }
+                if version.version == rustls::ProtocolVersion::TLSv1_2 {
+                    let mut peer = Supplicant::from_config(Arc::clone(&config));
+                    let (_, flight) = open_with_hello(&handler, &user, |start| peer.respond(start));
+                    assert_eq!(session_id_len(&flight), 0, "{case}");
                 }
             }
         }
@@ -4888,14 +4966,15 @@ mod eap_tls_mppe_tests {
                 let mut inner = SimpleAuthHandler::new();
                 inner.add_user(&user, teap_password());
                 let mut handler = EapAuthHandler::new(Arc::new(inner));
-                match source {
-                    NoResumption::RawConfig => {
-                        handler.configure_teap_with_client_auth("", resumable, true);
-                    }
-                }
+                source.configure(&mut handler, true, &pki, resumable);
                 for _ in 0..2 {
                     let peer = assert_teap_accept(&handler, &config, &user, FULL, &case);
                     assert_full_without_ticket(&peer.conn, &case);
+                }
+                if version.version == rustls::ProtocolVersion::TLSv1_2 {
+                    let mut peer = teap_peer(&config, &user);
+                    let (_, flight) = open_with_hello(&handler, &user, |start| peer.respond(start));
+                    assert_eq!(session_id_len(&flight), 0, "{case}");
                 }
             }
         }
@@ -4921,8 +5000,6 @@ mod eap_tls_mppe_tests {
     /// without `eap.teap_tls` both methods use one template.
     #[test]
     fn configured_handlers_resume() {
-        use crate::config::EapConfig;
-
         let pki = gen_pki();
         let user = user_identity("configured");
         let config = peer_config(&pki, &user, &rustls::version::TLS13);
@@ -4950,15 +5027,7 @@ mod eap_tls_mppe_tests {
         }
 
         for own_teap_tls in [false, true] {
-            let tls = eap_tls_block(&pki);
-            let cfg = EapConfig {
-                enable_tls: true,
-                enable_teap: true,
-                session_idle_timeout_secs: 120,
-                max_sessions: 4096,
-                teap_tls: own_teap_tls.then(|| tls.clone()),
-                tls,
-            };
+            let cfg = eap_config(&pki, own_teap_tls, true);
             let mut handler = new_handler();
             handler.configure_from_config(&cfg).unwrap();
             {
@@ -5150,6 +5219,7 @@ mod eap_tls_mppe_tests {
         let (state, flight) = open_with_hello(&handler, &user, |start| {
             Supplicant::tls_response(start.identifier, captured)
         });
+        assert_eq!(session_id_len(&flight), 32, "resumed by its ID");
         let flight = EapTlsPacket::from_eap_data(&flight.data).unwrap();
         let sent: usize = flight.tls_data.len();
         assert!(sent < 400, "abbreviated: no server certificate");
@@ -5442,10 +5512,7 @@ mod eap_tls_mppe_tests {
                 .configure_from_config(&crate::config::EapConfig {
                     enable_tls: !teap,
                     enable_teap: teap,
-                    session_idle_timeout_secs: 120,
-                    max_sessions: 4096,
-                    teap_tls: None,
-                    tls: eap_tls_block(&pki),
+                    ..eap_config(&pki, false, true)
                 })
                 .unwrap();
             let handler = Arc::new(handler);
@@ -6028,6 +6095,7 @@ mod eap_tls_mppe_tests {
                 enable_teap: true,
                 session_idle_timeout_secs: 120,
                 max_sessions: 4096,
+                tls_session_resumption: true,
                 tls: EapTlsConfig {
                     cert_path: pki.cert_path.clone(),
                     key_path: pki.key_path.clone(),
@@ -6052,6 +6120,7 @@ mod eap_tls_mppe_tests {
             enable_teap: false,
             session_idle_timeout_secs: 120,
             max_sessions: 4096,
+            tls_session_resumption: true,
             tls: EapTlsConfig {
                 cert_path: pki.cert_path.clone(),
                 key_path: pki.key_path.clone(),
@@ -8544,6 +8613,7 @@ mod eap_tls_mppe_tests {
                     enable_teap: true,
                     session_idle_timeout_secs: 120,
                     max_sessions: 4096,
+                    tls_session_resumption: true,
                     tls: block(true, true),
                     teap_tls: Some(block(require, allow)),
                 };
@@ -8560,6 +8630,7 @@ mod eap_tls_mppe_tests {
             enable_teap: true,
             session_idle_timeout_secs: 120,
             max_sessions: 4096,
+            tls_session_resumption: true,
             tls: block(true, true),
             teap_tls: None,
         };
@@ -8855,6 +8926,7 @@ mod eap_tls_mppe_tests {
                 enable_teap: true,
                 session_idle_timeout_secs: 120,
                 max_sessions: 4096,
+                tls_session_resumption: true,
                 tls: EapTlsConfig {
                     cert_path: pki.cert_path.clone(),
                     key_path: pki.key_path.clone(),
@@ -9567,6 +9639,7 @@ mod eap_tls_mppe_tests {
                 enable_teap: false,
                 session_idle_timeout_secs: 120,
                 max_sessions: 4096,
+                tls_session_resumption: true,
                 tls: EapTlsConfig {
                     cert_path: pki.cert_path.clone(),
                     key_path: pki.key_path.clone(),

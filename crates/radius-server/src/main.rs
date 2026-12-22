@@ -280,9 +280,28 @@ fn with_eap(config: &Config, inner: Arc<dyn AuthHandler>) -> Arc<dyn AuthHandler
     }
 }
 
+/// `eap.tls_session_resumption` as startup and `--validate` report it.
+fn on_off(eap_cfg: &radius_server::config::EapConfig) -> &'static str {
+    if eap_cfg.tls_session_resumption {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// The warning for a key of the `eap` block that has no effect. The name comes
+/// from the file, so it is escaped; the value is not shown.
+fn unknown_eap_key(key: &str) -> String {
+    format!(
+        "unknown key \"{}\" in the eap block is ignored",
+        radius_server::log_escape::LogEscaped(key)
+    )
+}
+
 /// Startup lines for the enabled EAP methods (paths and switches only).
 #[cfg(feature = "tls")]
 fn log_eap_methods(eap_cfg: &radius_server::config::EapConfig) {
+    info!("EAP TLS session resumption: {}", on_off(eap_cfg));
     if eap_cfg.enable_teap {
         let teap_tls = eap_cfg.teap_tls.as_ref().unwrap_or(&eap_cfg.tls);
         info!(
@@ -353,8 +372,9 @@ async fn main() {
     }
 
     // Load or create configuration (without logging first)
-    let config = match Config::from_file(&cli.config_path) {
-        Ok(cfg) => cfg,
+    let (config, unknown_eap_keys) = match Config::from_file_with_unknown_eap_keys(&cli.config_path)
+    {
+        Ok(loaded) => loaded,
         Err(e) => {
             // Initialize basic logging to show config creation messages
             tracing_subscriber::registry()
@@ -429,6 +449,12 @@ async fn main() {
         if let Some(ref path) = config.audit_log_path {
             println!("  Audit log: {}", path);
         }
+        if let Some(eap) = &config.eap {
+            println!("  EAP TLS session resumption: {}", on_off(eap));
+        }
+        for key in &unknown_eap_keys {
+            println!("  WARNING: {}", unknown_eap_key(key));
+        }
         println!();
 
         // Show client list
@@ -463,6 +489,9 @@ async fn main() {
     info!("USG RADIUS Server v{}", env!("CARGO_PKG_VERSION"));
     info!("Based on RFC 2865 (RADIUS)");
     info!("Loaded configuration from: {}", cli.config_path);
+    for key in &unknown_eap_keys {
+        warn!("{}", unknown_eap_key(key));
+    }
     info!("");
 
     // The one credential backend `auth_backend` selects (users, LDAP or

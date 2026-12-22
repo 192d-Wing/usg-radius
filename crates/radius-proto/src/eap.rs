@@ -1638,6 +1638,8 @@ pub mod eap_tls {
         /// type has its own cache (RFC 9190 §5.11).
         tls_sessions: std::sync::Arc<EapSessionCache>,
         teap_sessions: std::sync::Arc<EapSessionCache>,
+        /// See [`Self::with_session_resumption`].
+        session_resumption: bool,
     }
 
     /// The conversation [`EapTlsConfigTemplate::conversation_sessions`] is
@@ -1704,7 +1706,17 @@ pub mod eap_tls {
                 inner_verifier: client_verifier,
                 tls_sessions: std::sync::Arc::new(EapSessionCache::new()),
                 teap_sessions: std::sync::Arc::new(EapSessionCache::new()),
+                session_resumption: true,
             })
+        }
+
+        /// Whether conversations of this template may resume TLS sessions,
+        /// for EAP-TLS and EAP-TEAP. Default true. When false they store
+        /// none, send no ticket and no session ID, and always run a full
+        /// handshake.
+        pub fn with_session_resumption(mut self, enabled: bool) -> Self {
+            self.session_resumption = enabled;
+            self
         }
 
         /// The session store for one conversation, or `None` if it must not
@@ -1714,6 +1726,9 @@ pub mod eap_tls {
             &self,
             scope: ResumptionScope,
         ) -> Option<std::sync::Arc<ConversationSessions>> {
+            if !self.session_resumption {
+                return None;
+            }
             let verifier = self.inner_verifier.clone();
             let (cache, checks) = match scope {
                 ResumptionScope::EapTls(rule) => {
