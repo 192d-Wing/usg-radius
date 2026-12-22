@@ -621,7 +621,8 @@ The management API (`/api/v1/*`, including `PUT /api/v1/policy` and `POST /api/v
 
 - `tls.client_ca_path` present ⇒ client certificates are required and verified.
 - `access_policy_file` set ⇒ authorization is enforced; the policy can be hot-reloaded with `SIGHUP` and never fails open.
-- Authorization denials are written to the JSON audit log as `unauthorized_client` events.
+- `trust_forwarded_identity` (default `true`) honors the forwarded identity headers even without a client certificate; set it to `false`, or require client certificates, unless a trusted proxy authenticates every caller.
+- Authorization denials are written to the JSON audit log as `unauthorized_client` events. `identity_source` says whether the recorded name came from a client certificate or a header; a name the policy did not trust appears only as `unverified_user`.
 
 See [Management API Authentication](mgmt-api-auth.md) for the policy schema, condition keys, and the BFF client-certificate setup.
 

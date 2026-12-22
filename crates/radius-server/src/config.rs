@@ -680,8 +680,10 @@ pub struct MgmtConfig {
     #[serde(default)]
     pub access_policy_file: Option<String>,
     /// Trust `X-Auth-Request-*` identity headers (forwarded by oauth2-proxy via the
-    /// BFF) when building the ABAC principal. Headers are only honored when the peer
-    /// was authenticated by mTLS, OR when this is explicitly true without mTLS.
+    /// BFF) when building the ABAC principal, even when no client certificate
+    /// authenticated the peer. Defaults to true, so without mTLS any caller that
+    /// reaches the listener can claim an identity. When false, the headers are
+    /// honored only over a verified client certificate.
     #[serde(default = "default_true")]
     pub trust_forwarded_identity: bool,
 }

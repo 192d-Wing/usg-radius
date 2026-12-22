@@ -42,6 +42,36 @@ pub enum AuditEventType {
     ServerStop,
 }
 
+/// Where the `username` of a management API record came from. A caller
+/// chooses the text of a name but never this value, so a typed name cannot
+/// pass for a certificate identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentitySource {
+    /// Common Name of the verified client certificate.
+    ClientCertificateCn,
+    /// SHA-256 fingerprint of a verified client certificate without a Common
+    /// Name.
+    ClientCertificateFingerprint,
+    /// `X-Auth-Request-User`, accepted without a client certificate because
+    /// `mgmt.trust_forwarded_identity` is on. Not cryptographically verified.
+    ForwardedHeader,
+    /// No identity the server trusts; `username` is `unknown`.
+    None,
+}
+
+impl IdentitySource {
+    /// The name used in the audit record and the log line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IdentitySource::ClientCertificateCn => "client_certificate_cn",
+            IdentitySource::ClientCertificateFingerprint => "client_certificate_fingerprint",
+            IdentitySource::ForwardedHeader => "forwarded_header",
+            IdentitySource::None => "none",
+        }
+    }
+}
+
 /// Audit log entry
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -54,6 +84,17 @@ pub struct AuditEntry {
     /// Username (if applicable)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// Where `username` came from (management API records only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_source: Option<IdentitySource>,
+    /// User that the holder of a verified client certificate (usually the
+    /// UI's BFF) forwarded; policy evaluation used it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_user: Option<String>,
+    /// User that an unauthenticated caller claimed; policy evaluation ignored
+    /// it and anyone can have typed it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unverified_user: Option<String>,
     /// Client IP address
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
@@ -87,6 +128,9 @@ impl AuditEntry {
             timestamp_iso,
             event_type,
             username: None,
+            identity_source: None,
+            forwarded_user: None,
+            unverified_user: None,
             client_ip: None,
             client_name: None,
             request_id: None,
@@ -286,6 +330,27 @@ mod tests {
         assert_eq!(entry.username, Some("testuser".to_string()));
         assert_eq!(entry.client_ip, Some("192.168.1.1".to_string()));
         assert_eq!(entry.request_id, Some(42));
+    }
+
+    /// The log line and the record name a source the same way, and records of
+    /// other events do not gain the management API fields.
+    #[test]
+    fn identity_source_names_match_and_are_optional() {
+        for source in [
+            IdentitySource::ClientCertificateCn,
+            IdentitySource::ClientCertificateFingerprint,
+            IdentitySource::ForwardedHeader,
+            IdentitySource::None,
+        ] {
+            assert_eq!(serde_json::to_value(source).unwrap(), source.as_str());
+        }
+        let entry = AuditEntry::new(AuditEventType::AuthFailure).with_username("testuser");
+        let json = serde_json::to_value(&entry).unwrap();
+        for key in ["identity_source", "forwarded_user", "unverified_user"] {
+            assert!(json.get(key).is_none(), "{key} is absent");
+        }
+        // A record written before these fields existed still parses.
+        assert!(serde_json::from_value::<AuditEntry>(json).is_ok());
     }
 
     #[test]

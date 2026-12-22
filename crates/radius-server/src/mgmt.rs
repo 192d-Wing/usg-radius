@@ -15,11 +15,11 @@ use crate::access::{AccessContext, AccessPolicy};
 #[cfg(feature = "observability")]
 use crate::accounting::AccountingHandler;
 #[cfg(feature = "observability")]
-use crate::audit::{AuditEntry, AuditEventType, AuditLogger};
+use crate::audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};
 #[cfg(feature = "observability")]
 use crate::config::Config;
 #[cfg(feature = "observability")]
-use crate::log_escape::LogEscaped;
+use crate::log_escape::{LogEscaped, TRUNCATION_MARKER};
 #[cfg(feature = "observability")]
 use crate::policy::{Decision, Dictionary, PolicyConfig, RequestContext, dictionary};
 #[cfg(feature = "observability")]
@@ -375,9 +375,111 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Upper bound, in bytes, on one identity value in the audit record,
+/// truncation marker included.
+#[cfg(feature = "observability")]
+const AUDIT_IDENTITY_MAX_BYTES: usize = 512;
+
+/// `value`, cut at a char boundary to [`AUDIT_IDENTITY_MAX_BYTES`].
+#[cfg(feature = "observability")]
+fn bounded_identity(value: &str) -> String {
+    if value.len() <= AUDIT_IDENTITY_MAX_BYTES {
+        return value.to_string();
+    }
+    let end = value.floor_char_boundary(AUDIT_IDENTITY_MAX_BYTES - TRUNCATION_MARKER.len());
+    format!("{}{TRUNCATION_MARKER}", &value[..end])
+}
+
+/// Who sent a request. Policy evaluation and the denial records both read the
+/// caller through this type, so they apply the same trust rule to the
+/// forwarded identity headers.
+#[cfg(feature = "observability")]
+struct Caller<'a> {
+    cert: Option<&'a CertIdentity>,
+    headers: &'a HeaderMap,
+    /// Whether the `X-Auth-Request-*` headers are honored. They are spoofable
+    /// unless the channel itself is authenticated, so only over verified mTLS
+    /// (cert present), or when `trust_forwarded_identity` is on.
+    forwarded_trusted: bool,
+}
+
+#[cfg(feature = "observability")]
+impl<'a> Caller<'a> {
+    fn new(
+        conn: Option<&'a ConnContext>,
+        headers: &'a HeaderMap,
+        trust_forwarded_identity: bool,
+    ) -> Self {
+        let cert = conn.and_then(|c| c.cert.as_deref());
+        Caller {
+            cert,
+            headers,
+            forwarded_trusted: cert.is_some() || trust_forwarded_identity,
+        }
+    }
+
+    /// A forwarded identity header, if it is trusted.
+    fn forwarded(&self, name: &str) -> Option<String> {
+        self.forwarded_trusted
+            .then(|| header_str(self.headers, name))
+            .flatten()
+    }
+
+    /// The identity to record for this caller.
+    fn attribution(&self) -> Attribution {
+        let named = |v: &String| !v.trim().is_empty();
+        let trusted = self.forwarded(FORWARDED_USER).filter(named);
+        let mut attribution = Attribution {
+            principal: "unknown".to_string(),
+            source: IdentitySource::None,
+            forwarded_user: None,
+            unverified_user: None,
+        };
+        if let Some(cert) = self.cert {
+            (attribution.principal, attribution.source) =
+                match cert.common_name.as_ref().filter(|v| named(v)) {
+                    Some(cn) => (cn.clone(), IdentitySource::ClientCertificateCn),
+                    None => (
+                        cert.fingerprint_sha256.clone(),
+                        IdentitySource::ClientCertificateFingerprint,
+                    ),
+                };
+            attribution.forwarded_user = trusted;
+        } else if let Some(user) = trusted {
+            attribution.principal = user;
+            attribution.source = IdentitySource::ForwardedHeader;
+        } else if !self.forwarded_trusted {
+            attribution.unverified_user = header_str(self.headers, FORWARDED_USER).filter(named);
+        }
+        attribution
+    }
+}
+
+/// Who a denied request is attributed to. `source` is set by the server alone,
+/// so it says what `principal` is worth whatever its text looks like.
+#[cfg(feature = "observability")]
+struct Attribution {
+    principal: String,
+    source: IdentitySource,
+    /// User forwarded over a verified client certificate.
+    forwarded_user: Option<String>,
+    /// User claimed in a header that policy evaluation ignored.
+    unverified_user: Option<String>,
+}
+
+/// `user` as an escaped, quoted log value; `None` writes no field at all.
+#[cfg(feature = "observability")]
+fn quoted_user(user: &Option<String>) -> Option<tracing::field::DebugValue<LogEscaped<'_>>> {
+    user.as_deref()
+        .map(|u| tracing::field::debug(LogEscaped(u)))
+}
+
+#[cfg(feature = "observability")]
+const FORWARDED_USER: &str = "x-auth-request-user";
+
 /// Build the ABAC [`AccessContext`] for a request from the merged principal: the
 /// verified mTLS client cert (if any) and the oauth2-proxy identity headers
-/// (trusted only over a verified mTLS channel, or when explicitly opted in).
+/// (only when [`Caller`] trusts them).
 #[cfg(feature = "observability")]
 fn build_access_context(
     action: &str,
@@ -392,8 +494,8 @@ fn build_access_context(
         .set("request:Resource", Some(resource))
         .set("request:Method", Some(method.as_str()));
 
-    let cert = conn.and_then(|c| c.cert.as_ref());
-    if let Some(c) = cert {
+    let caller = Caller::new(conn, headers, trust_forwarded_identity);
+    if let Some(c) = caller.cert {
         ctx.set("tls:ClientCN", c.common_name.clone())
             .set("tls:ClientOU", c.org_unit.clone())
             .set("tls:Fingerprint", Some(c.fingerprint_sha256.clone()))
@@ -403,24 +505,16 @@ fn build_access_context(
         ctx.set("request:SourceIp", Some(c.peer.ip().to_string()));
     }
 
-    // Forwarded OIDC identity is spoofable unless the channel itself is
-    // authenticated, so only honor it over verified mTLS (cert present) — unless
-    // the operator explicitly trusts headers without mTLS.
-    if cert.is_some() || trust_forwarded_identity {
-        ctx.set("identity:User", header_str(headers, "x-auth-request-user"))
-            .set(
-                "identity:Email",
-                header_str(headers, "x-auth-request-email"),
-            );
-        if let Some(groups) = header_str(headers, "x-auth-request-groups") {
-            ctx.set_multi(
-                "identity:Group",
-                groups
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-            );
-        }
+    ctx.set("identity:User", caller.forwarded(FORWARDED_USER))
+        .set("identity:Email", caller.forwarded("x-auth-request-email"));
+    if let Some(groups) = caller.forwarded("x-auth-request-groups") {
+        ctx.set_multi(
+            "identity:Group",
+            groups
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
     }
     ctx
 }
@@ -466,19 +560,30 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     }
 
     // Deny: audit + 403.
-    let principal = req
-        .extensions()
-        .get::<ConnContext>()
-        .and_then(|c| c.cert.as_ref())
-        .and_then(|c| c.common_name.clone())
-        .or_else(|| header_str(req.headers(), "x-auth-request-user"))
-        .unwrap_or_else(|| "unknown".to_string());
-    tracing::warn!(action, resource, principal = ?LogEscaped(&principal), reason = ?LogEscaped(&decision.reason), "mgmt access DENIED");
+    let who = Caller::new(
+        conn.as_ref(),
+        req.headers(),
+        st.security.trust_forwarded_identity,
+    )
+    .attribution();
+    tracing::warn!(
+        action,
+        resource,
+        principal = ?LogEscaped(&who.principal),
+        identity_source = who.source.as_str(),
+        forwarded_user = quoted_user(&who.forwarded_user),
+        unverified_user = quoted_user(&who.unverified_user),
+        reason = ?LogEscaped(&decision.reason),
+        "mgmt access DENIED"
+    );
     if let Some(audit) = &st.security.audit {
         let mut entry = AuditEntry::new(AuditEventType::UnauthorizedClient)
-            .with_username(&principal)
+            .with_username(bounded_identity(&who.principal))
             .with_details(format!("mgmt {action} on {resource}: {}", decision.reason));
-        if let Some(c) = req.extensions().get::<ConnContext>() {
+        entry.identity_source = Some(who.source);
+        entry.forwarded_user = who.forwarded_user.as_deref().map(bounded_identity);
+        entry.unverified_user = who.unverified_user.as_deref().map(bounded_identity);
+        if let Some(c) = &conn {
             entry = entry.with_client_ip(c.peer.ip());
         }
         audit.log(entry).await;
@@ -1217,10 +1322,23 @@ mod tests {
 
     /// The log of one `GET /api/v1/status` that `policy` denies.
     async fn denied_log(policy: AccessPolicy, conn: Option<ConnContext>, user: &str) -> String {
+        denied(policy, conn, Some(user), false).await.0
+    }
+
+    /// The log and the audit record of one `GET /api/v1/status` that `policy`
+    /// denies.
+    async fn denied(
+        policy: AccessPolicy,
+        conn: Option<ConnContext>,
+        user: Option<&str>,
+        trust_forwarded_identity: bool,
+    ) -> (String, serde_json::Value) {
         use crate::log_escape::test_support::LogCapture;
         use crate::state::{MemoryStateBackend, SharedSessionManager};
         use tower::ServiceExt;
 
+        let audit_file = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit_file.path().to_str().unwrap().to_string();
         let app = create_mgmt_server(
             Arc::new(Config::example()),
             Arc::new(SharedSessionManager::new(Arc::new(
@@ -1230,7 +1348,8 @@ mod tests {
             None,
             MgmtSecurity {
                 access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
-                ..MgmtSecurity::default()
+                trust_forwarded_identity,
+                audit: Some(Arc::new(AuditLogger::new(Some(audit_path)).unwrap())),
             },
             None,
             crate::coa::NasRegistry::new(),
@@ -1239,14 +1358,246 @@ mod tests {
             .uri("/api/v1/status")
             .body(Body::empty())
             .unwrap();
-        *request.headers_mut() = headers(user, "staff");
+        if let Some(user) = user {
+            *request.headers_mut() = headers(user, "staff");
+        }
         if let Some(conn) = conn {
             request.extensions_mut().insert(conn);
         }
         let capture = LogCapture::start();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        capture.text()
+        let records = std::fs::read_to_string(audit_file.path()).unwrap();
+        assert_eq!(records.lines().count(), 1, "one audit record per denial");
+        (capture.text(), serde_json::from_str(&records).unwrap())
+    }
+
+    /// The log line and the audit record both attribute the denial to
+    /// `principal` from `source`, with exactly these other users.
+    fn assert_attributed(
+        (log, record): &(String, serde_json::Value),
+        principal: &str,
+        source: &str,
+        forwarded_user: Option<&str>,
+        unverified_user: Option<&str>,
+    ) {
+        use crate::log_escape::test_support::lines_with;
+
+        let lines = lines_with(log, DENIED);
+        assert_eq!(lines.len(), 1, "one log line per denial");
+        let mut fields = format!("principal={principal:?} identity_source={source:?} ");
+        for (name, user) in [
+            ("forwarded_user", forwarded_user),
+            ("unverified_user", unverified_user),
+        ] {
+            if let Some(user) = user {
+                fields += &format!("{name}={user:?} ");
+            }
+            assert!(
+                record.get(name).and_then(|v| v.as_str()) == user,
+                "audit record: {name}"
+            );
+        }
+        fields += "reason=";
+        assert!(lines[0].contains(&fields), "log line: identity fields");
+        assert!(record["username"] == principal, "audit record: username");
+        assert!(record["identity_source"] == source, "audit record: source");
+        assert!(record["event_type"] == "unauthorized_client");
+    }
+
+    /// A connection whose certificate was issued with `cn`.
+    #[cfg(feature = "tls")]
+    fn conn_with_issued_cert(cn: &str) -> ConnContext {
+        use crate::test_pki::{ChainSpec, gen_chain_from};
+
+        let chain = gen_chain_from(&ChainSpec {
+            client_cn: cn,
+            ..ChainSpec::default()
+        });
+        let cert = parse_cert_identity(&chain.client_cert_der).map(Arc::new);
+        assert!(cert.is_some(), "the certificate parses");
+        ConnContext {
+            cert,
+            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
+        }
+    }
+
+    fn conn_without_cert() -> ConnContext {
+        ConnContext {
+            cert: None,
+            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
+        }
+    }
+
+    /// The defect this guards: with no certificate and forwarded identities
+    /// untrusted, a caller could put any name in the audit trail.
+    #[tokio::test]
+    async fn denied_untrusted_header_is_only_an_unverified_user() {
+        for conn in [None, Some(conn_without_cert())] {
+            let out = denied(AccessPolicy::default(), conn, Some("alice"), false).await;
+            assert_attributed(&out, "unknown", "none", None, Some("alice"));
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_header_trusted_by_configuration_names_its_source() {
+        let conn = Some(conn_without_cert());
+        let out = denied(AccessPolicy::default(), conn, Some("alice"), true).await;
+        assert_attributed(&out, "alice", "forwarded_header", None, None);
+        assert!(out.1["client_ip"] == "192.0.2.7", "audit record: client_ip");
+    }
+
+    /// The certificate stays the principal; the user it forwarded is kept.
+    #[tokio::test]
+    async fn denied_certificate_with_forwarded_user_records_both() {
+        for trust in [false, true] {
+            let conn = conn_with_cert("usg-radius-bff", "192.0.2.7");
+            let out = denied(AccessPolicy::default(), Some(conn), Some("alice"), trust).await;
+            let source = "client_certificate_cn";
+            assert_attributed(&out, "usg-radius-bff", source, Some("alice"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_certificate_alone_records_only_the_certificate() {
+        let conn = conn_with_cert("usg-radius-bff", "192.0.2.7");
+        let out = denied(AccessPolicy::default(), Some(conn), None, true).await;
+        assert_attributed(&out, "usg-radius-bff", "client_certificate_cn", None, None);
+    }
+
+    /// A certificate without a usable CN is not anonymous, and a forwarded
+    /// user does not take its place.
+    #[tokio::test]
+    async fn denied_certificate_without_cn_is_named_by_fingerprint() {
+        let fingerprint = "ab".repeat(32);
+        for common_name in [None, Some(String::new()), Some(" ".to_string())] {
+            let conn = ConnContext {
+                cert: Some(Arc::new(CertIdentity {
+                    common_name,
+                    fingerprint_sha256: fingerprint.clone(),
+                    ..CertIdentity::default()
+                })),
+                ..conn_without_cert()
+            };
+            let out = denied(AccessPolicy::default(), Some(conn), Some("alice"), true).await;
+            let source = "client_certificate_fingerprint";
+            assert_attributed(&out, &fingerprint, source, Some("alice"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_without_any_identity_is_unknown() {
+        for (user, trust) in [
+            (None, false),
+            (None, true),
+            (Some(""), false),
+            (Some(""), true),
+        ] {
+            let conn = Some(conn_without_cert());
+            let out = denied(AccessPolicy::default(), conn, user, trust).await;
+            assert_attributed(&out, "unknown", "none", None, None);
+        }
+    }
+
+    /// No header text yields a certificate source, in the log line or in the
+    /// record, whether or not the header is trusted.
+    #[tokio::test]
+    async fn denied_header_cannot_forge_a_certificate_identity() {
+        const CLAIMS: [&str; 3] = [
+            "client_certificate_cn",
+            r#"bff" identity_source="client_certificate_cn"#,
+            r#"bff","identity_source":"client_certificate_cn"#,
+        ];
+        for claim in CLAIMS {
+            let conn = Some(conn_without_cert());
+            let out = denied(AccessPolicy::default(), conn.clone(), Some(claim), false).await;
+            assert_attributed(&out, "unknown", "none", None, Some(claim));
+            let out = denied(AccessPolicy::default(), conn, Some(claim), true).await;
+            assert_attributed(&out, claim, "forwarded_header", None, None);
+        }
+    }
+
+    /// Every place a header value can land in the audit record is bounded.
+    #[tokio::test]
+    async fn denied_audit_identity_values_are_bounded() {
+        let long = "a".repeat(5_000);
+        let bff = || Some(conn_with_cert("usg-radius-bff", "192.0.2.7"));
+        for (conn, trust, key) in [
+            (None, false, "unverified_user"),
+            (None, true, "username"),
+            (bff(), false, "forwarded_user"),
+        ] {
+            let (_, record) = denied(AccessPolicy::default(), conn, Some(&long), trust).await;
+            let value = record[key].as_str().unwrap_or_default();
+            assert_eq!(value.len(), AUDIT_IDENTITY_MAX_BYTES, "{key}");
+            assert!(value.ends_with(TRUNCATION_MARKER), "{key}");
+        }
+    }
+
+    /// Of several user headers the record names the first, the one policy
+    /// evaluation reads. A non-ASCII name is seen by neither.
+    #[test]
+    fn attribution_reads_the_header_value_that_policy_reads() {
+        let mut twice = headers("alice", "staff");
+        twice.append(FORWARDED_USER, "bob".parse().unwrap());
+        let who = Caller::new(None, &twice, false).attribution();
+        assert!(who.unverified_user.as_deref() == Some("alice"), "first");
+        assert!(Caller::new(None, &twice, true).attribution().principal == "alice");
+
+        let mut non_ascii = HeaderMap::new();
+        let value = axum::http::HeaderValue::from_bytes("jos\u{e9}".as_bytes()).unwrap();
+        non_ascii.insert(FORWARDED_USER, value);
+        for trust in [false, true] {
+            let caller = Caller::new(None, &non_ascii, trust);
+            assert!(caller.forwarded(FORWARDED_USER).is_none());
+            let who = caller.attribution();
+            assert_eq!(who.source, IdentitySource::None);
+            assert!(who.unverified_user.is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_identity_cuts_only_past_the_bound_and_between_chars() {
+        let at = "a".repeat(AUDIT_IDENTITY_MAX_BYTES);
+        assert!(bounded_identity(&at) == at);
+        let cut = bounded_identity(&"\u{7528}".repeat(400));
+        assert!(cut.len() <= AUDIT_IDENTITY_MAX_BYTES);
+        let kept = cut.strip_suffix(TRUNCATION_MARKER).unwrap_or_default();
+        assert!(!kept.is_empty() && kept.chars().all(|c| c == '\u{7528}'));
+    }
+
+    /// The record names a non-blank user as trusted exactly when policy
+    /// evaluation saw that user.
+    #[test]
+    fn attribution_and_policy_trust_the_same_headers() {
+        let bff = conn_with_cert("usg-radius-bff", "192.0.2.7");
+        let bare = conn_without_cert();
+        let headers = headers("alice", "staff");
+        let policy = AccessPolicy {
+            version: None,
+            statements: vec![Statement {
+                sid: None,
+                effect: AEffect::Allow,
+                action: vec!["*".into()],
+                resource: vec!["*".into()],
+                condition: vec![ConditionEntry {
+                    operator: ConditionOp::StringEquals,
+                    key: "identity:User".into(),
+                    values: vec!["alice".into()],
+                }],
+            }],
+        };
+        for conn in [None, Some(&bare), Some(&bff)] {
+            for trust in [false, true] {
+                let ctx = build_access_context("a", "r", &Method::GET, conn, &headers, trust);
+                let seen = policy.evaluate("a", "r", &ctx).allowed;
+                let who = Caller::new(conn, &headers, trust).attribution();
+                let recorded =
+                    who.source == IdentitySource::ForwardedHeader || who.forwarded_user.is_some();
+                assert_eq!(seen, recorded, "trusted");
+                assert_eq!(!seen, who.unverified_user.is_some(), "unverified");
+            }
+        }
     }
 
     const DENIED: &str = "mgmt access DENIED";
@@ -1260,32 +1611,41 @@ mod tests {
         use crate::log_escape::test_support::{
             assert_field_escaped_on, assert_hostile_field_contained, hostile_value,
         };
-        use crate::test_pki::{ChainSpec, gen_chain_from};
 
-        let chain = gen_chain_from(&ChainSpec {
-            client_cn: &hostile_value("bff"),
-            ..ChainSpec::default()
-        });
-        let cert = parse_cert_identity(&chain.client_cert_der).map(Arc::new);
-        assert!(cert.is_some(), "the certificate parses");
-        let conn = ConnContext {
-            cert,
-            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
-        };
+        let conn = conn_with_issued_cert(&hostile_value("bff"));
         let log = denied_log(AccessPolicy::default(), Some(conn), "alice").await;
         assert_field_escaped_on(&log, DENIED, "principal");
         assert_hostile_field_contained(&log, DENIED, "principal");
     }
 
-    /// Without a certificate the principal is the forwarded-user header. A
+    /// A parsed certificate with an empty CN is named by its fingerprint.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn denied_issued_certificate_with_empty_cn_uses_fingerprint() {
+        let conn = conn_with_issued_cert("");
+        let fingerprint = conn.cert.as_ref().unwrap().fingerprint_sha256.clone();
+        assert_eq!(fingerprint.len(), 64);
+        let out = denied(AccessPolicy::default(), Some(conn), None, false).await;
+        let source = "client_certificate_fingerprint";
+        assert_attributed(&out, &fingerprint, source, None, None);
+    }
+
+    /// The forwarded-user header is quoted in each field it can land in. A
     /// header value cannot hold a line break, but it can hold `key=value`.
     #[tokio::test]
     async fn denied_request_log_quotes_forwarded_user() {
         use crate::log_escape::test_support::{FORGED_FIELD, assert_hostile_field_contained};
 
         let user = format!("mallory {FORGED_FIELD}");
-        let log = denied_log(AccessPolicy::default(), None, &user).await;
-        assert_hostile_field_contained(&log, DENIED, "principal");
+        let bff = conn_with_cert("usg-radius-bff", "192.0.2.7");
+        for (conn, trust, field) in [
+            (None, false, "unverified_user"),
+            (None, true, "principal"),
+            (Some(bff), false, "forwarded_user"),
+        ] {
+            let (log, _) = denied(AccessPolicy::default(), conn, Some(&user), trust).await;
+            assert_hostile_field_contained(&log, DENIED, field);
+        }
     }
 
     /// The deny reason names the policy statement.
