@@ -51,12 +51,29 @@ pub enum ConditionOp {
 /// matches if *any* context value satisfies *any* listed value. The negative
 /// operators (`StringNotEquals`, `StringNotLike`, `NotIpAddress`) require that *no*
 /// context value matches any listed value (so a missing/empty key trivially
-/// satisfies a "not" condition, matching IAM behavior).
+/// satisfies a "not" condition, matching IAM behavior). A missing
+/// `request:SourceIp` is the exception: see [`Statement::applies`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConditionEntry {
     pub operator: ConditionOp,
     pub key: String,
     pub values: Vec<String>,
+}
+
+/// Context key for the caller's IP address, in canonical form: an IPv4 caller on
+/// a dual-stack socket is `a.b.c.d`, not `::ffff:a.b.c.d`.
+pub(crate) const SOURCE_IP: &str = "request:SourceIp";
+
+/// Does `net` contain `ip`? An IPv4 address and its IPv4-mapped IPv6 form are the
+/// same address on both sides, so `10.0.0.0/8` and `::ffff:10.0.0.0/104` are the
+/// same range, and `::/0` holds every address.
+fn network_contains(net: ipnetwork::IpNetwork, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    net.contains(ip)
+        || match ip {
+            IpAddr::V4(v4) => net.contains(IpAddr::V6(v4.to_ipv6_mapped())),
+            IpAddr::V6(_) => false,
+        }
 }
 
 impl ConditionEntry {
@@ -79,7 +96,7 @@ impl ConditionEntry {
                     actual.parse::<IpAddr>(),
                     expected.parse::<ipnetwork::IpNetwork>(),
                 ) {
-                    (Ok(ip), Ok(net)) => net.contains(ip),
+                    (Ok(ip), Ok(net)) => network_contains(net, ip),
                     _ => false,
                 }
             }
@@ -117,6 +134,19 @@ impl ConditionEntry {
                     format!("invalid CIDR '{v}' in condition on '{}': {e}", self.key)
                 })?;
             }
+        } else if self.key == SOURCE_IP
+            && let Some(v) = self.values.iter().find(|v| {
+                v.to_ascii_lowercase().starts_with("::ffff:")
+                    || (v.contains(':') && v.contains('.'))
+            })
+        {
+            // The address is compared as text here. Only the IPv4-mapped form has
+            // both ':' and '.', and no caller is in that form, so the condition
+            // could not match and a Deny on it would block nothing.
+            return Err(format!(
+                "'{v}' in condition on '{SOURCE_IP}' never matches: IPv4 callers appear as \
+                 a.b.c.d, not ::ffff:a.b.c.d; write the IPv4 form, or use IpAddress"
+            ));
         }
         Ok(())
     }
@@ -138,10 +168,22 @@ pub struct Statement {
 
 impl Statement {
     /// Does this statement apply to `(action, resource, ctx)`?
+    ///
+    /// If the context has no `request:SourceIp`, a condition on it cannot be
+    /// decided, so it counts against the caller: as met in a `Deny`, as not met
+    /// in an `Allow` (CWE-636; NIST SP 800-53 SI-17). By the usual rule for a
+    /// missing key, a `Deny` on `IpAddress` would block nothing and an `Allow` on
+    /// `NotIpAddress` would apply to everyone.
     fn applies(&self, action: &str, resource: &str, ctx: &AccessContext) -> bool {
         self.action.iter().any(|a| glob_match(a, action))
             && self.resource.iter().any(|r| glob_match(r, resource))
-            && self.condition.iter().all(|c| c.matches(ctx))
+            && self.condition.iter().all(|c| {
+                if c.key == SOURCE_IP && ctx.get(SOURCE_IP).is_empty() {
+                    self.effect == Effect::Deny
+                } else {
+                    c.matches(ctx)
+                }
+            })
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -536,13 +578,93 @@ mod tests {
 
     #[test]
     fn negative_condition_satisfied_when_key_absent() {
-        // NotIpAddress with no SourceIp in context → condition trivially satisfied.
-        let c = cond(
-            ConditionOp::NotIpAddress,
-            "request:SourceIp",
-            &["10.0.0.0/8"],
-        );
+        let c = cond(ConditionOp::StringNotEquals, "tls:ClientCN", &["bff"]);
         assert!(c.matches(&AccessContext::new()));
+    }
+
+    /// With no caller address, an Allow on it never applies and a Deny on it
+    /// always does, whatever the operator.
+    #[test]
+    fn missing_source_ip_never_opens_a_statement() {
+        use ConditionOp::*;
+        let ctx = AccessContext::new();
+        for (op, value) in [
+            (IpAddress, "10.0.0.0/8"),
+            (NotIpAddress, "10.0.0.0/8"),
+            (StringEquals, "10.0.0.1"),
+            (StringNotEquals, "10.0.0.1"),
+            (StringLike, "10.*"),
+            (StringNotLike, "10.*"),
+        ] {
+            let on_ip = || vec![cond(op, SOURCE_IP, &[value])];
+            let allow_only = AccessPolicy {
+                version: None,
+                statements: vec![allow("a", &["*"], &["*"], on_ip())],
+            };
+            assert!(!allow_only.evaluate("a", "r", &ctx).allowed, "{op:?} Allow");
+            let with_deny = |condition| AccessPolicy {
+                version: None,
+                statements: vec![
+                    allow("a", &["*"], &["*"], vec![]),
+                    deny("d", &["*"], &["*"], condition),
+                ],
+            };
+            assert!(
+                !with_deny(on_ip()).evaluate("a", "r", &ctx).allowed,
+                "{op:?} Deny"
+            );
+            // The other conditions of the Deny still decide.
+            let mut narrower = on_ip();
+            narrower.push(cond(StringEquals, "request:Method", &["PUT"]));
+            assert!(
+                with_deny(narrower).evaluate("a", "r", &ctx).allowed,
+                "{op:?} Deny for another method"
+            );
+        }
+    }
+
+    /// An IPv4 address and its IPv4-mapped form are one address, in the context
+    /// and in the policy.
+    #[test]
+    fn ipv4_mapped_addresses_and_ranges_match_their_ipv4_form() {
+        for (ip, net, expected) in [
+            ("10.1.2.3", "10.0.0.0/8", true),
+            ("::ffff:10.1.2.3", "10.0.0.0/8", true),
+            ("10.1.2.3", "::ffff:10.0.0.0/104", true),
+            ("::ffff:10.1.2.3", "::ffff:10.0.0.0/104", true),
+            ("11.1.2.3", "::ffff:10.0.0.0/104", false),
+            ("::ffff:11.1.2.3", "10.0.0.0/8", false),
+            ("10.1.2.3", "::/0", true),
+            ("10.1.2.3", "fd00::/8", false),
+            ("fd00::1", "fd00::/8", true),
+            ("fd00::1", "0.0.0.0/0", false),
+        ] {
+            let mut ctx = AccessContext::new();
+            ctx.set(SOURCE_IP, Some(ip));
+            let matches = |op| cond(op, SOURCE_IP, &[net]).matches(&ctx);
+            assert_eq!(matches(ConditionOp::IpAddress), expected, "{ip} in {net}");
+            assert_eq!(matches(ConditionOp::NotIpAddress), !expected, "{ip} {net}");
+        }
+    }
+
+    /// A text condition on the mapped form could never match, so it is refused.
+    #[test]
+    fn text_condition_on_a_mapped_source_ip_is_refused() {
+        use ConditionOp::*;
+        for op in [StringEquals, StringNotEquals, StringLike, StringNotLike] {
+            for value in ["::ffff:10.0.0.1", "::FFFF:10.*", "*:10.0.0.1", "*ffff:10.*"] {
+                assert!(cond(op, SOURCE_IP, &["fd00::1", value]).validate().is_err());
+            }
+            for value in ["10.0.0.1", "10.*", "fd00::1", "fd00:*"] {
+                assert!(cond(op, SOURCE_IP, &[value]).validate().is_ok());
+            }
+            assert!(cond(op, "tls:ClientSAN", &["::ffff:a"]).validate().is_ok());
+        }
+        assert!(
+            cond(IpAddress, SOURCE_IP, &["::ffff:10.0.0.0/104"])
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
