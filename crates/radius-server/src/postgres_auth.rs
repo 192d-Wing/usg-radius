@@ -47,6 +47,7 @@ use crate::pg_transport::{self, LegacyDbUrl, PgConnectError, PgConnectionConfig,
 use crate::server::{AttributeLookupError, AuthHandler};
 use argon2::password_hash::{Error as PhcError, PasswordHash, errors::InvalidValue};
 use aws_lc_rs::pbkdf2;
+use base64ct::{Base64Unpadded, Encoding as _};
 use dashmap::DashMap;
 use radius_proto::attributes::Attribute;
 use serde::{Deserialize, Serialize};
@@ -619,17 +620,16 @@ fn pbkdf2_concurrency() -> usize {
 /// iteration count and lengths only.
 pub(crate) struct Pbkdf2Verifier<'h> {
     pub(crate) iterations: NonZeroU32,
-    /// The decoded salt: B64 text of at most 64 characters is at most 48
-    /// octets (pbkdf2 0.12.2 decodes into the same 64-octet buffer).
-    salt_buf: [u8; 64],
-    salt_len: usize,
+    /// The decoded salt: B64 text of at most 64 characters (the PHC
+    /// grammar's limit, enforced by the parser) is at most 48 octets.
+    salt: Vec<u8>,
     /// The stored derived key, borrowed from the parsed PHC string.
     key: &'h [u8],
 }
 
 impl Pbkdf2Verifier<'_> {
     fn salt(&self) -> &[u8] {
-        self.salt_buf.get(..self.salt_len).unwrap_or_default()
+        &self.salt
     }
 }
 
@@ -637,7 +637,7 @@ impl std::fmt::Debug for Pbkdf2Verifier<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pbkdf2Verifier")
             .field("iterations", &self.iterations)
-            .field("salt_len", &self.salt_len)
+            .field("salt_len", &self.salt.len())
             .field("key_len", &self.key.len())
             .finish_non_exhaustive()
     }
@@ -743,14 +743,16 @@ pub(crate) fn check_pbkdf2_phc<'h>(
     let Some(iterations) = NonZeroU32::new(rounds) else {
         return refuse("stored verifier has zero PBKDF2 iterations".to_string());
     };
-    // The B64 salt text is at most 64 characters, which is 48 octets.
-    let mut salt_buf = [0u8; 64];
-    let salt_len = hash
+    // PHC "B64" is standard Base64 without padding: the decoder
+    // password-hash's `Salt::decode_b64` uses, here into an owned buffer
+    // sized by the decoder (the salt text is at most 64 characters, so at
+    // most 48 octets). An undecodable salt counts as no salt.
+    let salt = hash
         .salt
         .as_ref()
-        .and_then(|salt| salt.decode_b64(&mut salt_buf).ok())
-        .map_or(0, <[u8]>::len);
-    if salt_len < PBKDF2_MIN_SALT_OCTETS {
+        .and_then(|salt| Base64Unpadded::decode_vec(salt.as_str()).ok())
+        .unwrap_or_default();
+    if salt.len() < PBKDF2_MIN_SALT_OCTETS {
         return refuse(format!(
             "stored verifier has a salt shorter than {PBKDF2_MIN_SALT_OCTETS} octets"
         ));
@@ -762,8 +764,7 @@ pub(crate) fn check_pbkdf2_phc<'h>(
     }
     Ok(Pbkdf2Verifier {
         iterations,
-        salt_buf,
-        salt_len,
+        salt,
         key,
     })
 }
@@ -1903,7 +1904,7 @@ mod tests {
     // OpenSSL 4.1.1 `openssl kdf ... PBKDF2`, both outside this codebase):
     // the ASCII KAT password, i=210000, l=64, and the largest salt the PHC
     // grammar admits, 64 B64 characters = 48 octets 0x40..=0x6f. It pins
-    // the `salt_buf` / `salt_len` slice at its upper bound.
+    // the decoded salt at its upper bound.
     const QA_MAX_SALT_PHC: &str = "$pbkdf2-sha512$i=210000,l=64$QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5v$dnzIc3X1nybjTpbNm0NrG4MBJPvG8V+zZrFYbReHvYBF0h360ZtgsBJNhNQ/3I8ziMiWBPnXRqOnV1aMwgleuA";
 
     /// QA boundary: a 48-octet salt (the PHC maximum) is decoded in full
@@ -1934,6 +1935,30 @@ mod tests {
             verify_pbkdf2_sha512(&kat_password(&wrong), QA_MAX_SALT_PHC),
             Ok(false)
         ));
+    }
+
+    /// SEC-005: a salt the PHC grammar admits but PHC "B64" cannot decode
+    /// (a `.`, or non-zero trailing bits: `x` in place of the canonical `w`)
+    /// is refused as no salt, never derived against. The control shows the
+    /// same verifier with the canonical salt verifies.
+    #[test]
+    fn qa_undecodable_salt_is_refused() {
+        let password = kat_password(KAT_ASCII_PASSWORD);
+        assert!(matches!(
+            verify_pbkdf2_sha512(&password, KAT_ASCII_PHC),
+            Ok(true)
+        ));
+        for (label, bad_salt) in [
+            ("non-canonical trailing bits", "AAECAwQFBgcICQoLDA0ODx"),
+            ("character outside B64", "AAECAwQFBgcICQoLDA0OD."),
+        ] {
+            let phc = KAT_ASCII_PHC.replace("AAECAwQFBgcICQoLDA0ODw", bad_salt);
+            let refused = matches!(
+                verify_pbkdf2_sha512(&password, &phc),
+                Err(PostgresError::PasswordVerification(ref msg)) if msg.contains("salt shorter")
+            );
+            assert!(refused, "{label}: expected the salt refusal");
+        }
     }
 
     /// QA fail-secure: the aws-lc `Unspecified` path is a Reject. An empty

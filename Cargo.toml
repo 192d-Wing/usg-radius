@@ -116,6 +116,9 @@ argon2 = "0.5"
 # rustls already enables, so the default build's feature set is unchanged.
 # Never add `fips` here alone; a FIPS build is a ROADMAP item.
 aws-lc-rs = "1.18.2"
+# PHC "B64" salt decoding in postgres_auth (already in the tree via
+# password-hash; `alloc` for `decode_vec`).
+base64ct = { version = "1.8", features = ["alloc"] }
 
 # Development
 hex = "0.4"
