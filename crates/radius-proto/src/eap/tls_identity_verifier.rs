@@ -795,7 +795,12 @@ mod tests {
         let debug = format!("{verifier:?}");
         assert_eq!(debug, "TlsIdentityBindingVerifier { .. }");
         let template = format!("{:?}", template(&pki));
-        assert!(!template.contains("key"), "template Debug: {template}");
+        // CodeQL rust/cleartext-logging: the template carries the server
+        // private key, so its Debug text never goes into the message.
+        assert!(
+            !template.contains("key"),
+            "template Debug must not mention the key"
+        );
     }
 
     // ---- the per-conversation configuration ----
