@@ -180,7 +180,31 @@ that **none** match.
 | `identity:User`, `identity:Email` | forwarded OIDC headers |
 | `identity:Group` (multi) | forwarded OIDC groups |
 | `request:Action`, `request:Resource`, `request:Method` | the request |
-| `request:SourceIp` | the peer address |
+| `request:SourceIp` | the address of the TCP peer, see below |
+
+### The caller's IP address
+
+`request:SourceIp` and `client_ip` in the audit record are the address of the TCP
+connection, on the plain HTTP and the TLS listener alike *(unreleased; 0.13.0 and
+earlier do not have it over plain HTTP)*.
+
+* **Behind a proxy, load balancer or service mesh it is the address of that hop**, not
+  of the user. Requests that come through the UI have the address of the BFF, or of the
+  mesh proxy in front of the listener. The server does not read `X-Forwarded-For`,
+  `Forwarded` or `X-Real-IP`, because any caller can set them. If several callers share
+  a hop, an IP condition cannot tell them apart.
+* An IPv4 caller is `a.b.c.d`, although the listener binds `[::]` *(unreleased; 0.13.0
+  and earlier use `::ffff:a.b.c.d` on the TLS listener, which no IPv4 range matches)*.
+  `IpAddress` and `NotIpAddress` also accept an IPv4-mapped range such as
+  `::ffff:10.0.0.0/104`. The range `::/0` holds IPv4 addresses too. The string operators
+  compare the text, so a value in the mapped form (it starts with `::ffff:`, or has both
+  `:` and `.`) could never match and is refused when the policy is loaded.
+* An IP address is not an identity: it does not make the `X-Auth-Request-*` headers
+  trusted.
+* If the address were ever missing, a condition on `request:SourceIp` would count
+  against the caller: an `Allow` with it does not apply and a `Deny` with it does. Both
+  listeners always set it. This matters only to programs that serve the router from
+  `create_mgmt_server` themselves.
 
 ## BFF: presenting a client certificate
 
@@ -204,11 +228,11 @@ plain HTTP. The server then sees no client certificate, so a policy with `identi
 conditions needs `"trust_forwarded_identity": true`. Set it only if the mesh lets no
 workload but the BFF reach the management port.
 
-In this setup the `tls:*` keys are absent, and so is `request:SourceIp`, because the
-plain HTTP listener does not record the peer address. A positive condition on an absent
-key never matches and a negative one always holds. For example, the statement
-`DenyPolicyEditsOutsideInternalNetwork` in the example policy (`NotIpAddress`) then
-denies every policy edit.
+In this setup the `tls:*` keys are absent: a positive condition on them never matches and
+a negative one always holds. `request:SourceIp` is the address of whatever opened the
+connection to the server, the BFF pod or the mesh proxy. The statement
+`DenyPolicyEditsOutsideInternalNetwork` in the example policy then checks that address,
+so it does not restrict where the user is.
 
 ## Auditing
 
