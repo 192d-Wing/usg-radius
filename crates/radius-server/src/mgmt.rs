@@ -11,7 +11,7 @@
 //! prominent warning is logged at startup.
 
 #[cfg(feature = "observability")]
-use crate::access::{AccessContext, AccessPolicy};
+use crate::access::{AccessContext, AccessPolicy, SOURCE_IP};
 #[cfg(feature = "observability")]
 use crate::accounting::AccountingHandler;
 #[cfg(feature = "observability")]
@@ -29,7 +29,7 @@ use axum::body::Body;
 #[cfg(feature = "observability")]
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -42,7 +42,7 @@ use serde::Serialize;
 #[cfg(feature = "observability")]
 use std::collections::HashMap;
 #[cfg(feature = "observability")]
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(feature = "observability")]
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "observability")]
@@ -116,13 +116,28 @@ pub struct CertIdentity {
     pub fingerprint_sha256: String,
 }
 
-/// Per-connection context injected into each request by the mTLS serving loop:
-/// the verified client identity (if any) and the peer socket address.
+/// Per-connection context that both listeners attach to each request: the
+/// verified client identity (never set over plain HTTP) and the address of the
+/// TCP peer. Without `cert` the caller is unauthenticated, whatever its address.
 #[cfg(feature = "observability")]
 #[derive(Clone)]
 struct ConnContext {
     cert: Option<Arc<CertIdentity>>,
-    peer: SocketAddr,
+    /// Canonical, see [`ConnContext::new`].
+    peer_ip: IpAddr,
+}
+
+#[cfg(feature = "observability")]
+impl ConnContext {
+    /// The listeners bind `[::]`, so an IPv4 caller arrives as `::ffff:a.b.c.d`.
+    /// It is converted to `a.b.c.d` here, for the access policy and the audit
+    /// record alike.
+    fn new(cert: Option<Arc<CertIdentity>>, peer: SocketAddr) -> Self {
+        ConnContext {
+            cert,
+            peer_ip: peer.ip().to_canonical(),
+        }
+    }
 }
 
 /// Shared state for the management API.
@@ -517,7 +532,7 @@ fn build_access_context(
             .set_multi("tls:ClientSAN", c.sans.iter().cloned());
     }
     if let Some(c) = conn {
-        ctx.set("request:SourceIp", Some(c.peer.ip().to_string()));
+        ctx.set(SOURCE_IP, Some(c.peer_ip.to_string()));
     }
 
     ctx.set("identity:User", caller.forwarded(FORWARDED_USER))
@@ -599,7 +614,7 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
         entry.forwarded_user = who.forwarded_user.as_deref().map(bounded_identity);
         entry.unverified_user = who.unverified_user.as_deref().map(bounded_identity);
         if let Some(c) = &conn {
-            entry = entry.with_client_ip(c.peer.ip());
+            entry = entry.with_client_ip(c.peer_ip);
         }
         audit.log(entry).await;
     }
@@ -608,6 +623,10 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
 
 /// Build the management API router. When `security.access_policy` is set, an
 /// IAM-style authorization middleware is mounted ahead of the handlers.
+///
+/// Only [`start_mgmt_server`] tells the router who the TCP peer is. Served any
+/// other way, no request has a `request:SourceIp`: an `Allow` with a condition on
+/// it then never applies and a `Deny` with one always does.
 #[cfg(feature = "observability")]
 pub fn create_mgmt_server(
     config: Arc<Config>,
@@ -879,15 +898,36 @@ pub async fn start_mgmt_server(
                 addr,
                 tls.client_ca_path.is_some()
             );
-            serve_mtls(addr, app, &tls).await
+            let server_config = build_mgmt_server_config(&tls)?;
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            serve_mtls(listener, app, server_config).await
         }
         _ => {
             tracing::info!("Starting management API on http://{}", addr);
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app).await?;
+            serve_plain(listener, app).await?;
             Ok(())
         }
     }
+}
+
+/// Serve the router over plain HTTP. Each request gets a [`ConnContext`] with the
+/// address of its TCP peer and no certificate, so identity headers stay
+/// untrusted. The address is never read from a header (`X-Forwarded-For`), which
+/// any caller can set: behind a proxy it is the proxy's.
+#[cfg(feature = "observability")]
+async fn serve_plain(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    let app = app.layer(middleware::map_request(
+        |ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request| async move {
+            req.extensions_mut().insert(ConnContext::new(None, peer));
+            req
+        },
+    ));
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 /// Serve the router over TLS, accepting connections in a loop and exposing each
@@ -896,21 +936,18 @@ pub async fn start_mgmt_server(
 /// does not surface the peer certificate to handlers.
 #[cfg(all(feature = "observability", feature = "tls"))]
 async fn serve_mtls(
-    addr: SocketAddr,
+    listener: tokio::net::TcpListener,
     app: Router,
-    tls: &crate::config::MgmtTlsConfig,
+    server_config: rustls::ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
-    use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
     use tower::Service;
 
-    let server_config = build_mgmt_server_config(tls)?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let listener = TcpListener::bind(addr).await?;
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -936,7 +973,7 @@ async fn serve_mtls(
                     .and_then(parse_cert_identity)
                     .map(Arc::new)
             };
-            let conn_ctx = ConnContext { cert, peer };
+            let conn_ctx = ConnContext::new(cert, peer);
             let io = TokioIo::new(tls_stream);
             let hyper_service = service_fn(move |request: hyper::Request<Incoming>| {
                 let mut app = app.clone();
@@ -1075,15 +1112,14 @@ mod tests {
     }
 
     fn conn_with_cert(cn: &str, ip: &str) -> ConnContext {
-        ConnContext {
-            cert: Some(Arc::new(CertIdentity {
-                common_name: Some(cn.into()),
-                org_unit: None,
-                sans: vec![],
-                fingerprint_sha256: "ab".into(),
-            })),
-            peer: SocketAddr::new(ip.parse().unwrap(), 5555),
-        }
+        let cert = CertIdentity {
+            common_name: Some(cn.into()),
+            org_unit: None,
+            sans: vec![],
+            fingerprint_sha256: "ab".into(),
+        };
+        let peer = SocketAddr::new(ip.parse().unwrap(), 5555);
+        ConnContext::new(Some(Arc::new(cert)), peer)
     }
 
     /// The listener builds from a PEM certificate and key with and without
@@ -1388,6 +1424,15 @@ mod tests {
             "invalid reload must keep the previous policy"
         );
 
+        // So is a text condition on an address form that no caller has.
+        std::fs::write(
+            &bad_path,
+            r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{"operator":"StringEquals","key":"request:SourceIp","values":["::ffff:10.0.0.1"]}]}]}"#,
+        )
+        .unwrap();
+        let err = reload_access_policy(&cell, &bad_path, true).unwrap_err();
+        assert!(err.contains("never matches"), "{err}");
+
         // A policy that needs an identity to stay closed is refused when no
         // request can carry one, and the previous policy is kept.
         let mut open = tempfile::NamedTempFile::new().unwrap();
@@ -1621,17 +1666,11 @@ mod tests {
         });
         let cert = parse_cert_identity(&chain.client_cert_der).map(Arc::new);
         assert!(cert.is_some(), "the certificate parses");
-        ConnContext {
-            cert,
-            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
-        }
+        ConnContext::new(cert, SocketAddr::from(([192, 0, 2, 7], 5555)))
     }
 
     fn conn_without_cert() -> ConnContext {
-        ConnContext {
-            cert: None,
-            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
-        }
+        ConnContext::new(None, SocketAddr::from(([192, 0, 2, 7], 5555)))
     }
 
     /// The defect this guards: with no certificate and forwarded identities
@@ -1889,6 +1928,304 @@ mod tests {
             assert_escaped_on(&log, "mgmt connection from 192.0.2.7:5555 ended: ");
             assert_eq!(log.lines().count(), 2);
             assert_eq!(log.contains(TRUNCATION_MARKER), error.len() > 5_000);
+        }
+    }
+
+    // --- request:SourceIp over a real socket ---
+
+    /// One statement with one condition on the caller's address.
+    fn on_source_ip(effect: AEffect, operator: ConditionOp, cidr: &str) -> Statement {
+        Statement {
+            sid: Some("ip".into()),
+            effect,
+            action: vec!["*".into()],
+            resource: vec!["*".into()],
+            condition: vec![ConditionEntry {
+                operator,
+                key: SOURCE_IP.into(),
+                values: vec![cidr.into()],
+            }],
+        }
+    }
+
+    /// A listening management server and its live policy and audit file.
+    struct Listening {
+        addr: SocketAddr,
+        policy: SharedAccessPolicy,
+        audit: tempfile::NamedTempFile,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Listening {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// How a test reaches the management API.
+    enum Transport {
+        Plain,
+        #[cfg(feature = "tls")]
+        Tls(tokio_rustls::TlsConnector),
+    }
+
+    async fn listen(
+        bind: &str,
+        #[cfg(feature = "tls")] tls: Option<rustls::ServerConfig>,
+    ) -> Listening {
+        let audit = tempfile::NamedTempFile::new().unwrap();
+        let audit_path = audit.path().to_str().unwrap().to_string();
+        let policy: SharedAccessPolicy = Arc::default();
+        let state = mgmt_state_with_accounting(None);
+        let app = create_mgmt_server(
+            state.config,
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity {
+                access_policy: Some(Arc::clone(&policy)),
+                trust_forwarded_identity: false,
+                audit: Some(Arc::new(AuditLogger::new(Some(audit_path)).unwrap())),
+            },
+            None,
+            state.coa_registry,
+        );
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            #[cfg(feature = "tls")]
+            if let Some(config) = tls {
+                let _ = serve_mtls(listener, app, config).await;
+                return;
+            }
+            let _ = serve_plain(listener, app).await;
+        });
+        Listening {
+            addr,
+            policy,
+            audit,
+            task,
+        }
+    }
+
+    /// The HTTP status of `GET /api/v1/status` sent from `from`, with headers
+    /// that claim another address and identity.
+    async fn get_status(server: &Listening, from: &str, via: &Transport) -> u16 {
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+        async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> String {
+            stream
+                .write_all(
+                    b"GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                      X-Forwarded-For: 203.0.113.9\r\nX-Real-IP: 203.0.113.9\r\n\
+                      Forwarded: for=203.0.113.9\r\nX-Auth-Request-User: alice\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            // A TLS peer may close without close_notify; the status is in by then.
+            let _ = stream.read_to_end(&mut response).await;
+            String::from_utf8_lossy(&response).into_owned()
+        }
+
+        let to = SocketAddr::new(from.parse().unwrap(), server.addr.port());
+        let request = async {
+            let stream = tokio::net::TcpStream::connect(to).await.unwrap();
+            match via {
+                Transport::Plain => exchange(stream).await,
+                #[cfg(feature = "tls")]
+                Transport::Tls(connector) => {
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    exchange(connector.connect(name, stream).await.unwrap()).await
+                }
+            }
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect("answered");
+        let status = response.split(' ').nth(1).unwrap_or_default();
+        status.parse().expect("an HTTP status")
+    }
+
+    /// Every operator and effect decides on the address of the loopback caller,
+    /// and each denial records that address. `caller` is both the address the
+    /// request is sent from and the text expected in the audit record.
+    async fn assert_ip_rules(server: &Listening, caller: &str, via: &Transport) {
+        use AEffect::{Allow, Deny};
+        use ConditionOp::{IpAddress, NotIpAddress};
+
+        let (inside, outside) = if caller == "::1" {
+            ("::1/128", "fd00::/8")
+        } else {
+            ("127.0.0.0/8", "10.0.0.0/8")
+        };
+        let mut denials = 0;
+        for (effect, operator, cidr, expected) in [
+            (Allow, IpAddress, inside, 200),
+            (Allow, IpAddress, outside, 403),
+            (Allow, NotIpAddress, inside, 403),
+            (Allow, NotIpAddress, outside, 200),
+            (Deny, IpAddress, inside, 403),
+            (Deny, IpAddress, outside, 200),
+            (Deny, NotIpAddress, inside, 200),
+            (Deny, NotIpAddress, outside, 403),
+            // The address the headers claim is not the caller's.
+            (Allow, IpAddress, "203.0.113.9/32", 403),
+            (Deny, IpAddress, "203.0.113.9/32", 200),
+        ] {
+            let mut statements = vec![on_source_ip(effect, operator, cidr)];
+            if effect == Deny {
+                statements.push(Statement {
+                    condition: Vec::new(),
+                    ..on_source_ip(Allow, operator, cidr)
+                });
+            }
+            *server.policy.write().unwrap() = Arc::new(AccessPolicy {
+                version: None,
+                statements,
+            });
+            let status = get_status(server, caller, via).await;
+            assert_eq!(status, expected, "{effect:?} {operator:?} {cidr}");
+            denials += usize::from(expected == 403);
+        }
+
+        let records = std::fs::read_to_string(server.audit.path()).unwrap();
+        assert_eq!(records.lines().count(), denials);
+        for record in records.lines() {
+            let record: serde_json::Value = serde_json::from_str(record).unwrap();
+            assert!(record["client_ip"] == caller, "audit record: client_ip");
+        }
+    }
+
+    async fn listen_plain(bind: &str) -> Listening {
+        listen(
+            bind,
+            #[cfg(feature = "tls")]
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn plain_http_applies_ip_rules_to_ipv4_callers() {
+        let server = listen_plain("127.0.0.1:0").await;
+        assert_ip_rules(&server, "127.0.0.1", &Transport::Plain).await;
+    }
+
+    #[tokio::test]
+    async fn plain_http_applies_ip_rules_to_ipv6_callers() {
+        let server = listen_plain("[::1]:0").await;
+        assert_ip_rules(&server, "::1", &Transport::Plain).await;
+    }
+
+    /// The bind address of the binary: an IPv4 caller arrives IPv4-mapped.
+    #[tokio::test]
+    async fn plain_http_dual_stack_listener_sees_ipv4_callers_as_ipv4() {
+        let server = listen_plain("[::]:0").await;
+        assert_ip_rules(&server, "127.0.0.1", &Transport::Plain).await;
+    }
+
+    /// The peer address brings no trust: over plain HTTP the forwarded user is
+    /// still only an unverified one.
+    #[tokio::test]
+    async fn plain_http_peer_address_does_not_make_headers_trusted() {
+        let server = listen_plain("127.0.0.1:0").await;
+        let mut statement = on_source_ip(AEffect::Allow, ConditionOp::IpAddress, "127.0.0.0/8");
+        statement.condition.push(ConditionEntry {
+            operator: ConditionOp::StringEquals,
+            key: "identity:User".into(),
+            values: vec!["alice".into()],
+        });
+        *server.policy.write().unwrap() = Arc::new(AccessPolicy {
+            version: None,
+            statements: vec![statement],
+        });
+        assert_eq!(
+            get_status(&server, "127.0.0.1", &Transport::Plain).await,
+            403
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(server.audit.path()).unwrap()).unwrap();
+        assert!(record["identity_source"] == "none", "audit record: source");
+        assert!(record["unverified_user"] == "alice", "audit record: user");
+        assert!(
+            record["client_ip"] == "127.0.0.1",
+            "audit record: client_ip"
+        );
+    }
+
+    /// The TLS listener with and without client certificates, dual-stack.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_dual_stack_listener_applies_ip_rules() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let chain = crate::test_pki::gen_chain_with(&["localhost"], false);
+        let paths = chain.write_to_tempdir();
+        for client_ca_path in [None, Some(paths.ca.clone())] {
+            let config = build_mgmt_server_config(&crate::config::MgmtTlsConfig {
+                cert_path: paths.server_cert.clone(),
+                key_path: paths.server_key.clone(),
+                client_ca_path,
+            })
+            .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(chain.ca_der.clone()).unwrap();
+            let client = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(
+                    vec![chain.client_cert_der.clone()],
+                    chain.client_key_der.clone_key(),
+                )
+                .unwrap();
+            let via = Transport::Tls(Arc::new(client).into());
+            for caller in ["127.0.0.1", "::1"] {
+                let server = listen("[::]:0", Some(config.clone())).await;
+                assert_ip_rules(&server, caller, &via).await;
+            }
+        }
+    }
+
+    /// A router served without a peer address: no IP rule opens up.
+    #[tokio::test]
+    async fn missing_peer_address_fails_closed() {
+        use tower::ServiceExt;
+
+        for (effect, operator) in [
+            (AEffect::Allow, ConditionOp::NotIpAddress),
+            (AEffect::Allow, ConditionOp::IpAddress),
+            (AEffect::Deny, ConditionOp::NotIpAddress),
+            (AEffect::Deny, ConditionOp::IpAddress),
+        ] {
+            let mut statements = vec![on_source_ip(effect, operator, "10.0.0.0/8")];
+            if effect == AEffect::Deny {
+                statements.push(Statement {
+                    condition: Vec::new(),
+                    ..on_source_ip(AEffect::Allow, operator, "10.0.0.0/8")
+                });
+            }
+            let policy = AccessPolicy {
+                version: None,
+                statements,
+            };
+            let state = mgmt_state_with_accounting(None);
+            let app = create_mgmt_server(
+                state.config,
+                state.session_manager,
+                state.policy,
+                None,
+                MgmtSecurity {
+                    access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                    ..Default::default()
+                },
+                None,
+                state.coa_registry,
+            );
+            let request = Request::builder()
+                .uri("/api/v1/status")
+                .body(Body::empty())
+                .unwrap();
+            let status = app.oneshot(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{effect:?} {operator:?}");
         }
     }
 }

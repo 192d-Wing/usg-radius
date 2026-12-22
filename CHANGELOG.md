@@ -631,6 +631,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   principal came from. In records of earlier versions, treat the `username`
   of a management API denial as unverified, even when it equals a known
   certificate CN: the record does not say where the name came from. See *Changed* for the format. What is authorized does not change.
+- **IP conditions in the management access policy apply to every caller
+  (CWE-636, NIST SP 800-53 AC-3, AU-3).** Over plain HTTP the policy never
+  saw the caller's address, so a `Deny` with `IpAddress` blocked nobody and
+  an `Allow` with `NotIpAddress` applied to everyone. Over TLS an IPv4 caller
+  was `::ffff:a.b.c.d`, which no IPv4 range matches, with the same effect.
+  Both listeners now use the address of the TCP peer, IPv4 as `a.b.c.d`, and
+  a denial over plain HTTP has `client_ip` in its audit record. See *Changed*
+  for who is affected.
 
 ### Added
 
@@ -1015,6 +1023,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Management access policies with `request:SourceIp` conditions start to
+  work as written (check them before upgrading).** You are affected if
+  `mgmt.access_policy_file` has such a condition, with any operator, and the
+  listener serves plain HTTP, or serves TLS to IPv4 callers. For an IPv4
+  range, and over plain HTTP for any range:
+  - an `Allow` with `IpAddress` now grants access to callers in the range; it
+    granted nothing;
+  - a `Deny` with `NotIpAddress` now blocks only callers outside the range; it
+    blocked everyone;
+  - a `Deny` with `IpAddress` and an `Allow` with `NotIpAddress` now take
+    effect and can give 403 where access was open.
+
+  The text operators (`StringEquals`, `StringLike` and their negatives) change
+  in the same way, because they now see `a.b.c.d`. **The server refuses to
+  start, on any listener, if a text value for `request:SourceIp` is in the old
+  mapped form** (it starts with `::ffff:`, or has both `:` and `.`, as in
+  `*:10.0.0.5`); a `SIGHUP` reload of it is refused too. Write the IPv4 form or
+  use `IpAddress`. A broader wildcard such as `::*` is not refused but no
+  longer matches IPv4 callers. Behind a proxy or service mesh the address is
+  that hop's, and `X-Forwarded-For` is not read, so a range that holds the hop
+  holds everyone who comes through it. `client_ip` of a denial over TLS is now
+  `a.b.c.d` instead of `::ffff:a.b.c.d`. For users of the `radius-server`
+  crate, a router from `create_mgmt_server` that is not served by
+  `start_mgmt_server` has no address, and conditions on it then count against
+  the caller.
 - **`mgmt.trust_forwarded_identity` defaults to `false` (breaking for access
   policies used without client certificates).** You are affected if
   `mgmt.access_policy_file` is set, the policy has `identity:User`,
