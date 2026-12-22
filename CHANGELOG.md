@@ -1071,7 +1071,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed. `RoutingDecision` has the variant `NoServer`, returned where an
   exhausted pool gave `Reject`. `ServerError` has the variant
   `ProxyAtCapacity` and `ProxyError` the variant `IdentifiersExhausted`.
-
 - **Management access policies with `request:SourceIp` conditions start to
   work as written (check them before upgrading).** You are affected if
   `mgmt.access_policy_file` has such a condition, with any operator, and the

@@ -1615,10 +1615,10 @@ A request that fails these checks is silently discarded (no reply).
 - ✅ Configuration validation tests
 - ✅ Known-answer vectors for wire and key-derivation code (CHAP, EAP-TEAP key schedule, OCSP request bytes, CRL/OCSP fixtures, the TLS 1.2 `access_denied` alert record *(unreleased)*); the TLS 1.3 alert ciphertext has no vector and is checked by OpenSSL decrypting it in interop
 
-**Test Results** (2026-12-22, the proxy Identifier change merged with dcf4735, `cargo test --workspace --all-targets --all-features`; 1575 passed, 0 failed, 55 ignored without `--all-features`):
+**Test Results** (2026-12-22, the proxy Identifier change merged with af5a09d, `cargo test --workspace --all-targets --all-features`; 1584 passed, 0 failed, 55 ignored without `--all-features`):
 
 ```text
-passed: 1722   failed: 0   ignored: 57
+passed: 1731   failed: 0   ignored: 57
 ```
 
 The 57 ignored tests are 54 that need a live PostgreSQL (46 for the accounting schema, role and upgrade in `accounting/pg_schema/`, six in `accounting/postgres.rs`, two in `tests/postgres_tests.rs`; the CI job `PostgreSQL Live Tests` runs all 54), a helper spawned as a child process by a PostgreSQL bridge test, and two placeholder revocation integration tests with no body. Two Linux-only tests (`write_failure_on_dev_full_is_err`, `dev_full_pipeline_sends_no_response_and_reprocesses`) are not in this count (the run was on macOS; CI runs them). Doc-tests are not included (`--all-targets`).
@@ -2040,7 +2040,7 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 2. ✅ **RadSec transport and CoA/Disconnect** - TLS 1.3 / ML-KEM-1024 mutual TLS with server-originated session control
 3. ✅ **Request rate limiting on UDP and RadSec** - Per-source and global token buckets with bounded source tracking, plus in-flight and connection caps *(unreleased)*
 4. ✅ **Strong security posture** - Client validation, replay protection, Message-Authenticator, certificate revocation checking, audit logging
-5. ✅ **Test coverage** - 1722 passing unit and integration tests with all features (see Testing), known-answer vectors, and an interop harness with 407 checks in CI (scenarios 1–33)
+5. ✅ **Test coverage** - 1731 passing unit and integration tests with all features (see Testing), known-answer vectors, and an interop harness with 407 checks in CI (scenarios 1–33)
 6. ✅ **Documentation** - Protocol, configuration, proxy, security and deployment guides
 
 **Suitable For**:
