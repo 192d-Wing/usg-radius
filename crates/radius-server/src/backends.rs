@@ -636,7 +636,10 @@ mod tests {
             "postgres (host 127.0.0.1, port 5432, database radius, cleartext (allow_cleartext))"
         );
         for line in [memory, file, pg] {
-            assert!(!line.contains(&pw), "{line}");
+            assert!(
+                !line.contains(&pw),
+                "describe_accounting output must not contain the password"
+            );
         }
     }
 }
