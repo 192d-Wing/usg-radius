@@ -571,10 +571,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Result=Failure (RFC 9930 §3.6.6), not a TLS alert. Known gaps: a resumed
   session that fails the identity binding is still rejected without an
   alert (rustls runs no verifier on resumption; an RFC 9190 §2.1.4
-  deviation). Alerts rustls raises for other handshake failures (unknown
-  CA, revoked certificate) are not forwarded. Because the identity reject
-  now happens before CertificateVerify, a peer holding only someone else's
-  certificate can tell whether it is trusted and unrevoked.
+  deviation). Because the identity reject now happens before
+  CertificateVerify, a peer holding only someone else's certificate can tell
+  from the alert whether it is trusted and unrevoked.
+- **Every other failed EAP-TLS handshake, and a failed EAP-TEAP Phase 1
+  handshake, also sends its TLS alert before EAP-Failure (RFC 5216 §2.1.3,
+  RFC 9190 §2.1.4, RFC 9930 §3.9.2).** The server dropped the fatal alert
+  rustls had queued and answered with Access-Reject at once, so a supplicant
+  could not tell an untrusted, revoked or missing certificate, a bad
+  CertificateVerify or a refused ClientHello apart. It now sends that alert
+  (`unknown_ca`, `certificate_revoked`, `certificate_required`,
+  `decrypt_error`, `handshake_failure` and so on) in an EAP-Request, and any
+  Response gets Access-Reject with EAP-Failure. These failures therefore take
+  one more Access-Challenge round trip. The outcome is always a reject, and no
+  keys are produced. EAP-TEAP identity rejects still send no alert. Not
+  covered: resumed sessions, and TLS errors in EAP-TEAP Phase 2.
 - **Proxy `suffix` realms match on a label boundary only (CWE-697).** A
   `suffix` rule compared the realm with a plain `ends_with`, so the pattern
   `example.com` also routed `user@evilexample.com`, and with it that user's
@@ -921,6 +932,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **EAP-TLS and EAP-TEAP accept client messages over 4096 octets.** Only the
+  first 4096 octets of a reassembled client message reached the TLS stack, so
+  a supplicant with a long certificate chain or large RSA certificates could
+  not authenticate.
 - **PostgreSQL usage reports no longer panic, and the JSON report is valid
   JSON.** The usage totals, session statistics, daily and hourly usage, top
   users, `export_user_usage_csv` and `generate_usage_report_json` read
@@ -1563,7 +1578,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module (`PeerIdentityCheck`, `TlsIdentityRule`,
   `TlsIdentityBindingVerifier`, re-exported from `eap_tls`); and
   `EapTlsServer::{with_identity_binding, bind_peer_identity, is_aborted,
-  take_identity_reject_alert, identity_reject_reason}`. A realm registered
+  take_fatal_alert, identity_reject_reason}` and
+  `EapTeapServer::{is_aborted, take_fatal_alert}`. A realm registered
   with a raw `ServerConfig` (`configure_tls_with_server_config`,
   `configure_tls_with_client_auth`) still gets the post-handshake binding,
   but no in-handshake check and no alert.
@@ -1653,7 +1669,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
-- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 409
+- Interop scenarios 31a–31e (`nas` suite; 467 checks in all): the alert of a
+  handshake the TLS stack refuses reaches wpa_supplicant before the
+  EAP-Failure, for EAP-TLS over TLS 1.3 and 1.2, after a fragmented client
+  flight, through the proxy, and for EAP-TEAP Phase 1. Scenarios 5, 7 and 16
+  check their alert too.
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 467
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
   Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit

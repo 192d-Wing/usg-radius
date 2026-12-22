@@ -11,7 +11,9 @@
 # in case from the identity), a CRL from the CA
 # that revokes one of them (client-usg-revoked), and a forged CRL
 # (ca-wrongkey.crl) that names the CA as issuer and revokes nothing but is
-# signed by a different key. For the PostgreSQL TLS scenario (18) it also
+# signed by a different key. client-usg-untrusted (scenarios 31a, 31b, 31e) is
+# an EAP-TLS client certificate from an unrelated CA whose key is discarded.
+# For the PostgreSQL TLS scenario (18) it also
 # writes a separate ECDSA P-384 CA (pg-ca), a P-384 server certificate for both
 # interop PostgreSQL servers (pg-server, SAN pg.interop.test and
 # pg-classic.interop.test, no IP SAN) and an unrelated P-384 CA certificate
@@ -31,12 +33,12 @@ out=${1:-$here/certs}
 mkdir -p "$out" && out=$(cd "$out" && pwd)
 days=${INTEROP_CERT_DAYS:-30}
 
-# usg-proxy.crt, ca-wrongkey.crl, pg-server.crt, client-usg-upn.crt and
-# ldap-server.crt are the newest files in the set: a certs/ dir from before any
+# usg-proxy.crt, ca-wrongkey.crl, pg-server.crt, client-usg-upn.crt,
+# ldap-server.crt and client-usg-untrusted.crt are the newest files in the set: a certs/ dir from before any
 # of them was added is regenerated instead of reused.
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
     && [ -s "$out/pg-server.crt" ] && [ -s "$out/client-usg-upn.crt" ] \
-    && [ -s "$out/ldap-server.crt" ] \
+    && [ -s "$out/ldap-server.crt" ] && [ -s "$out/client-usg-untrusted.crt" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -152,6 +154,21 @@ issue client-usg-revoked revoked@usg.test      client
 issue_san client-usg-san          "usg san test device"  client_san_email sanuser@usg.test
 issue_san client-usg-san-mismatch sanmismatch@usg.test   client_san_email someone-else@usg.test
 issue_san client-usg-upn          "usg upn test device"  client_san_upn   upnuser@USG.test
+
+# Client certificate from a CA the servers do not trust (scenarios 31a, 31b,
+# 31e). The CA has its own name, so the chain fails on the unknown issuer
+# (alert unknown_ca), not on a signature.
+openssl ecparam -name prime256v1 -genkey -noout -out untrusted-ca.key
+SAN_DNS=ca openssl req -new -x509 -key untrusted-ca.key -out untrusted-ca.crt -days "$days" \
+    -subj "/C=US/O=usg-radius interop other/CN=untrusted client CA" \
+    -config ext.cnf -extensions ca
+openssl ecparam -name prime256v1 -genkey -noout -out client-usg-untrusted.key
+openssl req -new -key client-usg-untrusted.key -out client-usg-untrusted.csr \
+    -subj "/C=US/O=usg-radius interop/CN=untrusted@usg.test"
+SAN_DNS=unused openssl x509 -req -in client-usg-untrusted.csr -CA untrusted-ca.crt \
+    -CAkey untrusted-ca.key -CAcreateserial -out client-usg-untrusted.crt -days "$days" \
+    -extfile ext.cnf -extensions client
+rm -f client-usg-untrusted.csr untrusted-ca.key untrusted-ca.crt untrusted-ca.srl
 
 # LDAP directory certificate (scenarios 25, 27a): ECDSA P-384 with SHA-384,
 # DNS SANs only, under the main test CA, which radius-server's LDAP backend
