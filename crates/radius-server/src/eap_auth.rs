@@ -13,6 +13,8 @@ use radius_proto::{Attribute, AttributeType, Code, Packet};
 #[cfg(feature = "tls")]
 use std::collections::HashMap;
 use std::net::IpAddr;
+#[cfg(feature = "tls")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, error, warn};
@@ -27,9 +29,9 @@ use radius_proto::eap::eap_teap::{
 };
 #[cfg(feature = "tls")]
 use radius_proto::eap::eap_tls::{
-    EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, NoMatchReason, OuterIdentity, PeerIdentity,
-    TlsCertificateConfig, TlsFlags, TlsHandshakeState, TlsIdentityRule, build_server_config,
-    classify_outer_identity, mailbox_realm,
+    AcceptedSession, EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, NoMatchReason,
+    OuterIdentity, PeerIdentity, TlsCertificateConfig, TlsFlags, TlsHandshakeState,
+    TlsIdentityRule, classify_outer_identity, mailbox_realm,
 };
 
 use crate::log_escape::LogEscaped;
@@ -58,12 +60,13 @@ pub const DEFAULT_MAX_FRAGMENT_SIZE: usize = 1020;
 #[cfg(feature = "tls")]
 struct TlsRealmConfig {
     server_config: StdArc<rustls::ServerConfig>,
-    /// EAP-TLS entries registered with a template: each conversation gets a
-    /// configuration whose client verifier also binds the certificate to its
-    /// User-Name, so a mismatch ends the handshake with a TLS alert
-    /// (RFC 5216 §2.1.3, RFC 9190 §2.1.4). `server_config` is then the
-    /// template's base. `None` for raw `ServerConfig` registrations and
-    /// EAP-TEAP.
+    /// Entries registered with a template, whose base `server_config` then
+    /// is: conversations may resume TLS sessions, re-checked by the
+    /// template's client verifier. Each EAP-TLS conversation also gets a
+    /// configuration whose verifier binds the certificate to its User-Name,
+    /// so a mismatch ends the handshake with a TLS alert (RFC 5216 §2.1.3,
+    /// RFC 9190 §2.1.4). `None` for raw `ServerConfig` registrations, which
+    /// never resume.
     template: Option<StdArc<EapTlsConfigTemplate>>,
     /// The configuration requires a client certificate (`require_client_cert`).
     /// EAP-TLS, and EAP-TEAP for its Phase 1 certificate, then reject a
@@ -83,6 +86,28 @@ struct TlsRealmConfig {
 /// by the bare realm.
 #[cfg(feature = "tls")]
 const TEAP_KEY_PREFIX: &str = "teap_";
+
+/// Interval between two purges of expired TLS sessions, which run on incoming
+/// EAP packets.
+#[cfg(feature = "tls")]
+const TLS_SESSION_PURGE_INTERVAL_SECS: u64 = 60;
+
+/// How long an accepted conversation's TLS session waits for
+/// [`AuthHandler::accept_decided`], which `server.rs` calls while it answers
+/// the same request. Only a caller that never reports its decision lets it
+/// run out; the session is then dropped.
+#[cfg(feature = "tls")]
+const ACCEPT_DECISION_SECS: u64 = 60;
+
+/// Most conversations that may wait for [`AuthHandler::accept_decided`]; the
+/// session of a further one is not stored.
+#[cfg(feature = "tls")]
+const MAX_UNDECIDED_ACCEPTS: usize = 1024;
+
+/// TLS sessions of accepted conversations by session ID, with the Unix time
+/// they were added.
+#[cfg(feature = "tls")]
+type UndecidedAccepts = HashMap<String, (u64, AcceptedSession)>;
 
 /// Most desired types of an EAP-Nak written to the log; the peer chooses how
 /// many it sends, up to the size of the EAP packet.
@@ -157,6 +182,18 @@ pub struct EapAuthHandler {
     #[cfg(feature = "tls")]
     teap_sessions: Arc<RwLock<HashMap<String, radius_proto::eap::eap_teap::EapTeapServer>>>,
 
+    /// TLS sessions of conversations this handler accepted, until the server
+    /// reports whether the Access-Accept is sent
+    /// ([`AuthHandler::accept_decided`]). They outlive the conversation's
+    /// other state, which [`Self::finish`] releases at once. A poisoned lock
+    /// means no session is stored.
+    #[cfg(feature = "tls")]
+    undecided_accepts: Mutex<UndecidedAccepts>,
+
+    /// Unix time of the last purge of expired TLS sessions.
+    #[cfg(feature = "tls")]
+    last_tls_session_purge: AtomicU64,
+
     /// Largest outbound EAP-TLS/TEAP fragment (see [`DEFAULT_MAX_FRAGMENT_SIZE`]).
     max_fragment_size: usize,
 
@@ -199,6 +236,10 @@ impl EapAuthHandler {
             tls_sessions: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(feature = "tls")]
             teap_sessions: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "tls")]
+            undecided_accepts: Mutex::new(HashMap::new()),
+            #[cfg(feature = "tls")]
+            last_tls_session_purge: AtomicU64::new(0),
             max_fragment_size: DEFAULT_MAX_FRAGMENT_SIZE,
             evicted_idle: AtomicU64::new(0),
             evicted_capacity: AtomicU64::new(0),
@@ -270,12 +311,80 @@ impl EapAuthHandler {
     /// is resolved, so the idle timeout is enforced even when no new
     /// conversation ever starts and an idle session can never be revived by
     /// a late packet. Returns the number of evicted conversations.
+    ///
+    /// Also wipes expired TLS sessions, at most once a minute.
     pub fn reap_idle_at(&self, now_secs: u64) -> usize {
+        #[cfg(feature = "tls")]
+        self.purge_tls_sessions_at(now_secs);
         let evicted = {
             let mut manager = self.session_manager.write().unwrap();
             manager.evict_idle_at(now_secs)
         }; // session-manager lock released before touching the method maps
         self.drop_evicted(evicted)
+    }
+
+    /// Wipe TLS sessions that can no longer be used: those past the age limit
+    /// (at most once per [`TLS_SESSION_PURGE_INTERVAL_SECS`]) and those whose
+    /// Access-Accept was never decided.
+    #[cfg(feature = "tls")]
+    fn purge_tls_sessions_at(&self, now_secs: u64) {
+        if let Ok(mut undecided) = self.undecided_accepts.lock() {
+            Self::drop_overdue(&mut undecided, now_secs);
+        }
+        let last = self.last_tls_session_purge.load(Ordering::Relaxed);
+        if now_secs.abs_diff(last) < TLS_SESSION_PURGE_INTERVAL_SECS
+            || self
+                .last_tls_session_purge
+                .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if let Ok(configs) = self.tls_configs.read() {
+            for template in configs.values().filter_map(|c| c.template.as_ref()) {
+                template.purge_expired_sessions();
+            }
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn drop_overdue(undecided: &mut UndecidedAccepts, now_secs: u64) {
+        undecided.retain(|_, (added, _)| now_secs.abs_diff(*added) <= ACCEPT_DECISION_SECS);
+    }
+
+    /// Keep the TLS session of the conversation `session_id`, which is about
+    /// to be accepted, until [`AuthHandler::accept_decided`]: the server may
+    /// still reject it (policy, attribute lookup), and RFC 9427 §3 forbids
+    /// resuming a session that ended in EAP-Failure. A conversation that is
+    /// gone has none.
+    #[cfg(feature = "tls")]
+    fn hold_accepted_session(&self, session_id: &str) {
+        let of_eap_tls = self
+            .tls_sessions
+            .read()
+            .ok()
+            .and_then(|s| s.get(session_id)?.take_accepted_session());
+        let session = of_eap_tls.or_else(|| {
+            let sessions = self.teap_sessions.read().ok()?;
+            sessions.get(session_id)?.take_accepted_session()
+        });
+        let (Some(session), Ok(mut undecided)) = (session, self.undecided_accepts.lock()) else {
+            return;
+        };
+        let now_secs = Self::now_secs();
+        Self::drop_overdue(&mut undecided, now_secs);
+        if undecided.len() < MAX_UNDECIDED_ACCEPTS {
+            undecided.insert(session_id.to_owned(), (now_secs, session));
+        }
+    }
+
+    /// Log why a TLS session was not resumed or not stored, if it was not:
+    /// a static code, never the session ID or certificate data.
+    #[cfg(feature = "tls")]
+    fn log_resumption_refusal(session_id: &str, reason: Option<&'static str>) {
+        if let Some(reason) = reason {
+            debug!(session_id, reason, "EAP session not resumed");
+        }
     }
 
     /// Drop the method state of `evicted` sessions, count and log them.
@@ -345,6 +454,10 @@ impl EapAuthHandler {
             let mut manager = self.session_manager.write().unwrap();
             manager.get_session_mut(session_id);
         } else {
+            #[cfg(feature = "tls")]
+            if matches!(result, AuthResult::Accept { .. }) {
+                self.hold_accepted_session(session_id);
+            }
             self.end_session(session_id);
         }
         result
@@ -413,8 +526,12 @@ impl EapAuthHandler {
     /// the certificate to its User-Name inside the handshake: a mismatch
     /// ends the handshake with a fatal `access_denied` TLS alert, sent to
     /// the peer before the EAP-Failure (RFC 5216 §2.1.3, RFC 9190 §2.1.4).
-    /// The post-handshake binding still runs, as defence in depth. Sessions
-    /// are never resumed, so every conversation runs the verifier.
+    /// The post-handshake binding still runs, as defence in depth.
+    ///
+    /// With a client verifier a TLS session can be resumed, for at most eight
+    /// hours after its full handshake, when the verifier (chain, validity,
+    /// revocation) and the binding to the new conversation's User-Name accept
+    /// its certificate again ([`EapTlsServer::with_identity_binding`]).
     #[cfg(feature = "tls")]
     pub fn configure_tls_with_template(
         &mut self,
@@ -460,7 +577,9 @@ impl EapAuthHandler {
     /// `ServerConfig`, stating whether it requires client certificates.
     ///
     /// Session resumption settings in `server_config` are ignored: every
-    /// conversation is a full handshake ([`EapTlsServer::new`]).
+    /// conversation is a full handshake ([`EapTlsServer::new`]). RFC 9427 §4
+    /// requires resumption support; [`Self::configure_tls_with_template`]
+    /// provides it.
     ///
     /// With `client_cert_required`, a conversation whose handshake completes
     /// without a peer certificate is rejected (`no_peer_certificate`) rather
@@ -544,7 +663,9 @@ impl EapAuthHandler {
     /// certificate.
     ///
     /// Session resumption settings in `server_config` are ignored: every
-    /// Phase 1 is a full handshake ([`EapTlsServer::new`]).
+    /// Phase 1 is a full handshake ([`EapTlsServer::new`]). RFC 9930 §3.5
+    /// requires resumption support; [`Self::configure_teap_with_template`]
+    /// provides it.
     ///
     /// A Phase 1 client certificate, required or presented, must identify
     /// the inner (Phase 2) identity (RFC 5216 §5.2 rules, the EAP-TLS
@@ -565,6 +686,34 @@ impl EapAuthHandler {
             TlsRealmConfig {
                 server_config,
                 template: None,
+                client_cert_required,
+                allow_anonymous_identity: false,
+            },
+        );
+    }
+
+    /// Configure EAP-TEAP for a realm from an [`EapTlsConfigTemplate`],
+    /// stating whether the tunnel requires a client certificate (as
+    /// [`Self::configure_teap_with_client_auth`]).
+    ///
+    /// Phase 1 may resume a TLS 1.3 session of an earlier EAP-TEAP
+    /// conversation once the template's verifier has accepted its client
+    /// certificate again; Phase 2 always runs
+    /// ([`EapTeapServer::with_template`]). An EAP-TLS session is never
+    /// resumed, also when both methods share `template`.
+    #[cfg(feature = "tls")]
+    pub fn configure_teap_with_template(
+        &mut self,
+        realm: &str,
+        template: StdArc<EapTlsConfigTemplate>,
+        client_cert_required: bool,
+    ) {
+        let mut configs = self.tls_configs.write().unwrap();
+        configs.insert(
+            format!("{TEAP_KEY_PREFIX}{realm}"),
+            TlsRealmConfig {
+                server_config: StdArc::clone(template.base()),
+                template: Some(template),
                 client_cert_required,
                 allow_anonymous_identity: false,
             },
@@ -603,17 +752,16 @@ impl EapAuthHandler {
     /// Configure EAP-TLS and/or EAP-TEAP (default realm) from the server's
     /// `eap` config block.
     ///
-    /// Builds one rustls `ServerConfig` from `eap.tls`: server certificate and
+    /// Builds one [`EapTlsConfigTemplate`] from `eap.tls`: server certificate and
     /// key, a WebPKI client verifier over `ca_path` when `require_client_cert`
     /// is set, wrapped in CRL/OCSP revocation checking when `eap.tls.revocation`
-    /// is present (see [`crate::client_verifier`]). The same config serves both
+    /// is present (see [`crate::client_verifier`]). The same template serves both
     /// methods, as in [`Self::configure_tls`] / [`Self::configure_teap`], unless
     /// `eap.teap_tls` gives the TEAP tunnel its own TLS configuration.
-    /// EAP-TLS is registered with the [`EapTlsConfigTemplate`], so with
-    /// client certificates required the handshake binds the certificate to
-    /// the User-Name and an identity reject sends a TLS alert
-    /// ([`Self::configure_tls_with_template`]); EAP-TEAP uses its base
-    /// configuration.
+    /// With client certificates required the EAP-TLS handshake binds the
+    /// certificate to the User-Name and an identity reject sends a TLS alert
+    /// ([`Self::configure_tls_with_template`]); EAP-TEAP binds it in Phase 2
+    /// ([`Self::configure_teap_with_template`]).
     #[cfg(feature = "tls")]
     pub fn configure_from_config(
         &mut self,
@@ -621,9 +769,7 @@ impl EapAuthHandler {
     ) -> Result<(), String> {
         let template = StdArc::new(build_eap_server_config(&eap_cfg.tls)?);
         if eap_cfg.enable_teap {
-            // EAP-TEAP uses the base configuration: its identity is known
-            // only in Phase 2, so there is no in-handshake binding.
-            self.configure_teap_from_config(eap_cfg, template.base())?;
+            self.configure_teap_from_config(eap_cfg, &template)?;
         }
         if eap_cfg.enable_tls {
             self.configure_tls_with_template("", template, eap_cfg.tls.require_client_cert);
@@ -634,7 +780,7 @@ impl EapAuthHandler {
     }
 
     /// Register the default-realm EAP-TEAP config: `eap.teap_tls` when
-    /// present, `eap.tls` (and its already built `server_config`) otherwise.
+    /// present, `eap.tls` (and its already built `tls_template`) otherwise.
     /// `require_client_cert` follows the block in use; the anonymous-identity
     /// option is read from `eap.teap_tls` only and is never inherited from
     /// `eap.tls`, whose option means EAP-TLS's certificate-derived Peer-Id.
@@ -642,21 +788,21 @@ impl EapAuthHandler {
     fn configure_teap_from_config(
         &mut self,
         eap_cfg: &crate::config::EapConfig,
-        server_config: &StdArc<rustls::ServerConfig>,
+        tls_template: &StdArc<EapTlsConfigTemplate>,
     ) -> Result<(), String> {
-        let (teap_config, require_client_cert, allow_anonymous) = match &eap_cfg.teap_tls {
+        let (template, require_client_cert, allow_anonymous) = match &eap_cfg.teap_tls {
             Some(teap_tls) => (
-                StdArc::clone(build_eap_server_config(teap_tls)?.base()),
+                StdArc::new(build_eap_server_config(teap_tls)?),
                 teap_tls.require_client_cert,
                 teap_tls.allow_anonymous_identity,
             ),
             None => (
-                StdArc::clone(server_config),
+                StdArc::clone(tls_template),
                 eap_cfg.tls.require_client_cert,
                 false,
             ),
         };
-        self.configure_teap_with_client_auth("", teap_config, require_client_cert);
+        self.configure_teap_with_template("", template, require_client_cert);
         self.set_teap_allow_anonymous_identity("", allow_anonymous)?;
         if eap_cfg.tls.allow_anonymous_identity && eap_cfg.teap_tls.is_none() {
             tracing::info!(
@@ -705,22 +851,9 @@ impl EapAuthHandler {
         realm: &str,
         cert_config: TlsCertificateConfig,
     ) -> Result<(), String> {
-        // TEAP uses the same TLS config as EAP-TLS for Phase 1
-        // Store it in tls_configs for use when creating TEAP sessions
-        let server_config = build_server_config(&cert_config)
+        let template = EapTlsConfigTemplate::from_cert_config(&cert_config)
             .map_err(|e| format!("Failed to build TLS config: {:?}", e))?;
-
-        let mut configs = self.tls_configs.write().unwrap();
-        configs.insert(
-            format!("teap_{}", realm),
-            TlsRealmConfig {
-                server_config: StdArc::new(server_config),
-                template: None,
-                client_cert_required: false,
-                allow_anonymous_identity: false,
-            },
-        );
-
+        self.configure_teap_with_template(realm, StdArc::new(template), false);
         Ok(())
     }
 
@@ -1134,10 +1267,17 @@ impl EapAuthHandler {
         let inner_method = BasicPasswordAuthHandler::with_password_lookup(
             self.teap_password_lookup(rule, username, session_id),
         );
-        let mut teap_server = EapTeapServer::with_inner_method(
-            StdArc::clone(&config.server_config),
-            Box::new(inner_method),
-        );
+        let mut teap_server = match &config.template {
+            Some(template) => EapTeapServer::with_template(
+                template,
+                Box::new(inner_method),
+                config.client_cert_required,
+            ),
+            None => EapTeapServer::with_inner_method(
+                StdArc::clone(&config.server_config),
+                Box::new(inner_method),
+            ),
+        };
         teap_server.set_client_cert_required(config.client_cert_required);
         teap_server.set_allow_anonymous_identity(config.allow_anonymous_identity);
         Some(teap_server)
@@ -1266,7 +1406,9 @@ impl EapAuthHandler {
             }
         };
 
-        match tls_server.process_client_message(&tls_packet) {
+        let processed = tls_server.process_client_message(&tls_packet);
+        Self::log_resumption_refusal(session_id, tls_server.resumption_refusal());
+        match processed {
             // Rustls produced outbound TLS data — queue it as fragments and
             // send the first one. Subsequent rounds will hit the ACK path.
             Ok(Some(response_data)) => {
@@ -1536,6 +1678,7 @@ impl EapAuthHandler {
         debug!(
             session_id,
             username = ?LogEscaped(username),
+            resumed = tls_server.is_resumed(),
             "continue_eap_tls: success (MSK + EAP-Key-Name emitted)"
         );
         AuthResult::Accept {
@@ -1595,6 +1738,7 @@ impl EapAuthHandler {
             msk,
             authorized_identity,
             last_eap_identifier,
+            teap_server.is_resumed(),
         )
     }
 
@@ -1641,6 +1785,7 @@ impl EapAuthHandler {
         msk: Zeroizing<Vec<u8>>,
         authorized_identity: Option<String>,
         last_eap_identifier: u8,
+        resumed: bool,
     ) -> AuthResult {
         {
             let mut manager = self.session_manager.write().unwrap();
@@ -1658,6 +1803,7 @@ impl EapAuthHandler {
                     session_id,
                     username = ?LogEscaped(username),
                     identifier = last_eap_identifier,
+                    resumed,
                     "continue_eap_teap: success (MSK emitted)"
                 );
                 AuthResult::Accept {
@@ -1771,7 +1917,9 @@ impl EapAuthHandler {
         }
 
         // 2) Feed the TEAP state machine (reassembly happens inside).
-        match teap_server.process_client_message(&teap_packet) {
+        let processed = teap_server.process_client_message(&teap_packet);
+        Self::log_resumption_refusal(session_id, teap_server.resumption_refusal());
+        match processed {
             Ok(Some(response_data)) => {
                 teap_server.queue_outgoing_tls(response_data, self.max_fragment_size);
                 let Some(frag) = teap_server.next_outgoing_fragment() else {
@@ -2082,6 +2230,23 @@ impl AuthHandler for EapAuthHandler {
         // for an EAP-TLS authorized identity): a failure withholds the Accept.
         self.inner_handler.try_accept_attributes(username)
     }
+
+    /// Store the TLS session of the conversation `request` belongs to, so
+    /// that a later one can resume it, only when its Access-Accept is sent.
+    fn accept_decided(&self, request: &Packet, accepted: bool) {
+        #[cfg(feature = "tls")]
+        {
+            let state = request
+                .find_attribute(AttributeType::State as u8)
+                .map(|attr| attr.value.as_slice());
+            let session = Self::session_id_for_state(state)
+                .and_then(|id| self.undecided_accepts.lock().ok()?.remove(&id));
+            if accepted && let Some((_, session)) = session {
+                session.commit();
+            }
+        }
+        self.inner_handler.accept_decided(request, accepted);
+    }
 }
 
 /// Canonical encoding of who started an EAP conversation: the RADIUS client
@@ -2357,6 +2522,28 @@ mod tests {
         let attrs = working.try_accept_attributes("peer").unwrap();
         assert_eq!(attrs.len(), 1);
         assert_eq!(attrs[0].value, b"inner-fallible");
+    }
+
+    /// A handler that wraps another one forwards the server's decision
+    /// ([`AuthHandler::accept_decided`]).
+    #[test]
+    fn accept_decided_is_forwarded_to_the_inner_handler() {
+        #[derive(Default)]
+        struct Inner(std::sync::Mutex<Vec<bool>>);
+        impl AuthHandler for Inner {
+            fn authenticate(&self, _username: &str, _password: &str) -> bool {
+                false
+            }
+            fn accept_decided(&self, _request: &Packet, accepted: bool) {
+                self.0.lock().unwrap().push(accepted);
+            }
+        }
+        let inner = Arc::new(Inner::default());
+        let handler = EapAuthHandler::new(inner.clone());
+        let request = Packet::new(Code::AccessRequest, 1, [0u8; 16]);
+        handler.accept_decided(&request, true);
+        handler.accept_decided(&request, false);
+        assert_eq!(*inner.0.lock().unwrap(), [true, false]);
     }
 
     #[test]
@@ -3322,8 +3509,16 @@ mod eap_tls_mppe_tests {
         )
     }
 
+    /// What `server.rs` does once an Access-Accept is certain.
+    fn report_accept_sent(handler: &EapAuthHandler, request: &Packet, result: &AuthResult) {
+        if matches!(result, AuthResult::Accept { .. }) {
+            handler.accept_decided(request, true);
+        }
+    }
+
     /// Drive a whole EAP-TLS conversation for User-Name `user` (also the
-    /// EAP-Response/Identity) and return the final non-Challenge result.
+    /// EAP-Response/Identity) and return the final non-Challenge result. An
+    /// Accept is reported as sent, as `server.rs` does.
     fn run_eap_tls_as(handler: &EapAuthHandler, peer: &mut Supplicant, user: &str) -> AuthResult {
         let mut request = access_request_from_nas(
             1,
@@ -3355,7 +3550,10 @@ mod eap_tls_mppe_tests {
                         None,
                     );
                 }
-                other => return other,
+                other => {
+                    report_accept_sent(handler, &request, &other);
+                    return other;
+                }
             }
         }
     }
@@ -4130,7 +4328,7 @@ mod eap_tls_mppe_tests {
         user: &str,
         expected: AlertDescription,
         case: &str,
-    ) {
+    ) -> String {
         let (result, log) = capture_logs(|| {
             let point = drive_to_alert(handler, peer, user);
             assert_eq!(handler.active_session_count(), 1, "{case}");
@@ -4150,6 +4348,7 @@ mod eap_tls_mppe_tests {
         );
         assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
         assert_eq!(handler.active_session_count(), 0, "released: {case}");
+        log
     }
 
     /// Every failure rustls detects from the client's second flight sends
@@ -4368,7 +4567,7 @@ mod eap_tls_mppe_tests {
         }
     }
 
-    // ---- no TLS session resumption (RFC 9190 §2.1.4, §5.7) ----
+    // ---- TLS session resumption re-checks the peer (RFC 9190 §5.7) ----
 
     /// What [`SwitchableVerifier`] makes of a certificate from now on.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4377,6 +4576,9 @@ mod eap_tls_mppe_tests {
         Revoked,
         /// Verified at a time after the certificate's notAfter.
         Expired,
+        /// Verified between the notAfter of [`intermediate_ca`] and that of
+        /// the end-entity certificate.
+        IntermediateExpired,
     }
 
     impl CertFate {
@@ -4384,7 +4586,9 @@ mod eap_tls_mppe_tests {
             match self {
                 Self::Good => None,
                 Self::Revoked => Some(AlertDescription::CertificateRevoked),
-                Self::Expired => Some(AlertDescription::CertificateExpired),
+                Self::Expired | Self::IntermediateExpired => {
+                    Some(AlertDescription::CertificateExpired)
+                }
             }
         }
     }
@@ -4424,12 +4628,16 @@ mod eap_tls_mppe_tests {
             now: rustls::pki_types::UnixTime,
         ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
             // Later than rcgen's default notAfter (year 4096).
-            const YEAR_5000: std::time::Duration = std::time::Duration::from_secs(95_617_584_000);
+            const YEAR_5000: u64 = 95_617_584_000;
+            const YEAR_3500: u64 = 48_282_220_800;
+            let at = |secs| {
+                rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs))
+            };
             let fate = *self.fate.lock().unwrap();
-            let now = if fate == CertFate::Expired {
-                rustls::pki_types::UnixTime::since_unix_epoch(YEAR_5000)
-            } else {
-                now
+            let now = match fate {
+                CertFate::Expired => at(YEAR_5000),
+                CertFate::IntermediateExpired => at(YEAR_3500),
+                CertFate::Good | CertFate::Revoked => now,
             };
             let verified = self
                 .inner
@@ -4527,20 +4735,32 @@ mod eap_tls_mppe_tests {
         assert_eq!(conn.tls13_tickets_received(), 0, "{case}");
     }
 
-    /// Run EAP-TLS and require Access-Accept after a full handshake without
-    /// a ticket, with the peer's MSK and (TLS 1.3) the RFC 9190 §2.5
-    /// commitment.
-    fn assert_eap_tls_full_accept(
+    const FULL: rustls::HandshakeKind = rustls::HandshakeKind::Full;
+    const RESUMED: rustls::HandshakeKind = rustls::HandshakeKind::Resumed;
+    /// The debug line of a session that was offered and refused.
+    const NOT_RESUMED: &str = "EAP session not resumed";
+
+    /// Run EAP-TLS and require Access-Accept after a `kind` handshake, with
+    /// the peer's MSK and (TLS 1.3) the RFC 9190 §2.5 commitment. Returns the
+    /// peer and the authorized identity.
+    fn assert_eap_tls_accept(
         handler: &EapAuthHandler,
         config: &Arc<ClientConfig>,
         user: &str,
+        kind: rustls::HandshakeKind,
         case: &str,
-    ) {
+    ) -> (Supplicant, Option<String>) {
         let mut peer = Supplicant::from_config(Arc::clone(config));
-        let AuthResult::Accept { msk, .. } = run_eap_tls_as(handler, &mut peer, user) else {
+        let (result, log) = capture_logs(|| run_eap_tls_as(handler, &mut peer, user));
+        let AuthResult::Accept {
+            msk,
+            authorized_identity,
+            ..
+        } = result
+        else {
             panic!("expected Access-Accept: {case}");
         };
-        assert_full_without_ticket(&peer.conn, case);
+        assert_eq!(peer.conn.handshake_kind(), Some(kind), "{case}");
         let tls13 = peer.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
         let (peer_msk, commitment): (_, &[u8]) = if tls13 {
             (peer.msk(), &[0x00])
@@ -4549,85 +4769,313 @@ mod eap_tls_mppe_tests {
         };
         assert!(msk.expect("MSK on Accept") == peer_msk, "MSKs: {case}");
         assert_eq!(peer.app_data, commitment, "commitment: {case}");
+        let success = lines_with(&log, "continue_eap_tls: success");
+        assert_eq!(success.len(), 1, "{case}");
+        let field = format!("resumed={}", kind == RESUMED);
+        assert!(success[0].contains(&field), "logged: {case}");
+        (peer, authorized_identity)
     }
 
-    /// A peer that holds a TLS session gets a full handshake on every
-    /// EAP-TLS conversation and no new ticket, over TLS 1.3 and 1.2, for the
-    /// server's own configuration and for a caller's `ServerConfig` that has
-    /// resumption on and holds the peer's session.
+    /// Run EAP-TEAP and require Access-Accept after a `kind` Phase 1
+    /// handshake and a Phase 2, with the peer's MSK.
+    fn assert_teap_accept(
+        handler: &EapAuthHandler,
+        config: &Arc<ClientConfig>,
+        user: &str,
+        kind: rustls::HandshakeKind,
+        case: &str,
+    ) -> TeapPeer {
+        let mut peer = teap_peer(config, user);
+        let (result, log) = run_teap_logged(handler, &mut peer, user);
+        let AuthResult::Accept { msk, .. } = result else {
+            panic!("expected Access-Accept: {case}");
+        };
+        assert_eq!(peer.conn.handshake_kind(), Some(kind), "{case}");
+        assert_eq!(peer.server_result, Some(TeapResult::Success), "{case}");
+        assert!(msk.expect("MSK on Accept") == peer.msk(), "MSKs: {case}");
+        let success = lines_with(&log, "continue_eap_teap: success");
+        assert_eq!(success.len(), 1, "{case}");
+        let field = format!("resumed={}", kind == RESUMED);
+        assert!(success[0].contains(&field), "logged: {case}");
+        peer
+    }
+
+    fn teap_peer(config: &Arc<ClientConfig>, user: &str) -> TeapPeer {
+        let mut peer = TeapPeer::from_config(Arc::clone(config), 4096);
+        peer.inner_username = Some(user.to_string());
+        peer
+    }
+
+    /// A peer configuration for `user`, with its certificate and its own
+    /// session store.
+    fn peer_config(
+        pki: &TestPki,
+        user: &str,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> Arc<ClientConfig> {
+        let auth = client_cert(pki, "usg device", vec![email_san(user)]);
+        Supplicant::client_config(pki, Some(auth), &[version])
+    }
+
+    fn eap_tls_handler(template: &Arc<EapTlsConfigTemplate>) -> EapAuthHandler {
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler.configure_tls_with_template("", Arc::clone(template), true);
+        handler
+    }
+
+    /// An EAP-TEAP handler over `template` whose user `user` has `password`.
+    fn eap_teap_handler(
+        template: &Arc<EapTlsConfigTemplate>,
+        required: bool,
+        user: &str,
+        password: &str,
+    ) -> EapAuthHandler {
+        let mut inner = SimpleAuthHandler::new();
+        inner.add_user(user, password);
+        let mut handler = EapAuthHandler::new(Arc::new(inner));
+        handler.configure_teap_with_template("", Arc::clone(template), required);
+        handler
+    }
+
+    /// Where a conversation's TLS configuration comes from when it must
+    /// never resume.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum NoResumption {
+        /// A library caller's `ServerConfig`, itself with resumption on.
+        RawConfig,
+    }
+
+    const NO_RESUMPTION: [NoResumption; 1] = [NoResumption::RawConfig];
+
+    /// Where resumption is off, a peer that holds a TLS session gets a full
+    /// handshake on every EAP-TLS conversation and no new ticket, over TLS
+    /// 1.3 and 1.2.
     #[test]
     fn eap_tls_offered_session_gets_full_handshake() {
         for version in BOTH_TLS_VERSIONS {
-            for raw_config in [false, true] {
-                let case = format!("{:?} raw_config={raw_config}", version.version);
+            for source in NO_RESUMPTION {
+                let case = format!("{:?} {source:?}", version.version);
                 let pki = gen_pki();
                 let user = user_identity("fullagain");
-                let (cert, key) = client_cert(&pki, "usg device", vec![email_san(&user)]);
-                let config = Supplicant::client_config(&pki, Some((cert, key)), &[version]);
-
-                let template = client_auth_template(&pki);
-                let resumable = with_resumption(template.base());
+                let config = peer_config(&pki, &user, version);
+                let resumable = with_resumption(client_auth_template(&pki).base());
                 give_peer_a_session(&resumable, &config);
                 let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
-                if raw_config {
-                    handler.configure_tls_with_client_auth("", resumable, true);
-                } else {
-                    handler.configure_tls_with_template("", template, true);
+                match source {
+                    NoResumption::RawConfig => {
+                        handler.configure_tls_with_client_auth("", resumable, true);
+                    }
                 }
-
                 for _ in 0..2 {
-                    assert_eap_tls_full_accept(&handler, &config, &user, &case);
+                    let (peer, _) = assert_eap_tls_accept(&handler, &config, &user, FULL, &case);
+                    assert_full_without_ticket(&peer.conn, &case);
                 }
             }
         }
     }
 
-    /// A certificate revoked or expired after a first accepted conversation
-    /// is refused on the next one with its TLS alert, although the peer
-    /// offers a session.
+    /// The same for EAP-TEAP Phase 1.
     #[test]
-    fn eap_tls_rejects_cert_revoked_or_expired_since_last_conversation() {
+    fn eap_teap_offered_session_gets_full_handshake() {
         for version in BOTH_TLS_VERSIONS {
-            for fate in [CertFate::Revoked, CertFate::Expired] {
+            for source in NO_RESUMPTION {
+                let case = format!("{:?} {source:?}", version.version);
+                let pki = gen_pki();
+                let user = user_identity("teapagain");
+                let config = peer_config(&pki, &user, version);
+                let resumable = with_resumption(client_auth_template(&pki).base());
+                give_peer_a_session(&resumable, &config);
+                let mut inner = SimpleAuthHandler::new();
+                inner.add_user(&user, teap_password());
+                let mut handler = EapAuthHandler::new(Arc::new(inner));
+                match source {
+                    NoResumption::RawConfig => {
+                        handler.configure_teap_with_client_auth("", resumable, true);
+                    }
+                }
+                for _ in 0..2 {
+                    let peer = assert_teap_accept(&handler, &config, &user, FULL, &case);
+                    assert_full_without_ticket(&peer.conn, &case);
+                }
+            }
+        }
+    }
+
+    /// RFC 9427 §4: a peer whose certificate is still good resumes, again
+    /// and again, with the commitment message on TLS 1.3 only.
+    #[test]
+    fn eap_tls_resumes_valid_certificate_repeatedly() {
+        for version in BOTH_TLS_VERSIONS {
+            let case = format!("{:?}", version.version);
+            let pki = gen_pki();
+            let user = user_identity("resumes");
+            let config = peer_config(&pki, &user, version);
+            let handler = eap_tls_handler(&client_auth_template(&pki));
+            for kind in [FULL, RESUMED, RESUMED, RESUMED] {
+                assert_eap_tls_accept(&handler, &config, &user, kind, &case);
+            }
+        }
+    }
+
+    /// `configure_tls`, `configure_teap` and `configure_from_config` resume;
+    /// without `eap.teap_tls` both methods use one template.
+    #[test]
+    fn configured_handlers_resume() {
+        use crate::config::EapConfig;
+
+        let pki = gen_pki();
+        let user = user_identity("configured");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let certs = TlsCertificateConfig::new(
+            pki.cert_path.clone(),
+            pki.key_path.clone(),
+            Some(pki.ca_path.clone()),
+            true,
+        );
+        let new_handler = || {
+            let mut inner = SimpleAuthHandler::new();
+            inner.add_user(&user, teap_password());
+            EapAuthHandler::new(Arc::new(inner))
+        };
+        let mut handler = new_handler();
+        handler.configure_tls("", certs.clone()).unwrap();
+        for kind in [FULL, RESUMED] {
+            assert_eap_tls_accept(&handler, &config, &user, kind, "configure_tls");
+        }
+        let mut handler = new_handler();
+        handler.configure_teap("", certs).unwrap();
+        for kind in [FULL, RESUMED] {
+            assert_teap_accept(&handler, &config, &user, kind, "configure_teap");
+        }
+
+        for own_teap_tls in [false, true] {
+            let tls = eap_tls_block(&pki);
+            let cfg = EapConfig {
+                enable_tls: true,
+                enable_teap: true,
+                session_idle_timeout_secs: 120,
+                max_sessions: 4096,
+                teap_tls: own_teap_tls.then(|| tls.clone()),
+                tls,
+            };
+            let mut handler = new_handler();
+            handler.configure_from_config(&cfg).unwrap();
+            {
+                let configs = handler.tls_configs.read().unwrap();
+                let [tls, teap] = ["", "teap_"].map(|k| configs[k].template.as_ref().unwrap());
+                assert_eq!(Arc::ptr_eq(tls, teap), !own_teap_tls);
+            }
+            for kind in [FULL, RESUMED] {
+                assert_teap_accept(&handler, &config, &user, kind, "configure_from_config");
+            }
+        }
+    }
+
+    /// The `eap.tls` block for `pki`, with client certificates required.
+    fn eap_tls_block(pki: &TestPki) -> crate::config::EapTlsConfig {
+        crate::config::EapTlsConfig {
+            cert_path: pki.cert_path.clone(),
+            key_path: pki.key_path.clone(),
+            ca_path: Some(pki.ca_path.clone()),
+            require_client_cert: true,
+            revocation: None,
+            allow_anonymous_identity: false,
+        }
+    }
+
+    /// An intermediate CA under the test CA that expires in the year 3000,
+    /// and its issuer.
+    fn intermediate_ca(
+        pki: &TestPki,
+    ) -> (
+        CertificateDer<'static>,
+        rcgen::Issuer<'static, rcgen::KeyPair>,
+    ) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "USG Test Intermediate");
+        params.not_after = rcgen::date_time_ymd(3000, 1, 1);
+        let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
+        (cert.der().clone(), Issuer::new(params, key))
+    }
+
+    /// A peer configuration whose certificate comes from [`intermediate_ca`].
+    fn peer_config_with_intermediate(
+        pki: &TestPki,
+        user: &str,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> Arc<ClientConfig> {
+        let (ca, issuer) = intermediate_ca(pki);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = vec![email_san(user)];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let chain = vec![cert.der().clone(), ca];
+        Supplicant::client_config_with(pki, Some(presents(chain, &key)), &[version])
+    }
+
+    const BAD_FATES: [CertFate; 3] = [
+        CertFate::Revoked,
+        CertFate::Expired,
+        CertFate::IntermediateExpired,
+    ];
+
+    /// The one refusal line of a session that was offered, with its code.
+    fn assert_refused(log: &str, code: &str, case: &str) {
+        let refused = lines_with(log, NOT_RESUMED);
+        assert_eq!(refused.len(), 1, "{case}");
+        assert!(refused[0].contains(code), "{case}");
+    }
+
+    /// A certificate (or its intermediate) revoked or expired after a login
+    /// that left a resumable session: the session is refused, the full
+    /// handshake runs, and its verifier rejects with the TLS alert.
+    #[test]
+    fn eap_tls_revoked_or_expired_since_login_gets_full_handshake_and_alert() {
+        for version in BOTH_TLS_VERSIONS {
+            for fate in BAD_FATES {
                 let case = format!("{:?} {fate:?}", version.version);
                 let pki = gen_pki();
                 let user = user_identity("laterbad");
-                let (cert, key) = client_cert(&pki, "usg device", vec![email_san(&user)]);
-                let config = Supplicant::client_config(&pki, Some((cert, key)), &[version]);
+                let config = peer_config_with_intermediate(&pki, &user, version);
                 let verifier = SwitchableVerifier::new(&pki);
-                let template = switchable_template(&pki, &verifier);
-                give_peer_a_session(&with_resumption(template.base()), &config);
-                let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
-                handler.configure_tls_with_template("", template, true);
-
-                assert_eap_tls_full_accept(&handler, &config, &user, &case);
+                let handler = eap_tls_handler(&switchable_template(&pki, &verifier));
+                for kind in [FULL, RESUMED] {
+                    assert_eap_tls_accept(&handler, &config, &user, kind, &case);
+                }
                 verifier.set(fate);
-                let mut peer = Supplicant::from_config(config);
-                assert_eap_tls_alert_then_reject(
-                    &handler,
-                    &mut peer,
-                    &user,
-                    fate.alert().unwrap(),
-                    &case,
-                );
+                let mut peer = Supplicant::from_config(config.clone());
+                let alert = fate.alert().unwrap();
+                let log =
+                    assert_eap_tls_alert_then_reject(&handler, &mut peer, &user, alert, &case);
+                assert_refused(&log, "certificate_refused", &case);
+                // Reinstated: the refused session does not come back.
+                verifier.set(CertFate::Good);
+                assert_eap_tls_accept(&handler, &config, &user, FULL, &case);
             }
         }
     }
 
-    /// RFC 9190 §2.2, §2.1.4: the certificate is bound to the User-Name of
-    /// each conversation. A second one that names someone else, or (with an
-    /// anonymous identity) another realm, gets `access_denied` although the
-    /// peer offers the session of the first.
+    /// RFC 9190 §5.7: a session is bound to the User-Name of each
+    /// conversation. Offered under another name it is refused, and the full
+    /// handshake ends with `access_denied`; the rightful user can still log
+    /// in.
     #[test]
-    fn eap_tls_identity_mismatch_on_second_conversation_gets_access_denied() {
+    fn resumed_other_identity_gets_access_denied() {
         for version in BOTH_TLS_VERSIONS {
+            let case = format!("{:?}", version.version);
             let pki = gen_pki();
-            let handler = client_auth_handler(&pki);
             let user = user_identity("first");
-            let (cert, key) = client_cert(&pki, "usg device", vec![email_san(&user)]);
-            let config = Supplicant::client_config(&pki, Some((cert, key)), &[version]);
-            give_peer_a_session(&with_resumption(client_auth_template(&pki).base()), &config);
-            assert_eap_tls_full_accept(&handler, &config, &user, "first");
+            let config = peer_config(&pki, &user, version);
+            let handler = eap_tls_handler(&client_auth_template(&pki));
+            assert_eap_tls_accept(&handler, &config, &user, FULL, &case);
 
             let mut peer = Supplicant::from_config(Arc::clone(&config));
             let (result, log) =
@@ -4637,123 +5085,466 @@ mod eap_tls_mppe_tests {
             assert!(peer.app_data.is_empty(), "no commitment");
             assert_eq!(lines_with(&log, ALERT_SENT).len(), 1);
             assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
-            // The refusal does not affect the rightful user.
-            assert_eap_tls_full_accept(&handler, &config, &user, "third");
-        }
+            assert_refused(&log, "identity_mismatch", &case);
 
-        let pki = gen_pki();
-        let handler = anon_handler(&pki, true);
-        let sans = vec![email_san(&user_identity("sanuser"))];
-        let (cert, key) = client_cert(&pki, "usg anon test device", sans);
-        let config = Supplicant::client_config(&pki, Some((cert, key)), &[&rustls::version::TLS13]);
-        give_peer_a_session(&with_resumption(client_auth_template(&pki).base()), &config);
-        assert_eap_tls_full_accept(&handler, &config, "@usg.test", "anonymous");
-        let mut peer = Supplicant::from_config(config);
-        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@other.test"));
-        assert_anon_reject(&result, &peer, &log, "anonymous_realm_mismatch");
-    }
-
-    /// Run EAP-TEAP and require Access-Accept after a full Phase 1 handshake
-    /// without a ticket, with the peer's MSK.
-    fn assert_teap_full_accept(
-        handler: &EapAuthHandler,
-        config: &Arc<ClientConfig>,
-        user: &str,
-        case: &str,
-    ) {
-        let mut peer = TeapPeer::from_config(Arc::clone(config), 4096);
-        peer.inner_username = Some(user.to_string());
-        let AuthResult::Accept { msk, .. } = run_teap_as(handler, &mut peer, user).0 else {
-            panic!("expected Access-Accept: {case}");
-        };
-        assert_full_without_ticket(&peer.conn, case);
-        assert!(msk.expect("MSK on Accept") == peer.msk(), "MSKs: {case}");
-    }
-
-    /// EAP-TEAP Phase 1 never resumes either: with `eap.teap_tls`, with the
-    /// shared `eap.tls` configuration, and with a caller's `ServerConfig`
-    /// that has resumption on.
-    #[test]
-    fn eap_teap_offered_session_gets_full_handshake() {
-        use crate::config::{EapConfig, EapTlsConfig};
-
-        #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Source {
-            SharedEapTls,
-            OwnTeapTls,
-            RawConfig,
-        }
-        for version in BOTH_TLS_VERSIONS {
-            for source in [Source::SharedEapTls, Source::OwnTeapTls, Source::RawConfig] {
-                let case = format!("{:?} {source:?}", version.version);
-                let pki = gen_pki();
-                let user = user_identity("teapagain");
-                let (cert, key) = client_cert(&pki, "usg device", vec![email_san(&user)]);
-                let config = Supplicant::client_config(&pki, Some((cert, key)), &[version]);
-                let resumable = with_resumption(client_auth_template(&pki).base());
-                give_peer_a_session(&resumable, &config);
-
-                let mut inner = SimpleAuthHandler::new();
-                inner.add_user(&user, teap_password());
-                let mut handler = EapAuthHandler::new(Arc::new(inner));
-                if source == Source::RawConfig {
-                    handler.configure_teap_with_client_auth("", resumable, true);
-                } else {
-                    let tls = EapTlsConfig {
-                        cert_path: pki.cert_path.clone(),
-                        key_path: pki.key_path.clone(),
-                        ca_path: Some(pki.ca_path.clone()),
-                        require_client_cert: true,
-                        revocation: None,
-                        allow_anonymous_identity: false,
-                    };
-                    let cfg = EapConfig {
-                        enable_tls: source == Source::SharedEapTls,
-                        enable_teap: true,
-                        session_idle_timeout_secs: 120,
-                        max_sessions: 4096,
-                        teap_tls: (source == Source::OwnTeapTls).then(|| tls.clone()),
-                        tls,
-                    };
-                    handler.configure_from_config(&cfg).unwrap();
-                }
-
-                for _ in 0..2 {
-                    assert_teap_full_accept(&handler, &config, &user, &case);
-                }
+            for kind in [FULL, RESUMED] {
+                assert_eap_tls_accept(&handler, &config, &user, kind, &case);
             }
         }
     }
 
-    /// A certificate revoked or expired since the last EAP-TEAP conversation
-    /// fails Phase 1 with its TLS alert (RFC 9930 §3.9.2).
+    /// RFC 9190 §2.1.8: a resumed anonymous conversation takes the Peer-Id
+    /// from the stored certificate again; another realm is refused.
     #[test]
-    fn eap_teap_rejects_cert_revoked_or_expired_since_last_conversation() {
+    fn anonymous_resumption_rebinds_peer_id() {
+        let pki = gen_pki();
+        let user = user_identity("sanuser");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let handler = anon_handler(&pki, true);
+        for kind in [FULL, RESUMED] {
+            let (_, authorized) =
+                assert_eap_tls_accept(&handler, &config, "@usg.test", kind, "anonymous");
+            assert!(authorized.as_deref() == Some(user.as_str()), "the Peer-Id");
+        }
+        let mut peer = Supplicant::from_config(config);
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "@other.test"));
+        assert_anon_reject(&result, &peer, &log, "anonymous_realm_mismatch");
+        assert_refused(&log, "identity_mismatch", "other realm");
+    }
+
+    /// Start an EAP-TLS conversation for `user` and send `hello` as the
+    /// peer's first TLS message; returns the server's State and EAP-Request.
+    fn open_with_hello(
+        handler: &EapAuthHandler,
+        user: &str,
+        hello: impl FnOnce(&EapPacket) -> EapPacket,
+    ) -> (Vec<u8>, EapPacket) {
+        let send = |id, eap: &EapPacket, state: Option<&[u8]>| {
+            let request = access_request_from_nas(id, eap, state, user, "test-nas", None);
+            let AuthResult::Challenge {
+                state, attributes, ..
+            } = handler.authenticate_request(&request, secret())
+            else {
+                panic!("expected a Challenge");
+            };
+            let challenge = packet_with(Code::AccessChallenge, id, attributes);
+            (state, eap_from_radius_packet(&challenge).unwrap().unwrap())
+        };
+        let (state, start) = send(1, &EapPacket::identity_response(1, user), None);
+        send(2, &hello(&start), Some(&state))
+    }
+
+    /// TLS 1.2 session IDs travel in clear. Someone who replays the
+    /// ClientHello of a resumption under the right User-Name gets the
+    /// abbreviated server flight but cannot answer it, so no Accept; the
+    /// session is used up, and its owner falls back to a full handshake.
+    #[test]
+    fn replayed_session_id_gets_no_accept() {
+        let pki = gen_pki();
+        let user = user_identity("observed");
+        let config = peer_config(&pki, &user, &rustls::version::TLS12);
+        let handler = eap_tls_handler(&client_auth_template(&pki));
+        assert_eap_tls_accept(&handler, &config, &user, FULL, "owner");
+
+        let captured = Supplicant::from_config(Arc::clone(&config)).pending_tls();
+        let (state, flight) = open_with_hello(&handler, &user, |start| {
+            Supplicant::tls_response(start.identifier, captured)
+        });
+        let flight = EapTlsPacket::from_eap_data(&flight.data).unwrap();
+        let sent: usize = flight.tls_data.len();
+        assert!(sent < 400, "abbreviated: no server certificate");
+
+        // ChangeCipherSpec and a made-up encrypted Finished.
+        let mut forged = vec![20, 3, 3, 0, 1, 1, 22, 3, 3, 0, 40];
+        forged.extend((0..40).map(|_| rand::random::<u8>()));
+        let eap = Supplicant::tls_response(outstanding(&handler, &state), forged);
+        let request = access_request_from_nas(3, &eap, Some(&state), &user, "test-nas", None);
+        assert!(!matches!(
+            handler.authenticate_request(&request, secret()),
+            AuthResult::Accept { .. }
+        ));
+        assert_eap_tls_accept(&handler, &config, &user, FULL, "owner again");
+    }
+
+    /// RFC 5246 §7.2: a resumption that is not completed invalidates the
+    /// session, although the peer offers the same session ID again.
+    #[test]
+    fn failed_resumption_invalidates_session() {
+        let pki = gen_pki();
+        let user = user_identity("dropped");
+        let config = peer_config(&pki, &user, &rustls::version::TLS12);
+        let handler = eap_tls_handler(&client_auth_template(&pki));
+        for kind in [FULL, RESUMED] {
+            assert_eap_tls_accept(&handler, &config, &user, kind, "before");
+        }
+        let mut peer = Supplicant::from_config(Arc::clone(&config));
+        open_with_hello(&handler, &user, |start| peer.respond(start));
+        assert_eap_tls_accept(&handler, &config, &user, FULL, "after");
+    }
+
+    /// RFC 9427 §4, §5.1: EAP-TEAP over TLS 1.3 resumes Phase 1 and runs
+    /// Phase 2 with its Crypto-Binding, with and without a client
+    /// certificate.
+    #[test]
+    fn eap_teap_resumes_phase1_and_runs_phase2() {
+        for with_cert in [true, false] {
+            let case = format!("with_cert={with_cert}");
+            let pki = gen_pki();
+            let user = user_identity("teapresumes");
+            let version = &rustls::version::TLS13;
+            let (config, template) = if with_cert {
+                let template = client_auth_template(&pki);
+                (peer_config(&pki, &user, version), template)
+            } else {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                let certs =
+                    TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone());
+                let template = Arc::new(EapTlsConfigTemplate::new(&certs, None).unwrap());
+                (Supplicant::client_config(&pki, None, &[version]), template)
+            };
+            let handler = eap_teap_handler(&template, with_cert, &user, teap_password());
+            for kind in [FULL, RESUMED, RESUMED] {
+                assert_teap_accept(&handler, &config, &user, kind, &case);
+            }
+        }
+    }
+
+    /// RFC 9930 §3.5 bypasses Phase 2 when a TLS 1.2 session is resumed, so
+    /// this server, which never does, resumes none.
+    #[test]
+    fn eap_teap_tls12_is_not_resumed() {
+        let pki = gen_pki();
+        let user = user_identity("teap12");
+        let config = peer_config(&pki, &user, &rustls::version::TLS12);
+        let template = client_auth_template(&pki);
+        let handler = eap_teap_handler(&template, true, &user, teap_password());
+        for _ in 0..3 {
+            assert_teap_accept(&handler, &config, &user, FULL, "TLS 1.2");
+        }
+    }
+
+    /// A resumed Phase 1 proves nothing about the inner credentials: a wrong
+    /// password, or one changed since, fails and ends the session.
+    #[test]
+    fn eap_teap_resumed_phase1_rejects_wrong_or_changed_password() {
+        for changed in [false, true] {
+            let case = format!("changed={changed}");
+            let pki = gen_pki();
+            let user = user_identity("teapwrong");
+            let config = peer_config(&pki, &user, &rustls::version::TLS13);
+            let template = client_auth_template(&pki);
+            let mut handler = eap_teap_handler(&template, true, &user, teap_password());
+            assert_teap_accept(&handler, &config, &user, FULL, &case);
+
+            let other = format!("{}x", teap_password());
+            let mut peer = teap_peer(&config, &user);
+            if changed {
+                handler = eap_teap_handler(&template, true, &user, &other);
+            } else {
+                peer.password = Some(other);
+            }
+            let (result, log) = run_teap_logged(&handler, &mut peer, &user);
+            assert_eq!(peer.conn.handshake_kind(), Some(RESUMED), "{case}");
+            assert_eq!(result, AuthResult::Reject, "{case}");
+            assert_eq!(peer.server_result, Some(TeapResult::Failure), "{case}");
+            assert!(!log.contains("MSK emitted"), "{case}");
+
+            // The ticket of the failed conversation is worthless.
+            let handler = eap_teap_handler(&template, true, &user, teap_password());
+            assert_teap_accept(&handler, &config, &user, FULL, &case);
+        }
+    }
+
+    /// RFC 9427 §3: rustls sends the ticket before inner authentication, so
+    /// a peer that then fails holds one. It resumes nothing.
+    #[test]
+    fn teap_ticket_before_inner_auth_is_useless() {
+        let pki = gen_pki();
+        let user = user_identity("teapearly");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let handler = eap_teap_handler(&client_auth_template(&pki), true, &user, teap_password());
+        let mut peer = teap_peer(&config, &user);
+        peer.password = Some(format!("{}x", teap_password()));
+        assert_eq!(
+            run_teap_as(&handler, &mut peer, &user).0,
+            AuthResult::Reject
+        );
+        assert_eq!(peer.conn.tls13_tickets_received(), 1, "the premise");
+        for kind in [FULL, RESUMED] {
+            assert_teap_accept(&handler, &config, &user, kind, "after the failure");
+        }
+    }
+
+    /// As for EAP-TLS: the Phase 1 certificate is re-checked, and the full
+    /// handshake sends the alert (RFC 9930 §3.9.2).
+    #[test]
+    fn eap_teap_revoked_or_expired_since_login_gets_alert() {
         for version in BOTH_TLS_VERSIONS {
-            for fate in [CertFate::Revoked, CertFate::Expired] {
+            for fate in BAD_FATES {
                 let case = format!("{:?} {fate:?}", version.version);
                 let pki = gen_pki();
                 let user = user_identity("teaplaterbad");
-                let (cert, key) = client_cert(&pki, "usg device", vec![email_san(&user)]);
-                let config = Supplicant::client_config(&pki, Some((cert, key)), &[version]);
+                let config = peer_config_with_intermediate(&pki, &user, version);
                 let verifier = SwitchableVerifier::new(&pki);
                 let template = switchable_template(&pki, &verifier);
-                give_peer_a_session(&with_resumption(template.base()), &config);
-                let mut inner = SimpleAuthHandler::new();
-                inner.add_user(&user, teap_password());
-                let mut handler = EapAuthHandler::new(Arc::new(inner));
-                handler.configure_teap_with_client_auth("", Arc::clone(template.base()), true);
-
-                assert_teap_full_accept(&handler, &config, &user, &case);
+                let handler = eap_teap_handler(&template, true, &user, teap_password());
+                assert_teap_accept(&handler, &config, &user, FULL, &case);
                 verifier.set(fate);
-                let mut peer = TeapPeer::from_config(config, 4096);
-                peer.inner_username = Some(user.clone());
-                let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &user));
+                let mut peer = teap_peer(&config, &user);
+                let (result, log) = run_teap_logged(&handler, &mut peer, &user);
                 assert_eq!(result, AuthResult::Reject, "{case}");
                 assert_eq!(peer.received_alert, fate.alert(), "{case}");
                 assert_eq!(peer.server_result, None, "no Phase 2: {case}");
                 assert_eq!(lines_with(&log, TEAP_ALERT_SENT).len(), 1, "{case}");
                 assert!(!log.contains("MSK emitted"), "{case}");
+                if version.version == rustls::ProtocolVersion::TLSv1_3 {
+                    assert_refused(&log, "certificate_refused", &case);
+                }
+            }
+        }
+    }
+
+    /// RFC 9427 §4: a session is never resumed across EAP types, although
+    /// both methods share the template (`eap.teap_tls` absent) and the peer
+    /// offers it.
+    #[test]
+    fn no_resumption_across_methods() {
+        let pki = gen_pki();
+        let user = user_identity("crossing");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let template = client_auth_template(&pki);
+        let tls = eap_tls_handler(&template);
+        let teap = eap_teap_handler(&template, true, &user, teap_password());
+        assert_eap_tls_accept(&tls, &config, &user, FULL, "EAP-TLS first");
+        assert_teap_accept(&teap, &config, &user, FULL, "EAP-TLS to EAP-TEAP");
+        assert_eap_tls_accept(&tls, &config, &user, FULL, "EAP-TEAP to EAP-TLS");
+        assert_eap_tls_accept(&tls, &config, &user, RESUMED, "control");
+    }
+
+    /// An Accept the server never confirms stores nothing, and the waiting
+    /// session is dropped after a while.
+    #[test]
+    fn accept_without_decision_stores_no_session() {
+        let pki = gen_pki();
+        let user = user_identity("undecided");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let handler = eap_tls_handler(&client_auth_template(&pki));
+        let waiting = || handler.undecided_accepts.lock().unwrap().len();
+        for round in 0..2 {
+            let mut peer = Supplicant::from_config(Arc::clone(&config));
+            let (mut eap, mut state) = (EapPacket::identity_response(1, &user), None);
+            let accepted = (1..64).any(|id| {
+                let state_ref = state.as_deref();
+                let request = access_request_from_nas(id, &eap, state_ref, &user, "test-nas", None);
+                match handler.authenticate_request(&request, secret()) {
+                    AuthResult::Challenge {
+                        state: s,
+                        attributes,
+                        ..
+                    } => {
+                        let challenge = packet_with(Code::AccessChallenge, id, attributes);
+                        eap = peer.respond(&eap_from_radius_packet(&challenge).unwrap().unwrap());
+                        state = Some(s);
+                        false
+                    }
+                    AuthResult::Accept { .. } => true,
+                    _ => panic!("rejected"),
+                }
+            });
+            assert!(accepted);
+            assert_eq!(peer.conn.handshake_kind(), Some(FULL));
+            assert_eq!(waiting(), round + 1);
+        }
+        handler.reap_idle_at(EapAuthHandler::now_secs() + ACCEPT_DECISION_SECS + 5);
+        assert_eq!(waiting(), 0);
+    }
+
+    // ---- resumption through the server's request path (RFC 9427 §3) ----
+
+    /// A supplicant of either method.
+    trait Peer {
+        fn answer(&mut self, request: &EapPacket) -> EapPacket;
+        fn conn(&self) -> &ClientConnection;
+    }
+
+    impl Peer for Supplicant {
+        fn answer(&mut self, request: &EapPacket) -> EapPacket {
+            self.respond(request)
+        }
+        fn conn(&self) -> &ClientConnection {
+            &self.conn
+        }
+    }
+
+    impl Peer for TeapPeer {
+        fn answer(&mut self, request: &EapPacket) -> EapPacket {
+            self.respond(request)
+        }
+        fn conn(&self) -> &ClientConnection {
+            &self.conn
+        }
+    }
+
+    /// Run a conversation of `user` through `RadiusServer::process_request`,
+    /// which alone decides about the session. Returns the code of the final
+    /// reply and the handshake kind.
+    async fn log_in_through_server(
+        cfg: &Arc<ServerConfig>,
+        teap: bool,
+        config: &Arc<ClientConfig>,
+        user: &str,
+    ) -> (Code, Option<rustls::HandshakeKind>) {
+        let mut peer: Box<dyn Peer> = if teap {
+            Box::new(teap_peer(config, user))
+        } else {
+            Box::new(Supplicant::from_config(Arc::clone(config)))
+        };
+        let nas = "10.0.0.1:1812".parse().unwrap();
+        let (mut eap, mut state) = (EapPacket::identity_response(1, user), None::<Vec<u8>>);
+        for id in 1..64 {
+            let request =
+                access_request_from_nas(id, &eap, state.as_deref(), user, "test-nas", None);
+            let reply = send(cfg, nas, &request.encode().unwrap()).await;
+            let reply = Packet::decode(&reply.unwrap().expect("a reply")).unwrap();
+            if reply.code != Code::AccessChallenge {
+                return (reply.code, peer.conn().handshake_kind());
+            }
+            state = reply
+                .find_attribute(AttributeType::State as u8)
+                .map(|a| a.value.clone());
+            eap = peer.answer(&eap_from_radius_packet(&reply).unwrap().unwrap());
+        }
+        panic!("the conversation did not converge");
+    }
+
+    const METHODS: [(bool, &rustls::SupportedProtocolVersion); 3] = [
+        (false, &rustls::version::TLS13),
+        (false, &rustls::version::TLS12),
+        (true, &rustls::version::TLS13),
+    ];
+
+    /// The handler as the `usg-radius` binary builds it from the `eap` block
+    /// over an inner handler, driven by the server alone: a handler or
+    /// wrapper that lost the `accept_decided` call would never resume.
+    #[tokio::test]
+    async fn sessions_resume_through_the_server_request_path() {
+        for (teap, version) in METHODS {
+            let case = format!("teap={teap} {:?}", version.version);
+            let pki = gen_pki();
+            let user = user_identity("throughserver");
+            let config = peer_config(&pki, &user, version);
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let mut inner = SimpleAuthHandler::new();
+            inner.add_user(&user, teap_password());
+            let inner: Arc<dyn AuthHandler> = Arc::new(inner);
+            let mut handler = EapAuthHandler::new(inner);
+            handler
+                .configure_from_config(&crate::config::EapConfig {
+                    enable_tls: !teap,
+                    enable_teap: teap,
+                    session_idle_timeout_secs: 120,
+                    max_sessions: 4096,
+                    teap_tls: None,
+                    tls: eap_tls_block(&pki),
+                })
+                .unwrap();
+            let handler = Arc::new(handler);
+            let cfg = server_config(Arc::clone(&handler));
+            for kind in [FULL, RESUMED, RESUMED] {
+                let outcome = log_in_through_server(&cfg, teap, &config, &user).await;
+                assert_eq!(outcome, (Code::AccessAccept, Some(kind)), "{case}");
+                assert!(handler.undecided_accepts.lock().unwrap().is_empty());
+                assert_eq!(handler.active_session_count(), 0, "{case}");
+            }
+        }
+    }
+
+    /// An inner handler whose attribute lookup can be made to fail.
+    struct FlakyAttributes {
+        users: SimpleAuthHandler,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl AuthHandler for FlakyAttributes {
+        fn authenticate(&self, username: &str, password: &str) -> bool {
+            self.users.authenticate(username, password)
+        }
+        fn get_user_password(&self, username: &str) -> Option<String> {
+            self.users.get_user_password(username)
+        }
+        fn try_accept_attributes(
+            &self,
+            _username: &str,
+        ) -> Result<Vec<Attribute>, crate::server::AttributeLookupError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::server::AttributeLookupError);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// RFC 9427 §3: the method succeeded and the peer holds a ticket, but the
+    /// server answered Access-Reject with EAP-Failure. That session, new or
+    /// resumed, cannot be resumed.
+    #[tokio::test]
+    async fn policy_reject_and_failed_attribute_lookup_leave_no_session() {
+        use crate::policy::{Effect, PolicyConfig, user_name_equals_policy};
+
+        for (teap, version) in METHODS {
+            for by_policy in [true, false] {
+                let case = format!("teap={teap} {:?} by_policy={by_policy}", version.version);
+                let pki = gen_pki();
+                let user = user_identity("denied");
+                let config = peer_config(&pki, &user, version);
+                let mut users = SimpleAuthHandler::new();
+                users.add_user(&user, teap_password());
+                let inner = Arc::new(FlakyAttributes {
+                    users,
+                    fail: false.into(),
+                });
+                let mut handler = EapAuthHandler::new(inner.clone());
+                let template = client_auth_template(&pki);
+                if teap {
+                    handler.configure_teap_with_template("", template, true);
+                } else {
+                    handler.configure_tls_with_template("", template, true);
+                }
+                let handler = Arc::new(handler);
+                let policy = Arc::new(std::sync::RwLock::new(PolicyConfig::default()));
+                let server = Config {
+                    strict_rfc_compliance: false,
+                    ..Config::default()
+                };
+                let cfg = Arc::new(
+                    ServerConfig::from_config(server, handler.clone())
+                        .unwrap()
+                        .with_policy(policy.clone()),
+                );
+                let deny = |on: bool| {
+                    if by_policy {
+                        *policy.write().unwrap() = if on {
+                            user_name_equals_policy(&user, Effect::Reject)
+                        } else {
+                            PolicyConfig::default()
+                        };
+                    } else {
+                        inner.fail.store(on, Ordering::SeqCst);
+                    }
+                };
+                let accept = Code::AccessAccept;
+                let reject = Code::AccessReject;
+                for (denied, code, kind) in [
+                    (true, reject, FULL),
+                    (false, accept, FULL),
+                    (true, reject, RESUMED),
+                    (false, accept, FULL),
+                    (false, accept, RESUMED),
+                ] {
+                    deny(denied);
+                    let outcome = log_in_through_server(&cfg, teap, &config, &user).await;
+                    assert_eq!(outcome, (code, Some(kind)), "{case}");
+                    assert!(handler.undecided_accepts.lock().unwrap().is_empty());
+                }
             }
         }
     }
@@ -5956,7 +6747,10 @@ mod eap_tls_mppe_tests {
                         None,
                     );
                 }
-                terminal => return (terminal, last_response_id),
+                terminal => {
+                    report_accept_sent(handler, &request, &terminal);
+                    return (terminal, last_response_id);
+                }
             }
         }
         panic!("TEAP conversation did not terminate");
@@ -7859,7 +8653,7 @@ mod eap_tls_mppe_tests {
         let pki = gen_pki();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server_config = Arc::new(
-            build_server_config(&TlsCertificateConfig::simple(
+            radius_proto::eap::eap_tls::build_server_config(&TlsCertificateConfig::simple(
                 pki.cert_path.clone(),
                 pki.key_path.clone(),
             ))

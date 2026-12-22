@@ -554,6 +554,20 @@ pub trait AuthHandler: Send + Sync {
         Ok(self.get_accept_attributes(username))
     }
 
+    /// The server's final decision on `request`, for which this handler
+    /// returned [`AuthResult::Accept`]: `accepted` is true when the
+    /// Access-Accept is about to be sent, and false when it is withheld after
+    /// all (authorization policy, failed attribute lookup, an attribute that
+    /// cannot be encoded). Called exactly once per such request, and for no
+    /// other result.
+    ///
+    /// The EAP handler stores a TLS session for resumption here, because RFC
+    /// 9427 §3 forbids resuming one that ended in EAP-Failure. **A handler that
+    /// wraps another one must forward this call**, or the inner handler never
+    /// resumes a session. The default does nothing. Implementations must not
+    /// block or panic.
+    fn accept_decided(&self, _request: &Packet, _accepted: bool) {}
+
     /// Get additional attributes to include in Access-Reject response
     fn get_reject_attributes(&self, _username: &str) -> Vec<Attribute> {
         vec![Attribute::string(AttributeType::ReplyMessage as u8, "Authentication failed").unwrap()]
@@ -562,6 +576,37 @@ pub trait AuthHandler: Send + Sync {
     /// Get additional attributes to include in Access-Challenge response
     fn get_challenge_attributes(&self, _username: &str) -> Vec<Attribute> {
         vec![]
+    }
+}
+
+/// Reports the outcome of an [`AuthResult::Accept`] to the handler through
+/// [`AuthHandler::accept_decided`] exactly once, when dropped. Withheld unless
+/// [`Self::accept`] was called, so every early return, error, panic and
+/// cancellation counts as "not accepted".
+struct AcceptDecision<'a> {
+    handler: &'a dyn AuthHandler,
+    request: &'a Packet,
+    accepted: bool,
+}
+
+impl<'a> AcceptDecision<'a> {
+    fn new(handler: &'a dyn AuthHandler, request: &'a Packet) -> Self {
+        Self {
+            handler,
+            request,
+            accepted: false,
+        }
+    }
+
+    /// The Access-Accept is complete and will be sent.
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for AcceptDecision<'_> {
+    fn drop(&mut self) {
+        self.handler.accept_decided(self.request, self.accepted);
     }
 }
 
@@ -2038,6 +2083,10 @@ impl RadiusServer {
                 msk,
                 authorized_identity,
             } => {
+                // Tells the handler how this ends; withheld until the reply
+                // below is a finished Access-Accept.
+                let accept_decision = AcceptDecision::new(&*config.auth_handler, request);
+
                 // RFC 9190 §2.2 / RFC 9930 §3.7: when the handler
                 // authenticated an identity other than the outer User-Name
                 // (an EAP-TLS anonymous NAI's certificate Peer-Id, an
@@ -2329,6 +2378,14 @@ impl RadiusServer {
                 let response_auth =
                     calculate_response_authenticator(&response, &request.authenticator, secret);
                 response.authenticator = response_auth;
+
+                // RFC 9427 §3: only now is it certain that this ends in
+                // EAP-Success. A reply too long to encode has failed above,
+                // where an EAP reply was encoded for its
+                // Message-Authenticator.
+                if response.code == Code::AccessAccept {
+                    accept_decision.accept();
+                }
 
                 Ok(response)
             }
@@ -6322,6 +6379,102 @@ mod tests {
         async fn attributes_unavailable_log_escapes_username() {
             let log = log_for_handler(Arc::new(NoAttributes), None).await;
             assert_field_escaped_on(&log, "authorization attributes unavailable", USERNAME);
+        }
+
+        /// [`FixedResult`] that records every `accept_decided`.
+        struct Decisions {
+            result: AuthResult,
+            attributes_unavailable: bool,
+            seen: std::sync::Mutex<Vec<bool>>,
+        }
+
+        impl AuthHandler for Decisions {
+            fn authenticate(&self, _username: &str, _password: &str) -> bool {
+                false
+            }
+
+            fn authenticate_request_from(
+                &self,
+                _request: &Packet,
+                _secret: &[u8],
+                _client: IpAddr,
+            ) -> AuthResult {
+                self.result.clone()
+            }
+
+            fn try_accept_attributes(
+                &self,
+                _username: &str,
+            ) -> Result<Vec<Attribute>, AttributeLookupError> {
+                if self.attributes_unavailable {
+                    return Err(AttributeLookupError);
+                }
+                Ok(Vec::new())
+            }
+
+            fn accept_decided(&self, _request: &Packet, accepted: bool) {
+                self.seen.lock().unwrap().push(accepted);
+            }
+        }
+
+        /// `accept_decided` reports each Accept of the handler exactly once:
+        /// true when it is sent, false on every path that withholds it. Other
+        /// results are not reported.
+        #[tokio::test]
+        async fn accept_decision_is_reported_once() {
+            use crate::policy::{Effect, user_name_equals_policy};
+
+            let deny = || Some(user_name_equals_policy(&forged_value("r"), Effect::Reject));
+            let allow = || Some(user_name_equals_policy(&forged_value("r"), Effect::Accept));
+            let challenge = AuthResult::Challenge {
+                message: None,
+                state: random_secret(),
+                attributes: Vec::new(),
+            };
+            let long_identity = Some("i".repeat(254));
+            for (case, result, attributes_unavailable, policy, expected) in [
+                ("sent", accept(None, None), false, None, &[true][..]),
+                (
+                    "policy accepts",
+                    accept(None, None),
+                    false,
+                    allow(),
+                    &[true],
+                ),
+                (
+                    "policy rejects",
+                    accept(None, None),
+                    false,
+                    deny(),
+                    &[false],
+                ),
+                ("no attributes", accept(None, None), true, None, &[false]),
+                (
+                    "bad MSK",
+                    accept(Some(random_secret()), None),
+                    false,
+                    None,
+                    &[false],
+                ),
+                (
+                    "bad identity",
+                    accept(None, long_identity),
+                    false,
+                    None,
+                    &[false],
+                ),
+                ("reject", AuthResult::Reject, false, None, &[]),
+                ("challenge", challenge, false, None, &[]),
+                ("discard", AuthResult::Discard, false, None, &[]),
+            ] {
+                let handler = Arc::new(Decisions {
+                    result,
+                    attributes_unavailable,
+                    seen: std::sync::Mutex::default(),
+                });
+                log_for_handler(handler.clone(), policy).await;
+                assert_eq!(*handler.seen.lock().unwrap(), expected, "{case}");
+            }
         }
 
         /// server.rs `Authorization policy denied access`.
