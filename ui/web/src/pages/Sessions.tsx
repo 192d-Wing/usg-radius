@@ -60,6 +60,7 @@ export default function SessionsPage() {
         columnDefinitions={[
           { id: "user", header: "User", cell: (s) => s.username || "—" },
           { id: "nas", header: "NAS IP", cell: (s) => s.nas_ip || "—" },
+          { id: "nas_id", header: "NAS identity", cell: (s) => s.nas_id || "—" },
           { id: "framed", header: "Framed IP", cell: (s) => s.framed_ip || "—" },
           { id: "duration", header: "Duration", cell: (s) => fmtDuration(s.session_time ?? 0) },
           { id: "in", header: "Data in", cell: (s) => fmtBytes(s.input_octets) },

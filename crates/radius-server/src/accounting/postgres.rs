@@ -4,13 +4,14 @@
 //! that stores accounting records and active sessions in a PostgreSQL database.
 
 use super::attrs::AcctFields;
+use super::origin::{EventTime, NasKey};
 use super::pg_schema::{self, RoleFacts, StoreCheck, StoreCheckError};
 use super::{AccountingHandler, AccountingResult, Session};
 use crate::ldap_auth::LogEscaped;
 use crate::pg_transport::{self, AccountingDatabaseConfig, PgConnectError, PgTransportPool};
 use radius_proto::{AccountingError, Packet};
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -29,23 +30,55 @@ const MIGRATE_LOCK_KEY: i64 = 0x7573_675f_6163_6374;
 // therefore addresses active rows only.
 
 // A session is one Acct-Session-Id on one NAS: two NASes may use the same id at
-// the same time, and must not close or overwrite each other's record.
+// the same time, and must not close or overwrite each other's record. The NAS
+// is the authenticated source address (`nas_ip`) and, within it, the NAS the
+// packet names (`nas_id`, '' for none; see `origin::NasKey`). `nas_id IS NULL`
+// marks a row from before migration 3, which is matched by source address
+// alone, as it was when it was written.
 // `id`, `created_at`, `updated_at` and `closed_at` are set by the database; the
 // server's role has no privilege to write them (grants.sql).
+//
+// `start_time` and `stop_time` are event times (arrival minus
+// Acct-Delay-Time, RFC 2866 §5.2); `last_update` is the last arrival.
 
-/// Start: insert, or refresh this NAS's active session with this id. A closed
+/// Start: insert, or refresh this NAS's active session with this id, unless
+/// that one started later (a delayed Start of an earlier session). A closed
 /// record with the same id is kept and a new row is added (NIST SP 800-53
-/// AU-9).
+/// AU-9). An active row from before migration 3 is refreshed in place of an
+/// insert, so that its session does not get a second row.
 const SQL_START_SESSION: &str = r#"
+    WITH earlier AS (
+        UPDATE radius_sessions
+        SET
+            username = $2,
+            framed_ip = $4::inet,
+            start_time = GREATEST(start_time, $5),
+            last_update = $6
+        WHERE session_id = $1 AND nas_ip = $3::inet AND nas_id IS NULL AND is_active = true
+        RETURNING 1
+    )
     INSERT INTO radius_sessions (
-        session_id, username, nas_ip, framed_ip,
+        session_id, username, nas_ip, nas_id, framed_ip,
         start_time, last_update, is_active
-    ) VALUES ($1, $2, $3::inet, $4::inet, $5, $6, true)
-    ON CONFLICT (nas_ip, session_id) WHERE is_active DO UPDATE SET
+    )
+    SELECT $1, $2, $3::inet, $7, $4::inet, $5, $6, true
+    WHERE NOT EXISTS (SELECT 1 FROM earlier)
+    ON CONFLICT (nas_ip, nas_id, session_id) WHERE is_active DO UPDATE SET
         username = EXCLUDED.username,
         framed_ip = EXCLUDED.framed_ip,
         start_time = EXCLUDED.start_time,
         last_update = EXCLUDED.last_update
+    WHERE radius_sessions.start_time <= EXCLUDED.start_time
+"#;
+
+/// Whether a closed session of this NAS with this id ended at or after `$4`:
+/// a delayed Start then belongs to it.
+const SQL_CLOSED_SINCE: &str = r#"
+    SELECT EXISTS (
+        SELECT 1 FROM radius_sessions
+        WHERE session_id = $1 AND nas_ip = $2::inet AND (nas_id = $3 OR nas_id IS NULL)
+            AND is_active = false AND stop_time >= $4
+    )
 "#;
 
 /// Stop: close the active session whose Start carried the same Acct-Session-Id
@@ -55,8 +88,8 @@ const SQL_STOP_SESSION: &str = r#"
     UPDATE radius_sessions
     SET
         is_active = false,
-        stop_time = $1,
-        last_update = $1,
+        stop_time = GREATEST($1, start_time),
+        last_update = $11,
         session_time = COALESCE($2, session_time),
         input_octets = COALESCE($3, input_octets),
         output_octets = COALESCE($4, output_octets),
@@ -64,7 +97,8 @@ const SQL_STOP_SESSION: &str = r#"
         output_packets = COALESCE($6, output_packets),
         terminate_cause = $7,
         framed_ip = COALESCE($9::inet, framed_ip)
-    WHERE session_id = $8 AND nas_ip = $10::inet AND is_active = true
+    WHERE session_id = $8 AND nas_ip = $10::inet AND (nas_id = $12 OR nas_id IS NULL)
+        AND is_active = true
 "#;
 
 /// Interim-Update: refresh an active session's counters.
@@ -78,17 +112,20 @@ const SQL_INTERIM_SESSION: &str = r#"
         input_packets = COALESCE($5, input_packets),
         output_packets = COALESCE($6, output_packets),
         framed_ip = COALESCE($8::inet, framed_ip)
-    WHERE session_id = $7 AND nas_ip = $9::inet AND is_active = true
+    WHERE session_id = $7 AND nas_ip = $9::inet AND (nas_id = $10 OR nas_id IS NULL)
+        AND is_active = true
 "#;
 
-/// Accounting-Off: close every active session of the NAS.
-const SQL_NAS_OFF: &str = r#"
+/// Accounting-On and Accounting-Off (RFC 2866 §5.1): close the active sessions
+/// of the NAS that started at or before `$5`, at the time of the event.
+const SQL_NAS_RESTART: &str = r#"
     UPDATE radius_sessions
     SET
         is_active = false,
-        stop_time = $1,
-        last_update = $1
-    WHERE nas_ip = $2::inet AND is_active = true
+        stop_time = GREATEST($1, start_time),
+        last_update = $2
+    WHERE nas_ip = $3::inet AND (nas_id = $4 OR nas_id IS NULL)
+        AND is_active = true AND start_time <= $5
 "#;
 
 /// One row per accounting event (the audit trail).
@@ -96,13 +133,14 @@ const SQL_INSERT_EVENT: &str = r#"
     INSERT INTO radius_accounting_events (
         timestamp, event_type, session_id, username, nas_ip,
         framed_ip, session_time, input_octets, output_octets,
-        input_packets, output_packets, terminate_cause
-    ) VALUES ($1, $2, $3, $4, $5::inet, $6::inet, $7, $8, $9, $10, $11, $12)
+        input_packets, output_packets, terminate_cause,
+        nas_id, event_time, acct_delay_time
+    ) VALUES ($1, $2, $3, $4, $5::inet, $6::inet, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 "#;
 
 const SQL_ACTIVE_SESSIONS: &str = r#"
     SELECT
-        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        session_id, username, host(nas_ip) AS nas_ip, nas_id, host(framed_ip) AS framed_ip,
         start_time, last_update, input_octets, output_octets,
         input_packets, output_packets, session_time, terminate_cause
     FROM radius_sessions
@@ -115,7 +153,7 @@ const SQL_ACTIVE_SESSIONS: &str = r#"
 /// active sessions is returned.
 const SQL_GET_SESSION: &str = r#"
     SELECT
-        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        session_id, username, host(nas_ip) AS nas_ip, nas_id, host(framed_ip) AS framed_ip,
         start_time, last_update, input_octets, output_octets,
         input_packets, output_packets, session_time, terminate_cause
     FROM radius_sessions
@@ -204,11 +242,9 @@ fn opt_i64(name: &'static str, value: Option<u64>) -> Result<Option<i64>, Accoun
     value.map(|v| pg_i64(name, v)).transpose()
 }
 
-fn unix_now_i64() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+/// A Unix time as PostgreSQL `BIGINT`.
+fn pg_time(seconds: u64) -> i64 {
+    i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
 /// RFC 2866 §2: the commit of an accounting event waits for its WAL flush,
@@ -243,11 +279,13 @@ fn pg_text(value: &str) -> String {
 /// One accounting event, converted losslessly to column types (text values
 /// through [`pg_text`]).
 struct EventRow {
-    timestamp: i64,
+    time: EventTime,
     event_type: &'static str,
     session_id: Option<String>,
     username: Option<String>,
     nas_ip: String,
+    /// `''` when the packet names no NAS.
+    nas_id: String,
     framed_ip: Option<String>,
     session_time: Option<i32>,
     input_octets: Option<i64>,
@@ -258,17 +296,20 @@ struct EventRow {
 }
 
 impl EventRow {
+    /// Parse `packet` strictly. As it is, a NAS event (On / Off).
     fn new(
         event_type: &'static str,
         nas_ip: IpAddr,
-        fields: &AcctFields,
+        packet: &Packet,
     ) -> Result<Self, AccountingError> {
+        let fields = AcctFields::from_packet(packet)?;
         Ok(EventRow {
-            timestamp: unix_now_i64(),
+            time: EventTime::now(packet),
             event_type,
             session_id: None,
             username: None,
             nas_ip: nas_ip.to_string(),
+            nas_id: NasKey::from_packet(nas_ip, packet).nas_id,
             framed_ip: fields.framed_ip.map(|ip| ip.to_string()),
             session_time: opt_i32("Acct-Session-Time", fields.session_time)?,
             input_octets: opt_i64("Acct-Input-Octets", fields.input_octets)?,
@@ -279,7 +320,7 @@ impl EventRow {
         })
     }
 
-    /// Parse `packet` strictly and build a session event.
+    /// A session event.
     fn session(
         event_type: &'static str,
         session_id: &str,
@@ -287,26 +328,17 @@ impl EventRow {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Result<Self, AccountingError> {
-        let mut row = Self::new(event_type, nas_ip, &AcctFields::from_packet(packet)?)?;
+        let mut row = Self::new(event_type, nas_ip, packet)?;
         row.session_id = Some(pg_text(session_id));
         row.username = Some(pg_text(username));
         Ok(row)
-    }
-
-    /// Parse `packet` strictly and build a NAS event (On / Off).
-    fn nas(
-        event_type: &'static str,
-        nas_ip: IpAddr,
-        packet: &Packet,
-    ) -> Result<Self, AccountingError> {
-        Self::new(event_type, nas_ip, &AcctFields::from_packet(packet)?)
     }
 }
 
 /// Insert the event row on the event's transaction.
 async fn log_event(conn: &mut PgConnection, event: &EventRow) -> Result<(), AccountingError> {
     sqlx::query(SQL_INSERT_EVENT)
-        .bind(event.timestamp)
+        .bind(pg_time(event.time.arrival))
         .bind(event.event_type)
         .bind(event.session_id.as_deref())
         .bind(event.username.as_deref())
@@ -318,6 +350,9 @@ async fn log_event(conn: &mut PgConnection, event: &EventRow) -> Result<(), Acco
         .bind(event.input_packets)
         .bind(event.output_packets)
         .bind(event.terminate_cause)
+        .bind((!event.nas_id.is_empty()).then_some(&event.nas_id))
+        .bind(pg_time(event.time.event()))
+        .bind(event.time.delay.map(i64::from))
         .execute(conn)
         .await
         .map_err(|e| store_error("event_log", e))?;
@@ -343,6 +378,9 @@ fn session_from_row(row: &PgRow) -> Result<Session, sqlx::Error> {
         nas_ip: nas_ip
             .parse()
             .map_err(|e: std::net::AddrParseError| sqlx::Error::Decode(Box::new(e)))?,
+        nas_id: row
+            .try_get::<Option<String>, _>("nas_id")?
+            .filter(|id| !id.is_empty()),
         framed_ip: framed_ip.and_then(|s| s.parse().ok()),
         start_time: to_u64(row.try_get("start_time")?),
         last_update: to_u64(row.try_get("last_update")?),
@@ -459,6 +497,7 @@ impl PostgresAccountingHandler {
         for migration in [
             pg_schema::MIGRATION_TABLES,
             pg_schema::MIGRATION_APPEND_ONLY,
+            pg_schema::MIGRATION_NAS_IDENTITY,
         ] {
             sqlx::raw_sql(migration).execute(&mut *tx).await?;
         }
@@ -1085,18 +1124,48 @@ impl PostgresAccountingHandler {
     /// RFC 2866 §2, one transaction per event: the session statement and
     /// the event row commit together or not at all (a failure drops `tx`,
     /// which rolls back).
+    ///
+    /// A delayed Start whose session is already closed (its Stop, or the
+    /// NAS's Accounting-On or -Off, was stored first) is stored as an event
+    /// only (RFC 2866 §5.2): a second row would count the session twice and
+    /// stay active. The check comes after the insert because that waits for a
+    /// transaction which is closing the session, and a statement sees what was
+    /// committed before it began (READ COMMITTED); the savepoint takes the
+    /// insert back.
     async fn record_start(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
         let mut tx = self.begin_durable().await?;
+        let mut session = tx
+            .begin()
+            .await
+            .map_err(|e| store_error("database_insert", e))?;
         sqlx::query(SQL_START_SESSION)
             .bind(event.session_id.as_deref())
             .bind(event.username.as_deref())
             .bind(&event.nas_ip)
             .bind(event.framed_ip.as_deref())
-            .bind(event.timestamp)
-            .bind(event.timestamp)
-            .execute(&mut *tx)
+            .bind(pg_time(event.time.event()))
+            .bind(pg_time(event.time.arrival))
+            .bind(&event.nas_id)
+            .execute(&mut *session)
             .await
             .map_err(|e| store_error("database_insert", e))?;
+        let already_closed = match event.time.belongs_if_closed_since() {
+            None => false,
+            Some(since) => sqlx::query_scalar(SQL_CLOSED_SINCE)
+                .bind(event.session_id.as_deref())
+                .bind(&event.nas_ip)
+                .bind(&event.nas_id)
+                .bind(pg_time(since))
+                .fetch_one(&mut *session)
+                .await
+                .map_err(|e| store_error("database_insert", e))?,
+        };
+        if already_closed {
+            session.rollback().await
+        } else {
+            session.commit().await
+        }
+        .map_err(|e| store_error("database_insert", e))?;
         log_event(&mut tx, &event).await?;
         commit(tx).await
     }
@@ -1104,7 +1173,7 @@ impl PostgresAccountingHandler {
     async fn record_stop(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
         let mut tx = self.begin_durable().await?;
         sqlx::query(SQL_STOP_SESSION)
-            .bind(event.timestamp)
+            .bind(pg_time(event.time.event()))
             .bind(event.session_time)
             .bind(event.input_octets)
             .bind(event.output_octets)
@@ -1114,6 +1183,8 @@ impl PostgresAccountingHandler {
             .bind(event.session_id.as_deref())
             .bind(event.framed_ip.as_deref())
             .bind(&event.nas_ip)
+            .bind(pg_time(event.time.arrival))
+            .bind(&event.nas_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| store_error("database_update", e))?;
@@ -1124,7 +1195,7 @@ impl PostgresAccountingHandler {
     async fn record_interim(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
         let mut tx = self.begin_durable().await?;
         sqlx::query(SQL_INTERIM_SESSION)
-            .bind(event.timestamp)
+            .bind(pg_time(event.time.arrival))
             .bind(event.session_time)
             .bind(event.input_octets)
             .bind(event.output_octets)
@@ -1133,6 +1204,7 @@ impl PostgresAccountingHandler {
             .bind(event.session_id.as_deref())
             .bind(event.framed_ip.as_deref())
             .bind(&event.nas_ip)
+            .bind(&event.nas_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| store_error("database_update", e))?;
@@ -1140,20 +1212,25 @@ impl PostgresAccountingHandler {
         commit(tx).await
     }
 
-    async fn record_on(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+    /// Accounting-On or Accounting-Off: close the NAS's sessions that started
+    /// at or before `cutoff` (none without one).
+    async fn record_restart(
+        &self,
+        event: EventRow,
+        cutoff: Option<u64>,
+    ) -> Result<AccountingResult, AccountingError> {
         let mut tx = self.begin_durable().await?;
-        log_event(&mut tx, &event).await?;
-        commit(tx).await
-    }
-
-    async fn record_off(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
-        let mut tx = self.begin_durable().await?;
-        sqlx::query(SQL_NAS_OFF)
-            .bind(event.timestamp)
-            .bind(&event.nas_ip)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| store_error("database_update", e))?;
+        if let Some(cutoff) = cutoff {
+            sqlx::query(SQL_NAS_RESTART)
+                .bind(pg_time(event.time.event()))
+                .bind(pg_time(event.time.arrival))
+                .bind(&event.nas_ip)
+                .bind(&event.nas_id)
+                .bind(pg_time(cutoff))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| store_error("database_update", e))?;
+        }
         log_event(&mut tx, &event).await?;
         commit(tx).await
     }
@@ -1198,8 +1275,12 @@ impl AccountingHandler for PostgresAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let event = EventRow::nas("accounting_on", nas_ip, packet);
-        Box::pin(async move { self.record_on(event?).await })
+        let event = EventRow::new("accounting_on", nas_ip, packet);
+        Box::pin(async move {
+            let event = event?;
+            let cutoff = event.time.on_cutoff();
+            self.record_restart(event, cutoff).await
+        })
     }
 
     fn handle_accounting_off(
@@ -1207,8 +1288,12 @@ impl AccountingHandler for PostgresAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let event = EventRow::nas("accounting_off", nas_ip, packet);
-        Box::pin(async move { self.record_off(event?).await })
+        let event = EventRow::new("accounting_off", nas_ip, packet);
+        Box::pin(async move {
+            let event = event?;
+            let cutoff = event.time.off_cutoff();
+            self.record_restart(event, cutoff).await
+        })
     }
 
     fn get_active_sessions(&self) -> Pin<Box<dyn Future<Output = Vec<Session>> + Send + '_>> {
@@ -1877,14 +1962,14 @@ mod tests {
         for (name, sql) in [
             ("start", SQL_START_SESSION),
             ("event", SQL_INSERT_EVENT),
-            ("off", SQL_NAS_OFF),
+            ("restart", SQL_NAS_RESTART),
             ("nas_usage", SQL_NAS_USAGE),
             ("stop", SQL_STOP_SESSION),
             ("interim", SQL_INTERIM_SESSION),
         ] {
             assert!(sql.contains("::inet"), "{name}: {sql}");
         }
-        assert_eq!(SQL_START_SESSION.matches("::inet").count(), 2);
+        assert_eq!(SQL_START_SESSION.matches("::inet").count(), 4);
         assert_eq!(SQL_INSERT_EVENT.matches("::inet").count(), 2);
         for (name, sql) in [
             ("active", SQL_ACTIVE_SESSIONS),
@@ -1919,11 +2004,10 @@ mod tests {
         }
         // An event whose session time does not fit INTEGER is refused, not
         // wrapped to a negative number.
-        let fields = AcctFields {
-            session_time: Some(u32::MAX),
-            ..AcctFields::default()
-        };
-        assert!(EventRow::new("stop", "192.0.2.1".parse().unwrap(), &fields).is_err());
+        let mut packet = create_test_packet();
+        let kind = radius_proto::AttributeType::AcctSessionTime as u8;
+        packet.add_attribute(radius_proto::Attribute::new(kind, vec![0xff; 4]).unwrap());
+        assert!(EventRow::new("stop", "192.0.2.1".parse().unwrap(), &packet).is_err());
     }
 
     /// PostgreSQL `text` cannot hold U+0000 (SQLSTATE 22021): a NUL in
@@ -1963,20 +2047,38 @@ mod tests {
     fn session_statements_address_active_rows_only() {
         assert!(
             SQL_START_SESSION
-                .contains("ON CONFLICT (nas_ip, session_id) WHERE is_active DO UPDATE")
+                .contains("ON CONFLICT (nas_ip, nas_id, session_id) WHERE is_active DO UPDATE")
         );
         assert!(!SQL_START_SESSION.contains("stop_time"));
         for (name, sql) in [
             ("stop", SQL_STOP_SESSION),
             ("interim", SQL_INTERIM_SESSION),
-            ("off", SQL_NAS_OFF),
+            ("restart", SQL_NAS_RESTART),
         ] {
-            assert!(last_where(sql).ends_with("AND is_active = true"), "{name}");
+            assert!(last_where(sql).contains("AND is_active = true"), "{name}");
         }
         // One NAS's Stop or Interim-Update never reaches another's session.
         for (name, sql, nas) in [
-            ("stop", SQL_STOP_SESSION, "nas_ip = $10::inet"),
-            ("interim", SQL_INTERIM_SESSION, "nas_ip = $9::inet"),
+            (
+                "stop",
+                SQL_STOP_SESSION,
+                "nas_ip = $10::inet AND (nas_id = $12 OR nas_id IS NULL)",
+            ),
+            (
+                "interim",
+                SQL_INTERIM_SESSION,
+                "nas_ip = $9::inet AND (nas_id = $10 OR nas_id IS NULL)",
+            ),
+            (
+                "restart",
+                SQL_NAS_RESTART,
+                "nas_ip = $3::inet AND (nas_id = $4 OR nas_id IS NULL)",
+            ),
+            (
+                "closed",
+                SQL_CLOSED_SINCE,
+                "nas_ip = $2::inet AND (nas_id = $3 OR nas_id IS NULL)",
+            ),
         ] {
             assert!(last_where(sql).contains(nas), "{name}");
         }
@@ -1994,7 +2096,7 @@ mod tests {
             SQL_START_SESSION,
             SQL_STOP_SESSION,
             SQL_INTERIM_SESSION,
-            SQL_NAS_OFF,
+            SQL_NAS_RESTART,
             SQL_INSERT_EVENT,
         ] {
             for column in ["created_at", "updated_at", "closed_at"] {
@@ -2010,7 +2112,7 @@ mod tests {
             SQL_START_SESSION,
             SQL_STOP_SESSION,
             SQL_INTERIM_SESSION,
-            SQL_NAS_OFF,
+            SQL_NAS_RESTART,
             SQL_INSERT_EVENT,
             SQL_ACTIVE_SESSIONS,
             SQL_GET_SESSION,

@@ -640,6 +640,8 @@ ACCT_PG_NUL_SESSION=acct-pg-3
 ACCT_NUL_USER=acct-nul
 ACCT_FILE_SESSION=acct-file-1
 ACCT_FRAMED_IP=192.0.2.10
+ACCT_NAS_A=198.51.100.1 ACCT_NAS_B=198.51.100.2 ACCT_NAS_C=198.51.100.3 # as in backend-tests.sh
+ACCT_FILE_DELAY=5
 ACCT_SESSIONS=radius_acct.radius_sessions
 ACCT_EVENTS=radius_acct.radius_accounting_events
 ACCT_REFUSE_CHECK=interop_refuse_acct_fail_user
@@ -849,7 +851,20 @@ not_in_text() { # <fixed string> <text>
     ! grep -qF -- "$1" <<<"$2"
 }
 
-acct_file_checks() { # 30b-30f: the JSON Lines file usg-home-ldap wrote
+file_nas_ids() { # <file text>: every line names the NAS by its NAS-Identifier
+    local file=$1
+    [[ $(grep -cF '"nas_id":"id:interop-nas"' <<<"$file") -eq 3 ]]
+}
+file_stop_is_delayed() { # <file text>: the stop line has the delay, and event_time is that much before timestamp
+    local file=$1 line arrival event
+    line=$(grep -F '"event":"stop"' <<<"$file") || return 1
+    arrival=$(sed -n 's/.*"timestamp":\([0-9]*\).*/\1/p' <<<"$line")
+    event=$(sed -n 's/.*"event_time":\([0-9]*\).*/\1/p' <<<"$line")
+    [[ $line == *"\"acct_delay_time\":$ACCT_FILE_DELAY"[,\}]* && -n $arrival && -n $event ]] &&
+        [[ $((arrival - event)) -eq $ACCT_FILE_DELAY ]]
+}
+
+acct_file_checks() { # 30b-30g: the JSON Lines file usg-home-ldap wrote
     echo "== checking usg-home-ldap's accounting file (scenario 30)"
     local file mode home_log
     file=$(compose exec -T usg-home-ldap cat "$ACCT_LOG_PATH" 2>/dev/null) || true
@@ -876,6 +891,10 @@ acct_file_checks() { # 30b-30f: the JSON Lines file usg-home-ldap wrote
         has_line "Accounting backend: file" "$home_log"
     backend_check "usg-home-ldap's log has no line forged by the User-Name (30f, CWE-117)" \
         no_forged_line "$home_log"
+    backend_check "every line names the NAS by its NAS-Identifier (nas_id, 30g)" \
+        file_nas_ids "$file"
+    backend_check "the stop line has acct_delay_time $ACCT_FILE_DELAY, and event_time is that much before timestamp (30g)" \
+        file_stop_is_delayed "$file"
 }
 
 acct_refuse_setup() { # 29j: the events table refuses ACCT_FAIL_USER's rows
@@ -919,6 +938,36 @@ acct_refused_checks() { # 29j-29n
            FROM $ACCT_SESSIONS WHERE session_id = '$ACCT_PG_SESSION'"
 }
 
+acct_nas_checks() { # 29af-29aj: NAS identity, Acct-Delay-Time, Accounting-On and -Off
+    nas_backend acct-nas
+    echo "== checking the rows of three NASes behind one address (scenario 29)"
+    expect_rows "two NASes behind one address use nas-shared: NAS A's Stop closed only NAS A's (29af)" \
+        "ip:$ACCT_NAS_A|false,ip:$ACCT_NAS_B|true" \
+        "SELECT string_agg(nas_id || '|' || is_active, ',' ORDER BY nas_id)
+           FROM $ACCT_SESSIONS WHERE session_id = 'nas-shared'"
+    expect_rows "a delayed Accounting-On closed the session started before it, at its event time, not the later one (29ag)" \
+        "nas-new|true|,nas-old|false|0" \
+        "SELECT string_agg(concat_ws('|', session_id, is_active::text,
+                coalesce((stop_time - (SELECT event_time FROM $ACCT_EVENTS WHERE event_type = 'accounting_on'))::text, '')),
+                ',' ORDER BY session_id)
+           FROM $ACCT_SESSIONS WHERE nas_id = 'ip:$ACCT_NAS_A' AND session_id IN ('nas-old', 'nas-new')"
+    expect_rows "a Start delivered after the Stop is an event but no second session row (29ah)" \
+        "1|start,stop,start" \
+        "SELECT (SELECT count(*) FROM $ACCT_SESSIONS WHERE nas_id = 'ip:$ACCT_NAS_A' AND session_id = 'nas-shared')
+                || '|' || string_agg(event_type, ',' ORDER BY id)
+           FROM $ACCT_EVENTS WHERE nas_id = 'ip:$ACCT_NAS_A' AND session_id = 'nas-shared'"
+    expect_rows "NAS C's Accounting-Off closed NAS C's session and left those of NAS A and NAS B (29ai)" \
+        "ip:$ACCT_NAS_A|nas-new,ip:$ACCT_NAS_B|nas-shared#false" \
+        "SELECT string_agg(nas_id || '|' || session_id, ',' ORDER BY nas_id) FILTER (WHERE is_active) || '#' ||
+                string_agg(is_active::text, ',') FILTER (WHERE nas_id = 'ip:$ACCT_NAS_C')
+           FROM $ACCT_SESSIONS WHERE nas_id LIKE 'ip:%'"
+    expect_rows "the delayed Start of nas-old is stored with its NAS, Acct-Delay-Time and event time (29aj)" \
+        "$INTEROP_NET.40|ip:$ACCT_NAS_A|120|120|true" \
+        "SELECT concat_ws('|', host(e.nas_ip), e.nas_id, e.acct_delay_time, e.timestamp - e.event_time,
+                (s.start_time = e.event_time)::text)
+           FROM $ACCT_EVENTS e JOIN $ACCT_SESSIONS s USING (nas_id, session_id) WHERE session_id = 'nas-old'"
+}
+
 backend_checks() {
     echo "== running backend checks (scenarios 25, 26, 29, 30) in the nas container"
     nas_backend up
@@ -929,6 +978,7 @@ backend_checks() {
     acct_append_only_checks
     acct_file_checks
     acct_refused_checks
+    acct_nas_checks
     acct_privilege_startup_checks
     classic_refusal_checks
     echo "== stopping ldap and postgres (scenario 28)"

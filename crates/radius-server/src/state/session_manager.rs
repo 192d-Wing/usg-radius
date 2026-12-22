@@ -60,6 +60,7 @@ impl<T> CachedSession<T> {
 ///     session_id: "session-123".to_string(),
 ///     username: "testuser".to_string(),
 ///     nas_ip: "192.168.1.1".parse::<IpAddr>().unwrap(),
+///     nas_id: Some("id:edge-1".to_string()),
 ///     framed_ip: Some("10.0.0.1".parse::<IpAddr>().unwrap()),
 ///     start_time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(),
 ///     last_update: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(),
@@ -271,6 +272,7 @@ mod tests {
             session_id: "test-session".to_string(),
             username: "testuser".to_string(),
             nas_ip: "192.168.1.1".parse::<IpAddr>().unwrap(),
+            nas_id: None,
             framed_ip: Some("10.0.0.1".parse::<IpAddr>().unwrap()),
             start_time: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

@@ -315,25 +315,30 @@ Each row is encoded by the attribute's data type; see [RADIUS Attributes](#radiu
 }
 ```
 
-The server never creates or changes tables. Before the first start, set up the roles and the schema ([Roles and Privileges](#roles-and-privileges), [Installing the Accounting Schema](#installing-the-accounting-schema)). If an unreleased server created the tables itself, use [Upgrading from a single role](#upgrading-from-a-single-role) instead.
+The server never creates or changes tables. Before the first start, set up the roles and the schema ([Roles and Privileges](#roles-and-privileges), [Installing the Accounting Schema](#installing-the-accounting-schema)). If an unreleased server created the tables itself, use [Upgrading from a single role](#upgrading-from-a-single-role) instead. If the schema was installed without `0003_nas_identity.sql`, use [Upgrading from schema version 2](#upgrading-from-schema-version-2).
 
 **Startup.** The server connects and runs a read-only check of the schema and of its own role (see [Startup Check](#startup-check)). If the connection or the check fails, the server logs `Accounting backend could not be started: accounting_backend postgres: …` (no password) and exits 1. When the check passes it logs `accounting store is append-only for the accounting_database role`. The startup log and `usg-radius --validate` print `Accounting backend: postgres (host …, port …, database …, TLS 1.3 / ML-KEM-1024)`; `--validate` does not connect, so it does not check the role.
 
-**One transaction per event.** Each Accounting-Request writes its `radius_accounting_events` row and, except for Accounting-On, updates `radius_sessions` (insert or refresh the active row on Start, update it on Interim-Update, close it on Stop, close every active session of the NAS on Accounting-Off) in one transaction. The transaction starts with `SET LOCAL synchronous_commit TO on`, so a role, database or server default of `off` cannot make PostgreSQL acknowledge a commit that a crash would lose, and `SET LOCAL statement_timeout = '5s'`, so a held lock or a stalled primary fails the record instead of hanging. Only after `COMMIT` returns is the Accounting-Response sent (RFC 2866 §2). If any step fails, the transaction rolls back, **no** response is sent, `accounting record not stored; no Accounting-Response (RFC 2866 §2)` is logged and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. A byte-identical retransmission of an answered request is answered from the request cache and not stored again.
+**One transaction per event.** Each Accounting-Request writes its `radius_accounting_events` row and updates `radius_sessions` (insert or refresh the active row on Start, update it on Interim-Update, close it on Stop, close the NAS's earlier active sessions on Accounting-On and Accounting-Off) in one transaction. The transaction starts with `SET LOCAL synchronous_commit TO on`, so a role, database or server default of `off` cannot make PostgreSQL acknowledge a commit that a crash would lose, and `SET LOCAL statement_timeout = '5s'`, so a held lock or a stalled primary fails the record instead of hanging. Only after `COMMIT` returns is the Accounting-Response sent (RFC 2866 §2). If any step fails, the transaction rolls back, **no** response is sent, `accounting record not stored; no Accounting-Response (RFC 2866 §2)` is logged and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. A byte-identical retransmission of an answered request is answered from the request cache and not stored again.
 
 **Data notes.**
 
 - `nas_ip` is the packet's source address and `framed_ip` the Framed-IP-Address, both stored as `INET` (bound as `$n::inet`, read with `host(…)`).
 - **`radius_accounting_events` is the authoritative record**: one row for every stored request. `radius_sessions` is a summary. Take billing data from the `stop` events, and allow for resent copies. The summary can differ from the events in these cases:
-  - *Stop after Accounting-Off*: the Stop is stored as an event and answered, but the session was already closed, so its row keeps the counters of the last Interim-Update and no terminate cause.
-  - *Start and Stop both resent as new requests* (Acct-Delay-Time changed, or a new RadSec connection): the session has two closed rows, so totals taken from `radius_sessions` count it twice.
-  - *A late or replayed Start after the Stop*: a second, active row is added. No Stop follows, so it stays active, and retention never removes active rows.
+  - *Stop after Accounting-On or Accounting-Off*: the Stop is stored as an event and answered, but the session was already closed, so its row keeps the counters of the last Interim-Update and no terminate cause.
+  - *Start and Stop both resent as new requests, the Start without an Acct-Delay-Time* (for example on a new RadSec connection): the session has two closed rows, so totals taken from `radius_sessions` count it twice.
+  - *A Start stored again after the Stop without an Acct-Delay-Time* (a replay, or a NAS that does not send the attribute): it cannot be told from a new session that reuses the id, so a second, active row is added. It stays active until the NAS's next Accounting-On or Accounting-Off, and retention never removes active rows. With an Acct-Delay-Time that puts the Start before the stop time, only the event is stored.
+  - *A delayed Start that arrives after the Stop, Accounting-On or Accounting-Off that ended its session, when no Start had been stored before*: that record closed nothing, so the Start adds a row that stays active until the next Accounting-On or Accounting-Off.
   - *The NAS's source address changes during a session* (failover, NAT, redundant proxies): the Stop is stored as an event and answered, but it does not match the session row, which stays active and is never removed by retention.
-- An active session is identified by the packet's source address and Acct-Session-Id. NASes with different addresses can use the same id. NASes behind one proxy share the address, so they can still overwrite or close each other's active rows, and one NAS's Accounting-Off closes all sessions from that address. Give each NAS its own client entry.
+- An active session is identified by the packet's source address, the NAS it names (`nas_id`) and Acct-Session-Id. `nas_id` is the first of these that is present: NAS-IP-Address (`ip:192.0.2.1`), NAS-IPv6-Address (`ipv6:2001:db8::1`), NAS-Identifier (`id:edge-1`, or `idhex:…` if it is not UTF-8 or has control characters). An address of `0.0.0.0` or `::`, or of the wrong length, is skipped. A session whose packets name no NAS has an empty `nas_id`; a NULL marks a row from before `0003`, which is matched by source address alone.
+- The source address is what the shared secret authenticates; `nas_id` is only what the packet says. One client can therefore never close or change a session of another client's address, whatever it names. Behind one address, NASes are kept apart by `nas_id`, but only as far as they (or the proxy) tell the truth, and two that send the same NAS-IP-Address share a key. A NAS must name itself in the same way in every packet. Give each NAS its own client entry where you can.
+- *Accounting-On* closes the active sessions of its NAS that started at least one second before it (two if it was delayed), so a resent or late Accounting-On leaves newer sessions open. This needs Acct-Delay-Time: a NAS that resends Accounting-On without it, or a replay after the request cache has expired, can close sessions that started since. *Accounting-Off* closes those that started up to its event time.
 - A closed session row is never changed. A Start that reuses its id adds a new row.
-- The live view `GET /api/v1/sessions` is held in memory and still keyed by Acct-Session-Id alone, so it shows only one of two sessions with the same id.
+- The live view `GET /api/v1/sessions` is held in memory, uses the same key and shows `nas_id`.
 - PostgreSQL text cannot hold a NUL character. A NUL in User-Name or Acct-Session-Id is stored as the six characters `\u0000`, so the record is still stored and answered. The mapping is lossy: a value that literally contains `\u0000` stores the same text. The file store keeps both forms apart.
-- Event times are arrival times; Acct-Delay-Time is not subtracted.
+- `timestamp` in the events table is the arrival. `event_time` is the arrival minus Acct-Delay-Time, and `acct_delay_time` the attribute as sent; `start_time` and `stop_time` of a session are event times. Retention uses `timestamp` and `closed_at`, so a delay cannot make a record old enough to be purged.
+- An Acct-Delay-Time over 7 days (604800), or not 4 octets long, is not believed: the record is stored with the arrival as its event time, the server logs a warning, and an Accounting-On or Accounting-Off with it closes no session. A Start with it is stored as an event only if a session with its key closed in the last 7 days.
+- An Interim-Update that arrives late can overwrite newer counters in the session row, and a Stop that arrives after its id was reused closes the newer session. The events are not affected.
 - Delivery is at-least-once: a COMMIT that landed but was reported as failed (for example cancelled by the statement timeout) gets no response, and the NAS's retransmission adds a second event row.
 
 **Durability and replicas.** With several replicas, PostgreSQL is the shared store; the file store is per pod. Prefer RadSec between NAS and server: over RadSec a record that could not be stored also closes the connection, so the NAS resends it on a new one (RFC 6613 §2.6.1).
@@ -358,16 +363,17 @@ A trigger on `radius_sessions` refuses every UPDATE of a closed row, from any ro
 -- The server: insert events, insert and update sessions (the trigger refuses
 -- closed rows), read the schema version. No DELETE, TRUNCATE or TRIGGER. Only
 -- the columns the server writes: id, created_at, updated_at and closed_at are
--- the database's, and session_id and nas_ip are fixed once inserted.
+-- the database's, and session_id, nas_ip and nas_id are fixed once inserted.
 GRANT USAGE ON SCHEMA :"acct_schema" TO :"writer_role";
 GRANT SELECT ON TABLE radius_sessions TO :"writer_role";
-GRANT INSERT (session_id, username, nas_ip, framed_ip, start_time, last_update, is_active)
+GRANT INSERT (session_id, username, nas_ip, nas_id, framed_ip, start_time, last_update, is_active)
     ON TABLE radius_sessions TO :"writer_role";
 GRANT UPDATE (username, framed_ip, start_time, last_update, is_active, stop_time, session_time,
               input_octets, output_octets, input_packets, output_packets, terminate_cause)
     ON TABLE radius_sessions TO :"writer_role";
 GRANT INSERT (timestamp, event_type, session_id, username, nas_ip, framed_ip, session_time,
-              input_octets, output_octets, input_packets, output_packets, terminate_cause)
+              input_octets, output_octets, input_packets, output_packets, terminate_cause,
+              nas_id, event_time, acct_delay_time)
     ON TABLE radius_accounting_events TO :"writer_role";
 GRANT USAGE ON SEQUENCE radius_accounting_events_id_seq TO :"writer_role";
 GRANT SELECT ON TABLE radius_accounting_settings TO :"writer_role";
@@ -410,12 +416,13 @@ mkdir usg-radius-sql-<version> &&
 
 For the tarball, run `sha256sum -c` on its `.sha256` file before you extract it. That finds a damaged download, not a release that was tampered with, because both files come from the same place.
 
-Only a trusted administrator should be able to write to the directory you run the files from: a superuser executes them. Keep the four files together, because `upgrade_single_role.sql` includes the others from its own directory.
+Only a trusted administrator should be able to write to the directory you run the files from: a superuser executes them. Keep the five files together, because `upgrade_single_role.sql` includes the others from its own directory.
 
 | File | Run as | Purpose |
 |------|--------|---------|
 | `0001_accounting_tables.sql` | owner | The tables `radius_sessions` and `radius_accounting_events` |
 | `0002_append_only.sql` | owner | Trigger, active-session index, settings table, purge function |
+| `0003_nas_identity.sql` | owner | `nas_id`, `event_time` and `acct_delay_time`; active-session index and trigger with `nas_id`. Run it again whenever `0002` is run again |
 | `grants.sql` | superuser (or owner) | Privileges of the writer and retention roles; run it again after every migration |
 | `upgrade_single_role.sql` | superuser | Only for tables an unreleased server created itself; see [Upgrading from a single role](#upgrading-from-a-single-role) |
 
@@ -437,6 +444,7 @@ Only a trusted administrator should be able to write to the directory you run th
    SET search_path = radius_acct;
    \i 0001_accounting_tables.sql
    \i 0002_append_only.sql
+   \i 0003_nas_identity.sql
    RESET ROLE;
    \i grants.sql
    ```
@@ -452,13 +460,13 @@ Only a trusted administrator should be able to write to the directory you run th
 4. Start the server and look for `accounting store is append-only for the accounting_database role`.
 5. Set a retention period and schedule the purge ([Retention](#retention)). Until then nothing is deleted.
 
-The files can be applied again. `0002` stops, without changing anything, if the tables have the layout of an older server or carry a trigger, constraint or other object that the files did not create. Do not rename the accounting schema without running `0002` again: the purge function stores the schema's name.
+The files can be applied again, `0002` and `0003` always together. `0002` stops, without changing anything, if the tables have the layout of an older server or carry a trigger, constraint or other object that the files did not create. Do not rename the accounting schema without running `0002` again: the purge function stores the schema's name.
 
 ### Startup Check
 
 At every start the server checks, in this order:
 
-1. **Schema**: both record tables, the settings table and the purge function exist in one schema, the trigger is active and unaltered, the active-session index is right, and `schema_version` is at least 2.
+1. **Schema**: both record tables, the settings table and the purge function exist in one schema, the trigger is active and unaltered, the active-session index is right, and `schema_version` is at least 3.
 2. **Unexpected objects** on the two record tables: a trigger, rule, policy, foreign key, CHECK constraint, extra unique index, parent or child table, or anything that uses a function, operator or type that is not built in. Such an object could erase, change or refuse records whatever the grants say. Plain additional indexes are allowed.
 3. **Missing grants** the server needs to store records.
 4. **Too many privileges**: superuser, BYPASSRLS or CREATEROLE; membership of `pg_write_server_files` or `pg_execute_server_program`; the right to set `session_replication_role` or to use ALTER SYSTEM; ownership of the database, the accounting objects or any other object in the database; CREATE on the database or a schema; DELETE, TRUNCATE or TRIGGER on a record table; UPDATE on events; writing the settings or the columns the database assigns; running the purge; and access to other functions or tables of the owner that would get round the grants. Every role the login role is a member of is included, because it could `SET ROLE` to it.
@@ -513,6 +521,32 @@ This example was not tested. `pg_cron` opens a session as the job's role, so exp
 ```
 
 Treat that login as a sensitive credential: keep the password in a `~/.pgpass` file with mode 0600, use `sslmode=verify-full`, and share no role membership with the writer. If the database server allows only `MLKEM1024`, the OpenSSL that `psql` uses must offer that group too. This example was not tested either; interop runs the purge as the retention role through a local `psql`.
+
+### Upgrading from schema version 2
+
+For a database that has `0001` and `0002` but not `0003` (no column `nas_id`). The new server refuses to start on it (`accounting schema not ready: …`), and an older server cannot store a Start after the upgrade, so all replicas change together.
+
+1. Stop every server that uses the database. NASes get no Accounting-Response until step 3 and resend; a record is lost if its NAS gives up first.
+2. From the migrations directory of the new release, run `install.sql` as in [Installing the Accounting Schema](#installing-the-accounting-schema). It is one transaction and changes no stored row; it adds columns and rebuilds the index of active sessions. If you run the files one by one, run `grants.sql` last: without it the server reports missing grants.
+3. Start the new server.
+
+Sessions that were open keep a NULL `nas_id` and are still matched by source address and Acct-Session-Id. If several NASes share an address, the first Accounting-On or Accounting-Off of any of them closes all such sessions of that address.
+
+To go back, stop the servers and run this as a superuser in the accounting database with `psql -X`, then run `0002_append_only.sql` as the owner and `grants.sql`, both of the older release, and start the older server. It gives up the NAS identities and delays stored since, so dump the two tables first. The new index fails if two NASes behind one address have an open session with the same id; close one of them (`UPDATE … SET is_active = false`) and try again.
+
+```sql
+BEGIN;
+SET LOCAL ROLE radius_acct_owner;
+SET LOCAL search_path = radius_acct;
+DROP INDEX radius_sessions_active_nas_session;
+ALTER TABLE radius_sessions DROP COLUMN nas_id;
+ALTER TABLE radius_accounting_events
+    DROP COLUMN nas_id, DROP COLUMN event_time, DROP COLUMN acct_delay_time;
+CREATE UNIQUE INDEX radius_sessions_active_nas_session
+    ON radius_sessions (nas_ip, session_id) WHERE is_active;
+UPDATE radius_accounting_settings SET schema_version = 2;
+COMMIT;
+```
 
 ### Upgrading from a single role
 
@@ -871,7 +905,7 @@ The `pg_transport` tests run the TLS bridge against an in-process mock PostgreSQ
 
 ### Integration Testing
 
-The live-database tests are ignored by default. The CI job `PostgreSQL Live Tests` runs all 54 against PostgreSQL 18, without TLS. To run them yourself, use a throwaway server, because they create and drop roles, schemas and databases:
+The live-database tests are ignored by default. The CI job `PostgreSQL Live Tests` runs all 62 against PostgreSQL 18, without TLS. To run them yourself, use a throwaway server, because they create and drop roles, schemas and databases:
 
 ```bash
 PGTEST_HOST=127.0.0.1 PGTEST_USER=postgres PGTEST_DB=test_radius \
@@ -1072,7 +1106,7 @@ With `log_connections = on` the server also records, per session, the role and t
 |-------|-------|
 | `postgres.url is no longer supported …` / `accounting_database_url is no longer supported …` | Old URL form; see [Migrating from the URL Form](#migrating-from-the-url-form). |
 | `accounting_retention_days is no longer supported …` | Remove the key; retention runs in PostgreSQL. See [Retention](#retention). |
-| `accounting schema not ready: …` | The migrations were not applied, or the tables were created by an older server. See [Installing the Accounting Schema](#installing-the-accounting-schema) and [Upgrading from a single role](#upgrading-from-a-single-role). |
+| `accounting schema not ready: …` | The migrations were not applied, or the tables were created by an older server. See [Installing the Accounting Schema](#installing-the-accounting-schema), [Upgrading from schema version 2](#upgrading-from-schema-version-2) and [Upgrading from a single role](#upgrading-from-a-single-role). |
 | `… carries an object the migrations did not create: …` | See [Startup Check](#startup-check), step 2. Review the object, then drop it. |
 | `the accounting_database role lacks …` | Run `grants.sql` again. |
 | `the accounting_database role is not append-only: …` | The role has too many privileges. After an upgrade, the old schema is not dropped yet. See [Startup Check](#startup-check). |

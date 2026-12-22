@@ -653,9 +653,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The PostgreSQL accounting schema ships with the server.** The four SQL
-  files (`0001_accounting_tables.sql`, `0002_append_only.sql`, `grants.sql`
-  and `upgrade_single_role.sql`) are in the container image under
+- **Accounting records the NAS and the event time (RFC 2866 §5.2, §5.13).**
+  `nas_id` is the NAS-IP-Address (`ip:…`), NAS-IPv6-Address (`ipv6:…`) or
+  NAS-Identifier (`id:…`, or `idhex:…` for other octets) of the request, and
+  `event_time` the arrival minus Acct-Delay-Time, which is stored as
+  `acct_delay_time`. They are new keys in the JSON Lines file and new columns
+  in PostgreSQL; `GET /api/v1/sessions` and the Sessions page of the UI show
+  the NAS. A delay over 7 days is stored but not subtracted.
+- **The PostgreSQL accounting schema ships with the server.** The five SQL
+  files (`0001_accounting_tables.sql`, `0002_append_only.sql`,
+  `0003_nas_identity.sql`, `grants.sql` and `upgrade_single_role.sql`) are in the container image under
   `/usr/share/usg-radius/migrations/accounting/`, owned by root and not
   writable by the `radius` user, and in the Linux tarball under
   `migrations/accounting/`. The image has no `psql`; the PostgreSQL guide
@@ -1093,8 +1100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:
   create the three roles and the schema as the header of `grants.sql` shows,
-  run `0001_accounting_tables.sql` and `0002_append_only.sql` as the owner
-  role, then `grants.sql`. Without them the server exits 1 and names what is
+  run `0001_accounting_tables.sql`, `0002_append_only.sql` and
+  `0003_nas_identity.sql` as the owner role, then `grants.sql`. Without them the server exits 1 and names what is
   missing. The writer needs its own role that owns nothing in the database
   and has no `CREATE` on the database or any schema. A cluster upgraded from
   PostgreSQL 14 or earlier may need `REVOKE CREATE ON SCHEMA public FROM
@@ -1115,7 +1122,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left on them would run with that role's privileges. The file's header has
   the steps, including how to go back before the drop; going back gives up
   the append-only protection.
-- **PostgreSQL accounting sessions are identified by NAS source address
+- **The PostgreSQL accounting schema is now version 3 (breaking for a
+  database set up from an earlier build of `main`).** No release up to 0.13.0
+  is affected. The server refuses to start on version 2. Stop every server
+  that uses the database, run `0001`, `0002`, the new `0003_nas_identity.sql`
+  and `grants.sql` again as in the header of `grants.sql`, then start the new
+  server; no stored row changes. An older server cannot store a Start in the
+  new schema. The first Accounting-On or Accounting-Off after the upgrade
+  closes every session of its source address that was open before it.
+- **Accounting-On closes the sessions the NAS had before it (RFC 2866
+  §5.1)**, as Accounting-Off does, in PostgreSQL and the live view. Sessions
+  that started after it stay open, also when it arrives late with an
+  Acct-Delay-Time. NASes behind one source address no longer close each
+  other's sessions if they name themselves differently, and a client can still
+  not reach the sessions of another source address.
+- **Session start and stop times are the times of the events**, not of their
+  arrival, when the NAS sends Acct-Delay-Time. A delayed Start of a session
+  that is already closed is stored as an event and adds no session. The
+  `timestamp` of a record is still its arrival.
+- **PostgreSQL accounting sessions are identified by NAS (see above)
   and Acct-Session-Id (breaking for readers of `radius_sessions`).** The id
   alone was the primary key, so two NASes using the same id overwrote each
   other's session, and a reused id overwrote the closed record. A Stop or
@@ -1124,8 +1149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `closed_at` column, and one `session_id` can have several rows, so
   update reports that assume it is unique.
   `PostgresAccountingHandler::get_session` returns the active row, else the
-  latest. `/api/v1/sessions` still shows the in-memory view, which is keyed
-  by the id alone. A NAS whose source address changes during a session no
+  latest. `/api/v1/sessions` still shows the in-memory view. A NAS whose source address changes during a session no
   longer matches its row; its events are still recorded.
 - **Peer-supplied log fields are now always quoted (breaking for log
   parsers).** In the RADIUS, EAP and proxy log lines a structured field
@@ -1639,18 +1663,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI lints the tests of the build without default features
   (`cargo clippy -p radius-server --no-default-features --all-targets`).
 - **The live PostgreSQL tests run in CI.** The new job `PostgreSQL Live
-  Tests` runs the 54 ignored tests that need a database against PostgreSQL
-  18: 46 for the accounting schema, roles and upgrade, six for the
+  Tests` runs the 62 ignored tests that need a database against PostgreSQL
+  18: 54 for the accounting schema, roles and upgrade, six for the
   accounting store and its reports, and two for authentication. They used to
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
-- Interop scenarios 31a–31e (`nas` suite; 451 checks in all): the alert of a
+- Interop scenarios 31a–31e (`nas` suite; 467 checks in all): the alert of a
   handshake the TLS stack refuses reaches wpa_supplicant before the
   EAP-Failure, for EAP-TLS over TLS 1.3 and 1.2, after a fragmented client
   flight, through the proxy, and for EAP-TEAP Phase 1. Scenarios 5, 7 and 16
   check their alert too.
-- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 393
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 467
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
   Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit

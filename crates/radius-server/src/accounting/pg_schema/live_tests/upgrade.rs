@@ -69,8 +69,12 @@ const OLD_SCHEMAS: &str = "SELECT string_agg(nspname::text, ',') FROM pg_namespa
 const SESSION_ROWS: &str = "SELECT string_agg(concat_ws('|', session_id, username, nas_ip, \
          input_octets, is_active, updated_at), ';' ORDER BY session_id) \
      FROM ONLY @s.radius_sessions";
-const EVENTS: &str = "SELECT string_agg(e::text, ';' ORDER BY id) \
-     FROM ONLY @s.radius_accounting_events e";
+/// Every column of an event but those migration 3 added, which are NULL.
+const EVENTS: &str = "SELECT string_agg((to_jsonb(e) - '{event_time,acct_delay_time,nas_id}'::text[]) \
+         ::text, ';' ORDER BY id) \
+     FROM ONLY @s.radius_accounting_events e \
+     WHERE num_nonnulls(to_jsonb(e) ->> 'event_time', to_jsonb(e) ->> 'acct_delay_time', \
+         to_jsonb(e) ->> 'nas_id') = 0";
 
 /// Back to the old server after COMMIT and before the drop, as the header of
 /// the script gives it.
@@ -194,6 +198,7 @@ async fn upgrade_copies_the_rows_and_adopts_nothing() {
         let rows = store.read(CLOSED_ROWS).await;
         store.migrate_as_owner(MIGRATION_TABLES).await;
         store.migrate_as_owner(MIGRATION_APPEND_ONLY).await;
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
         assert!(
             store.read(CLOSED_ROWS).await == rows,
             "a closed row changed"
