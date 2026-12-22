@@ -165,22 +165,24 @@ image build (default 2).
 
 ## What is checked
 
-165 assertions inside the `nas` container across scenarios 1–17 and 19–24
-(89 in scenarios 1–17, 39 in scenarios 19–23, 37 in scenario 24), plus 37
+185 assertions inside the `nas` container across scenarios 1–17 and 19–24
+(92 in scenarios 1–17, 55 in scenarios 19–23, 38 in scenario 24), plus 39
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
-usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions,
-§22–23; and the EAP-TEAP identity decisions of usg-home-teapcert and
-usg-home plus the three checks that usg-home-teapcert runs unprivileged,
-§24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
+usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
+the count of TLS alerts it sent, §20–23; and the EAP-TEAP identity decisions
+of usg-home-teapcert and usg-home, the absence of TLS alerts on
+usg-home-teapcert, and the three checks that usg-home-teapcert runs
+unprivileged, §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
 ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 27 radclient assertions in the `nas` container (`backend-tests.sh up`), 13
 host-side checks of the directory's, the database's and the servers' logs,
 9 startup-refusal checks against classical-only peers and 4 outage
-assertions (`backend-tests.sh outage`): 295 in all.
+assertions (`backend-tests.sh outage`): 317 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
-place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks, and
-295/0 the same day with scenarios 25–28.
+place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
+295/0 the same day with scenarios 25–28, and 317/0 the same day with the TLS
+alert assertions (scenarios 4, 13, 20, 23a–23c and 24b).
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -223,6 +225,10 @@ certificate passes the CRL check:
 - The EAP-Key-Name usg-radius sends equals the peer's locally derived
   Session-Id, validating the RFC 9190 §2.5 Method-Id exporter
   (`EXPORTER_EAP_TLS_Method-Id`).
+- Controls for the TLS-alert checks of scenarios 20 and 23a–23c: the peer
+  logs `EAP-TLS: ACKing protected success indication` (it received the
+  RFC 9190 commitment, so the "never received the commitment" check there
+  matches a real log line), and it received no TLS alert.
 
 ### 5 — Revoked supplicant certificate directly against usg-radius
 
@@ -340,7 +346,8 @@ Basic-Password-Auth-Resp with Result (Failure) inside the tunnel
 (`EAP-TEAP: Server rejected authentication`), the peer acknowledges with its
 own Result (Failure), and the server sends Access-Reject + EAP-Failure
 (`completion (param=failure)`): non-zero exit, `FAILURE`, no `MS-MPPE-*` in the
-reject.
+reject. The peer logs no TLS alert: a Phase 2 failure is signalled only by the
+protected Result=Failure (RFC 9930 §3.6.6, §3.9).
 
 ### 14 — Status-Server (RFC 5997) and the accounting port (RFC 2866)
 
@@ -582,12 +589,23 @@ TLS 1.3 allowed):
 | 20 | `client-usg-san-mismatch`: CN `sanmismatch@usg.test`, SAN `email:someone-else@usg.test` | `sanmismatch@usg.test` | Reject: a SAN is present and does not match, so the equal CN is not used |
 | 21 | `client-usg-upn`: CN `usg upn test device`, UPN `upnuser@USG.test` (OpenSSL `otherName:1.3.6.1.4.1.311.20.2.3;UTF8:`) | `upnuser@usg.test` | Accept: UPN domain compared case-insensitively |
 
-Proven inside the `nas` container (three assertions each): 19 and 21 exit 0,
-print `SUCCESS` and `MPPE keys OK: 1  mismatch: 0`; 20 exits non-zero, prints
-`FAILURE` and not `SUCCESS`, and receives an EAP-Failure
-(`completion (param=failure)`), so it is rejected, not timed out. OpenSSL
-encodes the certificates, including the UPN otherName, independently of the
-server's parser.
+Proven inside the `nas` container (three assertions each for 19 and 21,
+seven for 20): 19 and 21 exit 0, print `SUCCESS` and
+`MPPE keys OK: 1  mismatch: 0`; 20 exits non-zero, prints `FAILURE` and not
+`SUCCESS`, and receives an EAP-Failure (`completion (param=failure)`), so it
+is rejected, not timed out. OpenSSL encodes the certificates, including the
+UPN otherName, independently of the server's parser.
+
+Scenario 20 also checks the TLS alert the server sends on an identity reject
+(RFC 5216 §2.1.3, RFC 9190 §2.1.4; four assertions, the shared helper
+`check_access_denied_alert` in `run-tests.sh`). The peer logged
+`EAP: Status notification: remote TLS alert (param=access denied)`, and
+OpenSSL logged
+`SSL: SSL3 alert: read (remote end reported an error):fatal:access denied`.
+The first alert line comes before the first EAP-Failure line, and the peer
+never logged the commitment ACK. Under TLS 1.3 the alert is encrypted, so
+OpenSSL decrypting it under its own key schedule is the independent check of
+the alert record. No ciphertext known-answer vector exists for it.
 
 Host side, from usg-home's log (eight checks): scenario 20's reject carries
 `reason=san_mismatch`; accepts carry `matched_by=rfc822_name` (19),
@@ -620,8 +638,10 @@ message dump, so the User-Name checks are made by an independent decoder.
 - **23a** (`@other.test`, a realm the certificate does not name), **23b**
   (`@usg.test` with the CN-only `client-usg`) and **23c** (`@usg.test` with
   `tls_disable_tlsv1_3=1`): each exits non-zero, prints `FAILURE`, receives an
-  EAP-Failure and no Access-Accept (four assertions each, plus "TLS 1.2
-  negotiated" in 23c).
+  EAP-Failure and no Access-Accept, and runs the four TLS-alert checks of
+  scenario 20 (eight assertions each, plus "TLS 1.2 negotiated" in 23c). In
+  23c the alert is the plaintext TLS 1.2 record, sent before the server's
+  ChangeCipherSpec.
 
 Host side, from usg-home's log (six checks): a verified line with both
 `matched_by=rfc822_name` and `anonymous=true` (22a/22b); an `Authentication
@@ -630,12 +650,22 @@ reasons `anonymous_realm_mismatch` (23a), `anonymous_no_peer_id` (23b) and
 `anonymous_requires_tls13` (23c); and no `anonymous_*` reject line contains
 `sanuser`, `usg san test device` or `eaptls@usg.test`.
 
+One more host check covers scenarios 20 and 23a–23c together. usg-home logged
+exactly four `continue_eap_tls: sent TLS alert before EAP-Failure` lines, all
+with `alert="access_denied"`. Because the count is exact, the revoked
+certificates of scenarios 5 and 7, which the chain verifier refuses, are shown
+to forward no alert.
+
 Not exercised here (unit and end-to-end tests only): dNSName SANs, the
 ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
 the option switched off, TLS 1.2 named identities and session resumption.
-Interop cannot see the TLS 1.3 commitment message on a reject; that the reject
-comes before it and before key export is shown by the end-to-end tests in
-`eap_auth.rs`.
+The same applies to the TLS alert on a TLS 1.2 named reject, the alert
+fragmented at a small MTU, the replies to the alert other than an ACK, and
+resumed sessions, which get no alert. An identity reject through the proxy,
+and one after a client Certificate flight sent in several fragments, are not
+tested at all. The peer's missing commitment ACK shows that it never received
+the commitment message. That no key is exported is shown by the end-to-end
+tests in `eap_auth.rs`.
 
 ### 24 — EAP-TEAP identity: inner identity authorized, Phase 1 certificate bound (RFC 9930 §2, §3.7)
 
@@ -660,31 +690,35 @@ identity only inside the tunnel.
 | 24d | nas → usg-proxy → usg-home | `anonymous@usg.test` / `teapuser@usg.test` | none | Accept |
 | 24e | nas → usg-home | `@usg.test` / `realmuser@other.test` (correct password) | none | Reject: inner identity outside the outer realm |
 
-Proven inside the `nas` container (37 assertions):
+Proven inside the `nas` container (38 assertions):
 
 - **24a** (ten): exit 0, `SUCCESS`, TLS 1.3, wpa_supplicant used its
   anonymous identity, `EAP-TEAP: Authentication completed successfully`,
   `MPPE keys OK: 1  mismatch: 0`; every Access-Request carries User-Name
   `@usg.test` and none the inner identity; the Access-Accept carries exactly
   one User-Name, `sanuser@usg.test`, the inner identity (RFC 2865 §5.1).
-- **24b**, **24c** (six each): non-zero exit, `FAILURE`, an EAP-Failure and
+- **24b**, **24c** (seven and six): non-zero exit, `FAILURE`, an EAP-Failure and
   no Access-Accept; the peer saw the server's Result TLV (Failure) inside the
-  tunnel (`EAP-TEAP: Server rejected authentication`); no `MS-MPPE-` key.
+  tunnel (`EAP-TEAP: Server rejected authentication`); no `MS-MPPE-` key. In
+  24b the peer also logged no TLS alert: the certificate mismatch is a Phase 2
+  decision, signalled only by the protected Result=Failure (RFC 9930 §3.6.6),
+  so it looks the same as a wrong password (scenario 13).
 - **24d** (eight): exit 0, `SUCCESS`, anonymous identity sent, MS-MPPE keys
   re-keyed by the proxy match the supplicant's TEAP MSK; every Access-Request
   carries `anonymous@usg.test` and none the inner identity; the relayed
   Access-Accept carries exactly one User-Name, `teapuser@usg.test`.
-- **24e** (seven): as 24b, plus "anonymous identity sent". usg-home requires
+- **24e** (seven): as 24c, plus "anonymous identity sent". usg-home requires
   no certificate, and the user exists with the password the peer sends, so
   only the realm rule can refuse the conversation. 24c cannot show that on
   its own, because its certificate also fails the binding.
 
-Host side (seven checks of scenario 24, from the servers' logs):
+Host side (eight checks of scenario 24, from the servers' logs):
 usg-home-teapcert logged `matched_by=rfc822_name` (24a), `reason=san_mismatch`
 (24b) and `reason=anonymous_realm_mismatch` (24c); usg-home logged
 `authorized_identity=teapuser@usg.test` (24d) and
 `reason=anonymous_realm_mismatch` (24e); and no TEAP refusal line on either
-server names `sanuser`, `otheruser`, `realmuser` or the certificate CN.
+server names `sanuser`, `otheruser`, `realmuser` or the certificate CN; and
+usg-home-teapcert logged no `sent TLS alert before EAP-Failure` line.
 
 `usg-home-teapcert` is the one usg-radius service that runs unprivileged
 (`user: "65534:65534"` in `compose.yaml`; the image has no `USER`). Three

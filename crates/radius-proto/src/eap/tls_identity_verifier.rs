@@ -1,0 +1,1090 @@
+//! EAP-TLS identity binding inside the TLS handshake.
+//!
+//! [`TlsIdentityRule`] is the single decision "does this end-entity
+//! certificate identify the outer identity (RADIUS User-Name) the
+//! conversation authenticates as?". It classifies the outer identity once and
+//! then calls only the [`super::peer_identity`] matchers
+//! ([`match_peer_identity`], [`match_anonymous_peer_identity`]), so the
+//! in-handshake check and the post-handshake binding in
+//! `EapTlsServer::bind_peer_identity` cannot drift apart.
+//!
+//! [`TlsIdentityBindingVerifier`] wraps the configured chain/revocation
+//! verifier for one conversation. After the inner verifier accepts the chain
+//! it applies the rule; a mismatch is returned to rustls as
+//! `CertificateError::ApplicationVerificationFailure`, for which rustls
+//! itself queues a fatal `access_denied` alert (RFC 8446 §6.2: "A valid
+//! certificate or PSK was received, but when access control was applied, the
+//! sender decided not to proceed with negotiation."). That is the alert
+//! RFC 5216 §2.1.3 (TLS 1.2) and RFC 9190 §2.1.4 (TLS 1.3) ask the server to
+//! send before EAP-Failure. One description serves every reason, so the peer
+//! learns no more than from the Access-Reject; the reason code stays in the
+//! server log.
+//!
+//! The verifier runs on the client's Certificate message, before
+//! CertificateVerify proves possession of the private key, so a recorded
+//! identity reject does not by itself prove the certificate holder took part.
+
+use std::sync::{Arc, OnceLock};
+
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error, ProtocolVersion,
+    SignatureScheme,
+};
+
+use super::peer_identity::{
+    AnonymousPeerIdentity, AuthenticatedPeerId, MatchedBy, NoMatchReason, OuterIdentity,
+    PeerIdentity, PeerIdentityError, classify_outer_identity, match_anonymous_peer_identity,
+    match_peer_identity,
+};
+
+/// Outcome of [`TlsIdentityRule::check`]. Only `Matched` may lead to an
+/// accept. `Debug` redacts the Peer-Id (see [`AuthenticatedPeerId`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerIdentityCheck {
+    /// The certificate identifies the outer identity. `peer_id` is the
+    /// certificate Peer-Id to authorize on the anonymous path (RFC 9190
+    /// §2.2), `None` on the named path.
+    Matched {
+        /// Which certificate field matched.
+        by: MatchedBy,
+        /// The Peer-Id bound on the anonymous path.
+        peer_id: Option<AuthenticatedPeerId>,
+    },
+    /// The certificate does not identify the outer identity.
+    NoMatch(NoMatchReason),
+}
+
+impl PeerIdentityCheck {
+    /// The outcome without the Peer-Id.
+    pub fn outcome(&self) -> PeerIdentity {
+        match self {
+            Self::Matched { by, .. } => PeerIdentity::Matched(*by),
+            Self::NoMatch(reason) => PeerIdentity::NoMatch(*reason),
+        }
+    }
+}
+
+/// How an EAP-TLS conversation binds the peer certificate to its outer
+/// identity, fixed from the User-Name and the anonymous-identity option when
+/// the conversation starts.
+///
+/// `Debug` prints the variant and, for `Refused`, the static reason code;
+/// never the identity or realm.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TlsIdentityRule {
+    /// RFC 5216 §5.2: the certificate must name `identity`.
+    /// `outer_anonymous` records that the identity is an anonymous NAI taken
+    /// down the named path because the anonymous option is off; any no-match
+    /// is then reported as `anonymous_identity_disabled`.
+    Named {
+        /// The outer identity, compared literally.
+        identity: String,
+        /// The identity is an anonymous NAI (option off).
+        outer_anonymous: bool,
+    },
+    /// RFC 9190 §2.1.8: an anonymous NAI (`@realm`, `anonymous@realm`); the
+    /// certificate's single mailbox in `realm` becomes the Peer-Id.
+    Anonymous {
+        /// The realm of the anonymous NAI.
+        realm: String,
+    },
+    /// An anonymous-looking identity the anonymous path cannot use (realm
+    /// missing or invalid). Every check fails with this reason.
+    Refused(NoMatchReason),
+}
+
+impl std::fmt::Debug for TlsIdentityRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Named { .. } => f.write_str("Named { .. }"),
+            Self::Anonymous { .. } => f.write_str("Anonymous { .. }"),
+            Self::Refused(reason) => write!(f, "Refused({})", reason.as_str()),
+        }
+    }
+}
+
+impl TlsIdentityRule {
+    /// The rule for outer identity `outer`, with anonymous NAIs accepted
+    /// (RFC 9190 §2.1.8) or not.
+    ///
+    /// With the option on, `@realm` / `anonymous@realm` take the anonymous
+    /// path; a missing or invalid realm is refused. With the option off,
+    /// every identity takes the named path.
+    pub fn for_outer(outer: &str, allow_anonymous: bool) -> Self {
+        let classified = classify_outer_identity(outer);
+        if !allow_anonymous || classified == OuterIdentity::Named {
+            return Self::Named {
+                identity: outer.to_owned(),
+                outer_anonymous: classified != OuterIdentity::Named,
+            };
+        }
+        match classified {
+            OuterIdentity::Anonymous { realm } => Self::Anonymous {
+                realm: realm.to_owned(),
+            },
+            OuterIdentity::AnonymousWithoutRealm => {
+                Self::Refused(NoMatchReason::AnonymousRealmMissing)
+            }
+            // AnonymousRealmInvalid, and any future classification: fail
+            // closed.
+            _ => Self::Refused(NoMatchReason::AnonymousRealmInvalid),
+        }
+    }
+
+    /// The anonymous path (RFC 9190 §2.1.8), including a refused anonymous
+    /// identity.
+    pub fn is_anonymous(&self) -> bool {
+        !matches!(self, Self::Named { .. })
+    }
+
+    /// The rule needs a client certificate whatever the configuration
+    /// says: the anonymous path takes the Peer-Id from the certificate.
+    pub fn requires_certificate(&self) -> bool {
+        self.is_anonymous()
+    }
+
+    /// Whether the binding applies to a completed handshake: always on the
+    /// anonymous path; on the named path when the configuration requires a
+    /// certificate or the peer presented one. Otherwise the conversation is
+    /// server-authenticated only, as configured.
+    pub fn applies(&self, client_cert_required: bool, has_certificate: bool) -> bool {
+        self.requires_certificate() || client_cert_required || has_certificate
+    }
+
+    /// Check the end-entity certificate `end_entity_der`. `tls13` is whether
+    /// TLS 1.3 was negotiated; the anonymous path requires it (RFC 9190
+    /// §2.1.8: in TLS 1.2 the Certificate travels in clear, so anonymity buys
+    /// nothing).
+    ///
+    /// # Errors
+    ///
+    /// The certificate is unusable for identity (see [`PeerIdentityError`]).
+    pub fn check(
+        &self,
+        end_entity_der: &[u8],
+        tls13: bool,
+    ) -> Result<PeerIdentityCheck, PeerIdentityError> {
+        match self {
+            Self::Named {
+                identity,
+                outer_anonymous,
+            } => Ok(named_check(
+                match_peer_identity(end_entity_der, identity)?,
+                *outer_anonymous,
+            )),
+            Self::Anonymous { realm } => {
+                if !tls13 {
+                    return Ok(PeerIdentityCheck::NoMatch(
+                        NoMatchReason::AnonymousRequiresTls13,
+                    ));
+                }
+                Ok(anonymous_check(match_anonymous_peer_identity(
+                    end_entity_der,
+                    realm,
+                )?))
+            }
+            Self::Refused(reason) => Ok(PeerIdentityCheck::NoMatch(*reason)),
+        }
+    }
+
+    /// The outcome when the peer presented no certificate (only reached when
+    /// [`Self::applies`] holds).
+    pub fn check_without_certificate(&self) -> PeerIdentityCheck {
+        let reason = match self {
+            Self::Named {
+                outer_anonymous: true,
+                ..
+            } => NoMatchReason::AnonymousIdentityDisabled,
+            Self::Refused(reason) => *reason,
+            Self::Named { .. } | Self::Anonymous { .. } => NoMatchReason::NoPeerCertificate,
+        };
+        PeerIdentityCheck::NoMatch(reason)
+    }
+}
+
+/// Named path: an anonymous NAI taken here because the option is off never
+/// matches, and reports why.
+fn named_check(outcome: PeerIdentity, outer_anonymous: bool) -> PeerIdentityCheck {
+    match outcome {
+        PeerIdentity::Matched(by) => PeerIdentityCheck::Matched { by, peer_id: None },
+        PeerIdentity::NoMatch(_) if outer_anonymous => {
+            PeerIdentityCheck::NoMatch(NoMatchReason::AnonymousIdentityDisabled)
+        }
+        PeerIdentity::NoMatch(reason) => PeerIdentityCheck::NoMatch(reason),
+    }
+}
+
+fn anonymous_check(outcome: AnonymousPeerIdentity) -> PeerIdentityCheck {
+    match outcome {
+        AnonymousPeerIdentity::Matched(peer_id) => PeerIdentityCheck::Matched {
+            by: peer_id.matched_by(),
+            peer_id: Some(peer_id),
+        },
+        AnonymousPeerIdentity::NoMatch(reason) => PeerIdentityCheck::NoMatch(reason),
+    }
+}
+
+/// Per-conversation client-certificate verifier: the configured verifier
+/// first, then the conversation's [`TlsIdentityRule`].
+///
+/// Built by `EapTlsServer::with_identity_binding`; one instance per EAP-TLS
+/// conversation. It logs nothing (it has no session context): the caller
+/// reads [`Self::rejection_reason`] and logs it with the session.
+pub struct TlsIdentityBindingVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    rule: TlsIdentityRule,
+    client_cert_required: bool,
+    /// The negotiated version, set by the conversation before each
+    /// `process_new_packets`; `verify_client_cert` gets no version itself.
+    version: OnceLock<ProtocolVersion>,
+    /// Static reason code of an identity reject, set at most once.
+    rejection: OnceLock<&'static str>,
+}
+
+impl std::fmt::Debug for TlsIdentityBindingVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No identity, realm or certificate data.
+        f.write_str("TlsIdentityBindingVerifier { .. }")
+    }
+}
+
+impl TlsIdentityBindingVerifier {
+    /// Wrap `inner` with `rule`. `client_cert_required` makes a client
+    /// certificate mandatory in the handshake whatever `inner` says.
+    pub fn new(
+        inner: Arc<dyn ClientCertVerifier>,
+        rule: TlsIdentityRule,
+        client_cert_required: bool,
+    ) -> Self {
+        Self {
+            inner,
+            rule,
+            client_cert_required,
+            version: OnceLock::new(),
+            rejection: OnceLock::new(),
+        }
+    }
+
+    /// Record the negotiated protocol version once rustls knows it. Later
+    /// calls (and `None`) are ignored: the version never changes.
+    pub fn note_version(&self, version: Option<ProtocolVersion>) {
+        if let Some(version) = version {
+            let _ = self.version.set(version);
+        }
+    }
+
+    /// The static reason code of the identity reject, if the rule refused
+    /// the certificate. `None` when the inner verifier refused it, or no
+    /// certificate was checked.
+    pub fn rejection_reason(&self) -> Option<&'static str> {
+        self.rejection.get().copied()
+    }
+
+    /// The rule this verifier applies.
+    pub fn rule(&self) -> &TlsIdentityRule {
+        &self.rule
+    }
+
+    /// Record `reason` and return the error that makes rustls send a fatal
+    /// `access_denied` alert (RFC 8446 §6.2; rustls maps
+    /// `ApplicationVerificationFailure` to `AccessDenied`).
+    fn reject(&self, reason: &'static str) -> Error {
+        let _ = self.rejection.set(reason);
+        Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+    }
+}
+
+impl ClientCertVerifier for TlsIdentityBindingVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth() || self.client_auth_mandatory()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+            || self.client_cert_required
+            || self.rule.requires_certificate()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        // Chain, expiry and revocation first: an untrusted certificate is
+        // refused with the inner verifier's own error and never reaches the
+        // identity matcher.
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        // RFC 9190 §2.1.8: the anonymous path needs TLS 1.3. An unknown
+        // version counts as "not TLS 1.3" (fail closed).
+        let tls13 = self.version.get() == Some(&ProtocolVersion::TLSv1_3);
+        // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: a certificate that does not
+        // identify the outer identity ends the handshake with a fatal alert.
+        match self.rule.check(end_entity.as_ref(), tls13) {
+            Ok(PeerIdentityCheck::Matched { .. }) => Ok(verified),
+            Ok(PeerIdentityCheck::NoMatch(reason)) => Err(self.reject(reason.as_str())),
+            Err(e) => Err(self.reject(e.as_str())),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eap::EapError;
+    use crate::eap::eap_tls::{EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, TlsFlags};
+    use crate::eap::peer_identity::UPN_OID;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, OtherNameValue, SanType,
+    };
+    use rustls::pki_types::{PrivateKeyDer, ServerName};
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{AlertDescription, ClientConfig, ClientConnection, RootCertStore};
+
+    const SERVER_NAME: &str = "radius.test";
+    const REALM: &str = "usg.test";
+
+    /// RFC 5246 §6.2.1: ContentType alert(21).
+    const CONTENT_TYPE_ALERT: u8 = 21;
+    /// RFC 5246 §6.2.1 / RFC 8446 §5.1: ContentType application_data(23),
+    /// the outer type of every protected TLS 1.3 record.
+    const CONTENT_TYPE_APPLICATION_DATA: u8 = 23;
+    /// ProtocolVersion {3, 3} (TLS 1.2; also the TLS 1.3 legacy_record_version).
+    const LEGACY_RECORD_VERSION: [u8; 2] = [3, 3];
+    /// RFC 5246 §7.2 / RFC 8446 §6: AlertLevel fatal(2).
+    const ALERT_LEVEL_FATAL: u8 = 2;
+    /// RFC 5246 §7.2 / RFC 8446 §6: AlertDescription access_denied(49).
+    const ALERT_ACCESS_DENIED: u8 = 49;
+    /// RFC 8446 §5.2: TLSInnerPlaintext (2-octet alert + 1-octet content
+    /// type) plus the 16-octet AEAD tag of every TLS 1.3 suite.
+    const TLS13_ALERT_CIPHERTEXT_LEN: usize = 2 + 1 + 16;
+
+    struct Pki {
+        ca_der: CertificateDer<'static>,
+        issuer: Issuer<'static, KeyPair>,
+        server_der: CertificateDer<'static>,
+        server_key: Vec<u8>,
+    }
+
+    fn pki() -> Pki {
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "USG verifier test CA");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let server = CertificateParams::new(vec![SERVER_NAME.to_string()])
+            .unwrap()
+            .signed_by(&server_key, &issuer)
+            .unwrap();
+        Pki {
+            ca_der: ca.der().clone(),
+            issuer,
+            server_der: server.der().clone(),
+            server_key: server_key.serialize_der(),
+        }
+    }
+
+    /// A P-384 client certificate (CN `cn`, SANs `sans`) signed by `pki`'s
+    /// CA, and its key.
+    fn client_cert(
+        pki: &Pki,
+        cn: &str,
+        sans: Vec<SanType>,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.subject_alt_names = sans;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &pki.issuer).unwrap();
+        (
+            cert.der().clone(),
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+    }
+
+    fn mailbox(local: &str) -> String {
+        format!("{local}@{REALM}")
+    }
+
+    fn email_san(mailbox: &str) -> SanType {
+        SanType::Rfc822Name(mailbox.try_into().unwrap())
+    }
+
+    fn roots(pki: &Pki) -> Arc<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        Arc::new(roots)
+    }
+
+    fn webpki(pki: &Pki) -> Arc<dyn ClientCertVerifier> {
+        WebPkiClientVerifier::builder(roots(pki)).build().unwrap()
+    }
+
+    fn template(pki: &Pki) -> EapTlsConfigTemplate {
+        EapTlsConfigTemplate::from_single_cert(
+            vec![pki.server_der.clone()],
+            PrivateKeyDer::Pkcs8(pki.server_key.clone().into()),
+            Some(webpki(pki)),
+        )
+        .unwrap()
+    }
+
+    /// A client limited to `versions` and `suites`, presenting `auth`.
+    fn client_config(
+        pki: &Pki,
+        auth: (CertificateDer<'static>, PrivateKeyDer<'static>),
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        suites: &[rustls::CipherSuite],
+    ) -> Arc<ClientConfig> {
+        let base = rustls::crypto::aws_lc_rs::default_provider();
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: base
+                .cipher_suites
+                .iter()
+                .copied()
+                .filter(|s| suites.is_empty() || suites.contains(&s.suite()))
+                .collect(),
+            ..base
+        };
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots(pki))
+                .with_client_auth_cert(vec![auth.0], auth.1)
+                .unwrap(),
+        )
+    }
+
+    fn client(config: Arc<ClientConfig>) -> ClientConnection {
+        ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap()
+    }
+
+    /// Run the handshake byte for byte between `client` and `server`,
+    /// returning the server's error if it fails.
+    fn handshake(server: &mut EapTlsServer, client: &mut ClientConnection) -> Result<(), EapError> {
+        server.initialize_connection()?;
+        for _ in 0..8 {
+            let mut flight = Vec::new();
+            client.write_tls(&mut flight).unwrap();
+            if flight.is_empty() {
+                return Ok(());
+            }
+            let len = u32::try_from(flight.len()).unwrap();
+            let packet = EapTlsPacket::new(TlsFlags::new(true, false, false), Some(len), flight);
+            if let Some(reply) = server.process_client_message(&packet)? {
+                client.read_tls(&mut &reply[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        panic!("handshake did not converge");
+    }
+
+    fn named(local: &str) -> TlsIdentityRule {
+        TlsIdentityRule::for_outer(&mailbox(local), false)
+    }
+
+    fn anonymous() -> TlsIdentityRule {
+        TlsIdentityRule::for_outer(&format!("@{REALM}"), true)
+    }
+
+    fn is_access_denied_error(e: &Error) -> bool {
+        matches!(
+            e,
+            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+        )
+    }
+
+    // ---- the rule: parity with the pre-change binding ----
+
+    /// The binding `bind_tls_peer_identity` / `bind_anonymous_peer` applied
+    /// before the rule existed, written out from that code, as the reference.
+    fn reference_binding(
+        outer: &str,
+        allow: bool,
+        cert: Option<&[u8]>,
+        tls13: bool,
+        required: bool,
+    ) -> Option<Result<PeerIdentity, PeerIdentityError>> {
+        let classified = classify_outer_identity(outer);
+        if allow && classified != OuterIdentity::Named {
+            return Some(match classified {
+                OuterIdentity::Anonymous { realm } => match cert {
+                    None => Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)),
+                    Some(_) if !tls13 => {
+                        Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRequiresTls13))
+                    }
+                    Some(der) => match match_anonymous_peer_identity(der, realm) {
+                        Ok(AnonymousPeerIdentity::Matched(id)) => {
+                            Ok(PeerIdentity::Matched(id.matched_by()))
+                        }
+                        Ok(AnonymousPeerIdentity::NoMatch(r)) => Ok(PeerIdentity::NoMatch(r)),
+                        Err(e) => Err(e),
+                    },
+                },
+                OuterIdentity::AnonymousWithoutRealm => {
+                    Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmMissing))
+                }
+                _ => Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRealmInvalid)),
+            });
+        }
+        if !required && cert.is_none() {
+            return None;
+        }
+        let outcome = match cert {
+            None => Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)),
+            Some(der) => match_peer_identity(der, outer),
+        };
+        Some(match outcome {
+            Ok(PeerIdentity::NoMatch(_)) if classified != OuterIdentity::Named => Ok(
+                PeerIdentity::NoMatch(NoMatchReason::AnonymousIdentityDisabled),
+            ),
+            other => other,
+        })
+    }
+
+    fn rule_binding(
+        outer: &str,
+        allow: bool,
+        cert: Option<&[u8]>,
+        tls13: bool,
+        required: bool,
+    ) -> Option<Result<PeerIdentity, PeerIdentityError>> {
+        let rule = TlsIdentityRule::for_outer(outer, allow);
+        if !rule.applies(required, cert.is_some()) {
+            return None;
+        }
+        Some(match cert {
+            Some(der) => rule.check(der, tls13).map(|c| c.outcome()),
+            None => Ok(rule.check_without_certificate().outcome()),
+        })
+    }
+
+    /// #112 parity: for every outer-identity form, option, version,
+    /// certificate requirement and certificate shape, the rule gives the
+    /// same outcome and reason code as the binding it replaced.
+    #[test]
+    fn rule_matches_existing_bind_semantics() {
+        let pki = pki();
+        let user = mailbox("ruleuser");
+        let certs: Vec<Option<Vec<u8>>> = vec![
+            None,
+            Some(
+                client_cert(&pki, "device", vec![email_san(&user)])
+                    .0
+                    .to_vec(),
+            ),
+            Some(client_cert(&pki, &user, Vec::new()).0.to_vec()),
+            Some(
+                client_cert(
+                    &pki,
+                    "device",
+                    vec![SanType::OtherName((
+                        UPN_OID.to_vec(),
+                        OtherNameValue::Utf8String(user.clone()),
+                    ))],
+                )
+                .0
+                .to_vec(),
+            ),
+            Some(
+                client_cert(&pki, "device", vec![email_san(&mailbox("other"))])
+                    .0
+                    .to_vec(),
+            ),
+            Some(
+                client_cert(
+                    &pki,
+                    "device",
+                    vec![email_san(&user), email_san(&mailbox("second"))],
+                )
+                .0
+                .to_vec(),
+            ),
+            Some(vec![0x30, 0x03, 0x02, 0x01, 0x00]),
+        ];
+        let outers = [
+            user.clone(),
+            mailbox("other"),
+            format!("@{REALM}"),
+            format!("anonymous@{REALM}"),
+            "anonymous".to_string(),
+            "@".to_string(),
+            "@bad realm".to_string(),
+            "@other.test".to_string(),
+            "host.usg.test".to_string(),
+            String::new(),
+        ];
+        let mut cases = 0;
+        for outer in &outers {
+            for cert in &certs {
+                for (allow, tls13, required) in (0..8).map(|b| (b & 1 != 0, b & 2 != 0, b & 4 != 0))
+                {
+                    let cert = cert.as_deref();
+                    assert_eq!(
+                        rule_binding(outer, allow, cert, tls13, required),
+                        reference_binding(outer, allow, cert, tls13, required),
+                        "case {cases}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, outers.len() * certs.len() * 8);
+    }
+
+    #[test]
+    fn rule_debug_hides_identity_and_realm() {
+        let named = format!("{:?}", named("debuguser"));
+        let anon = format!("{:?}", TlsIdentityRule::for_outer("@secret.example", true));
+        assert!(!named.contains("debuguser"));
+        assert!(!anon.contains("secret.example"));
+        assert_eq!(
+            format!("{:?}", TlsIdentityRule::for_outer("@", true)),
+            "Refused(anonymous_realm_missing)"
+        );
+    }
+
+    // ---- the verifier, called directly ----
+
+    /// rustls maps ApplicationVerificationFailure to access_denied
+    /// (rustls error.rs, RFC 8446 §6.2); pinned against a rustls upgrade.
+    #[test]
+    fn verifier_rejects_mismatch_with_application_verification_failure() {
+        assert_eq!(
+            AlertDescription::from(CertificateError::ApplicationVerificationFailure),
+            AlertDescription::AccessDenied
+        );
+        let pki = pki();
+        let (cert, _) = client_cert(&pki, "device", vec![email_san(&mailbox("someone"))]);
+        let verifier = TlsIdentityBindingVerifier::new(webpki(&pki), named("verifyuser"), true);
+        verifier.note_version(Some(ProtocolVersion::TLSv1_3));
+
+        let err = verifier
+            .verify_client_cert(&cert, &[], UnixTime::now())
+            .unwrap_err();
+        assert!(is_access_denied_error(&err));
+        assert_eq!(verifier.rejection_reason(), Some("san_mismatch"));
+    }
+
+    #[test]
+    fn verifier_accepts_matching_certificate() {
+        let pki = pki();
+        let user = mailbox("verifyok");
+        let (cert, _) = client_cert(&pki, "device", vec![email_san(&user)]);
+        let verifier = TlsIdentityBindingVerifier::new(
+            webpki(&pki),
+            TlsIdentityRule::for_outer(&user, false),
+            true,
+        );
+        assert!(
+            verifier
+                .verify_client_cert(&cert, &[], UnixTime::now())
+                .is_ok()
+        );
+        assert_eq!(verifier.rejection_reason(), None);
+    }
+
+    /// An untrusted certificate is refused by the inner verifier with its
+    /// own error; the identity rule never runs and records nothing.
+    #[test]
+    fn verifier_runs_inner_first() {
+        let pki = pki();
+        let rogue = self::pki();
+        let user = mailbox("rogueuser");
+        let (cert, _) = client_cert(&rogue, "device", vec![email_san(&user)]);
+        let verifier = TlsIdentityBindingVerifier::new(
+            webpki(&pki),
+            TlsIdentityRule::for_outer(&user, false),
+            true,
+        );
+        let err = verifier
+            .verify_client_cert(&cert, &[], UnixTime::now())
+            .unwrap_err();
+        assert!(!is_access_denied_error(&err));
+        assert_eq!(verifier.rejection_reason(), None);
+    }
+
+    /// Without a recorded version the anonymous path fails closed as for
+    /// TLS 1.2 (RFC 9190 §2.1.8).
+    #[test]
+    fn verifier_without_version_refuses_anonymous() {
+        let pki = pki();
+        let (cert, _) = client_cert(&pki, "device", vec![email_san(&mailbox("anonuser"))]);
+        let verifier = TlsIdentityBindingVerifier::new(webpki(&pki), anonymous(), true);
+        let err = verifier
+            .verify_client_cert(&cert, &[], UnixTime::now())
+            .unwrap_err();
+        assert!(is_access_denied_error(&err));
+        assert_eq!(
+            verifier.rejection_reason(),
+            Some("anonymous_requires_tls13")
+        );
+    }
+
+    #[test]
+    fn verifier_mandatory_for_anonymous_and_required() {
+        let pki = pki();
+        let optional: Arc<dyn ClientCertVerifier> = WebPkiClientVerifier::builder(roots(&pki))
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+        let named_optional =
+            TlsIdentityBindingVerifier::new(Arc::clone(&optional), named("x"), false);
+        assert!(named_optional.offer_client_auth());
+        assert!(!named_optional.client_auth_mandatory());
+        let named_required =
+            TlsIdentityBindingVerifier::new(Arc::clone(&optional), named("x"), true);
+        assert!(named_required.client_auth_mandatory());
+        let anon = TlsIdentityBindingVerifier::new(optional, anonymous(), false);
+        assert!(anon.client_auth_mandatory());
+        let refused = TlsIdentityBindingVerifier::new(
+            webpki(&pki),
+            TlsIdentityRule::for_outer("@", true),
+            false,
+        );
+        assert!(refused.client_auth_mandatory());
+    }
+
+    #[test]
+    fn verifier_debug_hides_identity() {
+        let pki = pki();
+        let verifier = TlsIdentityBindingVerifier::new(webpki(&pki), named("hiddenuser"), true);
+        let debug = format!("{verifier:?}");
+        assert_eq!(debug, "TlsIdentityBindingVerifier { .. }");
+        let template = format!("{:?}", template(&pki));
+        assert!(!template.contains("key"), "template Debug: {template}");
+    }
+
+    // ---- the per-conversation configuration ----
+
+    /// Everything but the client verifier of the per-conversation
+    /// configuration is the template's: same CryptoProvider (no second
+    /// provider), same versions and suites (no widening), shared resolver,
+    /// session store and ticketer, and secret extraction off.
+    #[test]
+    fn session_config_copies_template_fields() {
+        let pki = pki();
+        let inner = webpki(&pki);
+        let template = EapTlsConfigTemplate::from_single_cert(
+            vec![pki.server_der.clone()],
+            PrivateKeyDer::Pkcs8(pki.server_key.clone().into()),
+            Some(Arc::clone(&inner)),
+        )
+        .unwrap();
+        let base = Arc::clone(template.base());
+        let verifier = Arc::new(TlsIdentityBindingVerifier::new(
+            webpki(&pki),
+            named("x"),
+            true,
+        ));
+        let session = template.session_config(verifier).unwrap();
+
+        assert!(Arc::ptr_eq(
+            base.crypto_provider(),
+            session.crypto_provider()
+        ));
+        assert_eq!(base.fips(), session.fips());
+        assert!(Arc::ptr_eq(&base.cert_resolver, &session.cert_resolver));
+        assert!(Arc::ptr_eq(&base.session_storage, &session.session_storage));
+        assert!(Arc::ptr_eq(&base.ticketer, &session.ticketer));
+        assert!(Arc::ptr_eq(&base.key_log, &session.key_log));
+        assert!(Arc::ptr_eq(&base.time_provider, &session.time_provider));
+        assert!(Arc::ptr_eq(
+            &base.cert_compression_cache,
+            &session.cert_compression_cache
+        ));
+        assert_eq!(base.ignore_client_order, session.ignore_client_order);
+        assert_eq!(base.max_fragment_size, session.max_fragment_size);
+        assert_eq!(base.alpn_protocols, session.alpn_protocols);
+        assert!(!base.enable_secret_extraction);
+        assert!(!session.enable_secret_extraction);
+        assert_eq!(base.max_early_data_size, session.max_early_data_size);
+        assert_eq!(base.send_half_rtt_data, session.send_half_rtt_data);
+        assert_eq!(base.send_tls13_tickets, session.send_tls13_tickets);
+        assert_eq!(base.max_tls13_tickets, session.max_tls13_tickets);
+        assert_eq!(base.require_ems, session.require_ems);
+        assert_eq!(base.cert_compressors.len(), session.cert_compressors.len());
+        assert_eq!(
+            base.cert_decompressors.len(),
+            session.cert_decompressors.len()
+        );
+
+        // Every field rustls prints, private ones (provider, versions)
+        // included, is identical once each config's own verifier is masked.
+        // The verifiers are masked by their own `Debug` text, not by field
+        // position, so a rustls upgrade that reorders fields still compares
+        // field for field, and one that adds a field `session_config` does
+        // not copy shows up here.
+        let mask = |config: &rustls::ServerConfig, verifier_debug: &str| {
+            let debug = format!("{config:?}");
+            assert_eq!(
+                debug.matches(verifier_debug).count(),
+                1,
+                "verifier must appear exactly once in the ServerConfig Debug"
+            );
+            debug.replacen(verifier_debug, "<verifier>", 1)
+        };
+        let base_debug = mask(&base, &format!("{inner:?}"));
+        let session_debug = mask(&session, "TlsIdentityBindingVerifier { .. }");
+        assert_eq!(base_debug, session_debug);
+        assert!(
+            session_debug.contains("versions: [TLSv1_2, TLSv1_3]"),
+            "TLS 1.2 and 1.3 enabled, nothing else"
+        );
+    }
+
+    /// Resumption works across per-conversation configurations: they
+    /// share the template's session store.
+    #[test]
+    fn session_config_shares_session_storage() {
+        let pki = pki();
+        let template = template(&pki);
+        let user = mailbox("resumeuser");
+        let config = client_config(
+            &pki,
+            client_cert(&pki, "device", vec![email_san(&user)]),
+            &[&rustls::version::TLS13],
+            &[],
+        );
+        let rule = TlsIdentityRule::for_outer(&user, false);
+        for expected in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+            let mut server =
+                EapTlsServer::with_identity_binding(&template, rule.clone(), true).unwrap();
+            let mut peer = client(Arc::clone(&config));
+            handshake(&mut server, &mut peer).unwrap();
+            assert!(server.is_handshake_complete());
+            assert_eq!(peer.handshake_kind(), Some(expected));
+        }
+    }
+
+    // ---- the alert on the wire ----
+
+    /// Run a handshake that the identity binding refuses and return the
+    /// server, the peer and the alert record.
+    fn refused_handshake(
+        rule: TlsIdentityRule,
+        sans: Vec<SanType>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        suite: rustls::CipherSuite,
+    ) -> (EapTlsServer, ClientConnection, Vec<u8>) {
+        let pki = pki();
+        let template = template(&pki);
+        let config = client_config(&pki, client_cert(&pki, "device", sans), versions, &[suite]);
+        let mut server = EapTlsServer::with_identity_binding(&template, rule, true).unwrap();
+        let mut peer = client(config);
+        let err = handshake(&mut server, &mut peer).unwrap_err();
+        assert!(matches!(err, EapError::TlsError(_)));
+        assert!(server.is_aborted());
+        let alert = server.take_identity_reject_alert().expect("alert record");
+        assert_eq!(
+            peer.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(suite)
+        );
+        (server, peer, alert)
+    }
+
+    fn peer_reads_alert(peer: &mut ClientConnection, alert: &[u8]) {
+        peer.read_tls(&mut &alert[..]).unwrap();
+        assert_eq!(
+            peer.process_new_packets().unwrap_err(),
+            Error::AlertReceived(AlertDescription::AccessDenied)
+        );
+    }
+
+    /// RFC 9190 §2.1.4 / RFC 8446 §6.2: TLS 1.3 sends the fatal
+    /// access_denied alert as one protected record, for each suite.
+    #[test]
+    fn tls13_identity_reject_sends_encrypted_access_denied() {
+        for suite in [
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ] {
+            let sans = vec![email_san(&mailbox("someone-else"))];
+            let (server, mut peer, alert) =
+                refused_handshake(named("tls13user"), sans, &[&rustls::version::TLS13], suite);
+            assert_eq!(alert[0], CONTENT_TYPE_APPLICATION_DATA, "{suite:?}");
+            assert_eq!(alert[1..3], LEGACY_RECORD_VERSION, "{suite:?}");
+            let len = usize::from(u16::from_be_bytes([alert[3], alert[4]]));
+            assert_eq!(len, alert.len() - 5, "{suite:?}");
+            assert_eq!(len, TLS13_ALERT_CIPHERTEXT_LEN, "{suite:?}");
+            assert_eq!(server.identity_reject_reason(), Some("san_mismatch"));
+            peer_reads_alert(&mut peer, &alert);
+        }
+    }
+
+    /// Known-answer vector, written from RFC 5246 §6.2.1 / §7.2 and
+    /// RFC 8446 §6, independent of rustls: TLS 1.2 rejects before the
+    /// server's ChangeCipherSpec, so the alert is the plaintext record
+    /// alert(21) {3,3} length 2, fatal(2) access_denied(49).
+    #[test]
+    fn tls12_alert_record_matches_rfc_layout() {
+        let expected = [
+            CONTENT_TYPE_ALERT,
+            LEGACY_RECORD_VERSION[0],
+            LEGACY_RECORD_VERSION[1],
+            0,
+            2,
+            ALERT_LEVEL_FATAL,
+            ALERT_ACCESS_DENIED,
+        ];
+        assert_eq!(expected, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31]);
+        for suite in [
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ] {
+            let sans = vec![email_san(&mailbox("someone-else"))];
+            let (server, mut peer, alert) =
+                refused_handshake(named("tls12user"), sans, &[&rustls::version::TLS12], suite);
+            assert_eq!(alert, expected, "{suite:?}");
+            assert_eq!(server.identity_reject_reason(), Some("san_mismatch"));
+            peer_reads_alert(&mut peer, &alert);
+            assert!(peer.is_handshaking(), "{suite:?}");
+        }
+    }
+
+    /// RFC 9190 §2.1.8: the anonymous path over TLS 1.2 is refused inside
+    /// the handshake (version recorded by the conversation).
+    #[test]
+    fn anonymous_over_tls12_rejected_in_handshake() {
+        let sans = vec![email_san(&mailbox("anonuser"))];
+        let (server, mut peer, alert) = refused_handshake(
+            anonymous(),
+            sans,
+            &[&rustls::version::TLS12],
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        );
+        assert_eq!(alert[0], CONTENT_TYPE_ALERT);
+        assert_eq!(
+            server.identity_reject_reason(),
+            Some("anonymous_requires_tls13")
+        );
+        peer_reads_alert(&mut peer, &alert);
+    }
+
+    /// RFC 9190 §2.5: after the alert nothing yields keys, a commitment, a
+    /// Session-Id or a Peer-Id, and the conversation cannot continue.
+    #[test]
+    fn abort_disables_keys_and_commitment() {
+        let sans = vec![email_san(&mailbox("someone-else"))];
+        let (mut server, _, _) = refused_handshake(
+            named("abortuser"),
+            sans,
+            &[&rustls::version::TLS13],
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        );
+        assert!(!server.is_handshake_complete());
+        assert!(server.extract_keys().is_err());
+        assert!(server.write_commitment_record().is_err());
+        assert!(
+            server
+                .export_keying_material(b"EXPORTER_EAP_TLS_Key_Material", None, 64)
+                .is_err()
+        );
+        assert_eq!(server.get_msk(), None);
+        assert_eq!(server.get_emsk(), None);
+        assert_eq!(server.session_id(), None);
+        assert_eq!(server.authorized_identity(), None);
+        assert_eq!(server.take_identity_reject_alert(), None, "taken once");
+        let ack = EapTlsPacket::new(TlsFlags::new(false, false, false), None, Vec::new());
+        assert!(matches!(
+            server.process_client_message(&ack),
+            Err(EapError::InvalidState)
+        ));
+        assert!(matches!(
+            server.bind_peer_identity(&named("abortuser")),
+            Some(Ok(PeerIdentity::NoMatch(_)))
+        ));
+    }
+
+    /// Scope: a handshake failure other than the identity binding (here an
+    /// untrusted certificate) forwards no alert.
+    #[test]
+    fn non_identity_tls_error_forwards_no_alert() {
+        let pki = pki();
+        let rogue = self::pki();
+        let template = template(&pki);
+        let user = mailbox("rogueuser");
+        let config = client_config(
+            &pki,
+            client_cert(&rogue, "device", vec![email_san(&user)]),
+            &[&rustls::version::TLS13],
+            &[],
+        );
+        let rule = TlsIdentityRule::for_outer(&user, false);
+        let mut server = EapTlsServer::with_identity_binding(&template, rule, true).unwrap();
+        let mut peer = client(config);
+        assert!(handshake(&mut server, &mut peer).is_err());
+        assert!(server.is_aborted());
+        assert_eq!(server.identity_reject_reason(), None);
+        assert_eq!(server.take_identity_reject_alert(), None);
+    }
+
+    /// The in-handshake check and the post-handshake binding agree on a
+    /// match, and the anonymous Peer-Id is bound after the handshake.
+    #[test]
+    fn anonymous_match_binds_peer_id_after_handshake() {
+        let pki = pki();
+        let template = template(&pki);
+        let user = mailbox("anonok");
+        let config = client_config(
+            &pki,
+            client_cert(&pki, "device", vec![email_san(&user)]),
+            &[&rustls::version::TLS13],
+            &[],
+        );
+        let rule = anonymous();
+        let mut server =
+            EapTlsServer::with_identity_binding(&template, rule.clone(), true).unwrap();
+        let mut peer = client(config);
+        handshake(&mut server, &mut peer).unwrap();
+        assert!(matches!(
+            server.bind_peer_identity(&rule),
+            Some(Ok(PeerIdentity::Matched(MatchedBy::Rfc822Name)))
+        ));
+        assert_eq!(server.authorized_identity(), Some(user.as_str()));
+    }
+}

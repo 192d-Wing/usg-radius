@@ -446,6 +446,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate SAN/CN values or passwords. The success debug line carries
   `matched_by` and `anonymous`; the authorized identity reaches the log only
   through the escaped `authorized_identity` field.
+- **EAP-TLS identity rejects send a TLS alert before EAP-Failure (RFC 5216
+  §2.1.3, RFC 9190 §2.1.4).** When the certificate did not match the
+  User-Name (SAN/CN mismatch, a malformed SAN or UPN) or an anonymous NAI was
+  refused, the server used to answer with Access-Reject and EAP-Failure
+  straight away, so the peer could not tell an identity reject from any
+  other failure. On a full handshake (TLS 1.3 and TLS 1.2, named and
+  anonymous identities) the check now also runs inside the handshake, after
+  chain and CRL/OCSP verification. The server sends a fatal
+  `access_denied` alert in an EAP-TLS Request (an encrypted record in TLS
+  1.3, `15 03 03 00 02 02 31` in TLS 1.2), waits for the peer's Response,
+  and then sends Access-Reject with EAP-Failure. Every identity reason gets
+  the same alert, and the reason code still appears only in the server log.
+  No MSK/EMSK, MS-MPPE keys, EAP-Key-Name or TLS 1.3 commitment message is
+  produced. Any Response to the alert ends in Access-Reject, including an
+  ACK, garbage, a new ClientHello or an EAP-Nak (a Nak after the alert counts
+  as the method having started, RFC 3748 §5.3.1, so it can never switch to
+  another method). wpa_supplicant now logs `remote TLS alert (param=access
+  denied)` (interop scenarios 20, 23a–23c). EAP-TEAP is unchanged by design:
+  its identity decisions are made in Phase 2 and end with a protected
+  Result=Failure (RFC 9930 §3.6.6), not a TLS alert. Known gaps: a resumed
+  session that fails the identity binding is still rejected without an
+  alert (rustls runs no verifier on resumption; an RFC 9190 §2.1.4
+  deviation). Alerts rustls raises for other handshake failures (unknown
+  CA, revoked certificate) are not forwarded. Because the identity reject
+  now happens before CertificateVerify, a peer holding only someone else's
+  certificate can tell whether it is trusted and unrevoked.
 
 ### Added
 
@@ -990,6 +1016,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EapAuthHandler::{configure_tls_with_client_auth,
   set_tls_allow_anonymous_identity}`. `configure_tls_with_server_config`
   keeps its signature and registers an optional client certificate.
+- **`build_eap_server_config` returns `EapTlsConfigTemplate` (breaking for
+  library users).** The TLS alert on identity rejects (see *Security*)
+  needs a per-conversation rustls config that carries the User-Name, so
+  `radius_server::eap_auth::build_eap_server_config` now returns
+  `radius_proto::eap::eap_tls::EapTlsConfigTemplate` instead of
+  `rustls::ServerConfig`. `template.base()` gives the shared
+  `Arc<ServerConfig>`. Register the template with the new
+  `EapAuthHandler::configure_tls_with_template`. New API:
+  `EapTlsConfigTemplate::{new, from_cert_config, from_single_cert, base,
+  has_client_verifier}`; the `radius_proto::eap::tls_identity_verifier`
+  module (`PeerIdentityCheck`, `TlsIdentityRule`,
+  `TlsIdentityBindingVerifier`, re-exported from `eap_tls`); and
+  `EapTlsServer::{with_identity_binding, bind_peer_identity, is_aborted,
+  take_identity_reject_alert, identity_reject_reason}`. A realm registered
+  with a raw `ServerConfig` (`configure_tls_with_server_config`,
+  `configure_tls_with_client_auth`) still gets the post-handshake binding,
+  but no in-handshake check and no alert.
 - **EAP-TEAP rejects conversations it used to accept.** Because of the
   identity binding (see *Security*): a Phase 1 *machine* certificate paired
   with a *user* password in Phase 2 is now rejected (`san_mismatch` /

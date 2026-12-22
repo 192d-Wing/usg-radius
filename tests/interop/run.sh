@@ -375,6 +375,21 @@ host_check "usg-home rejected the anonymous NAI over TLS 1.2 (reason anonymous_r
 host_check "usg-home's anonymous-NAI reject lines carry no certificate identity" \
     anonymous_rejects_hide_cert "$home_log"
 
+# TLS alert on EAP-TLS identity rejects (RFC 5216 2.1.3, RFC 9190 2.1.4): one
+# debug line per alert, alert="access_denied". usg-home has exactly four
+# identity rejects (scenarios 20, 23a, 23b, 23c); the revoked-certificate
+# rejects (5, 7) are refused by the chain verifier and forward no alert.
+ALERT_SENT_MSG='continue_eap_tls: sent TLS alert before EAP-Failure'
+ALERT_SENT_COUNT=4
+access_denied_alerts_sent() { # <log> <count>: exactly <count> alert lines, all access_denied
+    local log=$1 want=$2 lines
+    lines=$(grep -F "$ALERT_SENT_MSG" <<<"$log") || return 1
+    [[ $(grep -cE 'alert="?access_denied"?([^a-z0-9_]|$)' <<<"$lines") -eq $want ]] \
+        && [[ $(wc -l <<<"$lines") -eq $want ]]
+}
+host_check "usg-home sent an access_denied TLS alert on each EAP-TLS identity reject ($ALERT_SENT_COUNT: scenarios 20, 23a-23c)" \
+    access_denied_alerts_sent "$home_log" "$ALERT_SENT_COUNT"
+
 # EAP-TEAP identity binding (scenario 24), from the servers' side: the Phase 1
 # certificate bound to the inner identity, the reason for each refusal, and
 # no inner identity or certificate value on any refusal line (the outer
@@ -400,6 +415,8 @@ host_check "usg-home-teapcert refused an inner identity outside the outer realm 
     teap_lines_with "$teapcert_log" "continue_eap_teap: inner identity refused" 'reason="?anonymous_realm_mismatch"?([^a-z0-9_]|$)'
 host_check "usg-home-teapcert's refusal lines carry no inner or certificate identity" \
     teap_refusals_hide_identities "$teapcert_log"
+host_check "usg-home-teapcert sent no TLS alert on its EAP-TEAP identity rejects (scenario 24b)" \
+    not_in_log "$ALERT_SENT_MSG" "$teapcert_log"
 host_check "usg-home authorized the anonymous EAP-TEAP conversation as the inner identity (authorized_identity=teapuser@usg.test, scenario 24d)" \
     accept_authorized_as "$home_log" 'teapuser@usg\.test'
 host_check "usg-home refused an inner identity outside the outer realm without a client certificate (reason anonymous_realm_mismatch, scenario 24e)" \
