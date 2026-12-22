@@ -250,10 +250,9 @@ Interop scenarios 3a–3b. Follow-ups:
 - [ ] Client-side timeout around the store call (a black-holed PostgreSQL
   connection, a hung `sync_data`), without leaving a stored record unanswered
   more often than today's at-least-once semantics
-- [ ] Reporting queries: read `SUM(bigint)` (NUMERIC) correctly (three ignored
-  live tests fail on this against PostgreSQL 18) and escape
-  CSV/JSON fully (`TODO(gap)` above `get_user_usage`); expose exports through
-  the management API; run the `#[ignore]`d PostgreSQL live tests in CI
+- [ ] Accounting exports: neutralize spreadsheet formulas in the CSV exports
+  (CWE-1236); expose exports through the management API; run the `#[ignore]`d
+  PostgreSQL live tests in CI
 - [ ] Optional: answer or close consistently over RadSec for Accounting-Requests
   refused at validation (missing Acct-Status-Type, Acct-Session-Id or
   User-Name), and store a record without an invalid integer attribute instead

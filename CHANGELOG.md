@@ -858,6 +858,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PostgreSQL usage reports no longer panic, and the JSON report is valid
+  JSON.** The usage totals, session statistics, daily and hourly usage, top
+  users, `export_user_usage_csv` and `generate_usage_report_json` read
+  PostgreSQL's NUMERIC sums and averages as integers and floats, which panicked
+  on a real database. The queries now cast them. `generate_usage_report_json`
+  also escapes backslashes and control characters in usernames, and no longer
+  leaves a trailing comma when only a start time is given. These are library
+  functions; the server binary does not call them.
 - **`PostgresAccountingHandler` stores and reads `inet` addresses, and each
   event is atomic.** The handler (until now reachable only by library
   users) bound NAS-IP-Address and Framed-IP-Address as text into `inet`
