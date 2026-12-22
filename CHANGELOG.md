@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Identity headers are no longer trusted without a client certificate
+  (CWE-290, CWE-1188; breaking).** `mgmt.trust_forwarded_identity` now
+  defaults to `false`. With the old default `true` and no
+  `mgmt.tls.client_ca_path`, any caller that could reach the management
+  listener could set `X-Auth-Request-User`, `-Email` and `-Groups` and be any
+  user or group to the access policy. See *Changed* for the upgrade step.
+- **The warning about spoofable identity headers now reaches the log.** It
+  was raised while the configuration was loaded, before logging was set up,
+  so the `usg-radius` binary never wrote it. It is now logged when the
+  management listener starts.
 - **PostgreSQL accounting is append-only for the server's role (NIST SP
   800-53 AU-9, AC-6).** The role in `accounting_database` used to own its
   tables, so a compromised server could erase its own accounting trail. The
@@ -1005,6 +1015,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`mgmt.trust_forwarded_identity` defaults to `false` (breaking for access
+  policies used without client certificates).** You are affected if
+  `mgmt.access_policy_file` is set, the policy has `identity:User`,
+  `identity:Email` or `identity:Group` conditions, `mgmt.tls.client_ca_path`
+  is not set, and the config does not set `trust_forwarded_identity`. The
+  policy then sees no user, email or group: a request that only a group
+  statement allows gets 403, and a `Deny` with `StringNotEquals` or
+  `StringNotLike` on such a key blocks everyone. The server logs a warning at
+  startup in this case. **It refuses to start if a statement would open up
+  without an identity**: a `Deny` that names a user or group would block
+  nothing, and an `Allow` with `StringNotEquals` or `StringNotLike` would
+  apply to everyone. The error names the statement. This also applies to a
+  config that already sets `trust_forwarded_identity: false`, and a `SIGHUP`
+  reload of such a policy is refused and keeps the current one.
+  **Before upgrading**, either set
+  `mgmt.tls` with `client_ca_path` and give the UI's BFF a client certificate
+  (recommended; the published UI image cannot present one, so build the BFF
+  with `--features mtls`, set `RADIUS_API_CLIENT_CERT`,
+  `RADIUS_API_CLIENT_KEY` and `RADIUS_API_CA`, and use an `https://`
+  `RADIUS_API_URL`), or, only if something in
+  front of the listener such as a service mesh authenticates every caller,
+  set `"trust_forwarded_identity": true`. Deployments with `client_ca_path`
+  need no change. For users of the `radius-server` crate, `Config::validate`
+  no longer logs the spoofing warning; `start_mgmt_server` does, and returns
+  an error for a refused policy. `reload_access_policy` has a new
+  `identity_available` parameter.
 - **The server no longer creates the PostgreSQL accounting schema
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:

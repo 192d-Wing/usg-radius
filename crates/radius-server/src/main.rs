@@ -125,7 +125,8 @@ async fn start_observability(
             .as_ref()
             .and_then(|m| m.access_policy_file.clone()),
     ) {
-        spawn_access_policy_reloader(cell, path);
+        let identity_available = config.mgmt.as_ref().is_some_and(|m| m.identity_available());
+        spawn_access_policy_reloader(cell, path, identity_available);
     }
 
     let bind = format!("[::]:{mgmt_port}");
@@ -177,6 +178,12 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
             error!("mgmt.access_policy_file {path} is invalid: {e}");
             process::exit(1);
         }
+        if !mgmt.identity_available()
+            && let Err(e) = parsed.validate_without_identity()
+        {
+            error!("mgmt.access_policy_file {path} is refused: {e}");
+            process::exit(1);
+        }
         info!("Loaded management access policy from {path}");
         // Held in a swappable cell so SIGHUP can reload it without a restart.
         Arc::new(std::sync::RwLock::new(Arc::new(parsed)))
@@ -198,7 +205,11 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
 /// SIGHUP. A failed reload (unreadable/invalid file) keeps the currently-enforced
 /// policy and logs the error — a bad edit can never disable authorization.
 #[cfg(all(feature = "observability", unix))]
-fn spawn_access_policy_reloader(cell: radius_server::SharedAccessPolicy, path: String) {
+fn spawn_access_policy_reloader(
+    cell: radius_server::SharedAccessPolicy,
+    path: String,
+    identity_available: bool,
+) {
     use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
         let mut hup = match signal(SignalKind::hangup()) {
@@ -210,7 +221,7 @@ fn spawn_access_policy_reloader(cell: radius_server::SharedAccessPolicy, path: S
         };
         info!("SIGHUP will reload the management access policy from {path}");
         while hup.recv().await.is_some() {
-            match radius_server::reload_access_policy(&cell, &path) {
+            match radius_server::reload_access_policy(&cell, &path, identity_available) {
                 Ok(()) => info!("reloaded management access policy from {path} (SIGHUP)"),
                 Err(e) => error!("SIGHUP access-policy reload failed (keeping current): {e}"),
             }

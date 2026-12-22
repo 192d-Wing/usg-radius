@@ -20,10 +20,9 @@ Browser ──OIDC──> oauth2-proxy ──X-Auth-Request-*──> BFF ──m
 * **mTLS** authenticates the *channel* — the calling service (typically the UI's
   BFF) presents a client certificate verified against a configured CA.
 * The BFF forwards the **oauth2-proxy / Keycloak identity** (`X-Auth-Request-User`,
-  `-Email`, `-Groups`). These headers are always honored over a verified mTLS
-  channel. **By default they are also honored without a client certificate**, and
-  then any caller that reaches the listener can set them: see
-  `trust_forwarded_identity` below.
+  `-Email`, `-Groups`). These headers are honored over a verified mTLS channel.
+  **Without a client certificate they are ignored**, because any caller that reaches
+  the listener could set them, unless you set `trust_forwarded_identity` (below).
 * The mgmt API maps the request to a granular **action + resource**, builds an ABAC
   **context** from the cert and identity, and evaluates the **access policy**.
 
@@ -39,8 +38,7 @@ Add an `mgmt` block to `config.json`:
       "key_path": "/etc/radius/mgmt/server-key.pem",
       "client_ca_path": "/etc/radius/mgmt/client-ca.pem"
     },
-    "access_policy_file": "/etc/radius/access-policy.json",
-    "trust_forwarded_identity": true
+    "access_policy_file": "/etc/radius/access-policy.json"
   }
 }
 ```
@@ -51,16 +49,46 @@ Add an `mgmt` block to `config.json`:
   `observability` but without `tls` **refuses to start** when `mgmt.tls` is set
   *(unreleased)*; it used to serve plain HTTP.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
-* `trust_forwarded_identity` (default `true`): honor the forwarded OIDC headers
-  **even when no client certificate authenticated the peer**. Set it to `false` to
-  honor them only over mTLS. `false` is the safer value when `client_ca_path` is
-  set: it changes nothing for a client whose certificate the server can read, and
-  it also covers a certificate that passes TLS verification but cannot be parsed.
-  Without `client_ca_path`, leave it `true` only if something in front of the
-  listener (for example a service mesh) authenticates every caller and removes these
-  headers from requests it does not trust: otherwise anyone can claim to be any user or group.
-  With an access policy, no `client_ca_path` and this `true`, the server only logs
-  a warning at startup.
+* `trust_forwarded_identity` (default `false` *(unreleased; `true` in 0.13.0 and
+  earlier)*): also honor the forwarded OIDC headers **when no client certificate
+  authenticated the peer**. With `client_ca_path` set, leave it out: the headers are
+  honored over the verified certificate whatever this says. (A certificate that passes
+  TLS verification but that the server cannot parse counts as no certificate.) Set it to `true` only if
+  something in front of the listener (for example a service mesh) authenticates every
+  caller, so that only the UI's BFF can reach the listener or send these headers.
+  Otherwise anyone who can reach the listener can claim to be any user or group.
+
+### Access policy without client certificates
+
+With an access policy and no `client_ca_path`, what happens at startup depends on the
+policy *(unreleased)*:
+
+| `trust_forwarded_identity` | Policy | At startup |
+|---|---|---|
+| `true` | any | Warning: any caller that reaches the listener can set the headers |
+| `false` or left out | has a statement that opens up without an identity (below) | **The server refuses to start** and names the statement |
+| `false` or left out | has other `identity:*` conditions | Warning: the headers are ignored, so the policy sees no user, email or group |
+| `false` or left out | has no `identity:*` condition | Starts, no warning |
+
+Without an identity, a positive condition (`StringEquals`, `StringLike`) on `identity:*`
+never matches and a negative one (`StringNotEquals`, `StringNotLike`) always holds:
+
+| Statement | Effect without an identity | |
+|---|---|---|
+| `Deny` for a user or group | blocks nothing | refused |
+| `Allow` for "everyone but this group" | applies to every caller | refused, unless it also requires an `identity:*` or `tls:*` value and so never applies |
+| `Allow` for a user or group | grants nothing: `403` unless another statement allows it | warning |
+| `Deny` for "everyone but this group" | blocks every caller | warning |
+
+To fix a refused policy, set `client_ca_path`, set `trust_forwarded_identity` to `true` if
+something in front of the listener authenticates every caller, or change the statement.
+Each statement is judged alone, so a `Deny` is refused even if no `Allow` could grant what
+it blocks. Conditions on `tls:*` keys are not checked: without `client_ca_path` a `Deny`
+that names a certificate blocks nothing, and the server does not warn about it.
+
+`SIGHUP` applies the same refusal: the server keeps the current policy and logs an error.
+The warnings are logged only at startup. `usg-radius --validate` does not read the access
+policy file, so it does not report any of this.
 
 A configured-but-unreadable/invalid access policy file is **fatal at startup** (the
 server refuses to run rather than enforce a partially-parsed policy).
@@ -164,6 +192,7 @@ BFF present a client certificate itself, build it with the `mtls` feature and se
 RADIUS_API_CLIENT_CERT=/etc/bff/client.pem
 RADIUS_API_CLIENT_KEY=/etc/bff/client-key.pem
 RADIUS_API_CA=/etc/bff/mgmt-ca.pem   # optional: trust the mgmt server cert
+RADIUS_API_URL=https://usg-radius-internal.radius.svc:4812   # https, not the default http
 ```
 
 ```sh
@@ -171,7 +200,15 @@ cargo build -p radius-ui-bff --features mtls
 ```
 
 Alternatively, terminate mTLS at a service mesh (e.g. Cilium) and leave the BFF on
-plain HTTP.
+plain HTTP. The server then sees no client certificate, so a policy with `identity:*`
+conditions needs `"trust_forwarded_identity": true`. Set it only if the mesh lets no
+workload but the BFF reach the management port.
+
+In this setup the `tls:*` keys are absent, and so is `request:SourceIp`, because the
+plain HTTP listener does not record the peer address. A positive condition on an absent
+key never matches and a negative one always holds. For example, the statement
+`DenyPolicyEditsOutsideInternalNetwork` in the example policy (`NotIpAddress`) then
+denies every policy edit.
 
 ## Auditing
 
@@ -237,3 +274,6 @@ The audit record of the same request (one line in the file):
 4. With `X-Auth-Request-Groups: policy-admins` from an allowed source CIDR,
    `PUT /api/v1/policy` returns `200`; from outside the CIDR it returns `403` and an
    audit entry is written.
+5. Without `client_ca_path` and `trust_forwarded_identity`, a policy whose only `Allow`
+   requires a group returns `403` to a request with that `X-Auth-Request-Groups` value,
+   and the server logged a warning at startup.

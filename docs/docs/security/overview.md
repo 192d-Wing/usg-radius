@@ -613,15 +613,14 @@ The management API (`/api/v1/*`, including `PUT /api/v1/policy` and `POST /api/v
       "key_path": "/etc/radius/mgmt/server-key.pem",
       "client_ca_path": "/etc/radius/mgmt/client-ca.pem"
     },
-    "access_policy_file": "/etc/radius/access-policy.json",
-    "trust_forwarded_identity": true
+    "access_policy_file": "/etc/radius/access-policy.json"
   }
 }
 ```
 
 - `tls.client_ca_path` present ⇒ client certificates are required and verified.
 - `access_policy_file` set ⇒ authorization is enforced; the policy can be hot-reloaded with `SIGHUP` and never fails open.
-- `trust_forwarded_identity` (default `true`) honors the forwarded identity headers even without a client certificate; set it to `false`, or require client certificates, unless a trusted proxy authenticates every caller.
+- `trust_forwarded_identity` (default `false` *(unreleased; `true` in 0.13.0 and earlier)*) also honors the forwarded identity headers without a client certificate. Set it to `true` only if something in front of the listener authenticates every caller; with `client_ca_path` it is not needed. Without client certificates the server warns at startup when the headers are trusted, or when the policy needs them but they are ignored, and it refuses to start when that would open up a statement of the policy (for example a `Deny` on a group).
 - Authorization denials are written to the JSON audit log as `unauthorized_client` events. `identity_source` says whether the recorded name came from a client certificate or a header; a name the policy did not trust appears only as `unverified_user`.
 
 See [Management API Authentication](mgmt-api-auth.md) for the policy schema, condition keys, and the BFF client-certificate setup.
@@ -775,7 +774,7 @@ Before deploying to production:
 - [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
 - [ ] EAP-TLS with `eap.tls.require_client_cert: true`, `ca_path` holding only CAs trusted for every user, and client certificates whose SAN (or, without a SAN, CN) equals the User-Name the NAS sends
 - [ ] Backends keyed by User-Name compare it case-insensitively
-- [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set)
+- [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set, `mgmt.trust_forwarded_identity` not set to `true`)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client
 - [ ] Firewall rules restricting access
