@@ -2,10 +2,13 @@
 //! against a real PostgreSQL. `#[ignore]`d: set `PGTEST_HOST`, `PGTEST_PORT`,
 //! `PGTEST_DB`, `PGTEST_USER` (a superuser), `PGTEST_PASSWORD` and, for TLS,
 //! `PGTEST_CA`, then
-//! `cargo test -p radius-server --lib accounting::pg_schema -- --ignored`.
+//! `cargo test -p radius-server --lib accounting::pg_schema -- --ignored
+//! --test-threads=1`. CI runs them through `tests/postgres-live.sh`.
 //!
 //! Each test gets its own schema and roles, set up from the shipped files,
-//! and drops them again, so the tests can run in parallel. PostgreSQL itself
+//! and drops them again. Run one test at a time all the same: two of them
+//! GRANT on the shared database, and PostgreSQL can refuse concurrent changes
+//! of one catalog row ("tuple concurrently updated"). PostgreSQL itself
 //! enforces what is asserted here; failure text is SQLSTATE codes and static
 //! labels only.
 

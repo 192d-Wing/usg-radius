@@ -67,6 +67,12 @@ RUN apk add --no-cache ca-certificates libgcc \
     && chown -R radius:radius /etc/radius /var/log/radius
 COPY --from=builder /build/target/release/usg-radius /usr/local/bin/usg-radius
 COPY examples/configs/docker.json /etc/radius/config.example.json
+# PostgreSQL accounting schema for a DBA to copy out and run with psql (the server
+# runs no DDL, and there is no psql here). Root-owned and read-only for the
+# service user. upgrade_single_role.sql includes the others by relative path, so
+# they stay in one directory.
+COPY --chown=0:0 --chmod=0644 crates/radius-server/migrations/accounting/*.sql \
+     /usr/share/usg-radius/migrations/accounting/
 USER radius
 # RADIUS auth (1812/udp) + accounting (1813/udp, config accounting_port); health (2812/tcp); metrics (3812/tcp)
 EXPOSE 1812/udp 1813/udp 2812/tcp 3812/tcp

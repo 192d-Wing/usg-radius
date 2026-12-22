@@ -71,12 +71,19 @@ jobs:
       - name: Strip binary
         run: strip target/release/usg-radius
 
+      # The binary stays at the top level. migrations/accounting/ holds the
+      # PostgreSQL accounting schema, which a DBA runs with psql. Entries are
+      # root-owned so that extracting as root does not leave SQL that a
+      # superuser will run in the hands of the runner's uid.
       - name: Create archive
         env:
           VERSION: ${{ needs.create-release.outputs.version }}
         run: |
           cd target/release
-          tar czf "usg-radius-${VERSION}-x86_64-linux.tar.gz" usg-radius
+          tar czf "usg-radius-${VERSION}-x86_64-linux.tar.gz" \
+            --owner=0 --group=0 --numeric-owner --mode=go-w \
+            usg-radius \
+            -C "$GITHUB_WORKSPACE/crates/radius-server" migrations/accounting
           sha256sum "usg-radius-${VERSION}-x86_64-linux.tar.gz" > "usg-radius-${VERSION}-x86_64-linux.tar.gz.sha256"
 
       - name: Upload assets to draft release

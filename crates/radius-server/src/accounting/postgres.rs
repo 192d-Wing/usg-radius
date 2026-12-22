@@ -1250,9 +1250,9 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
     async fn test_postgres_handler_basic() {
-        // This test requires a running PostgreSQL instance. Set PGTEST_HOST,
-        // PGTEST_PORT, PGTEST_USER, PGTEST_PASSWORD, PGTEST_DB and (for TLS)
-        // PGTEST_CA, then: cargo test -p radius-server -- --ignored
+        // This test requires a running PostgreSQL instance. The tests here
+        // share tables, so run them one at a time: tests/postgres-live.sh
+        // does, and lists the PGTEST_* settings.
 
         let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await

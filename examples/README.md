@@ -152,6 +152,7 @@ psql -U radius -d radiusdb < examples/postgres_schema.sql
 
 The accounting schema is separate and the server never creates it. Apply the files in
 [`crates/radius-server/migrations/accounting/`](../crates/radius-server/migrations/accounting/)
+(also in the container image and the release tarball)
 as the header of `grants.sql` describes: an owner role holds the tables, the server's role
 (`radius_acct` in [`configs/postgres.json`](configs/postgres.json)) can add records but not
 erase them, and a retention role runs the purge. The accounting role must own nothing in the
