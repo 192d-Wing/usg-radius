@@ -10,8 +10,10 @@ codecs) and `crates/radius-server` (UDP and RadSec transports, proxy, CoA,
 PostgreSQL/LDAP backends, policy, management API with mTLS + ABAC). `ui/web`
 is a React/Vite UI and `ui/bff` its Rust backend. Deployment is Kubernetes via
 `deploy/`. The security posture is TLS 1.3 with ML-KEM through aws-lc-rs; no
-DTLS, and no legacy EAP methods except EAP-MD5 (the default only in
-non-`tls` builds).
+DTLS, and no legacy EAP methods. EAP is available only in `tls` builds
+(EAP-TLS, EAP-TEAP); the outer EAP-MD5 handler is a stub that always rejects,
+and a non-`tls` binary refuses an `eap` block. EAP-MD5 exists only as a TEAP
+inner method, verified per RFC 3748 §5.4.
 
 ## Multi-Agent Workflow
 

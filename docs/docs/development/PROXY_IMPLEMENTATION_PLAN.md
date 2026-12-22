@@ -264,7 +264,7 @@ pub enum RoutingDecision {
         "name": "example.com",
         "match": {
           "type": "suffix",
-          "pattern": "@example.com"
+          "pattern": "example.com"
         },
         "pool": "pool_example",
         "strip_realm": true
