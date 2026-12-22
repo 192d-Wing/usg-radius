@@ -878,6 +878,7 @@ server stops the server before it binds a socket.
 - `max_outstanding > 255` is rejected for `radsec`: one RadSec connection carries at most 256 outstanding requests, with one Identifier reserved for the Status-Server watchdog.
 - `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two unanswered probes close and reopen it).
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.
+- `proxy.realms[]` *(unreleased)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
 - Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request a `retry.retry_interval` of latency.
 
 Typical errors:

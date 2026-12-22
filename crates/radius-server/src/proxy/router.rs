@@ -3,7 +3,7 @@
 //! The router determines where to forward RADIUS requests based on realm matching.
 
 use crate::proxy::home_server::HomeServer;
-use crate::proxy::realm::{Realm, extract_realm, strip_realm};
+use crate::proxy::realm::{Realm, extract_realm, is_matchable_realm, strip_realm};
 use radius_proto::Packet;
 use radius_proto::attributes::AttributeType;
 use std::sync::Arc;
@@ -70,6 +70,12 @@ impl Router {
     /// 3. Find matching Realm configuration
     /// 4. Select home server from pool
     /// 5. Return RoutingDecision
+    ///
+    /// Realms compare ASCII case-insensitively (RFC 7542 §3 MAY for all-ASCII
+    /// realms, folding per RFC 4343 §3;
+    /// see [`RealmMatcher`](crate::proxy::realm::RealmMatcher)); the
+    /// User-Name itself is never case-normalized, so what is forwarded is
+    /// what the NAS sent (or its local part, with `strip_realm`).
     pub fn route_request(&self, request: &Packet) -> RoutingDecision {
         // Extract username
         let username = match request
@@ -86,69 +92,72 @@ impl Router {
         // Extract realm from username
         let realm = extract_realm(&username);
 
+        // `?` (escaped Debug): the User-Name is peer-supplied and may carry
+        // control characters (CWE-117).
         debug!(
-            username = %username,
+            username = ?username,
             realm = ?realm,
             "Routing request"
         );
 
-        // Try to find matching realm configuration
-        if let Some(realm_str) = realm {
-            for configured_realm in &self.realms {
-                if configured_realm.matches(&realm_str) {
-                    debug!(
-                        realm = %realm_str,
-                        configured_realm = %configured_realm.name,
-                        "Found matching realm"
-                    );
+        let Some(realm_str) = realm else {
+            debug!(username = ?username, "No realm in username");
+            return self.handle_default_realm();
+        };
 
-                    // Select server from pool
-                    match configured_realm.pool.select_server() {
-                        Some(home_server) => {
-                            let stripped_username = if configured_realm.strip_realm {
-                                stripped_user_name(&username)
-                            } else {
-                                None
-                            };
-
-                            debug!(
-                                home_server = %home_server.name,
-                                strip_realm = configured_realm.strip_realm,
-                                "Selected home server"
-                            );
-
-                            return RoutingDecision::Proxy {
-                                home_server,
-                                stripped_username,
-                            };
-                        }
-                        None => {
-                            warn!(
-                                realm = %realm_str,
-                                pool = %configured_realm.name,
-                                "No available servers in pool"
-                            );
-                            return RoutingDecision::Reject;
-                        }
-                    }
-                }
-            }
-
-            // Realm found but no matching configuration
-            warn!(
-                realm = %realm_str,
-                "Realm found but no matching configuration"
+        if !is_matchable_realm(&realm_str) {
+            debug!(
+                realm_len = realm_str.len(),
+                "realm is not printable ASCII; it matches no configured realm"
             );
-
-            // Check default realm
             return self.handle_default_realm();
         }
 
-        // No realm in username
-        debug!(username = %username, "No realm in username");
+        match self.realms.iter().find(|r| r.matches(&realm_str)) {
+            Some(configured_realm) => Self::proxy_to(configured_realm, &username, &realm_str),
+            None => {
+                warn!(
+                    realm = ?realm_str,
+                    "Realm found but no matching configuration"
+                );
+                self.handle_default_realm()
+            }
+        }
+    }
 
-        // Check default realm
-        self.handle_default_realm()
+    /// Select a home server from the matched realm's pool.
+    fn proxy_to(configured_realm: &Realm, username: &str, realm_str: &str) -> RoutingDecision {
+        debug!(
+            realm = ?realm_str,
+            configured_realm = %configured_realm.name,
+            "Found matching realm"
+        );
+
+        let Some(home_server) = configured_realm.pool.select_server() else {
+            warn!(
+                realm = ?realm_str,
+                pool = %configured_realm.name,
+                "No available servers in pool"
+            );
+            return RoutingDecision::Reject;
+        };
+
+        let stripped_username = if configured_realm.strip_realm {
+            stripped_user_name(username)
+        } else {
+            None
+        };
+
+        debug!(
+            home_server = %home_server.name,
+            strip_realm = configured_realm.strip_realm,
+            "Selected home server"
+        );
+
+        RoutingDecision::Proxy {
+            home_server,
+            stripped_username,
+        }
     }
 
     /// Handle default realm routing
@@ -197,7 +206,10 @@ impl Router {
         self.realms.len()
     }
 
-    /// Check if a realm is configured
+    /// Check if a realm entry with this name is configured
+    ///
+    /// Names are configuration identifiers, not realms: they compare exactly.
+    /// `ProxyConfig::validate` refuses names that differ only in case.
     pub fn has_realm(&self, realm_name: &str) -> bool {
         self.realms.iter().any(|r| r.name == realm_name)
     }
@@ -438,5 +450,229 @@ mod tests {
 
         assert!(router.has_realm("test_realm"));
         assert!(!router.has_realm("other_realm"));
+    }
+
+    fn suffix_realm(name: &str, pattern: &str, pool: Arc<HomeServerPool>, strip: bool) -> Realm {
+        let config = RealmConfig {
+            name: name.to_string(),
+            match_config: RealmMatchConfig {
+                match_type: "suffix".to_string(),
+                pattern: pattern.to_string(),
+            },
+            pool: pool.name.clone(),
+            strip_realm: strip,
+        };
+        Realm::new(config, pool).unwrap()
+    }
+
+    fn proxied(decision: RoutingDecision) -> (String, Option<String>) {
+        match decision {
+            RoutingDecision::Proxy {
+                home_server,
+                stripped_username,
+            } => (home_server.name.clone(), stripped_username),
+            _ => panic!("Expected Proxy decision"),
+        }
+    }
+
+    /// RFC 7542 §3 / RFC 4343 §3: a mixed-case realm routes to the
+    /// lower-case suffix rule, and the User-Name is forwarded unchanged.
+    #[test]
+    fn mixed_case_realm_routes_and_is_forwarded_unchanged() {
+        let pool = create_test_pool("freeradius", "freeradius_server");
+        let router = Router::new(
+            vec![suffix_realm(
+                "freeradius.test",
+                "freeradius.test",
+                pool,
+                false,
+            )],
+            Some("local".to_string()),
+        );
+        let user = format!("{}@{}", "papuser", "FreeRADIUS.Test");
+        let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "freeradius_server");
+        assert_eq!(stripped, None, "strip_realm is false");
+    }
+
+    #[test]
+    fn mixed_case_realm_strip_keeps_local_part_case() {
+        let pool = create_test_pool("usg", "usg_server");
+        let router = Router::new(vec![suffix_realm("usg.test", "usg.test", pool, true)], None);
+        let user = format!("{}@{}", "Alice", "USG.TEST");
+        let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "usg_server");
+        assert_eq!(stripped.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn non_ascii_realm_takes_the_default_realm() {
+        let user = format!("{}@{}", "u", "\u{212A}elvin.test");
+        for default in [Some("local".to_string()), None] {
+            let pool = create_test_pool("kelvin", "kelvin_server");
+            let router = Router::new(
+                vec![suffix_realm("kelvin.test", "kelvin.test", pool, false)],
+                default,
+            );
+            assert!(matches!(
+                router.route_request(&create_test_request(&user)),
+                RoutingDecision::Local
+            ));
+        }
+    }
+
+    #[test]
+    fn suffix_route_respects_label_boundary() {
+        let pool = create_test_pool("example_pool", "example_server");
+        let router = Router::new(
+            vec![suffix_realm("example.com", "example.com", pool, false)],
+            Some("local".to_string()),
+        );
+        let user = format!("{}@{}", "u", "notexample.com");
+        assert!(matches!(
+            router.route_request(&create_test_request(&user)),
+            RoutingDecision::Local
+        ));
+        let user = format!("{}@{}", "u", "Sub.Example.com");
+        let (server, _) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "example_server");
+    }
+
+    fn typed_realm(
+        name: &str,
+        match_type: &str,
+        pattern: &str,
+        pool: Arc<HomeServerPool>,
+        strip: bool,
+    ) -> Realm {
+        let config = RealmConfig {
+            name: name.to_string(),
+            match_config: RealmMatchConfig {
+                match_type: match_type.to_string(),
+                pattern: pattern.to_string(),
+            },
+            pool: pool.name.clone(),
+            strip_realm: strip,
+        };
+        Realm::new(config, pool).unwrap()
+    }
+
+    /// Exact and regex rules route mixed-case realms too, in both NAI
+    /// forms, and strip keeps the local part's case.
+    #[test]
+    fn exact_and_regex_rules_route_mixed_case_realms() {
+        let router = Router::new(
+            vec![
+                typed_realm(
+                    "corp",
+                    "exact",
+                    "corp",
+                    create_test_pool("corp", "corp_server"),
+                    true,
+                ),
+                typed_realm(
+                    "edu",
+                    "regex",
+                    r"^[a-z]+\.edu$",
+                    create_test_pool("edu", "edu_server"),
+                    true,
+                ),
+            ],
+            Some("local".to_string()),
+        );
+        let user = format!("{}\\{}", "CoRp", "Bob");
+        let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "corp_server");
+        assert_eq!(stripped.as_deref(), Some("Bob"));
+
+        let user = format!("{}@{}", "Carol", "State.EDU");
+        let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "edu_server");
+        assert_eq!(stripped.as_deref(), Some("Carol"));
+    }
+
+    /// First matching entry wins regardless of the realm's case.
+    #[test]
+    fn first_matching_realm_wins_under_case_folding() {
+        let router = Router::new(
+            vec![
+                typed_realm(
+                    "sub",
+                    "suffix",
+                    "sub.example.com",
+                    create_test_pool("sub", "sub_server"),
+                    false,
+                ),
+                typed_realm(
+                    "parent",
+                    "suffix",
+                    "example.com",
+                    create_test_pool("parent", "parent_server"),
+                    false,
+                ),
+            ],
+            None,
+        );
+        let user = format!("{}@{}", "u", "A.SUB.Example.Com");
+        let (server, _) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "sub_server");
+        let user = format!("{}@{}", "u", "Other.EXAMPLE.com");
+        let (server, _) = proxied(router.route_request(&create_test_request(&user)));
+        assert_eq!(server, "parent_server");
+    }
+
+    /// A non-matchable realm (non-ASCII, LONG S, a space) takes the
+    /// default realm. When the default realm is a configured entry the
+    /// request goes to that entry's pool, never stripped: the realm match
+    /// did not happen.
+    #[test]
+    fn non_matchable_realm_follows_a_proxied_default_realm() {
+        let router = Router::new(
+            vec![
+                typed_realm(
+                    "s",
+                    "suffix",
+                    "s.test",
+                    create_test_pool("s", "s_server"),
+                    true,
+                ),
+                typed_realm(
+                    "fallback",
+                    "exact",
+                    "fallback.test",
+                    create_test_pool("fallback", "fallback_server"),
+                    true,
+                ),
+            ],
+            Some("fallback".to_string()),
+        );
+        // An over-length realm cannot arrive: User-Name is at most 253
+        // octets (RFC 2865 §5, RFC 7542 §2.3); the gate test in realm.rs covers 254.
+        for realm in ["\u{17F}.test", "x.\u{17F}.test", "a b.s.test"] {
+            let user = format!("{}@{}", "u", realm);
+            let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
+            assert_eq!(server, "fallback_server");
+            assert_eq!(stripped, None);
+        }
+    }
+
+    /// The routing change keeps the fail-secure outcomes: a realm that
+    /// matches but whose pool has no available server is rejected, not sent
+    /// to the default realm or authenticated locally.
+    #[test]
+    fn matched_realm_with_exhausted_pool_rejects() {
+        let pool = create_test_pool("down", "down_server");
+        for server in &pool.servers {
+            server.mark_down();
+        }
+        let router = Router::new(
+            vec![suffix_realm("down.test", "down.test", pool, false)],
+            Some("local".to_string()),
+        );
+        let user = format!("{}@{}", "u", "DOWN.Test");
+        assert!(matches!(
+            router.route_request(&create_test_request(&user)),
+            RoutingDecision::Reject
+        ));
     }
 }

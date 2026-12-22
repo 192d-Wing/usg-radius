@@ -446,8 +446,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate SAN/CN values or passwords. The success debug line carries
   `matched_by` and `anonymous`; the authorized identity reaches the log only
   through the escaped `authorized_identity` field.
+- **Proxy `suffix` realms match on a label boundary only (CWE-697).** A
+  `suffix` rule compared the realm with a plain `ends_with`, so the pattern
+  `example.com` also routed `user@evilexample.com`, and with it that user's
+  credentials, to the `example.com` home servers. A suffix rule now matches
+  only the realm itself (`example.com`) or a subdomain of it
+  (`sub.example.com`); a pattern written with a leading dot
+  (`.example.com`) matches subdomains only. A realm that used to match by
+  accident now falls through to the next rule or to `default_realm`. `regex`
+  rules are unchanged by this: an unanchored `example\.com$` still matches
+  `evilexample.com`, so anchor regex patterns (`(^|\.)example\.com$`).
+- **The proxy logs usernames and realms escaped (CWE-117).** The routing
+  log lines wrote the peer-supplied User-Name and realm verbatim, so control
+  characters in them could forge or split log lines. They are now written
+  escaped. A realm that matches no rule because it is not printable ASCII
+  (see *Changed*) is logged by its length only.
 
 ### Added
+
+- **Proxy realms match case-insensitively (RFC 7542 §3, RFC 4343 §3).**
+  Realms are DNS-like, but `exact` and `suffix` rules compared them byte for
+  byte, so `alice@Example.COM` missed the `example.com` rule and was
+  authenticated locally or sent to `default_realm`. `exact` and `suffix`
+  rules now compare with ASCII case folding, and `regex` rules are compiled
+  case-insensitive; a regex that must stay case-sensitive can opt out with
+  `(?-i)`. Only the comparison folds: the User-Name, and the local part left
+  by `strip_realm`, are forwarded with their case unchanged.
 
 - **The server authenticates against LDAP or PostgreSQL (`auth_backend`).**
   The `ldap` and `postgres` blocks were parsed and validated but the binary
@@ -716,8 +740,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REALM\`) was stripped to an empty string, which RFC 2865 §5.1 forbids
   and home servers reject. Such a User-Name is now forwarded unchanged.
   `anonymous@realm` is still stripped to `anonymous`.
+- **The `eduroam` rule in `examples/proxy_config.json` could never match.**
+  Its regex `^.*@.*\.edu$` required an `@`, but rules are matched against
+  the realm, which never contains one. It is now `^.*\.edu$`.
 
 ### Changed
+
+- **Proxy realm rules are validated at config load (breaking for some
+  existing `proxy.realms`; check before upgrading).** A config that loaded
+  before can now fail to load, and `--validate` reports it. Refused: an
+  empty `pattern`; a pattern with a non-ASCII byte or a control character
+  (`exact` and `suffix` also refuse a space); an `@` in an `exact` or
+  `suffix` pattern (a realm never contains one, so such a rule never
+  matched); two realm entries with the same match type whose patterns are
+  equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`);
+  and two realm entries whose `name`s are equal ignoring case. With
+  case-insensitive matching (see *Added*), the second of two case-variant
+  rules could never match, so the config is refused instead of silently
+  routing to the first. The error names the realm entry and never echoes
+  the pattern. Run `usg-radius --validate` against your config before
+  upgrading.
+- **Non-ASCII realms match no proxy rule and go to `default_realm`
+  (breaking for catch-all regexes).** A realm with a non-ASCII byte (a
+  UTF-8 U-label such as `münchen.example`), a space or a control character,
+  or longer than 253 octets, now matches no rule, including a catch-all
+  regex such as `.*`, and is handled by `default_realm`; with
+  `default_realm` unset or `"local"`, it is authenticated locally. This
+  keeps Unicode case-folding look-alikes (U+212A KELVIN SIGN, U+017F LONG
+  S) from matching an ASCII rule. A proxy that forwarded every realm
+  upstream through a catch-all regex now authenticates such users against
+  its local backend instead: set `default_realm` to the intended pool, and
+  give a realm entry the same `name` (validation checks `default_realm`
+  against pool names, routing looks it up among realm entry names).
+  Configure and send IDN realms as A-labels (`xn--mnchen-3ya.example`),
+  which match normally; there is no U-label to A-label conversion.
+- **`suffix` realm rules no longer match across a label boundary.**
+  `example.com` no longer matches `evilexample.com`; see *Security*.
 
 - **`auth_backend` must be explicit when an `ldap` or `postgres` block is
   present (breaking for existing `ldap`/`postgres` configs).** A file with
@@ -1054,6 +1112,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Interop scenarios 3a and 3b (`nas` suite): a PAP request for a
+  mixed-case realm (`@FreeRADIUS.Test`) is routed through the proxy to
+  FreeRADIUS and comes back with the User-Name's case intact, and a realm
+  that only ends with a routed suffix (`@notfreeradius.test`) is rejected
+  locally rather than proxied. Unit tests cover case folding for each match
+  type and `(?-i)`, label boundaries, non-ASCII realms (including U+212A and
+  U+017F) and A-labels, every config refusal and its error text, and a
+  startup test that a case-variant duplicate exits 1 without echoing the
+  pattern or a secret.
 - Interop scenarios 25–28 (`INTEROP_SUITE=backends`, included in `all`):
   usg-radius with `auth_backend` `ldap` against OpenLDAP 2.6 (TLS 1.3,
   ML-KEM-1024 only) and `postgres` against PostgreSQL 18: PAP accept, wrong
