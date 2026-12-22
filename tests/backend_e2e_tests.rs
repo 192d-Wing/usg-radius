@@ -112,7 +112,7 @@ async fn test_e2e_simple_auth_pap_success() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,                                // Random port
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };
@@ -154,7 +154,7 @@ async fn test_e2e_simple_auth_pap_failure() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };
@@ -193,7 +193,7 @@ async fn test_e2e_simple_auth_chap_success() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };
@@ -232,7 +232,7 @@ async fn test_e2e_simple_auth_chap_failure() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };
@@ -271,7 +271,7 @@ async fn test_e2e_simple_auth_unknown_user() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };
@@ -330,7 +330,7 @@ async fn test_e2e_simple_auth_accept_attributes() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".to_string(),
+        secret: "testing123".into(),
         clients: vec![],
         ..Default::default()
     };

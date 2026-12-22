@@ -1,6 +1,6 @@
 //! Home server (upstream RADIUS server) configuration and state tracking
 
-use crate::config::RevocationConfig;
+use crate::config::{RevocationConfig, SecretString};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::health::HealthCheckStats;
 use crate::radsec_frame::RADSEC_SECRET;
@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 #[cfg(feature = "tls")]
 use crate::proxy::radsec_client::RadsecLinkHandle;
@@ -101,8 +102,8 @@ pub struct HomeServerConfig {
     /// Shared secret for this server. Required for `transport = "udp"`; must
     /// be absent for `transport = "radsec"`, whose hop secret is the fixed
     /// `"radsec"` (RFC 6614 §2.3).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub secret: String,
+    #[serde(default, skip_serializing_if = "SecretString::is_empty")]
+    pub secret: SecretString,
 
     /// Request timeout in seconds
     #[serde(default = "default_timeout")]
@@ -137,7 +138,7 @@ impl Default for HomeServerConfig {
     fn default() -> Self {
         HomeServerConfig {
             address: String::new(),
-            secret: String::new(),
+            secret: SecretString::default(),
             timeout: default_timeout(),
             max_outstanding: default_max_outstanding(),
             name: None,
@@ -149,7 +150,7 @@ impl Default for HomeServerConfig {
 
 impl HomeServerConfig {
     /// A UDP home server with the given shared secret and default limits.
-    pub fn udp(address: impl Into<String>, secret: impl Into<String>) -> Self {
+    pub fn udp(address: impl Into<String>, secret: impl Into<SecretString>) -> Self {
         HomeServerConfig {
             address: address.into(),
             secret: secret.into(),
@@ -361,8 +362,8 @@ pub struct HomeServer {
     /// Server socket address
     pub address: SocketAddr,
     /// Shared secret for this server: the configured one over UDP, the fixed
-    /// `"radsec"` (RFC 6614 §2.3) over RadSec.
-    pub secret: Vec<u8>,
+    /// `"radsec"` (RFC 6614 §2.3) over RadSec. Wiped on drop.
+    pub secret: Zeroizing<Vec<u8>>,
     /// Request timeout
     pub timeout: Duration,
     /// Maximum outstanding requests
@@ -392,7 +393,7 @@ impl HomeServer {
         let secret = match config.transport {
             HomeServerTransport::Udp => config.secret.into_bytes(),
             // RFC 6614 §2.3: fixed shared secret on a RadSec hop.
-            HomeServerTransport::Radsec => RADSEC_SECRET.to_vec(),
+            HomeServerTransport::Radsec => Zeroizing::new(RADSEC_SECRET.to_vec()),
         };
 
         Ok(HomeServer {
@@ -590,7 +591,7 @@ mod tests {
         let server = HomeServer::new(udp_config()).unwrap();
         assert_eq!(server.name, "Test Server");
         assert_eq!(server.address.to_string(), "192.168.1.1:1812");
-        assert_eq!(server.secret, b"test_secret");
+        assert!(server.secret() == b"test_secret", "runtime secret");
         assert_eq!(server.transport(), HomeServerTransport::Udp);
         assert!(server.tls_config().is_none());
         assert!(server.is_connected(), "UDP is connectionless");
@@ -795,7 +796,7 @@ mod tests {
     fn radsec_rejects_a_configured_secret() {
         // RFC 6614 §2.3 item 4: the hop secret is fixed; a configured one is a mistake.
         let config = HomeServerConfig {
-            secret: "not-radsec".to_string(),
+            secret: "not-radsec".into(),
             ..radsec_config()
         };
         let err = config.validate().unwrap_err();
@@ -919,5 +920,28 @@ mod tests {
         };
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("revocation"), "{err}");
+    }
+
+    /// The runtime server, which the routing decision also prints, never
+    /// shows the hop secret, as text or as octets.
+    #[test]
+    fn runtime_debug_never_shows_the_secret() {
+        let secret = hex::encode(rand::random::<[u8; 16]>());
+        let server = Arc::new(
+            HomeServer::new(HomeServerConfig::udp("192.0.2.1:1812", secret.as_str())).unwrap(),
+        );
+        assert!(server.secret() == secret.as_bytes(), "runtime secret");
+        let octets = format!("{:?}", secret.as_bytes());
+        let decision = crate::proxy::router::RoutingDecision::Proxy {
+            home_server: Arc::clone(&server),
+            stripped_username: None,
+        };
+        for shown in [format!("{server:?}"), format!("{decision:?}")] {
+            assert!(shown.contains("192.0.2.1:1812"), "the address is shown");
+            assert!(
+                !shown.contains(&secret) && !shown.contains(octets.trim_matches(['[', ']'])),
+                "Debug printed the hop secret"
+            );
+        }
     }
 }

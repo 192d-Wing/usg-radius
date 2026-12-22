@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::time;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 /// Proxy-State key for correlation (16 bytes)
 pub type ProxyStateKey = [u8; 16];
@@ -54,8 +55,8 @@ pub struct ProxyCacheEntry {
     pub retry_count: u8,
     /// Proxy-State key for correlation
     pub proxy_state: ProxyStateKey,
-    /// Client secret for response authentication
-    pub client_secret: Vec<u8>,
+    /// Client secret for response authentication, wiped on drop
+    pub client_secret: Zeroizing<Vec<u8>>,
     /// For a RadSec home server: the link's connection generation
     /// (`RadsecLinkHandle::connections()`) the request was last written on.
     /// RFC 6613 §2.6.1: a request MUST NOT be retransmitted over the TCP
@@ -262,7 +263,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             proxy_state: generate_proxy_state_key(),
-            client_secret: b"test_secret".to_vec(),
+            client_secret: b"test_secret".to_vec().into(),
             sent_on_connection: None,
         }
     }

@@ -79,9 +79,13 @@ Follow-ups:
     `ServerConfig` (`configure_tls_with_server_config`,
     `configure_tls_with_client_auth`) get no in-handshake check and no alert;
     the binary always uses a template
-- Escaping the remaining `username` log fields in `eap_auth.rs` (identity
-  dispatch, Nak and session-claim warnings) and on `server.rs`'s
-  `Authentication received` / `Authentication successful` lines (CWE-117)
+- Log output (CWE-117), after the unreleased escaping of peer-supplied text
+  in `server.rs`, `eap_auth.rs`, `radsec.rs` and `proxy/`:
+  - Escape the client certificate CN on `mgmt access DENIED` and the TLS
+    handshake error in `mgmt.rs`; both are still logged raw
+  - Quote the escaped log fields in `ldap_auth.rs`, `postgres_auth.rs` and
+    `accounting/` (`?LogEscaped` instead of `%LogEscaped`), so a space or
+    `=` in a value cannot look like another field
 - Deriving the client-certificate requirement from the rustls verifier
   instead of a caller-supplied flag (`configure_tls_with_server_config`
   always registers "optional")
@@ -277,9 +281,20 @@ Interop scenarios 3a–3b. Follow-ups:
 - [ ] Make the timing-equalization dummy verifier follow the deployment's
   iteration count (today it is pinned at 210000, the documented provisioning
   count)
-- [ ] Zeroize the `${VAR}` expansion intermediates (the environment value and
-  the expanded `String`) for `ldap.bind_password` and the PostgreSQL passwords
-  (`TODO(gap)` in `BindPassword::expand_env` and `DbPassword::expand_env`)
+- [x] Zeroize the `${VAR}` expansion intermediates (the value read and the
+  expanded string) for every secret-bearing key (unreleased). The process
+  environment still holds the variables
+- [ ] Wipe the base64 copy of a private key that the `rustls-pki-types` PEM
+  decoder frees on every load: upstream, or by decoding with `base64ct` from
+  the already wiped file buffer
+- [ ] Replace `md5` 0.8 with `md-5` 0.11 for the RADIUS MD5 constructs, so that
+  the hash state is wiped too
+- [ ] Wipe the parsed EAP-TEAP inner TLVs (`TeapTlv.value`), which hold the
+  peer's password, and the packet and cached-reply buffers on RadSec hops
+- [ ] Read secrets from files (for example a `password_file` key) instead of
+  the environment, and protect against core dumps and swap
+- [ ] Re-encrypt a proxied User-Password as octets, so that passwords that are
+  not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
   key held in `Zeroizing` instead of SHA-256(user, password)
 - [ ] Readiness tied to backend health (today the backend is checked only at

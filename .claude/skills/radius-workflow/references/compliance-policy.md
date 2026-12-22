@@ -70,7 +70,7 @@ a MINOR advisory pointing at this table, never a BLOCKER or MAJOR.
 | CRL/OCSP HTTPS client, `crates/radius-proto/src/revocation/mod.rs` | aws-lc-rs default provider | RadSec baseline where the responder supports it |
 | OCSP CertID, `crates/radius-proto/src/revocation/ocsp.rs` | SHA-256 | SHA-384 where responders accept it |
 | Certificate verification (webpki) | Accepts RSA-2048 and P-256 certificates | Configurable floor at RSA-3072 / P-384, then ML-DSA-87 |
-| Key material (secrets, MSK/EMSK, MPPE keys, TEAP IMSK/S-IMCK/CMK, PRF and exporter output) | Plain `&[u8]` / `Vec<u8>` / `String`, not zeroized | `Zeroizing` / `ZeroizeOnDrop` |
+| Key material left after the move to `Zeroizing`: the peer's password in `TeapTlv.value`; packet and cached-reply buffers on RadSec hops; `md5` 0.8 state; the base64 copy of a private key inside the pki-types PEM decoder; sqlx, ldap3 and serde_json internals | Not zeroized | `Zeroizing` / `ZeroizeOnDrop`, `md-5` 0.11 with `zeroize`, or upstream support |
 
 When a change brings a row up to its target, the scribe removes or narrows
 the row in the same change.

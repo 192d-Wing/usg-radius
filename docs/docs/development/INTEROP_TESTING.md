@@ -694,7 +694,7 @@ message dump, so the User-Name checks are made by an independent decoder.
 
 Host side, from usg-home's log (six checks): a verified line with both
 `matched_by=rfc822_name` and `anonymous=true` (22a/22b); an `Authentication
-successful` line with `authorized_identity=sanuser@usg.test` (22a); reject
+successful` line with `authorized_identity="sanuser@usg.test"` (22a); reject
 reasons `anonymous_realm_mismatch` (23a), `anonymous_no_peer_id` (23b) and
 `anonymous_requires_tls13` (23c); and no `anonymous_*` reject line contains
 `sanuser`, `usg san test device` or `eaptls@usg.test`.
@@ -764,7 +764,7 @@ Proven inside the `nas` container (38 assertions):
 Host side (eight checks of scenario 24, from the servers' logs):
 usg-home-teapcert logged `matched_by=rfc822_name` (24a), `reason=san_mismatch`
 (24b) and `reason=anonymous_realm_mismatch` (24c); usg-home logged
-`authorized_identity=teapuser@usg.test` (24d) and
+`authorized_identity="teapuser@usg.test"` (24d) and
 `reason=anonymous_realm_mismatch` (24e); and no TEAP refusal line on either
 server names `sanuser`, `otheruser`, `realmuser` or the certificate CN; and
 usg-home-teapcert logged no `sent TLS alert before EAP-Failure` line.

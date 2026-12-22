@@ -270,6 +270,30 @@ impl PostgresConfig {
     }
 }
 
+/// Key of the password cache: SHA-256 of `username:password`.
+///
+/// An unsalted password digest is worth guessing against offline, so it is
+/// wiped when dropped. It is held on the heap so that the map moves only a
+/// pointer when it grows and leaves no copy in the old table.
+#[derive(Clone)]
+struct CacheKey(Zeroizing<Vec<u8>>);
+
+/// Constant time, and over the same octets as `Hash`, so equal keys hash
+/// equally.
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        radius_proto::auth::constant_time_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CacheKey {}
+
+impl std::hash::Hash for CacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_slice().hash(state);
+    }
+}
+
 /// Password cache entry
 #[derive(Clone)]
 struct PasswordCacheEntry {
@@ -285,8 +309,8 @@ pub struct PostgresAuthHandler {
     transport: PgTransportPool,
     config: PostgresConfig,
     /// Password verification cache (username+password -> hash + timestamp)
-    /// Key is blake3 hash of username:password for security and fixed size
-    password_cache: Arc<DashMap<[u8; 32], PasswordCacheEntry>>,
+    /// Key is a SHA-256 hash of username:password (see [`CacheKey`])
+    password_cache: Arc<DashMap<CacheKey, PasswordCacheEntry>>,
     /// Bounds concurrent PBKDF2 derivations to the CPU count, so that a burst
     /// of requests cannot exhaust the blocking pool (CWE-400, SP 800-53 SC-5).
     pbkdf2_permits: Arc<Semaphore>,
@@ -369,12 +393,14 @@ impl PostgresAuthHandler {
     }
 
     /// Generate cache key from username and password
-    fn cache_key(username: &str, password: &str) -> [u8; 32] {
+    fn cache_key(username: &str, password: &str) -> CacheKey {
         let mut hasher = Sha256::new();
         hasher.update(username.as_bytes());
         hasher.update(b":");
         hasher.update(password.as_bytes());
-        hasher.finalize().into()
+        let mut digest = Zeroizing::new([0u8; 32]);
+        hasher.finalize_into((&mut *digest).into());
+        CacheKey(Zeroizing::new(digest.to_vec()))
     }
 
     /// Check password cache and return hash if valid
@@ -413,7 +439,7 @@ impl PostgresAuthHandler {
         if self.password_cache.len() >= self.config.password_cache_size {
             // Remove oldest entry (simple FIFO eviction)
             if let Some(entry) = self.password_cache.iter().next() {
-                let key_to_remove = *entry.key();
+                let key_to_remove = entry.key().clone();
                 drop(entry);
                 self.password_cache.remove(&key_to_remove);
             }
@@ -441,7 +467,7 @@ impl PostgresAuthHandler {
             "bcrypt" => {
                 // Use bcrypt to verify password
                 tokio::task::spawn_blocking({
-                    let password = password.to_string();
+                    let password = Zeroizing::new(password.to_string());
                     let hash = hash.to_string();
                     move || bcrypt::verify(&password, &hash)
                 })
@@ -454,7 +480,7 @@ impl PostgresAuthHandler {
                 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 
                 tokio::task::spawn_blocking({
-                    let password = password.to_string();
+                    let password = Zeroizing::new(password.to_string());
                     let hash = hash.to_string();
                     move || {
                         let parsed_hash = PasswordHash::new(&hash)
@@ -893,6 +919,27 @@ impl AuthHandler for PostgresAuthHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The password-cache key wipes on drop, and is the same for the same
+    /// credentials only.
+    #[test]
+    fn password_cache_key_is_wiped_and_credential_bound() {
+        fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let password = format!("{:032x}", rand::random::<u128>());
+        let key = PostgresAuthHandler::cache_key("alice", &password);
+        zod(&key.0);
+        assert!(key == PostgresAuthHandler::cache_key("alice", &password));
+        assert!(key != PostgresAuthHandler::cache_key("bob", &password));
+        assert!(key != PostgresAuthHandler::cache_key("alice", &password[..31]));
+        let expected = Sha256::new()
+            .chain_update("alice:")
+            .chain_update(&password)
+            .finalize();
+        assert!(key.0.as_slice() == expected.as_slice());
+        let cache: DashMap<CacheKey, ()> = DashMap::new();
+        cache.insert(key.clone(), ());
+        assert!(cache.contains_key(&key));
+    }
 
     #[test]
     fn test_postgres_config_default() {

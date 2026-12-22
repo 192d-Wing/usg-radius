@@ -362,16 +362,18 @@ USG RADIUS provides comprehensive logging and JSON audit trail capabilities.
 All authentication attempts are logged using the `tracing` framework:
 
 ```rust
-// Structured logging with fields
+use radius_server::log_escape::LogEscaped;
+
+// Structured logging with fields; peer-supplied text is escaped and quoted
 info!(
-    username = %username,
+    username = ?LogEscaped(username),
     client_ip = %source_ip,
     request_id = request.identifier,
     "Authentication successful"
 );
 
 warn!(
-    username = %username,
+    username = ?LogEscaped(username),
     client_ip = %source_ip,
     request_id = request.identifier,
     "Authentication failed"
@@ -633,7 +635,8 @@ See [Management API Authentication](mgmt-api-auth.md) for the policy schema, con
 - ⚠️ **CA trust is identity-wide.** Every CA in `eap.tls.ca_path` can assert any user's identity (and, with anonymous NAIs, a mailbox in any realm). Name constraints do not bound the Subject CN fallback, and a CA constrained only by dNSName subtrees is not restricted in the rfc822Name or UPN entries it issues (RFC 5280 §4.2.1.10 applies per name form; webpki rejects only violations of same-form rfc822Name/otherName constraints). Keep partner or narrowly trusted CAs out of the EAP-TLS bundle, or constrain them with rfc822Name/otherName subtrees.
 - ⚠️ **Case of the User-Name.** Domain parts and dNSNames match case-insensitively, but on the named path the User-Name is passed to attribute lookup, policy, accounting and backends exactly as the NAS sent it (`alice@CORP.EXAMPLE` for a SAN `alice@corp.example`). Backends keyed by User-Name must compare case-insensitively, for example `lower(username) = lower($1)` in a PostgreSQL `attributes_query`, or a per-user restriction can be missed. The policy engine already compares User-Name case-insensitively.
 - ⚠️ **Anonymous NAI (RFC 9190 §2.1.8)** *(unreleased)* is opt-in (`eap.tls.allow_anonymous_identity`, default `false`, TLS 1.3 only). The authorized identity is then the certificate's single in-realm rfc822Name/UPN (domain lowercased), never the outer `@realm`. The privacy it gives covers the access link only: the Peer-Id is returned as User-Name in the Access-Accept (in clear on UDP hops) and appears in the success log line and the audit record.
-- ⚠️ Some `username` fields in the EAP handler's log lines (identity dispatch, Nak and session-claim warnings) and the request User-Name on the server's `Authentication received` / `Authentication successful` lines are not yet escaped, so a User-Name containing a newline can still forge a line there (CWE-117).
+- ✅ **Log injection (CWE-117)** *(unreleased)*: in the server, EAP, RadSec and proxy modules (`server.rs`, `eap_auth.rs`, `radsec.rs`, `proxy/`), peer-supplied text such as the User-Name, NAS-Identifier, realm and RadSec certificate names is escaped and limited to 512 bytes per value (a cut value ends in `...[truncated]`), so a newline or terminal escape in it cannot forge or split a log line. Structured fields there are also quoted (`username="alice"`), so a space or `=` cannot forge a second field; log parsers that match the unquoted `username=alice` need updating. `error` fields in the EAP handler are escaped but have no length limit.
+- ⚠️ **Log output not covered.** The management API logs the client certificate CN of a denied request, and TLS handshake errors, unescaped: issue management client certificates only from a CA that controls the CN. The LDAP, PostgreSQL and accounting modules escape peer text but do not quote it, so a value cannot split a line but can look like an extra `key=value` field.
 - ⚠️ **EAP-TEAP** (RFC 9930): TLS tunnel and TLV protocol with RFC-correct Crypto-Binding; inner methods producing real keying material are still pending.
 - ✅ **EAP-TEAP authorizes the inner identity** *(unreleased)*: attribute lookup, policy, audit and the Access-Accept User-Name use the identity that authenticated inside the tunnel, never an unauthenticated outer name. With a named outer identity the inner identity must equal it; an anonymous-form name (`@realm`, `anonymous@realm`) is never itself authenticated or authorized, even if a user record carries it, so a policy rule keyed on `@realm` does not match TEAP users. A refused inner identity fails like a wrong password (one SHA-384 comparison, same Result TLV), and reject lines never name the inner identity or certificate values.
 - ✅ **EAP-TEAP Phase 1 certificate bound to the inner identity** *(unreleased)*: with `require_client_cert` (from `eap.teap_tls`, or `eap.tls` when `teap_tls` is absent), or whenever the peer presents a certificate, the certificate must name the inner identity under the EAP-TLS SubjectAltName/CN rules. The check runs before the Crypto-Binding Request and whatever the password result, and a failure ends with Result=Failure and no MSK. A machine certificate paired with a user password is therefore rejected; certificate-only TEAP is not supported.
@@ -671,7 +674,7 @@ The LDAP/Active Directory handler (`LdapAuthHandler`, selected with `auth_backen
 - ⚠️ Residual risks: the directory certificate is not checked for revocation; the negotiated TLS parameters are not checked after the handshake (ldap3 owns the stream; the offered-only parameter set is the control); directory certificates are classical (RSA/ECDSA).
 - ⚠️ `allow_cleartext_bind` accepts any host, not only loopback; user Binds open a connection and TLS handshake each, outside `max_connections`.
 - ⚠️ The authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see). For library embedders only, the attribute cache is keyed by the raw User-Name and read on any Accept for that name; the binary refuses EAP with LDAP, so it cannot reach that case.
-- ⚠️ serde and ldap3 buffers holding the bind password are not zeroized, and neither are the environment value and intermediate string of `${VAR}` expansion (`TODO(gap)` in `BindPassword::expand_env`); `Config::to_file` writes `bind_password` in plaintext. Supply it as `${LDAP_BIND_PASSWORD}` from a Kubernetes Secret *(unreleased)*.
+- ⚠️ ldap3's buffers holding the bind password are not zeroized (see [Secrets and Key Material in Memory](#secrets-and-key-material-in-memory)); `Config::to_file` writes `bind_password` in plaintext. Supply it as `${LDAP_BIND_PASSWORD}` from a Kubernetes Secret *(unreleased)*.
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--partial) for the full list.
 
@@ -712,17 +715,48 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends-
 - ⚠️ **Availability**: a hung `sync_data` or a black-holed database connection has no client-side timeout (PostgreSQL statements are bounded at 5 s and pool acquisition by `acquire_timeout_secs`); waiting accounting requests share a NAS's UDP in-flight slots with its Access-Requests. On Kubernetes the accounting file is per pod, capped by the `logs` volume's `sizeLimit` and lost with the pod.
 - ⚠️ Status-Server is still answered while the accounting store fails (deliberate; authentication still works).
 
+## Secrets and Key Material in Memory
+
+*(unreleased)* Secrets are held in types that overwrite their memory when dropped (`zeroize`). This shortens the time a secret can be recovered from freed memory; it does not remove every copy.
+
+**Wiped on drop:**
+
+- ✅ **Configuration**: the file text, shared secrets (server, client and home server), user passwords, the LDAP bind password, the PostgreSQL passwords, and the values read and built by `${VAR}` expansion.
+- ✅ **Per request**: the client secret, decrypted User-Password, MS-MPPE and Tunnel-Password values, their keystreams and MD5 inputs, and HMAC state.
+- ✅ **EAP keys**: TLS exporter output, MSK and EMSK, and the EAP-TEAP key schedule (IMSK, IMCK, S-IMCK, CMK).
+- ✅ **TLS private keys** (EAP, RadSec listener and client, management API): the file text and decoded key that this server owns. rustls wipes the copy it is given.
+
+**Not shown in output:**
+
+- ✅ `Debug` output of the configuration redacts every secret.
+- ✅ Errors from loading TLS certificate, key and CA files never contain file content. Before this change, a key file that had lost its line breaks put the whole key in the error text; for EAP that error was logged. If an older version logged such an error, treat that key as compromised and replace it.
+
+**Not wiped:**
+
+- ⚠️ **Private keys are not completely wiped.** The PEM decoder (`rustls-pki-types`) frees its base64 copy of the key unwiped on every load. A certificate or CA file that also contains a key leaves the same copy, so keep keys in separate files.
+- ⚠️ `${VAR}` values stay in the process environment.
+- ⚠️ Library internals: serde_json's buffer for values with JSON escapes, state inside the `md5` crate, parts of the HMAC state on the stack, sqlx's password copy and SCRAM keys, ldap3's request buffers, and rustls's plaintext buffer.
+- ⚠️ The peer's EAP-TEAP password in the parsed inner TLV.
+- ⚠️ Packet and reply buffers, including cached replies. On RadSec hops the passwords and MS-MPPE keys in them are encrypted only under the public `"radsec"` secret, so they are close to cleartext.
+- ⚠️ Stored password verifiers read from PostgreSQL, the request-cache digest, and copies the compiler leaves on the stack.
+- ⚠️ A key or configuration read from a pipe can leave parts behind while the read buffer grows; use regular files. A key file configured as a CRL is refused, but not wiped.
+- ⚠️ Core dumps and swap are not prevented by the server. Disable core dumps and use no swap, or encrypted swap, on the host.
+
+The evidence is compile-time type assertions and code review. No test in the suite observes memory being wiped at run time.
+
 ## Future Enhancements
 
 Remaining security work:
 
 1. **RadSec**: DTLS transport, certificate hot-rotation and pinning, proxying under the inbound RadSec listener, Identifier rewriting on the proxy's upstream hop
-2. **EAP**: EAP-TEAP inner methods with real IMSK; certificate-only EAP-TEAP and machine-certificate + user-password chaining (Identity-Type Machine, several Peer-Ids); Chargeable-User-Identity (RFC 4372) for anonymous NAIs; escaping the remaining `username` log fields in the EAP handler and the server's authentication lines
+2. **EAP**: EAP-TEAP inner methods with real IMSK; certificate-only EAP-TEAP and machine-certificate + user-password chaining (Identity-Type Machine, several Peer-Ids); Chargeable-User-Identity (RFC 4372) for anonymous NAIs
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
 5. **LDAP**: authorization (group or entry lookup) for EAP-TLS identities, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
 6. **PostgreSQL**: checking EAP-TLS certificate identities against the `users` table, a FIPS build (aws-lc-rs `fips`) so that PBKDF2 and TLS run in the validated module, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
 7. **Accounting**: NAS identity from NAS-IP-Address / NAS-Identifier and sessions keyed per NAS, Acct-Delay-Time-aware event times, Accounting-On closing stale sessions, an Event-Timestamp freshness window, an ingest-only PostgreSQL role with retention by a separate role, an owner check on the accounting file's parent, client-side store timeouts, and tamper-evident (HMAC-SHA-384 chained) file records
+8. **Logging**: escape the certificate CN and TLS handshake error in the management API logs, and quote the peer-supplied log fields of the LDAP, PostgreSQL and accounting modules (CWE-117)
+9. **Secrets in memory**: wipe the PEM decoder's copy of private keys, the parsed EAP-TEAP TLVs and packet buffers, replace the `md5` crate with `md-5`, and read secrets from files instead of the environment
 
 ## Security Checklist
 
@@ -744,6 +778,8 @@ Before deploying to production:
 - [ ] Network isolation or VPN
 - [ ] File permissions on config (chmod 600)
 - [ ] No secrets in version control
+- [ ] Private keys in their own files, not combined with certificates or CA bundles
+- [ ] Core dumps disabled, and swap disabled or encrypted, on the server host
 - [ ] Strong password policy
 - [ ] Account lockout implemented
 - [ ] Comprehensive logging enabled (`log_level: "info"`)

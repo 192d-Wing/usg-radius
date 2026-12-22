@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A PEM file that lost its line breaks no longer puts the private key in
+  the error and the log (CWE-532, CWE-209).** When a key file, or a
+  certificate or CA file that also holds a key, had its line breaks removed
+  (for example by a secret template or an environment variable), the PEM
+  parser's error quoted the offending line, which could be the whole private
+  key, as decimal octets. Startup then failed and wrote that error to the
+  log. All certificate, key and CA loads for EAP, RadSec, the management
+  API, LDAP and PostgreSQL now report the new `PemError`, which carries no
+  file content and suggests the missing line breaks. **Search the logs of
+  earlier versions (0.8.0 to 0.13.0 use the same parser) for
+  `missing section end marker: [` or `illegal section start: [`, and if a
+  match came from a file that holds a private key, treat that key as
+  exposed: replace it, revoke its certificate and purge the log copies.**
+- **`{:?}` of the config structs no longer prints shared secrets and user
+  passwords (CWE-532).** `Config`, `Client`, `User` and `HomeServerConfig`
+  hold them in the new `SecretString`, whose `Debug` prints
+  `SecretString(<redacted>)`. No log statement in the server is known to
+  have printed these structs; this protects embedders and future code.
+- **Secrets, key buffers and derived keys are wiped when dropped (CWE-226).**
+  This covers the config file text, `${VAR}` values and their expansion,
+  shared secrets and user passwords in the config and at run time, decrypted
+  User-Password and Tunnel-Password values, MS-MPPE keys, EAP-TLS and TEAP
+  keys (MSK, EMSK, IMCK, CMK), the PostgreSQL password-cache key, and the
+  file and DER buffers of TLS private keys that this code owns. The SHA-2
+  and `md-5` hash states are wiped through the crates' `zeroize` feature.
+  Wiping is not complete. In particular, the PEM decoder (rustls-pki-types)
+  frees its own base64 copy of a private key unwiped on every load. Copies
+  also remain in the process environment, in `serde_json`, `sqlx`, `ldap3`
+  and `md5` 0.8 internals, in the parsed TEAP password TLV and in RadSec
+  packet buffers. Core dumps and swap are not controlled, so restrict access
+  to both.
+- **In-memory `users` passwords are compared in constant time (CWE-208).**
+  `SimpleAuthHandler::authenticate` used `==`; it now uses
+  `constant_time_eq`. The length of the stored password is still observable.
+
 - **Config parse errors no longer echo the offending value.** A type error
   in the config file (for example a secret written as an unquoted number)
   used to be reported with serde's message, which quotes the value, on
@@ -422,7 +457,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a crafted identity cannot forge log lines. Reject lines carry only a
   static reason code (`san_mismatch`, `cn_mismatch`, `anonymous_no_peer_id`,
   ...) and the escaped User-Name; certificate SAN values and CNs are never
-  logged. Other `username` fields in `eap_auth.rs` are not yet escaped.
+  logged. The remaining peer-supplied fields in `eap_auth.rs` and
+  `server.rs` are covered by the RADIUS, EAP, RadSec and proxy entry below.
 - **EAP-TEAP authorizes the identity that authenticated, never the outer
   User-Name (RFC 9930 §3.7, §8.4.1).** TEAP used to look up the password for
   the outer User-Name, return no authorized identity, and let attribute
@@ -520,6 +556,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters in them could forge or split log lines. They are now written
   escaped. A realm that matches no rule because it is not printable ASCII
   (see *Changed*) is logged by its length only.
+- **Peer-supplied text in the RADIUS, EAP, RadSec and proxy logs is escaped
+  and bounded (CWE-117).** Several log lines in `server.rs`, `eap_auth.rs`,
+  `radsec.rs` and `proxy/` still wrote the User-Name, the NAS-Identifier, a
+  RadSec client certificate's CN or TLS error text as received, so a line
+  break or terminal escape in it could forge or split a log line. These
+  values now go through one shared escaper (`log_escape.rs`), which limits
+  each to 512 bytes and marks a cut value with `...[truncated]`. Structured
+  fields are also quoted, so a space or `=` in a User-Name cannot pass for
+  another field; see *Changed* for the format. Not covered yet: the
+  management API still logs a client certificate's CN and TLS handshake
+  errors unescaped, and the LDAP, PostgreSQL and accounting-store fields
+  are escaped but not quoted.
 
 ### Added
 
@@ -876,12 +924,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REALM\`) was stripped to an empty string, which RFC 2865 §5.1 forbids
   and home servers reject. Such a User-Name is now forwarded unchanged.
   `anonymous@realm` is still stripped to `anonymous`.
+- **`radius-server` is clippy-clean without default features.** `cargo
+  clippy -p radius-server --no-default-features -- -D warnings` failed on
+  items that only the `tls` or `observability` builds use. They are now
+  gated or annotated for those features, with no change in behaviour, and
+  the CI clippy job runs this command as well.
 - **The `eduroam` rule in `examples/proxy_config.json` could never match.**
   Its regex `^.*@.*\.edu$` required an `@`, but rules are matched against
   the realm, which never contains one. It is now `^.*\.edu$`.
 
 ### Changed
 
+- **Peer-supplied log fields are now always quoted (breaking for log
+  parsers).** In the RADIUS, EAP and proxy log lines a structured field
+  such as `username`, `realm`, `session_id`, `authorized_identity` or
+  `reason` is written as `username="alice"`, where many lines used to write
+  `username=alice`. The proxy's `Routing request` line logs `realm=""`
+  instead of `realm=None` when the User-Name has no realm, and
+  `realm="example.com"` instead of `realm=Some("example.com")` when it has
+  one. Update any parser, alert or SIEM rule that matches the old forms.
+- **Secret-bearing Rust types and PEM errors changed (breaking for users of
+  the `radius-proto` and `radius-server` crates only).** No config key,
+  accepted config value or wire output changes.
+  - `radius-server`: `Config::secret`, `Client::secret`, `User::password` and
+    `HomeServerConfig::secret` are `SecretString` instead of `String`
+    (build with `.into()`, read with `.expose()`). `ServerConfig::secret`,
+    `HomeServer::secret`, `ProxyCacheEntry::client_secret` and the `msk` of
+    `AuthResult` hold `Zeroizing<Vec<u8>>`.
+  - `radius-proto`: `decrypt_user_password`, `mppe::decrypt_key`,
+    `tunnel_password::decrypt`, `eap_tls::derive_keys`,
+    `eap_tls::load_private_key_from_pem`,
+    `EapTlsServer::export_keying_material`, `EapTeapServer::get_msk`, and the
+    TEAP `TeapHash::hmac` and `CryptoBinding` derivation functions return
+    `Zeroizing` values. The secret fields of `MppeKeys`, `TunnelPassword`,
+    `EapTlsContext` and `CryptoBinding` are `Zeroizing` too.
+  - `tls_certs::load_cert_chain` and `load_private_key`, and the `Pem`
+    variants of `RadSecError`, `RadsecClientError`, `RootStoreError`,
+    `ClientVerifierError` and `ServerVerifierError`, carry
+    `radius_proto::pem::PemError` instead of `rustls::pki_types::pem::Error`;
+    `load_private_key` returns `Zeroizing<PrivateKeyDer>`. An EAP
+    certificate, key or CA path that opens but cannot be read, such as a
+    directory, is now `EapError::IoError` instead of `CertificateError`.
+  - New: `config::SecretString`, `radius_proto::pem` (feature `tls`) and a
+    public `auth::constant_time_eq`. `zeroize` is now a mandatory dependency
+    of radius-proto, no longer only with `tls`; it was already in the
+    lockfile.
 - **`accounting_log_path` and `accounting_database` are refused unless
   `accounting_backend` selects them (breaking for configs that set
   either).** Both keys used to be accepted and ignored. A file that sets
@@ -1281,8 +1368,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `EapAuthHandler::{configure_teap_with_client_auth,
   set_teap_allow_anonymous_identity}`. `configure_teap_with_server_config`
   keeps its signature and registers no client certificate requirement.
-  radius-proto's `tls` feature now depends on `zeroize` (already in the
-  lockfile).
 
 ### Deprecated
 

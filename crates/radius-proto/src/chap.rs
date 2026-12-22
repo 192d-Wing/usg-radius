@@ -5,6 +5,8 @@
 //! CHAP provides more security than PAP by not sending the password in clear text.
 //! Instead, it sends a challenge and a hash of the challenge combined with the password.
 
+use zeroize::Zeroizing;
+
 /// CHAP response structure
 ///
 /// A CHAP response consists of:
@@ -91,12 +93,13 @@ impl ChapChallenge {
 /// # Returns
 /// The expected CHAP response (16 bytes MD5 hash)
 pub fn compute_chap_response(ident: u8, password: &str, challenge: &[u8]) -> [u8; 16] {
-    let mut data = Vec::new();
+    // Holds the password: wiped on drop, sized once so it never reallocates.
+    let mut data = Zeroizing::new(Vec::with_capacity(1 + password.len() + challenge.len()));
     data.push(ident);
     data.extend_from_slice(password.as_bytes());
     data.extend_from_slice(challenge);
 
-    let digest = md5::compute(&data);
+    let digest = md5::compute(data.as_slice());
     let mut response = [0u8; 16];
     response.copy_from_slice(&digest.0);
     response
@@ -348,5 +351,35 @@ mod tests {
         // The underlying comparison also rejects a length mismatch.
         assert!(!crate::auth::constant_time_eq(&[0u8; 16], &[0u8; 15]));
         assert!(!crate::auth::constant_time_eq(&[0u8; 16], &[0u8; 17]));
+    }
+
+    /// RFC 2865 §5.3 (CHAP) and RFC 3748 §5.4 (EAP-MD5): the response is
+    /// `MD5(Identifier + password + challenge)`, computed here with the
+    /// RustCrypto MD5 instead of the `md5` crate.
+    #[test]
+    fn chap_and_eap_md5_responses_match_the_formula() {
+        use md5_digest::{Digest, Md5};
+        for (password_len, challenge_len) in [(0usize, 16usize), (1, 1), (40, 16), (128, 200)] {
+            let ident: u8 = rand::random();
+            let password: String = (0..password_len)
+                .map(|_| char::from(b'a' + rand::random::<u8>() % 26))
+                .collect();
+            let challenge: Vec<u8> = (0..challenge_len).map(|_| rand::random()).collect();
+            let expected: [u8; 16] = Md5::new()
+                .chain_update([ident])
+                .chain_update(&password)
+                .chain_update(&challenge)
+                .finalize()
+                .into();
+            assert!(
+                compute_chap_response(ident, &password, &challenge) == expected,
+                "CHAP response differs from the formula"
+            );
+            assert!(
+                crate::eap::eap_md5::compute_response_hash(ident, &password, &challenge)
+                    == expected,
+                "EAP-MD5 response differs from the formula"
+            );
+        }
     }
 }

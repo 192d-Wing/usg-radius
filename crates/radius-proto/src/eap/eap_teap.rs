@@ -54,6 +54,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 // Cryptographic imports for Crypto-Binding
+use hmac::digest::FixedOutput;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Sha256, Sha384};
 
@@ -841,21 +842,23 @@ impl TeapHash {
         }
     }
 
-    /// HMAC over the concatenation of `parts`.
-    pub fn hmac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    /// HMAC over the concatenation of `parts`, wiped on drop.
+    pub fn hmac(self, key: &[u8], parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
         macro_rules! hmac_with {
-            ($digest:ty) => {{
+            ($digest:ty, $length:literal) => {{
                 let mut mac =
                     Hmac::<$digest>::new_from_slice(key).expect("HMAC accepts a key of any length");
                 for part in parts {
                     mac.update(part);
                 }
-                mac.finalize().into_bytes().to_vec()
+                let mut tag = Zeroizing::new([0u8; $length]);
+                mac.finalize_into((&mut *tag).into());
+                Zeroizing::new(tag.to_vec())
             }};
         }
         match self {
-            Self::Sha256 => hmac_with!(Sha256),
-            Self::Sha384 => hmac_with!(Sha384),
+            Self::Sha256 => hmac_with!(Sha256, 32),
+            Self::Sha384 => hmac_with!(Sha384, 48),
         }
     }
 }
@@ -869,9 +872,9 @@ pub struct CryptoBinding {
     /// Hash of the negotiated TLS cipher suite
     pub hash: TeapHash,
     /// IMCK[j] (60 octets)
-    pub imck: Vec<u8>,
+    pub imck: Zeroizing<Vec<u8>>,
     /// CMK[j] (20 octets), the last 20 octets of IMCK[j]
-    pub cmk: Vec<u8>,
+    pub cmk: Zeroizing<Vec<u8>>,
     /// Server nonce of the Binding Request (LSB of the last octet is 0)
     pub server_nonce: [u8; 32],
     /// Peer nonce from the Binding Response
@@ -915,7 +918,7 @@ impl CryptoBinding {
     ///
     /// with `S-IMCK[0] = session_key_seed`. `imsk` is 32 zero octets when the
     /// inner method yields no MSK or EMSK (§6.2.1, Basic-Password-Auth).
-    pub fn derive_imck(hash: TeapHash, prev_s_imck: &[u8], imsk: &[u8]) -> Vec<u8> {
+    pub fn derive_imck(hash: TeapHash, prev_s_imck: &[u8], imsk: &[u8]) -> Zeroizing<Vec<u8>> {
         Self::tls_prf(
             hash,
             prev_s_imck,
@@ -927,8 +930,8 @@ impl CryptoBinding {
 
     /// CMK[j]: the last 20 octets of IMCK[j] (§6.2.2); S-IMCK[j] is the first
     /// 40, so the two never overlap.
-    pub fn derive_cmk(imck: &[u8]) -> Vec<u8> {
-        imck[Self::S_IMCK_LENGTH..Self::S_IMCK_LENGTH + Self::CMK_LENGTH].to_vec()
+    pub fn derive_cmk(imck: &[u8]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(imck[Self::S_IMCK_LENGTH..Self::S_IMCK_LENGTH + Self::CMK_LENGTH].to_vec())
     }
 
     /// S-IMCK[j] — the first 40 octets of IMCK[j] (§6.2.2), the secret the
@@ -946,12 +949,14 @@ impl CryptoBinding {
         label: &[u8],
         seed: &[u8],
         length: usize,
-    ) -> Vec<u8> {
-        let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    ) -> Zeroizing<Vec<u8>> {
+        // The seed of the IMCK derivation is the IMSK.
+        let mut label_seed = Zeroizing::new(Vec::with_capacity(label.len() + seed.len()));
         label_seed.extend_from_slice(label);
         label_seed.extend_from_slice(seed);
 
-        let mut output = Vec::with_capacity(length + 48);
+        // Room for whole blocks, so that it never reallocates.
+        let mut output = Zeroizing::new(Vec::with_capacity(length + 48));
         let mut a = hash.hmac(secret, &[&label_seed]); // A(1)
         while output.len() < length {
             output.extend_from_slice(&hash.hmac(secret, &[&a, &label_seed]));
@@ -962,13 +967,18 @@ impl CryptoBinding {
     }
 
     /// `P_SHA256` (RFC 5246 §5), pinned by a published vector in the tests.
-    pub fn tls_prf_sha256(secret: &[u8], label: &[u8], seed: &[u8], length: usize) -> Vec<u8> {
+    pub fn tls_prf_sha256(
+        secret: &[u8],
+        label: &[u8],
+        seed: &[u8],
+        length: usize,
+    ) -> Zeroizing<Vec<u8>> {
         Self::tls_prf(TeapHash::Sha256, secret, label, seed, length)
     }
 
     /// EAP MSK of the TEAP conversation (§6.4):
     /// `MSK = first 64 octets of TLS-PRF(S-IMCK[n], "Session Key Generating Function")`.
-    pub fn derive_msk(&self) -> Vec<u8> {
+    pub fn derive_msk(&self) -> Zeroizing<Vec<u8>> {
         Self::tls_prf(
             self.hash,
             self.s_imck(),
@@ -980,7 +990,7 @@ impl CryptoBinding {
 
     /// EAP EMSK of the TEAP conversation (§6.4):
     /// `EMSK = first 64 octets of TLS-PRF(S-IMCK[n], "Extended Session Key Generating Function")`.
-    pub fn derive_emsk(&self) -> Vec<u8> {
+    pub fn derive_emsk(&self) -> Zeroizing<Vec<u8>> {
         Self::tls_prf(
             self.hash,
             self.s_imck(),
@@ -1143,7 +1153,7 @@ pub struct EapTeapServer {
     /// invoking the TLS keying-material exporter. This lets unit tests drive
     /// the crypto-binding flow without completing a real TLS handshake.
     #[cfg(test)]
-    test_session_key_seed: Option<Vec<u8>>,
+    test_session_key_seed: Option<Zeroizing<Vec<u8>>>,
 
     /// When set, the hash used instead of the negotiated cipher suite's.
     #[cfg(test)]
@@ -1290,7 +1300,7 @@ impl EapTeapServer {
     /// Crypto-Binding Response verified, and the peer answered the server's
     /// Result=Success with a Result=Success of its own; a failed, unbound or
     /// unacknowledged conversation yields no keying material.
-    pub fn get_msk(&self) -> Option<Vec<u8>> {
+    pub fn get_msk(&self) -> Option<Zeroizing<Vec<u8>>> {
         if !self.authenticated() {
             return None;
         }
@@ -1404,7 +1414,7 @@ impl EapTeapServer {
     /// Derive `session_key_seed` = S-IMCK[0] (RFC 9930 §6.1): the RFC 5705
     /// exporter with label `"EXPORTER: teap session key seed"`, no context,
     /// 40 octets.
-    fn derive_session_key_seed(&mut self) -> Result<Vec<u8>, EapError> {
+    fn derive_session_key_seed(&mut self) -> Result<Zeroizing<Vec<u8>>, EapError> {
         #[cfg(test)]
         if let Some(ref seed) = self.test_session_key_seed {
             return Ok(seed.clone());
@@ -1419,11 +1429,11 @@ impl EapTeapServer {
     /// IMSK[j] of the inner method (RFC 9930 §6.2.1): the method's own IMSK
     /// when it derives keying material, otherwise 32 zero octets
     /// (Basic-Password-Auth, EAP-MD5).
-    fn get_inner_imsk(&self) -> Vec<u8> {
+    fn get_inner_imsk(&self) -> Zeroizing<Vec<u8>> {
         self.inner_method
             .as_ref()
             .and_then(|h| h.get_imsk())
-            .unwrap_or_else(|| vec![0u8; CryptoBinding::IMSK_LENGTH])
+            .unwrap_or_else(|| Zeroizing::new(vec![0u8; CryptoBinding::IMSK_LENGTH]))
     }
 
     /// Build the Crypto-Binding Request (RFC 9930 §4.2.13 / §6.3) for the
@@ -1605,8 +1615,9 @@ impl EapTeapServer {
     ///
     /// Feeds the TLS records to rustls in a loop (rustls bounds how much
     /// undecrypted data it buffers per call), decrypts them, and returns the
-    /// plaintext application data (TLVs).
-    fn decrypt_tls_data(&mut self, encrypted: &[u8]) -> Result<Vec<u8>, EapError> {
+    /// plaintext application data (TLVs), which can hold the peer's password and
+    /// is wiped on drop.
+    fn decrypt_tls_data(&mut self, encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>, EapError> {
         use std::io::{Cursor, Read};
 
         // Get mutable access to TLS connection
@@ -1627,14 +1638,20 @@ impl EapTeapServer {
                 .map_err(|e| EapError::TlsError(format!("Failed to process TLS packets: {}", e)))?;
         }
 
-        // Read decrypted application data. rustls reports `WouldBlock` once
-        // the buffered plaintext is drained on an open connection.
-        let mut plaintext = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match conn.reader().read(&mut chunk) {
+        // Read decrypted application data into a buffer of exactly the size
+        // rustls has pending, so that no unwiped copy is left by growth.
+        // rustls reports `WouldBlock` once the buffered plaintext is drained
+        // on an open connection.
+        let pending = conn
+            .process_new_packets()
+            .map_err(|e| EapError::TlsError(format!("Failed to process TLS packets: {}", e)))?
+            .plaintext_bytes_to_read();
+        let mut plaintext = Zeroizing::new(vec![0u8; pending]);
+        let mut filled = 0;
+        while filled < pending {
+            match conn.reader().read(&mut plaintext[filled..]) {
                 Ok(0) => break,
-                Ok(n) => plaintext.extend_from_slice(&chunk[..n]),
+                Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
                     return Err(EapError::TlsError(format!(
@@ -1644,6 +1661,7 @@ impl EapTeapServer {
                 }
             }
         }
+        plaintext.truncate(filled);
 
         Ok(plaintext)
     }
@@ -1905,7 +1923,7 @@ pub trait InnerMethodHandler: Send + Sync {
     /// an all-zero IMSK for binding. Methods that derive an MSK
     /// (e.g. EAP-MSCHAPv2, EAP-TLS-as-inner) should return the first 32
     /// octets of that MSK.
-    fn get_imsk(&self) -> Option<Vec<u8>> {
+    fn get_imsk(&self) -> Option<Zeroizing<Vec<u8>>> {
         None
     }
 }
@@ -1925,21 +1943,31 @@ thread_local! {
 /// the supplied password has the stored password's length. Both sides are
 /// hashed with SHA-384 (CNSA 2.0) first; the two 48-octet digests always
 /// have equal length, so the comparison always runs over all 48 octets.
-/// SHA-384 is used here only to normalise the length before comparison,
-/// not for storage or key derivation. Residual: SHA-384 time grows per
+/// A fast, unsalted hash is acceptable because SHA-384 only normalises the
+/// length here: it is not password storage or key derivation, the digests
+/// live for this one comparison, are never stored or sent, and are wiped on
+/// drop. Revisit this if they are ever kept or compared elsewhere. Residual: SHA-384 time grows per
 /// 128-octet block, so lengths leak only at that granularity (every
 /// password under 112 octets hashes in a single compression).
 fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
     use sha2::Digest;
     #[cfg(test)]
     PASSWORD_COMPARISONS.with(|c| c.set(c.get() + 1));
-    let supplied_digest = Sha384::digest(supplied);
-    let expected_digest = Sha384::digest(expected);
-    constant_time_eq(&supplied_digest, &expected_digest)
+    // Unsalted password digests are as sensitive as the passwords: hash
+    // straight into wiped storage.
+    let digest = |password: &[u8]| {
+        let mut out = Zeroizing::new([0u8; 48]);
+        let mut hasher = Sha384::new();
+        hasher.update(password);
+        FixedOutput::finalize_into(hasher, (&mut *out).into());
+        out
+    };
+    constant_time_eq(digest(supplied).as_slice(), digest(expected).as_slice())
 }
 
 /// Looks up the stored cleartext password for an inner username; `None`
 /// refuses the identity (unknown user, or rejected by the caller's policy).
+/// The returned `String` is moved into [`Zeroizing`] at once.
 /// See [`BasicPasswordAuthHandler::with_password_lookup`].
 ///
 /// The lookup runs inside [`EapTeapServer::process_client_message`]; the
@@ -1965,8 +1993,8 @@ pub type PasswordLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub struct BasicPasswordAuthHandler {
     /// Expected username
     expected_username: Option<String>,
-    /// Expected password
-    expected_password: Option<String>,
+    /// Expected password, wiped on drop
+    expected_password: Option<Zeroizing<String>>,
     /// Password lookup for the username the peer sends (see
     /// [`Self::with_password_lookup`]); taken on first use, so it runs at
     /// most once per conversation.
@@ -1989,7 +2017,7 @@ impl BasicPasswordAuthHandler {
     pub fn new(expected_username: String, expected_password: String) -> Self {
         Self {
             expected_username: Some(expected_username),
-            expected_password: Some(expected_password),
+            expected_password: Some(Zeroizing::new(expected_password)),
             password_lookup: None,
             username: None,
             complete: false,
@@ -2065,7 +2093,7 @@ impl BasicPasswordAuthHandler {
         }
         (
             self.expected_username.clone(),
-            self.expected_password.clone().map(Zeroizing::new),
+            self.expected_password.clone(),
         )
     }
 
@@ -2218,8 +2246,8 @@ pub struct EapPayloadHandler {
     /// Expected username for authentication
     expected_username: String,
     /// Expected password for authentication. Never logged or Debug-printed
-    /// (the type derives no `Debug`).
-    expected_password: String,
+    /// (the type derives no `Debug`); wiped on drop.
+    expected_password: Zeroizing<String>,
     /// Current inner EAP state
     inner_state: InnerEapState,
     /// Last identifier used
@@ -2277,7 +2305,7 @@ impl EapPayloadHandler {
     pub fn new(expected_username: String, expected_password: String) -> Self {
         Self {
             expected_username,
-            expected_password,
+            expected_password: Zeroizing::new(expected_password),
             inner_state: InnerEapState::Initial,
             last_identifier: 0,
             authenticated_identity: None,
@@ -3460,7 +3488,7 @@ mod tests {
     fn phase2_server(inner: Box<dyn InnerMethodHandler>) -> EapTeapServer {
         let mut server = EapTeapServer::with_inner_method(test_config(), inner);
         server.initialize_connection().unwrap();
-        server.test_session_key_seed = Some(unhex(SHA256_SESSION_KEY_SEED));
+        server.test_session_key_seed = Some(Zeroizing::new(unhex(SHA256_SESSION_KEY_SEED)));
         server.test_hash = Some(TeapHash::Sha256);
         server.test_plaintext = true;
         server.peer_version = Some(TEAP_VERSION);
@@ -3955,6 +3983,84 @@ mod tests {
         server.process_result_ack(&answer).unwrap();
         assert!(server.is_complete());
         assert!(server.get_msk().is_some());
+    }
+
+    /// Inner data spanning several TLS records comes back whole and in order.
+    #[test]
+    fn decrypt_tls_data_returns_every_record() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc as StdArc;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let mut client = rustls::ClientConnection::new(
+            StdArc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ),
+            "localhost".try_into().unwrap(),
+        )
+        .unwrap();
+
+        let mut server = EapTeapServer::new(StdArc::new(config));
+        server.initialize_connection().unwrap();
+        while client.is_handshaking() || client.wants_write() {
+            let conn = server.tls_server.get_connection_mut().unwrap();
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut wire = wire.as_slice();
+            while !wire.is_empty() {
+                conn.read_tls(&mut wire).unwrap();
+                conn.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut wire).unwrap();
+            }
+            let mut wire = wire.as_slice();
+            while !wire.is_empty() {
+                client.read_tls(&mut wire).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+
+        // Empty, one record, and several records of 1000 octets. (rustls
+        // buffers at most 16 KiB, so a longer message is refused.)
+        for len in [0usize, 1, 1000, 4096, 4097, 12_000] {
+            let sent: Vec<u8> = (0..len).map(|_| rand::random()).collect();
+            for record in sent.chunks(1000) {
+                client.writer().write_all(record).unwrap();
+            }
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let received = server.decrypt_tls_data(&wire).unwrap();
+            assert!(*received == sent, "{len} octets of inner data differ");
+        }
+        // Nothing is left behind.
+        let conn = server.tls_server.get_connection_mut().unwrap();
+        assert!(
+            conn.reader()
+                .read(&mut [0u8; 1])
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 
     #[test]
@@ -4880,35 +4986,54 @@ mod tests {
         assert_eq!(hex::encode(out), expected);
     }
 
+    /// Every key of the TEAP schedule, and the hash state inside the HMAC
+    /// that computes it, wipes on drop. (`Hmac<D>` holds only `D`'s state and
+    /// block buffer, but hmac 0.13.0 does not carry the marker itself.)
+    #[test]
+    fn teap_keys_zeroize_on_drop() {
+        fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        fn assert_zod<T: zeroize::ZeroizeOnDrop>() {}
+        let s_imck0: [u8; 40] = rand::random();
+        let imsk: [u8; 32] = rand::random();
+        let cb = CryptoBinding::new(TeapHash::Sha384, &s_imck0, &imsk);
+        zod(&cb.imck);
+        zod(&cb.cmk);
+        zod(&cb.derive_msk());
+        zod(&cb.derive_emsk());
+        zod(&TeapHash::Sha256.hmac(&s_imck0, &[&imsk]));
+        assert_zod::<Sha256>();
+        assert_zod::<Sha384>();
+    }
+
     #[test]
     fn msk_and_emsk_derive_from_s_imck_with_distinct_labels() {
         let s_imck0: [u8; 40] = rand::random();
         let imsk: [u8; 32] = rand::random();
         let cb = CryptoBinding::new(TeapHash::Sha256, &s_imck0, &imsk);
         assert_eq!(cb.s_imck().len(), CryptoBinding::S_IMCK_LENGTH);
-        assert_eq!(cb.s_imck(), &cb.imck[..40]);
-        assert_eq!(&cb.cmk[..], &cb.imck[40..60]);
+        assert!(cb.s_imck() == &cb.imck[..40], "S-IMCK is not IMCK[..40]");
+        assert!(cb.cmk[..] == cb.imck[40..60], "CMK is not IMCK[40..60]");
 
         let msk = cb.derive_msk();
         let emsk = cb.derive_emsk();
         assert_eq!(msk.len(), 64);
         assert_eq!(emsk.len(), 64);
-        assert_ne!(msk, emsk);
-        assert_eq!(
-            msk,
-            CryptoBinding::tls_prf_sha256(
+        assert!(msk != emsk, "MSK equals EMSK");
+        assert!(
+            msk == CryptoBinding::tls_prf_sha256(
                 &cb.imck[..40],
                 b"Session Key Generating Function",
                 &[],
                 64
-            )
+            ),
+            "MSK is not the TLS PRF output"
         );
         // Different inner keys → different MSK; different hash → different MSK.
         let other_imsk: [u8; 32] = rand::random();
         let other = CryptoBinding::new(TeapHash::Sha256, &s_imck0, &other_imsk);
-        assert_ne!(other.derive_msk(), msk);
+        assert!(other.derive_msk() != msk, "MSK ignores the IMSK");
         let sha384 = CryptoBinding::new(TeapHash::Sha384, &s_imck0, &imsk);
-        assert_ne!(sha384.derive_msk(), msk);
+        assert!(sha384.derive_msk() != msk, "MSK ignores the hash");
     }
 
     /// IMCK[j] is the TLS 1.2 PRF of RFC 5246 §5 (`P_SHA256` here); reference
@@ -4927,7 +5052,10 @@ mod tests {
             "b28ef7509fc65d482b822c35a530a1dfd22b798ba367e7d5ea8136bd4acc6b17\
              bbabbe9d422de41cfdb162f6daae8252fde8ee0a0eeec93d85c45c8c"
         );
-        assert_eq!(CryptoBinding::derive_cmk(&imck), &imck[40..60]);
+        assert!(
+            CryptoBinding::derive_cmk(&imck)[..] == imck[40..60],
+            "CMK is not the last 20 octets of IMCK"
+        );
     }
 
     // ===== Basic-Password-Auth with a password lookup =====

@@ -38,8 +38,6 @@ use std::sync::Arc;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
-#[cfg(feature = "revocation")]
-use rustls::pki_types::pem::PemObject;
 
 use crate::config::RevocationConfig;
 
@@ -88,7 +86,7 @@ pub enum ServerVerifierError {
     #[error("home server CA bundle error: {0}")]
     RootStore(#[from] crate::tls_certs::RootStoreError),
     #[error("home server CA bundle PEM error: {0}")]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    Pem(#[from] crate::tls_certs::PemError),
     #[error("cannot build server certificate verifier: {0}")]
     Build(String),
     #[error("revocation checking: {0}")]
@@ -117,16 +115,16 @@ pub fn build_server_verifier(
         None => Ok(ServerVerifier::WebPki(webpki)),
         #[cfg(feature = "revocation")]
         Some(cfg) => {
-            use rustls::pki_types::CertificateDer;
             use rustls::server::WebPkiClientVerifier;
 
             // The CA certificates anchor the chain the revocation checks walk:
             // CRL and OCSP signatures are trusted only when they chain to one,
             // and they are the OCSP request issuer (a home server rarely sends
             // its issuer as an intermediate).
-            let issuers: Vec<Vec<u8>> = CertificateDer::pem_file_iter(ca_path)?
-                .map(|c| c.map(|c| c.as_ref().to_vec()))
-                .collect::<Result<_, _>>()?;
+            let issuers: Vec<Vec<u8>> = crate::tls_certs::load_cert_chain(ca_path)?
+                .into_iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect();
             // `RevocationCheckingVerifier` wants a `ClientCertVerifier` to wrap;
             // the adapter below never invokes it (WebPKI validation of the
             // *server* certificate is done by `webpki` above, name check

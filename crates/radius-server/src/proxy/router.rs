@@ -2,6 +2,7 @@
 //!
 //! The router determines where to forward RADIUS requests based on realm matching.
 
+use crate::log_escape::LogEscaped;
 use crate::proxy::home_server::HomeServer;
 use crate::proxy::realm::{Realm, extract_realm, is_matchable_realm, strip_realm};
 use radius_proto::Packet;
@@ -92,16 +93,16 @@ impl Router {
         // Extract realm from username
         let realm = extract_realm(&username);
 
-        // `?` (escaped Debug): the User-Name is peer-supplied and may carry
-        // control characters (CWE-117).
+        // The User-Name and its realm are peer-supplied and may carry control
+        // characters, spaces or `=`: escaped, quoted and bounded (CWE-117).
         debug!(
-            username = ?username,
-            realm = ?realm,
+            username = ?LogEscaped(&username),
+            realm = ?LogEscaped(realm.as_deref().unwrap_or_default()),
             "Routing request"
         );
 
         let Some(realm_str) = realm else {
-            debug!(username = ?username, "No realm in username");
+            debug!(username = ?LogEscaped(&username), "No realm in username");
             return self.handle_default_realm();
         };
 
@@ -117,7 +118,7 @@ impl Router {
             Some(configured_realm) => Self::proxy_to(configured_realm, &username, &realm_str),
             None => {
                 warn!(
-                    realm = ?realm_str,
+                    realm = ?LogEscaped(&realm_str),
                     "Realm found but no matching configuration"
                 );
                 self.handle_default_realm()
@@ -128,14 +129,14 @@ impl Router {
     /// Select a home server from the matched realm's pool.
     fn proxy_to(configured_realm: &Realm, username: &str, realm_str: &str) -> RoutingDecision {
         debug!(
-            realm = ?realm_str,
+            realm = ?LogEscaped(realm_str),
             configured_realm = %configured_realm.name,
             "Found matching realm"
         );
 
         let Some(home_server) = configured_realm.pool.select_server() else {
             warn!(
-                realm = ?realm_str,
+                realm = ?LogEscaped(realm_str),
                 pool = %configured_realm.name,
                 "No available servers in pool"
             );
@@ -674,5 +675,87 @@ mod tests {
             router.route_request(&create_test_request(&user)),
             RoutingDecision::Reject
         ));
+    }
+
+    /// CWE-117: the User-Name and the realm parsed from it are logged
+    /// escaped and quoted on the `Routing request` and `No realm in
+    /// username` lines.
+    #[test]
+    fn route_request_logs_escape_username_and_realm() {
+        use crate::log_escape::test_support::{
+            ESCAPED_FORGED, assert_field_escaped_on, capture_logs, forged_value, lines_with,
+        };
+
+        const ROUTING: &str = "Routing request";
+        let router = Router::default();
+        for (prefix, message, fields) in [
+            // The realm parsed from the User-Name is a second forged field.
+            ("a@b", ROUTING, 2),
+            ("a", "No realm in username", 1),
+        ] {
+            let request = create_test_request(&forged_value(prefix));
+            let (decision, log) = capture_logs(|| router.route_request(&request));
+            assert!(matches!(decision, RoutingDecision::Local), "routed locally");
+            assert_field_escaped_on(&log, message, "username");
+            if fields == 2 {
+                assert_field_escaped_on(&log, message, "realm");
+            }
+            assert!(
+                lines_with(&log, message)
+                    .iter()
+                    .all(|l| l.matches(ESCAPED_FORGED).count() == fields),
+                "every peer field on the line is escaped: {message}"
+            );
+        }
+    }
+
+    /// SEC-001: a User-Name and realm carrying a space and `=` stay inside
+    /// their quoted values, so they cannot forge a field on the line.
+    #[test]
+    fn route_request_field_syntax_stays_one_quoted_value() {
+        use crate::log_escape::test_support::{capture_logs, lines_with};
+
+        const FORGED_FIELD: &str = "client=forged";
+        let user = format!("a {FORGED_FIELD}@b {FORGED_FIELD}");
+        let request = create_test_request(&user);
+        let (_, log) = capture_logs(|| Router::default().route_request(&request));
+        let lines = lines_with(&log, "Routing request");
+        assert_eq!(lines.len(), 1);
+        let username = format!("username=\"{user}\"");
+        let realm = format!("realm=\"b {FORGED_FIELD}\"");
+        assert!(lines[0].contains(&username), "one quoted username value");
+        assert!(lines[0].contains(&realm), "one quoted realm value");
+    }
+
+    /// Realm lines past the `is_matchable_realm` gate: a line break cannot
+    /// reach them, a quote can, and it is logged escaped.
+    #[test]
+    fn matchable_realm_logs_escape_quotes() {
+        use crate::log_escape::test_support::{capture_logs, lines_with};
+
+        const NO_SERVER: &str = "No available servers in pool";
+        let down = create_test_pool("down", "down_server");
+        for server in &down.servers {
+            server.mark_down();
+        }
+        let router = Router::new(
+            vec![suffix_realm("down.test", "down.test", down, false)],
+            Some("local".to_string()),
+        );
+        for (user, message) in [
+            ("u@x\"y.other.test", "Realm found but no matching"),
+            ("u@x\"y.down.test", "Found matching realm"),
+            ("u@x\"y.down.test", NO_SERVER),
+        ] {
+            let request = create_test_request(user);
+            let (_, log) = capture_logs(|| router.route_request(&request));
+            let lines = lines_with(&log, message);
+            assert!(!lines.is_empty(), "expected log line missing: {message}");
+            assert!(
+                // Escaped quote inside the quoted (`?LogEscaped`) realm field.
+                lines.iter().all(|l| l.contains(r#"realm="x\"y."#)),
+                "realm not escaped and quoted on its log line: {message}"
+            );
+        }
     }
 }

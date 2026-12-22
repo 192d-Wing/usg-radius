@@ -14,11 +14,14 @@ repository = "https://github.com/192d-Cyberspace-Control-Squadron/usg-radius"
 tokio = { version = "1", features = ["full"] }
 
 # Cryptography
-hmac = "0.13"
-md5-digest = { package = "md-5", version = "0.11" }
+# `zeroize`: hash and HMAC states wipe themselves on drop (they hold the
+# shared secret or a key while they run). It only turns on `digest`'s optional
+# `zeroize` dependency, already in the lock.
+hmac = { version = "0.13", features = ["zeroize"] }
+md5-digest = { package = "md-5", version = "0.11", features = ["zeroize"] }
 md5 = "0.8"
 rand = "0.10"
-sha2 = "0.11"
+sha2 = { version = "0.11", features = ["zeroize"] }
 
 # TLS (for EAP-TLS, EAP-TTLS, PEAP)
 rustls = "0.23"

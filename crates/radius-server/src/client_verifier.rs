@@ -15,10 +15,6 @@
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
-#[cfg_attr(not(feature = "revocation"), allow(unused_imports))]
-use rustls::pki_types::CertificateDer;
-#[cfg(feature = "revocation")]
-use rustls::pki_types::pem::PemObject;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 
@@ -69,7 +65,7 @@ pub enum ClientVerifierError {
     #[error("client CA bundle error: {0}")]
     RootStore(#[from] crate::tls_certs::RootStoreError),
     #[error("client CA bundle PEM error: {0}")]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    Pem(#[from] crate::tls_certs::PemError),
     #[error("cannot build client certificate verifier: {0}")]
     Build(String),
     #[error("revocation checking: {0}")]
@@ -109,9 +105,10 @@ pub fn build_client_verifier(
             // The CA certificates anchor the chain the revocation checks walk:
             // CRL and OCSP signatures are trusted only when they chain to one,
             // and they are the OCSP request issuer (peers rarely send theirs).
-            let issuers: Vec<Vec<u8>> = CertificateDer::pem_file_iter(ca_path)?
-                .map(|c| c.map(|c| c.as_ref().to_vec()))
-                .collect::<Result<_, _>>()?;
+            let issuers: Vec<Vec<u8>> = crate::tls_certs::load_cert_chain(ca_path)?
+                .into_iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect();
             let mut verifier =
                 radius_proto::revocation::RevocationCheckingVerifier::with_webpki_verifier(
                     cfg.to_proto(),
@@ -180,7 +177,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "revocation")]
     use crate::config::{CrlSettings, RevocationFailurePolicy, RevocationMode};
-    use rustls::pki_types::UnixTime;
+    use rustls::pki_types::{CertificateDer, UnixTime};
     use std::io::Write as _;
 
     /// Throwaway PKI: a CA, a client certificate with a known serial that the

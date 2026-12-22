@@ -73,6 +73,9 @@ pub enum LdapError {
 #[serde(transparent)]
 pub struct BindPassword(Zeroizing<String>);
 
+// The only field is `Zeroizing`, so dropping the struct wipes all of it.
+impl zeroize::ZeroizeOnDrop for BindPassword {}
+
 impl BindPassword {
     /// The password, for the Bind request only.
     pub(crate) fn expose(&self) -> &str {
@@ -87,11 +90,8 @@ impl BindPassword {
     /// [`Zeroizing`] storage (the old value is wiped when replaced). A
     /// missing variable is an error naming the variable, never a value.
     pub(crate) fn expand_env(&mut self) -> Result<(), crate::config::ConfigError> {
-        // TODO(gap): as for `DbPassword::expand_env`, the `env::var` value and
-        // the intermediate `String` built by `expand_env_vars` are not
-        // zeroized (the process environment already holds the value).
-        let expanded = Zeroizing::new(crate::config::expand_env_vars(&self.0)?);
-        self.0 = expanded;
+        // The process environment itself still holds the value.
+        self.0 = crate::config::expand_env_vars(&self.0)?;
         Ok(())
     }
 }
@@ -114,16 +114,9 @@ impl From<&str> for BindPassword {
     }
 }
 
-/// Display adapter that escapes control, line-break and format characters
-/// (`\n`, `\r`, ESC, U+202E, ...) in untrusted text placed in log fields, so
-/// a User-Name, DN or directory value cannot forge a log line or hide text.
-pub(crate) struct LogEscaped<'a>(pub(crate) &'a str);
-
-impl fmt::Display for LogEscaped<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0.escape_debug(), f)
-    }
-}
+// The log-field escaper moved to `crate::log_escape`; re-exported so existing
+// `crate::ldap_auth::LogEscaped` callers keep compiling.
+pub(crate) use crate::log_escape::LogEscaped;
 
 /// LDAP authentication handler configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2348,9 +2341,9 @@ mod tests {
         // Config::to_file round-trips the whole configuration.
         let json = serde_json::to_string(&config).unwrap();
         let back: LdapConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            back.bind_password.as_ref().map(BindPassword::expose),
-            Some(pw.as_str())
+        assert!(
+            back.bind_password.as_ref().map(BindPassword::expose) == Some(pw.as_str()),
+            "a different password"
         );
     }
 
@@ -2889,9 +2882,9 @@ mod tests {
                 assert!(!shown.contains(&pw));
                 assert!(shown.contains("BindPassword(<redacted>)"));
             }
-            assert_eq!(
-                config.bind_password.as_ref().map(BindPassword::expose),
-                Some(pw.as_str())
+            assert!(
+                config.bind_password.as_ref().map(BindPassword::expose) == Some(pw.as_str()),
+                "a different password"
             );
         }
     }

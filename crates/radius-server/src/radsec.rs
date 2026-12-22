@@ -37,6 +37,7 @@ use crate::audit::{EventSampler, Sample};
 use crate::cache::RequestCache;
 use crate::coa::{CoaJob, NasRegistry};
 use crate::config::{Config, RadSecConfig};
+use crate::log_escape::LogEscaped;
 use crate::radsec_frame::{FrameError, RADIUS_MAX_LEN, take_frame};
 use crate::ratelimit::{
     RADSEC_CLOSED_ACCOUNTING_NOT_STORED, RADSEC_CLOSED_IDLE, RADSEC_CLOSED_WRITE_TIMEOUT,
@@ -157,7 +158,7 @@ pub enum RadSecError {
     #[error("TLS error: {0}")]
     Tls(#[from] rustls::Error),
     #[error("certificate/key PEM error: {0}")]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    Pem(#[from] crate::tls_certs::PemError),
     #[error("client CA bundle error: {0}")]
     RootStore(#[from] crate::tls_certs::RootStoreError),
     #[error("client certificate verifier: {0}")]
@@ -209,7 +210,7 @@ pub fn build_server_config(cfg: &RadSecConfig) -> Result<Arc<rustls::ServerConfi
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)?;
+        .with_single_cert(certs, key.clone_key())?;
 
     Ok(Arc::new(config))
 }
@@ -316,7 +317,10 @@ async fn serve_with(
             if let Err(e) =
                 handle_connection(stream, peer, acceptor, server_config, registry, limits).await
             {
-                debug!("RadSec connection from {peer} ended: {e}");
+                debug!(
+                    "RadSec connection from {peer} ended: {}",
+                    LogEscaped(&e.to_string())
+                );
             }
         });
     }
@@ -367,7 +371,10 @@ async fn handle_connection(
         nas_identity(leaf, peer)
     };
 
-    debug!("RadSec connection from {peer} established as NAS '{nas_id}' (mTLS verified)");
+    debug!(
+        "RadSec connection from {peer} established as NAS '{}' (mTLS verified)",
+        LogEscaped(&nas_id)
+    );
 
     // Admission is the mTLS handshake (a valid NAS client cert) plus the
     // global and per-peer-IP connection slots taken at accept. Inside the
@@ -635,7 +642,7 @@ async fn dispatch_inbound(
             warn!("RadSec: accounting record not stored; closing the connection (RFC 6613 §2.6.1)");
             return Err(RadSecError::AccountingNotStored);
         }
-        Err(e) => warn!("RadSec request rejected: {e}"),
+        Err(e) => warn!("RadSec request rejected: {}", LogEscaped(&e.to_string())),
     }
     Ok(())
 }
@@ -796,7 +803,9 @@ mod tests {
     use rustls::{ClientConfig, RootCertStore};
 
     use crate::radsec_frame::RADIUS_HEADER_LEN;
-    use crate::test_pki::{TestChain, TestPaths, gen_chain, lenient_server_config};
+    use crate::test_pki::{
+        ChainSpec, TestChain, TestPaths, gen_chain, gen_chain_from, lenient_server_config,
+    };
 
     /// Start `serve` on an ephemeral loopback port with `chain`. Returns the
     /// bound address (and keeps the temp files alive for the test's duration).
@@ -1194,6 +1203,16 @@ mod tests {
         server_config: Arc<ServerConfig>,
         limits: RadSecLimits,
     ) -> (SocketAddr, Arc<NasRegistry>, TestPaths) {
+        start_serve_checking(chain, server_config, limits, None).await
+    }
+
+    /// [`start_serve_with`], checking NAS certificates per `revocation`.
+    async fn start_serve_checking(
+        chain: &TestChain,
+        server_config: Arc<ServerConfig>,
+        limits: RadSecLimits,
+        revocation: Option<crate::config::RevocationConfig>,
+    ) -> (SocketAddr, Arc<NasRegistry>, TestPaths) {
         let paths = chain.write_to_tempdir();
         let cfg = RadSecConfig {
             listen_address: "127.0.0.1".to_string(),
@@ -1201,9 +1220,14 @@ mod tests {
             cert_path: paths.server_cert.clone(),
             key_path: paths.server_key.clone(),
             client_ca_path: paths.ca.clone(),
-            revocation: None,
+            revocation,
         };
-        let acceptor = TlsAcceptor::from(build_server_config(&cfg).unwrap());
+        // On its own thread: with CRL fetching on, this builds a blocking
+        // HTTP client, which must not happen on a runtime thread.
+        let tls_config = std::thread::spawn(move || build_server_config(&cfg).unwrap())
+            .join()
+            .unwrap();
+        let acceptor = TlsAcceptor::from(tls_config);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let registry = NasRegistry::new();
@@ -2473,5 +2497,124 @@ mod tests {
         assert_eq!(l.handshake_timeout, Duration::from_secs(30));
         assert_eq!(l.idle_timeout, Duration::from_secs(300));
         assert_eq!(l.max_connections, 4096);
+    }
+
+    /// CWE-117: the `RadSec request rejected` line carries the
+    /// `ServerError::Validation` text, which embeds the NAS-Identifier the
+    /// peer sent; it is written escaped.
+    #[tokio::test]
+    async fn radsec_rejected_request_log_escapes_nas_identifier() {
+        use crate::log_escape::test_support::{LogCapture, assert_escaped_on, forged_value};
+        use radius_proto::attributes::{Attribute, AttributeType};
+        use radius_proto::auth::generate_request_authenticator;
+        use radius_proto::{Code, Packet};
+
+        const REJECTED: &str = "RadSec request rejected";
+
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| {
+            c.clients = vec![crate::config::Client {
+                address: "127.0.0.1/32".to_string(),
+                // Unused over RadSec (RFC 6614 §2.3 fixes the secret).
+                secret: hex::encode(rand::RngExt::random::<[u8; 16]>(&mut rand::rng())).into(),
+                name: Some("nas".to_string()),
+                enabled: true,
+                nas_identifier: Some("expected-nas".to_string()),
+            }];
+        });
+        let capture = LogCapture::start();
+        let (addr, _registry, _paths) =
+            start_serve_with(&chain, server_config, limits(|_| {})).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+
+        let mut p = Packet::new(Code::AccessRequest, 9, generate_request_authenticator());
+        p.add_attribute(Attribute::string(AttributeType::UserName as u8, "nas-user").unwrap());
+        p.add_attribute(
+            Attribute::string(AttributeType::NasIdentifier as u8, forged_value("n")).unwrap(),
+        );
+        // Never decrypted: the NAS-Identifier check rejects first.
+        p.add_attribute(Attribute::new(AttributeType::UserPassword as u8, vec![0u8; 16]).unwrap());
+        tls.write_all(&p.encode().unwrap()).await.unwrap();
+        tls.flush().await.unwrap();
+
+        assert!(
+            eventually(|| capture.text().contains(REJECTED)).await,
+            "the rejection is logged"
+        );
+        assert_escaped_on(&capture.text(), REJECTED);
+    }
+
+    /// CWE-117: the `established as NAS` line carries the Common Name of the
+    /// NAS certificate, written escaped.
+    #[tokio::test]
+    async fn radsec_established_log_escapes_nas_certificate_cn() {
+        use crate::log_escape::test_support::{LogCapture, assert_escaped_on, forged_value};
+
+        const ESTABLISHED: &str = "established as NAS";
+        let chain = gen_chain_from(&ChainSpec {
+            client_cn: &forged_value("nas"),
+            ..ChainSpec::default()
+        });
+        let capture = LogCapture::start();
+        let (addr, _registry, _paths) =
+            start_serve_with(&chain, limited_server_config(|_| {}), limits(|_| {})).await;
+        let _tls = connect(&chain, addr).await.unwrap();
+        assert!(
+            eventually(|| capture.text().contains(ESTABLISHED)).await,
+            "the connection is logged"
+        );
+        assert_escaped_on(&capture.text(), ESTABLISHED);
+    }
+
+    /// CWE-117: the `RadSec connection ... ended` line carries the TLS error,
+    /// which embeds the CRL Distribution Point URI of the NAS certificate
+    /// when it cannot be used; it is written escaped. The URI does not parse,
+    /// so nothing is fetched.
+    #[cfg(feature = "revocation")]
+    #[tokio::test]
+    async fn radsec_connection_ended_log_escapes_certificate_text() {
+        use crate::config::{CrlSettings, RevocationConfig};
+        use crate::log_escape::test_support::{
+            FORGED, LogCapture, forged_value, has_forged_line, lines_with,
+        };
+
+        const ENDED: &str = " ended: ";
+        let uri = forged_value("crl");
+        let chain = gen_chain_from(&ChainSpec {
+            client_crl_uri: Some(&uri),
+            ..ChainSpec::default()
+        });
+        let revocation = RevocationConfig {
+            crl: CrlSettings {
+                fetch: true,
+                ..CrlSettings::default()
+            },
+            ..RevocationConfig::default()
+        };
+        let capture = LogCapture::start();
+        let (addr, _registry, _paths) = start_serve_checking(
+            &chain,
+            limited_server_config(|_| {}),
+            limits(|_| {}),
+            Some(revocation),
+        )
+        .await;
+        // TLS 1.3: the client may finish before the server refuses it.
+        let _tls = connect(&chain, addr).await;
+        assert!(
+            eventually(|| capture.text().contains(ENDED)).await,
+            "the refused connection is logged"
+        );
+        let log = capture.text();
+        assert!(!has_forged_line(&log, FORGED), "forged log line");
+        // rustls formats the verifier's error with `Debug`, which escapes the
+        // URI once; `LogEscaped` at the call site escapes that text again.
+        let once = LogEscaped(&uri).to_string();
+        let twice = LogEscaped(&once).to_string();
+        let lines = lines_with(&log, ENDED);
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| l.contains(&twice)),
+            "certificate text not escaped on its log line"
+        );
     }
 }

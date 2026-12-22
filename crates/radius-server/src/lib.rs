@@ -57,6 +57,7 @@ pub mod config;
 pub mod eap_auth;
 pub mod health;
 pub mod ldap_auth;
+pub mod log_escape;
 pub mod metrics;
 pub mod mgmt;
 pub mod pg_transport;

@@ -286,7 +286,7 @@ fn describe_connection(label: &str, conn: &crate::pg_transport::PgConnectionConf
 fn users_handler(users: &[User]) -> SimpleAuthHandler {
     let mut handler = SimpleAuthHandler::new();
     for user in users {
-        handler.add_user(&user.username, &user.password);
+        handler.add_user(&user.username, user.password.expose());
         info!(username = %LogEscaped(&user.username), "Added user");
     }
     handler
@@ -376,7 +376,7 @@ mod tests {
         let config = Config {
             users: vec![User {
                 username: "alice".to_string(),
-                password: pw.clone(),
+                password: pw.clone().into(),
                 attributes: Default::default(),
             }],
             ..Config::default()
@@ -489,7 +489,7 @@ mod tests {
         let users = describe(&Config {
             users: vec![User {
                 username: "alice".to_string(),
-                password: pw.clone(),
+                password: pw.clone().into(),
                 attributes: Default::default(),
             }],
             ..Config::default()

@@ -46,18 +46,51 @@ pub(crate) struct TestChain {
     pub crl_der: Vec<u8>,
 }
 
+/// What [`gen_chain_from`] puts in the certificates and the CRL.
+pub(crate) struct ChainSpec<'a> {
+    /// subjectAltName dNSNames of the server certificate, as is.
+    pub server_sans: &'a [&'a str],
+    /// The CRL revokes the server certificate instead of the client's.
+    pub revoke_server: bool,
+    /// Common Name of the client certificate, as is.
+    pub client_cn: &'a str,
+    /// CRL Distribution Point URI of the client certificate, as is.
+    pub client_crl_uri: Option<&'a str>,
+}
+
+impl Default for ChainSpec<'_> {
+    fn default() -> Self {
+        ChainSpec {
+            server_sans: &["localhost"],
+            revoke_server: false,
+            client_cn: "switch-eth0",
+            client_crl_uri: None,
+        }
+    }
+}
+
 /// The default chain: server cert for `localhost`, CRL revoking the client.
 pub(crate) fn gen_chain() -> TestChain {
-    gen_chain_with(&["localhost"], false)
+    gen_chain_from(&ChainSpec::default())
 }
 
 /// A chain whose server certificate carries `server_sans` and whose CRL
 /// revokes either the client (`revoke_server == false`) or the server
 /// certificate (`revoke_server == true`).
 pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestChain {
+    gen_chain_from(&ChainSpec {
+        server_sans,
+        revoke_server,
+        ..ChainSpec::default()
+    })
+}
+
+/// A chain built from `spec`.
+pub(crate) fn gen_chain_from(spec: &ChainSpec<'_>) -> TestChain {
     use rcgen::{
-        BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa, Issuer,
-        KeyIdMethod, KeyPair, RevocationReason, RevokedCertParams, SerialNumber, date_time_ymd,
+        BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
+        DnType, IsCa, Issuer, KeyIdMethod, KeyPair, RevocationReason, RevokedCertParams,
+        SerialNumber, date_time_ymd,
     };
 
     let ca_key = KeyPair::generate().unwrap();
@@ -71,7 +104,7 @@ pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestC
 
     let server_key = KeyPair::generate().unwrap();
     let mut server_params = CertificateParams::new(
-        server_sans
+        spec.server_sans
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>(),
@@ -85,13 +118,20 @@ pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestC
     let mut client_params = CertificateParams::new(vec!["nas-1.usg.test".to_string()]).unwrap();
     client_params
         .distinguished_name
-        .push(DnType::CommonName, "switch-eth0");
+        .push(DnType::CommonName, spec.client_cn);
+    client_params.crl_distribution_points = spec
+        .client_crl_uri
+        .iter()
+        .map(|uri| CrlDistributionPoint {
+            uris: vec![uri.to_string()],
+        })
+        .collect();
     let client_serial = SerialNumber::from(vec![0x4e, 0x41, 0x53, 0x01]);
     client_params.serial_number = Some(client_serial.clone());
     let client = client_params.signed_by(&client_key, &issuer).unwrap();
 
     // A CRL from the same CA that revokes one of the two end-entity certs.
-    let revoked_serial = if revoke_server {
+    let revoked_serial = if spec.revoke_server {
         server_serial
     } else {
         client_serial
@@ -123,6 +163,189 @@ pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestC
         client_key_der: PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
         crl_der: crl.der().as_ref().to_vec(),
     }
+}
+
+/// `der` as a PEM section with the given label.
+pub(crate) fn pem_section(label: &str, der: &[u8]) -> String {
+    use base64ct::{Base64, Encoding as _};
+    let body = Base64::encode_string(der);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|l| std::str::from_utf8(l).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+/// A self-signed certificate and its private key, as PEM, in each encoding a
+/// key file may use: `(name, certificate, key)`. The keys are real ones, made
+/// here by aws-lc-rs.
+pub(crate) fn identities_in_every_key_encoding() -> Vec<(&'static str, String, String)> {
+    use aws_lc_rs::encoding::{AsDer, EcPrivateKeyRfc5915Der, Pkcs8V1Der};
+    use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
+
+    let certificate = |pkcs8: &[u8]| {
+        let key = rcgen::KeyPair::try_from(pkcs8).unwrap();
+        rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap()
+            .pem()
+    };
+
+    let ec = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).unwrap();
+    let ec_pkcs8 = ec.to_pkcs8v1().unwrap();
+    let ec_sec1: EcPrivateKeyRfc5915Der = ec.private_key().as_der().unwrap();
+    let ec_cert = certificate(ec_pkcs8.as_ref());
+
+    let rsa = aws_lc_rs::rsa::KeyPair::generate(KeySize::Rsa3072).unwrap();
+    let rsa_pkcs8: Pkcs8V1Der = rsa.as_der().unwrap();
+    let rsa_pkcs8 = rsa_pkcs8.as_ref();
+    // PKCS#8 wraps the PKCS#1 key in an OCTET STRING: 4 octets of SEQUENCE
+    // header, 3 of version, 15 of AlgorithmIdentifier, 4 of OCTET STRING
+    // header (RFC 5208 §5).
+    assert!(rsa_pkcs8[22] == 0x04, "not the expected PKCS#8 layout");
+    let rsa_cert = certificate(rsa_pkcs8);
+
+    vec![
+        (
+            "EC PKCS#8",
+            ec_cert.clone(),
+            pem_section("PRIVATE KEY", ec_pkcs8.as_ref()),
+        ),
+        (
+            "EC SEC1",
+            ec_cert,
+            pem_section("EC PRIVATE KEY", ec_sec1.as_ref()),
+        ),
+        (
+            "RSA PKCS#8",
+            rsa_cert.clone(),
+            pem_section("PRIVATE KEY", rsa_pkcs8),
+        ),
+        (
+            "RSA PKCS#1",
+            rsa_cert,
+            pem_section("RSA PRIVATE KEY", &rsa_pkcs8[26..]),
+        ),
+    ]
+}
+
+/// A private key PEM file that lost its line breaks, in the ways templates and
+/// environment variables lose them, by name. The decoder takes the line with
+/// the BEGIN marker, which here holds the key, for the marker.
+pub(crate) fn key_files_without_line_breaks() -> Vec<(&'static str, Vec<u8>)> {
+    let key = gen_chain().server_key_pem;
+    let key = key.trim_end();
+    let body_start = key.find("KEY-----").unwrap() + "KEY-----".len();
+    let (begin, rest) = key.split_at(body_start);
+    let body = &rest[..rest.find("-----END").unwrap()];
+    vec![
+        ("one line", key.replace('\n', "").into_bytes()),
+        ("literal \\n", key.replace('\n', "\\n").into_bytes()),
+        (
+            "spaces for line breaks",
+            key.replace('\n', " ").into_bytes(),
+        ),
+        (
+            "BEGIN and body joined, no END",
+            format!("{begin}{}", body.trim_start()).into_bytes(),
+        ),
+    ]
+}
+
+/// Everything `error` can print: `Display` and `Debug` of it and of each of
+/// its sources.
+pub(crate) fn printed(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = String::new();
+    let mut next = Some(error);
+    while let Some(e) = next {
+        text.push_str(&format!("{e}\n{e:?}\n"));
+        next = e.source();
+    }
+    text
+}
+
+/// Whether `printed` holds any run of 8 octets of the file, or of the DER in
+/// it, as text, as decimal octets, or in base64 (12 octets, any alignment).
+/// The PEM markers do not count.
+pub(crate) fn quotes_file(printed: &str, contents: &[u8]) -> bool {
+    use base64ct::{Base64, Encoding as _};
+    let mut text = String::from_utf8_lossy(contents).into_owned();
+    for marker in ["BEGIN", "END"] {
+        for label in [
+            "CERTIFICATE",
+            "PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            text = text.replace(&format!("-----{marker} {label}-----"), "\n");
+        }
+    }
+    let base64: String = text
+        .replace("\\n", "")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .collect();
+    let der = Base64::decode_vec(&base64).unwrap_or_default();
+    let decimal = |octets: &[u8]| {
+        let list = format!("{octets:?}");
+        list.trim_matches(['[', ']']).to_string()
+    };
+    [text.as_bytes(), der.as_slice()].iter().any(|octets| {
+        octets.windows(8).any(|w| {
+            std::str::from_utf8(w).is_ok_and(|w| printed.contains(w))
+                || printed.contains(&decimal(w))
+        }) || octets
+            .windows(12)
+            .any(|w| printed.contains(&Base64::encode_string(w)))
+    })
+}
+
+/// Contents of key files that hold no usable private key, by name.
+pub(crate) fn unusable_key_files() -> Vec<(&'static str, Vec<u8>)> {
+    let chain = gen_chain();
+    let key = chain.server_key_pem.as_str();
+    let random: [u8; 48] = rand::random();
+    let mut files = vec![
+        ("empty", Vec::new()),
+        ("blank", b"\n \r\n\n".to_vec()),
+        (
+            "binary",
+            (0..4096).map(|_| rand::random::<u8>() | 0x80).collect(),
+        ),
+        (
+            "certificate only",
+            chain.server_cert_pem.clone().into_bytes(),
+        ),
+        (
+            "no END line",
+            key.as_bytes()[..key.find("-----END").unwrap()].to_vec(),
+        ),
+        (
+            "not base64",
+            key.replacen("KEY-----\n", "KEY-----\n!!!!", 1).into_bytes(),
+        ),
+        (
+            "encrypted PKCS#8",
+            pem_section("ENCRYPTED PRIVATE KEY", &random).into_bytes(),
+        ),
+        (
+            "PKCS#8 label over random octets",
+            pem_section("PRIVATE KEY", &random).into_bytes(),
+        ),
+        (
+            "truncated DER",
+            pem_section("PRIVATE KEY", &chain.client_key_der.secret_der()[..60]).into_bytes(),
+        ),
+    ];
+    files.extend(key_files_without_line_breaks());
+    files
 }
 
 /// The chain written to disk, as the config loaders read it. Dropping this

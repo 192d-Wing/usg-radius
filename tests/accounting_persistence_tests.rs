@@ -48,7 +48,7 @@ fn base_config(secret: &str) -> Config {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0),
-        secret: secret.to_string(),
+        secret: secret.into(),
         clients: vec![],
         ..Default::default()
     }
