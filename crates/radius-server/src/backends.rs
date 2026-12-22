@@ -741,10 +741,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = private_dir();
         let path = dir.path().join("config.json");
+        let pw = sentinel("db");
         let load = |extra: serde_json::Value| {
-            let mut json = serde_json::to_value(accounting_postgres(1, "")).unwrap();
+            let mut json = serde_json::to_value(accounting_postgres(1, &pw)).unwrap();
             json["secret"] = sentinel("shared-secret").into();
-            json["accounting_database"]["connection"]["password"] = sentinel("db").into();
+            json["accounting_database"]["connection"]["password"] = pw.as_str().into();
             json["accounting_retention_days"] = extra;
             std::fs::write(&path, json.to_string()).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
