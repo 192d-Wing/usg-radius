@@ -238,19 +238,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # The command, not rustsec/audit-check: that action fails on a push when it
+      # cannot post its report, which needs `checks: write` for a third party.
+      # `cargo audit` fails on a vulnerability and only prints other warnings.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
       - name: Run cargo-audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       # ui/bff is its own crate with its own Cargo.lock (not a workspace
       # member), so the step above never sees it: four advisories sat in that
-      # lockfile unnoticed. Audit it too.
+      # lockfile unnoticed. Audit it too, also when the first audit fails.
       - name: Run cargo-audit (ui/bff)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: ui/bff
+        if: ${{ !cancelled() }}
+        working-directory: ui/bff
+        run: cargo audit
 
   coverage:
     name: Code Coverage
