@@ -463,12 +463,15 @@ pub mod eap_md5 {
     /// * `password` - User's password (plain text)
     /// * `challenge` - Challenge bytes from the request
     pub fn compute_response_hash(identifier: u8, password: &str, challenge: &[u8]) -> [u8; 16] {
-        let mut data = Vec::new();
+        // Holds the password: wiped on drop, sized once so it never
+        // reallocates.
+        let mut data =
+            zeroize::Zeroizing::new(Vec::with_capacity(1 + password.len() + challenge.len()));
         data.push(identifier);
         data.extend_from_slice(password.as_bytes());
         data.extend_from_slice(challenge);
 
-        let digest = md5::compute(&data);
+        let digest = md5::compute(data.as_slice());
         let mut hash = [0u8; 16];
         hash.copy_from_slice(&digest.0);
         hash
@@ -509,7 +512,10 @@ pub mod eap_md5 {
 #[cfg(feature = "tls")]
 pub mod eap_tls {
     use super::*;
+    #[cfg(feature = "tls")]
+    use crate::pem::PemError;
     use sha2::Sha256;
+    use zeroize::Zeroizing;
 
     pub use super::peer_identity::{
         AnonymousPeerIdentity, AuthenticatedPeerId, MatchedBy, NoMatchReason, OuterIdentity,
@@ -954,12 +960,12 @@ pub mod eap_tls {
     /// * `server_random` - Server random from TLS handshake (32 bytes)
     ///
     /// # Returns
-    /// (MSK, EMSK) - Each is 64 bytes
+    /// (MSK, EMSK) - Each is 64 bytes, wiped on drop
     pub fn derive_keys(
         master_secret: &[u8],
         client_random: &[u8],
         server_random: &[u8],
-    ) -> ([u8; 64], [u8; 64]) {
+    ) -> (Zeroizing<[u8; 64]>, Zeroizing<[u8; 64]>) {
         // Label for key derivation
         let label = b"client EAP encryption";
 
@@ -972,8 +978,8 @@ pub mod eap_tls {
         let key_material = tls_prf_sha256(master_secret, label, &seed, 128);
 
         // Split into MSK and EMSK
-        let mut msk = [0u8; 64];
-        let mut emsk = [0u8; 64];
+        let mut msk = Zeroizing::new([0u8; 64]);
+        let mut emsk = Zeroizing::new([0u8; 64]);
         msk.copy_from_slice(&key_material[0..64]);
         emsk.copy_from_slice(&key_material[64..128]);
 
@@ -983,34 +989,50 @@ pub mod eap_tls {
     /// TLS 1.2 PRF using SHA-256
     ///
     /// PRF(secret, label, seed) = P_SHA256(secret, label + seed)
-    fn tls_prf_sha256(secret: &[u8], label: &[u8], seed: &[u8], output_len: usize) -> Vec<u8> {
+    fn tls_prf_sha256(
+        secret: &[u8],
+        label: &[u8],
+        seed: &[u8],
+        output_len: usize,
+    ) -> Zeroizing<Vec<u8>> {
+        use hmac::digest::FixedOutput;
         use hmac::{Hmac, KeyInit, Mac};
         type HmacSha256 = Hmac<Sha256>;
 
+        const HASH_LENGTH: usize = 32;
+
         // Combine label and seed
-        let mut label_seed = Vec::new();
+        let mut label_seed = Vec::with_capacity(label.len() + seed.len());
         label_seed.extend_from_slice(label);
         label_seed.extend_from_slice(seed);
 
-        // P_hash implementation
-        let mut output = Vec::new();
-        let mut a = label_seed.clone(); // A(0) = seed
+        // P_hash implementation. The output holds the keys: sized for whole
+        // blocks up front so that it never reallocates.
+        let mut output = Zeroizing::new(Vec::with_capacity(output_len + HASH_LENGTH));
+        let mut a = Zeroizing::new([0u8; HASH_LENGTH]);
+        let mut block = Zeroizing::new([0u8; HASH_LENGTH]);
+        let mut first = true;
 
         while output.len() < output_len {
-            // A(i) = HMAC(secret, A(i-1))
+            // A(i) = HMAC(secret, A(i-1)), A(0) = label + seed
             let mut mac =
                 HmacSha256::new_from_slice(secret).expect("HMAC can take key of any size");
-            mac.update(&a);
-            a = mac.finalize().into_bytes().to_vec();
+            mac.update(if first {
+                label_seed.as_slice()
+            } else {
+                a.as_slice()
+            });
+            first = false;
+            mac.finalize_into((&mut *a).into());
 
             // HMAC(secret, A(i) + seed)
             let mut mac =
                 HmacSha256::new_from_slice(secret).expect("HMAC can take key of any size");
-            mac.update(&a);
+            mac.update(a.as_slice());
             mac.update(&label_seed);
-            let result = mac.finalize().into_bytes();
+            mac.finalize_into((&mut *block).into());
 
-            output.extend_from_slice(&result);
+            output.extend_from_slice(block.as_slice());
         }
 
         output.truncate(output_len);
@@ -1038,11 +1060,11 @@ pub mod eap_tls {
         /// Server random from TLS handshake (for key derivation)
         pub server_random: Option<[u8; 32]>,
         /// TLS master secret (for key derivation)
-        pub master_secret: Option<Vec<u8>>,
+        pub master_secret: Option<Zeroizing<Vec<u8>>>,
         /// Derived MSK (Master Session Key)
-        pub msk: Option<[u8; 64]>,
+        pub msk: Option<Zeroizing<[u8; 64]>>,
         /// Derived EMSK (Extended Master Session Key)
-        pub emsk: Option<[u8; 64]>,
+        pub emsk: Option<Zeroizing<[u8; 64]>>,
     }
 
     impl std::fmt::Debug for EapTlsContext {
@@ -1059,7 +1081,7 @@ pub mod eap_tls {
                 .field("server_random", &self.server_random.is_some())
                 .field(
                     "master_secret_len",
-                    &self.master_secret.as_ref().map_or(0, Vec::len),
+                    &self.master_secret.as_ref().map_or(0, |s| s.len()),
                 )
                 .field("msk_len", &self.msk.as_ref().map_or(0, |k| k.len()))
                 .field("emsk_len", &self.emsk.as_ref().map_or(0, |k| k.len()))
@@ -1154,12 +1176,12 @@ pub mod eap_tls {
 
         /// Get the derived MSK (for RADIUS MS-MPPE keys)
         pub fn get_msk(&self) -> Option<&[u8; 64]> {
-            self.msk.as_ref()
+            self.msk.as_deref()
         }
 
         /// Get the derived EMSK
         pub fn get_emsk(&self) -> Option<&[u8; 64]> {
-            self.emsk.as_ref()
+            self.emsk.as_deref()
         }
     }
 
@@ -1229,22 +1251,12 @@ pub mod eap_tls {
     /// ```
     #[cfg(feature = "tls")]
     pub fn load_certificates_from_pem(path: &str) -> Result<Vec<Vec<u8>>, EapError> {
-        use std::fs::File;
-        use std::io::BufReader;
-
-        let file = File::open(path).map_err(|e| {
-            EapError::IoError(format!("Failed to open certificate file '{}': {}", path, e))
+        let certs = crate::pem::load_certificates(path).map_err(|e| match e {
+            PemError::Io(e) => {
+                EapError::IoError(format!("Failed to open certificate file '{}': {}", path, e))
+            }
+            e => EapError::CertificateError(format!("Failed to parse certificates: {}", e)),
         })?;
-
-        use pki_types::{CertificateDer, pem::PemObject};
-
-        let mut reader = BufReader::new(file);
-
-        let certs = CertificateDer::pem_reader_iter(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                EapError::CertificateError(format!("Failed to parse certificates: {}", e))
-            })?;
 
         if certs.is_empty() {
             return Err(EapError::CertificateError(format!(
@@ -1266,7 +1278,9 @@ pub mod eap_tls {
     /// * `path` - Path to the PEM file containing the private key
     ///
     /// # Returns
-    /// DER-encoded private key
+    /// DER-encoded private key, wiped on drop, as are the buffers this crate
+    /// reads the file and the key into. The PEM decoder's own copies are not
+    /// (see [`crate::pem`]).
     ///
     /// # Example
     /// ```no_run
@@ -1275,29 +1289,18 @@ pub mod eap_tls {
     /// println!("Loaded private key ({} bytes)", key.len());
     /// ```
     #[cfg(feature = "tls")]
-    pub fn load_private_key_from_pem(path: &str) -> Result<Vec<u8>, EapError> {
-        use std::fs::File;
-        use std::io::BufReader;
-
-        let file = File::open(path)
-            .map_err(|e| EapError::IoError(format!("Failed to open key file '{}': {}", path, e)))?;
-
-        use pki_types::{PrivateKeyDer, pem::PemObject};
-
-        let mut reader = BufReader::new(file);
-
-        // Read the first private key (PKCS#8, RSA, or SEC1/EC). `None` means no
-        // private key section was present; `Some(Err(_))` means a parse failure.
-        let key = PrivateKeyDer::pem_reader_iter(&mut reader)
-            .next()
-            .ok_or_else(|| {
+    pub fn load_private_key_from_pem(path: &str) -> Result<Zeroizing<Vec<u8>>, EapError> {
+        let key = crate::pem::load_private_key(path).map_err(|e| match e {
+            PemError::Io(e) => {
+                EapError::IoError(format!("Failed to open key file '{}': {}", path, e))
+            }
+            PemError::NoItemsFound => {
                 EapError::CertificateError(format!("No private key found in '{}'", path))
-            })?
-            .map_err(|e| {
-                EapError::CertificateError(format!("Failed to parse private key: {}", e))
-            })?;
+            }
+            e => EapError::CertificateError(format!("Failed to parse private key: {}", e)),
+        })?;
 
-        Ok(key.secret_der().to_vec())
+        Ok(Zeroizing::new(key.secret_der().to_vec()))
     }
 
     /// Validate certificate and key pair
@@ -1468,7 +1471,7 @@ pub mod eap_tls {
         ),
         EapError,
     > {
-        use pki_types::{CertificateDer, PrivateKeyDer};
+        use pki_types::CertificateDer;
 
         // Load server certificates
         let cert_ders = load_certificates_from_pem(&cert_config.server_cert_path)?;
@@ -1485,10 +1488,21 @@ pub mod eap_tls {
         };
         validate_cert_key_pair(end_entity, &key_der)?;
 
-        let private_key = PrivateKeyDer::try_from(key_der).map_err(|e| {
-            EapError::CertificateError(format!("Invalid private key format: {:?}", e))
-        })?;
-        Ok((certs, private_key))
+        Ok((certs, private_key_from_der(&key_der)?))
+    }
+
+    /// The typed private key (PKCS#8, PKCS#1 or SEC1, by its DER shape) for
+    /// rustls, which wipes the copy it is given after parsing it.
+    ///
+    /// Borrows, then copies: `PrivateKeyDer::try_from(Vec)` would drop the
+    /// key unwiped on error.
+    #[cfg(feature = "tls")]
+    pub(super) fn private_key_from_der(
+        key_der: &[u8],
+    ) -> Result<pki_types::PrivateKeyDer<'static>, EapError> {
+        pki_types::PrivateKeyDer::try_from(key_der)
+            .map(|key| key.clone_key())
+            .map_err(|e| EapError::CertificateError(format!("Invalid private key format: {:?}", e)))
     }
 
     /// The protocol versions every EAP-TLS / EAP-TEAP server configuration
@@ -2090,7 +2104,7 @@ pub mod eap_tls {
                 } else {
                     (b"client EAP encryption", None)
                 };
-            let mut keying_material = vec![0u8; 128];
+            let mut keying_material = Zeroizing::new(vec![0u8; 128]);
 
             conn.export_keying_material(keying_material.as_mut_slice(), label, context)
                 .map_err(|e| {
@@ -2098,12 +2112,10 @@ pub mod eap_tls {
                 })?;
 
             // Split into MSK (first 64 bytes) and EMSK (last 64 bytes)
-            let msk: [u8; 64] = keying_material[0..64]
-                .try_into()
-                .map_err(|_| EapError::InvalidState)?;
-            let emsk: [u8; 64] = keying_material[64..128]
-                .try_into()
-                .map_err(|_| EapError::InvalidState)?;
+            let mut msk = Zeroizing::new([0u8; 64]);
+            let mut emsk = Zeroizing::new([0u8; 64]);
+            msk.copy_from_slice(&keying_material[..64]);
+            emsk.copy_from_slice(&keying_material[64..]);
 
             self.context.msk = Some(msk);
             self.context.emsk = Some(emsk);
@@ -2128,7 +2140,7 @@ pub mod eap_tls {
 
         /// EAP Session-Id (RFC 5247 §5) for the EAP-Key-Name RADIUS attribute.
         ///
-        /// Defined by RFC 9190 §2.5 for TLS 1.3 as
+        /// Defined by RFC 9190 §2.3 for TLS 1.3 as
         /// `0x0D || TLS-Exporter("EXPORTER_EAP_TLS_Method-Id", 0x0D, 64)`.
         /// The TLS 1.2 form (RFC 5216 §2.3, `0x0D || client.random ||
         /// server.random`) needs the handshake randoms, which rustls does not
@@ -2176,14 +2188,15 @@ pub mod eap_tls {
             label: &[u8],
             context: Option<&[u8]>,
             length: usize,
-        ) -> Result<Vec<u8>, EapError> {
+        ) -> Result<Zeroizing<Vec<u8>>, EapError> {
             if !self.is_handshake_complete() {
                 return Err(EapError::InvalidState);
             }
             let conn = self.connection.as_ref().ok_or(EapError::InvalidState)?;
             // Output buffer; the exporter overwrites every octet, so it starts
             // from random bytes rather than a literal.
-            let mut output: Vec<u8> = (0..length).map(|_| rand::random::<u8>()).collect();
+            let mut output: Zeroizing<Vec<u8>> =
+                Zeroizing::new((0..length).map(|_| rand::random::<u8>()).collect());
             conn.export_keying_material(output.as_mut_slice(), label, context)
                 .map_err(|e| {
                     EapError::TlsError(format!("export_keying_material failed: {:?}", e))
@@ -4153,6 +4166,7 @@ mod tests {
     mod eap_tls_tests {
         use super::super::eap_tls::*;
         use super::*;
+        use zeroize::Zeroizing;
 
         #[test]
         fn test_tls_flags_creation() {
@@ -4573,9 +4587,9 @@ mod tests {
         #[test]
         fn eap_tls_context_debug_prints_key_lengths_only() {
             let mut context = EapTlsContext::new();
-            context.master_secret = Some(vec![0xA5; 48]);
-            context.msk = Some([0x5A; 64]);
-            context.emsk = Some([0xC3; 64]);
+            context.master_secret = Some(Zeroizing::new(vec![0xA5; 48]));
+            context.msk = Some(Zeroizing::new([0x5A; 64]));
+            context.emsk = Some(Zeroizing::new([0xC3; 64]));
             let printed = format!("{context:?}");
             assert!(printed.contains("master_secret_len: 48"), "{printed}");
             assert!(printed.contains("msk_len: 64"), "{printed}");
@@ -4655,12 +4669,80 @@ mod tests {
             assert_eq!(emsk.len(), 64);
 
             // MSK and EMSK should be different
-            assert_ne!(msk, emsk);
+            assert!(msk != emsk, "MSK and EMSK are equal");
 
             // Should be deterministic
             let (msk2, emsk2) = derive_keys(&master_secret, &client_random, &server_random);
-            assert_eq!(msk, msk2);
-            assert_eq!(emsk, emsk2);
+            assert!(msk == msk2, "the MSKs differ");
+            assert!(emsk == emsk2, "the EMSKs differ");
+        }
+
+        /// `derive_keys` (RFC 5216 §2.3) agrees with the TEAP TLS-PRF, which
+        /// is pinned by a published P_SHA256 vector.
+        #[test]
+        fn derive_keys_matches_the_pinned_tls_prf() {
+            let master_secret: [u8; 48] = std::array::from_fn(|_| rand::random());
+            let client_random: [u8; 32] = rand::random();
+            let server_random: [u8; 32] = rand::random();
+            let (msk, emsk) = derive_keys(&master_secret, &client_random, &server_random);
+            let expected = crate::eap::eap_teap::CryptoBinding::tls_prf_sha256(
+                &master_secret,
+                b"client EAP encryption",
+                &[client_random, server_random].concat(),
+                128,
+            );
+            assert!(msk[..] == expected[..64], "MSK differs from the TLS-PRF");
+            assert!(emsk[..] == expected[64..], "EMSK differs from the TLS-PRF");
+        }
+
+        /// The derived keys and every key field of the context wipe on drop.
+        #[test]
+        fn derived_keys_zeroize_on_drop() {
+            fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+            let secret: [u8; 32] = rand::random();
+            let randoms: [u8; 32] = rand::random();
+            let mut context = EapTlsContext::new();
+            context.master_secret = Some(Zeroizing::new(secret.to_vec()));
+            context.client_random = Some(randoms);
+            context.server_random = Some(randoms);
+            context.derive_session_keys().unwrap();
+            zod(context.master_secret.as_ref().unwrap());
+            zod(context.msk.as_ref().unwrap());
+            zod(context.emsk.as_ref().unwrap());
+        }
+
+        /// A key keeps the encoding it was recognised as; anything else is an
+        /// error that does not quote the input.
+        #[test]
+        fn private_key_from_der_keeps_the_key_kind() {
+            use crate::eap::eap_tls::private_key_from_der;
+            use pki_types::PrivateKeyDer;
+            // Just enough DER for the kind to be recognised, around random
+            // key octets: SEQUENCE { INTEGER version, <next element> }.
+            let der = |version: u8, tag: u8| {
+                let body: [u8; 32] = rand::random();
+                let mut der = vec![0x30, 37, 0x02, 0x01, version, tag, 32];
+                der.extend_from_slice(&body);
+                der
+            };
+            let pkcs8 = der(0, 0x30);
+            let pkcs1 = der(0, 0x02);
+            let sec1 = der(1, 0x04);
+            let key = private_key_from_der(&pkcs8).unwrap();
+            assert!(matches!(&key, PrivateKeyDer::Pkcs8(_)));
+            assert!(key.secret_der() == pkcs8, "PKCS#8 octets changed");
+            let key = private_key_from_der(&pkcs1).unwrap();
+            assert!(matches!(&key, PrivateKeyDer::Pkcs1(_)));
+            assert!(key.secret_der() == pkcs1, "PKCS#1 octets changed");
+            let key = private_key_from_der(&sec1).unwrap();
+            assert!(matches!(&key, PrivateKeyDer::Sec1(_)));
+            assert!(key.secret_der() == sec1, "SEC1 octets changed");
+
+            assert!(matches!(
+                private_key_from_der(&sec1[1..]),
+                Err(EapError::CertificateError(m))
+                    if m == "Invalid private key format: \"unknown or invalid key format\""
+            ));
         }
 
         #[test]
@@ -4674,8 +4756,8 @@ mod tests {
             let (msk2, emsk2) = derive_keys(&master_secret, &client_random2, &server_random);
 
             // Different inputs should produce different keys
-            assert_ne!(msk1, msk2);
-            assert_ne!(emsk1, emsk2);
+            assert!(msk1 != msk2, "MSK ignores the client random");
+            assert!(emsk1 != emsk2, "EMSK ignores the client random");
         }
 
         #[test]
@@ -4724,7 +4806,7 @@ mod tests {
             ctx.handshake_state = TlsHandshakeState::Complete;
             ctx.client_random = Some([0xAAu8; 32]);
             ctx.server_random = Some([0xBBu8; 32]);
-            ctx.master_secret = Some(vec![0x42u8; 48]);
+            ctx.master_secret = Some(Zeroizing::new(vec![0x42u8; 48]));
 
             ctx.reset();
 
@@ -4803,7 +4885,7 @@ mod tests {
             let mut ctx = EapTlsContext::new();
 
             // Set up handshake parameters
-            ctx.master_secret = Some(vec![0x42u8; 48]);
+            ctx.master_secret = Some(Zeroizing::new(vec![0x42u8; 48]));
             ctx.client_random = Some([0xAAu8; 32]);
             ctx.server_random = Some([0xBBu8; 32]);
 
@@ -4819,7 +4901,7 @@ mod tests {
             let emsk = ctx.get_emsk().unwrap();
             assert_eq!(msk.len(), 64);
             assert_eq!(emsk.len(), 64);
-            assert_ne!(msk, emsk); // Should be different
+            assert!(msk != emsk, "MSK and EMSK are equal"); // Should be different
         }
 
         #[test]
@@ -4831,7 +4913,7 @@ mod tests {
             assert!(matches!(result, Err(EapError::InvalidState)));
 
             // Set only master secret
-            ctx.master_secret = Some(vec![0x42u8; 48]);
+            ctx.master_secret = Some(Zeroizing::new(vec![0x42u8; 48]));
             let result = ctx.derive_session_keys();
             assert!(matches!(result, Err(EapError::InvalidState)));
         }

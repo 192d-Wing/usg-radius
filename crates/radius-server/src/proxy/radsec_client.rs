@@ -126,7 +126,7 @@ pub enum RadsecClientError {
     #[error("TLS error: {0}")]
     Tls(#[from] rustls::Error),
     #[error("certificate/key PEM error: {0}")]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    Pem(#[from] crate::tls_certs::PemError),
     #[error("server certificate verifier: {0}")]
     ServerVerifier(#[from] ServerVerifierError),
     #[error("invalid server_name {0:?}: not a DNS name or IP address")]
@@ -430,7 +430,7 @@ pub fn build_client_config(
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier.into_arc())
-        .with_client_auth_cert(certs, key)?;
+        .with_client_auth_cert(certs, key.clone_key())?;
     config.resumption = Resumption::disabled();
 
     Ok(Arc::new(config))

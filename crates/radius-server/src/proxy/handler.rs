@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 /// Maximum number of Proxy-State attributes allowed (loop detection)
 const MAX_PROXY_STATE_ATTRIBUTES: usize = 5;
@@ -87,8 +88,10 @@ impl ProxyHandler {
         request: Packet,
         source: SocketAddr,
         home_server: Arc<HomeServer>,
-        client_secret: Vec<u8>,
+        client_secret: impl Into<Zeroizing<Vec<u8>>>,
     ) -> ProxyResult<ProxyStateKey> {
+        let client_secret = client_secret.into();
+
         // Check for proxy loops (RFC 2865 Section 5.33)
         let proxy_state_count = request
             .attributes
@@ -771,8 +774,8 @@ mod tests {
 
     fn test_keys() -> MppeKeys {
         MppeKeys {
-            send_key: (0x01..=0x20).collect(),
-            recv_key: (0x21..=0x40).collect(),
+            send_key: Zeroizing::new((0x01..=0x20).collect()),
+            recv_key: Zeroizing::new((0x21..=0x40).collect()),
         }
     }
 
@@ -792,7 +795,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             proxy_state: PROXY_STATE,
-            client_secret: CLIENT_SECRET.to_vec(),
+            client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
         }
     }
@@ -993,11 +996,11 @@ mod tests {
         vec![
             TunnelPassword {
                 tag: 0x01,
-                password: b"l2tp-primary-secret".to_vec(),
+                password: b"l2tp-primary-secret".to_vec().into(),
             },
             TunnelPassword {
                 tag: 0x02,
-                password: (0x30..=0x6f).collect(),
+                password: Zeroizing::new((0x30..=0x6f).collect()),
             },
         ]
     }
@@ -1126,7 +1129,7 @@ mod tests {
         response.add_attribute(
             TunnelPassword {
                 tag: 0x02,
-                password: b"never-forwarded".to_vec(),
+                password: b"never-forwarded".to_vec().into(),
             }
             .to_attribute_with_salt(HOME_SECRET, &[0x11; 16], [0x80, 0x15])
             .unwrap(),
@@ -1339,13 +1342,15 @@ mod tests {
             .unwrap()
             .value;
         assert_ne!(*home_password, nas_password);
-        assert_eq!(
-            decrypt_user_password(home_password, HOME_SECRET, &REQUEST_AUTH).unwrap(),
-            pap_password()
+        assert!(
+            *decrypt_user_password(home_password, HOME_SECRET, &REQUEST_AUTH).unwrap()
+                == pap_password(),
+            "User-Password under the home server pair"
         );
-        assert_ne!(
-            decrypt_user_password(home_password, CLIENT_SECRET, &REQUEST_AUTH).ok(),
-            Some(pap_password())
+        assert!(
+            !decrypt_user_password(home_password, CLIENT_SECRET, &REQUEST_AUTH)
+                .is_ok_and(|p| *p == pap_password()),
+            "User-Password still under the client pair"
         );
 
         // Everything else is byte-for-byte what the NAS sent.
@@ -1495,8 +1500,8 @@ mod tests {
             &REQUEST_AUTH,
             HOME_SECRET
         ));
-        assert_eq!(
-            decrypt_user_password(
+        assert!(
+            *decrypt_user_password(
                 &upstream
                     .find_attribute(AttributeType::UserPassword as u8)
                     .unwrap()
@@ -1504,8 +1509,9 @@ mod tests {
                 HOME_SECRET,
                 &REQUEST_AUTH
             )
-            .unwrap(),
-            pap_password()
+            .unwrap()
+                == pap_password(),
+            "User-Password re-keyed for the home server"
         );
         assert_eq!(
             upstream.attributes.last().unwrap().value,
@@ -1519,7 +1525,10 @@ mod tests {
             entry.original_request.encode().unwrap(),
             upstream.encode().unwrap()
         );
-        assert_eq!(entry.client_secret, CLIENT_SECRET);
+        assert!(
+            entry.client_secret.as_slice() == CLIENT_SECRET,
+            "cached client secret"
+        );
         assert_eq!(entry.original_source, source);
     }
 
@@ -1896,9 +1905,9 @@ mod tests {
                 .find_attribute(AttributeType::UserPassword as u8)
                 .unwrap()
                 .value;
-            assert_eq!(
-                decrypt_user_password(pw, RADSEC_SECRET, &REQUEST_AUTH).unwrap(),
-                pap_password()
+            assert!(
+                *decrypt_user_password(pw, RADSEC_SECRET, &REQUEST_AUTH).unwrap() == pap_password(),
+                "User-Password under the RadSec pair"
             );
         }
 
@@ -1927,7 +1936,7 @@ mod tests {
             }
             let tp = TunnelPassword {
                 tag: 0x01,
-                password: rand::random::<[u8; 19]>().to_vec(),
+                password: rand::random::<[u8; 19]>().to_vec().into(),
             };
             response.add_attribute(
                 tp.to_attribute_with_salt(RADSEC_SECRET, &REQUEST_AUTH, salts[2])

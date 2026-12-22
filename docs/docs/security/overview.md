@@ -674,7 +674,7 @@ The LDAP/Active Directory handler (`LdapAuthHandler`, selected with `auth_backen
 - ⚠️ Residual risks: the directory certificate is not checked for revocation; the negotiated TLS parameters are not checked after the handshake (ldap3 owns the stream; the offered-only parameter set is the control); directory certificates are classical (RSA/ECDSA).
 - ⚠️ `allow_cleartext_bind` accepts any host, not only loopback; user Binds open a connection and TLS handshake each, outside `max_connections`.
 - ⚠️ The authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see). For library embedders only, the attribute cache is keyed by the raw User-Name and read on any Accept for that name; the binary refuses EAP with LDAP, so it cannot reach that case.
-- ⚠️ serde and ldap3 buffers holding the bind password are not zeroized, and neither are the environment value and intermediate string of `${VAR}` expansion (`TODO(gap)` in `BindPassword::expand_env`); `Config::to_file` writes `bind_password` in plaintext. Supply it as `${LDAP_BIND_PASSWORD}` from a Kubernetes Secret *(unreleased)*.
+- ⚠️ ldap3's buffers holding the bind password are not zeroized (see [Secrets and Key Material in Memory](#secrets-and-key-material-in-memory)); `Config::to_file` writes `bind_password` in plaintext. Supply it as `${LDAP_BIND_PASSWORD}` from a Kubernetes Secret *(unreleased)*.
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--partial) for the full list.
 
@@ -715,6 +715,35 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends-
 - ⚠️ **Availability**: a hung `sync_data` or a black-holed database connection has no client-side timeout (PostgreSQL statements are bounded at 5 s and pool acquisition by `acquire_timeout_secs`); waiting accounting requests share a NAS's UDP in-flight slots with its Access-Requests. On Kubernetes the accounting file is per pod, capped by the `logs` volume's `sizeLimit` and lost with the pod.
 - ⚠️ Status-Server is still answered while the accounting store fails (deliberate; authentication still works).
 
+## Secrets and Key Material in Memory
+
+*(unreleased)* Secrets are held in types that overwrite their memory when dropped (`zeroize`). This shortens the time a secret can be recovered from freed memory; it does not remove every copy.
+
+**Wiped on drop:**
+
+- ✅ **Configuration**: the file text, shared secrets (server, client and home server), user passwords, the LDAP bind password, the PostgreSQL passwords, and the values read and built by `${VAR}` expansion.
+- ✅ **Per request**: the client secret, decrypted User-Password, MS-MPPE and Tunnel-Password values, their keystreams and MD5 inputs, and HMAC state.
+- ✅ **EAP keys**: TLS exporter output, MSK and EMSK, and the EAP-TEAP key schedule (IMSK, IMCK, S-IMCK, CMK).
+- ✅ **TLS private keys** (EAP, RadSec listener and client, management API): the file text and decoded key that this server owns. rustls wipes the copy it is given.
+
+**Not shown in output:**
+
+- ✅ `Debug` output of the configuration redacts every secret.
+- ✅ Errors from loading TLS certificate, key and CA files never contain file content. Before this change, a key file that had lost its line breaks put the whole key in the error text; for EAP that error was logged. If an older version logged such an error, treat that key as compromised and replace it.
+
+**Not wiped:**
+
+- ⚠️ **Private keys are not completely wiped.** The PEM decoder (`rustls-pki-types`) frees its base64 copy of the key unwiped on every load. A certificate or CA file that also contains a key leaves the same copy, so keep keys in separate files.
+- ⚠️ `${VAR}` values stay in the process environment.
+- ⚠️ Library internals: serde_json's buffer for values with JSON escapes, state inside the `md5` crate, parts of the HMAC state on the stack, sqlx's password copy and SCRAM keys, ldap3's request buffers, and rustls's plaintext buffer.
+- ⚠️ The peer's EAP-TEAP password in the parsed inner TLV.
+- ⚠️ Packet and reply buffers, including cached replies. On RadSec hops the passwords and MS-MPPE keys in them are encrypted only under the public `"radsec"` secret, so they are close to cleartext.
+- ⚠️ Stored password verifiers read from PostgreSQL, the request-cache digest, and copies the compiler leaves on the stack.
+- ⚠️ A key or configuration read from a pipe can leave parts behind while the read buffer grows; use regular files. A key file configured as a CRL is refused, but not wiped.
+- ⚠️ Core dumps and swap are not prevented by the server. Disable core dumps and use no swap, or encrypted swap, on the host.
+
+The evidence is compile-time type assertions and code review. No test in the suite observes memory being wiped at run time.
+
 ## Future Enhancements
 
 Remaining security work:
@@ -727,6 +756,7 @@ Remaining security work:
 6. **PostgreSQL**: checking EAP-TLS certificate identities against the `users` table, a FIPS build (aws-lc-rs `fips`) so that PBKDF2 and TLS run in the validated module, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
 7. **Accounting**: NAS identity from NAS-IP-Address / NAS-Identifier and sessions keyed per NAS, Acct-Delay-Time-aware event times, Accounting-On closing stale sessions, an Event-Timestamp freshness window, an ingest-only PostgreSQL role with retention by a separate role, an owner check on the accounting file's parent, client-side store timeouts, and tamper-evident (HMAC-SHA-384 chained) file records
 8. **Logging**: escape the certificate CN and TLS handshake error in the management API logs, and quote the peer-supplied log fields of the LDAP, PostgreSQL and accounting modules (CWE-117)
+9. **Secrets in memory**: wipe the PEM decoder's copy of private keys, the parsed EAP-TEAP TLVs and packet buffers, replace the `md5` crate with `md-5`, and read secrets from files instead of the environment
 
 ## Security Checklist
 
@@ -748,6 +778,8 @@ Before deploying to production:
 - [ ] Network isolation or VPN
 - [ ] File permissions on config (chmod 600)
 - [ ] No secrets in version control
+- [ ] Private keys in their own files, not combined with certificates or CA bundles
+- [ ] Core dumps disabled, and swap disabled or encrypted, on the server host
 - [ ] Strong password policy
 - [ ] Account lockout implemented
 - [ ] Comprehensive logging enabled (`log_level: "info"`)

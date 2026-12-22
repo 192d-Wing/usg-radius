@@ -158,7 +158,7 @@ pub enum RadSecError {
     #[error("TLS error: {0}")]
     Tls(#[from] rustls::Error),
     #[error("certificate/key PEM error: {0}")]
-    Pem(#[from] rustls::pki_types::pem::Error),
+    Pem(#[from] crate::tls_certs::PemError),
     #[error("client CA bundle error: {0}")]
     RootStore(#[from] crate::tls_certs::RootStoreError),
     #[error("client certificate verifier: {0}")]
@@ -210,7 +210,7 @@ pub fn build_server_config(cfg: &RadSecConfig) -> Result<Arc<rustls::ServerConfi
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)?;
+        .with_single_cert(certs, key.clone_key())?;
 
     Ok(Arc::new(config))
 }
@@ -2516,7 +2516,7 @@ mod tests {
             c.clients = vec![crate::config::Client {
                 address: "127.0.0.1/32".to_string(),
                 // Unused over RadSec (RFC 6614 §2.3 fixes the secret).
-                secret: hex::encode(rand::RngExt::random::<[u8; 16]>(&mut rand::rng())),
+                secret: hex::encode(rand::RngExt::random::<[u8; 16]>(&mut rand::rng())).into(),
                 name: Some("nas".to_string()),
                 enabled: true,
                 nas_identifier: Some("expected-nas".to_string()),

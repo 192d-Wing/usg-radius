@@ -84,6 +84,15 @@ mod tests {
         rand::rng().random::<[u8; 16]>().to_vec()
     }
 
+    /// The MD5 states and block buffers wipe on drop. `Hmac<Md5>` is made of
+    /// nothing else, but hmac 0.13.0 does not carry the marker itself, so the
+    /// assertion is on the hash (it fails without the `zeroize` feature).
+    #[test]
+    fn hmac_state_zeroizes_on_drop() {
+        fn assert_zod<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zod::<Md5>();
+    }
+
     #[test]
     fn test_calculate_message_authenticator() {
         let packet = vec![0u8; 20]; // Minimal packet header

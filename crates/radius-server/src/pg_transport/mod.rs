@@ -54,6 +54,9 @@ use zeroize::Zeroizing;
 #[serde(transparent)]
 pub struct DbPassword(Zeroizing<String>);
 
+// The only field is `Zeroizing`, so dropping the struct wipes all of it.
+impl zeroize::ZeroizeOnDrop for DbPassword {}
+
 impl DbPassword {
     /// The password, for the sqlx connect options only.
     pub(crate) fn expose(&self) -> &str {
@@ -67,11 +70,9 @@ impl DbPassword {
     /// Expand `${VAR}` references from the environment, keeping the result in
     /// [`Zeroizing`] storage (the old value is wiped when replaced).
     pub(crate) fn expand_env(&mut self) -> Result<(), crate::config::ConfigError> {
-        // TODO(gap): the `env::var` value and the intermediate `String` built by
-        // `expand_env_vars` are not zeroized (the process environment already
-        // holds the value); a `password_file` option would avoid both.
-        let expanded = Zeroizing::new(crate::config::expand_env_vars(&self.0)?);
-        self.0 = expanded;
+        // The process environment itself still holds the value; a
+        // `password_file` option would avoid that.
+        self.0 = crate::config::expand_env_vars(&self.0)?;
         Ok(())
     }
 }
@@ -103,6 +104,9 @@ impl From<&str> for DbPassword {
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub struct LegacyDbUrl(Zeroizing<String>);
+
+// The only field is `Zeroizing`, so dropping the struct wipes all of it.
+impl zeroize::ZeroizeOnDrop for LegacyDbUrl {}
 
 impl fmt::Debug for LegacyDbUrl {
     /// Length only, like the other key-bearing types.
@@ -765,7 +769,7 @@ mod tests {
         assert_eq!(conn.connect_timeout_secs, 10);
         assert!(!conn.allow_cleartext);
         assert!(conn.socket_dir.is_none());
-        assert_eq!(conn.password.expose(), pw);
+        assert!(conn.password.expose() == pw, "a different secret");
         // Round trip: the password serialises as a plain JSON string.
         let out = serde_json::to_value(&conn).unwrap();
         assert_eq!(out["password"], serde_json::Value::String(pw));
@@ -846,7 +850,7 @@ mod tests {
         unsafe { std::env::set_var(&name, &value) };
         let mut pw = DbPassword::from(format!("${{{name}}}"));
         pw.expand_env().unwrap();
-        assert_eq!(pw.expose(), value);
+        assert!(pw.expose() == value, "a different secret");
         // SAFETY: as above.
         unsafe { std::env::remove_var(&name) };
 
@@ -1049,7 +1053,7 @@ mod tests {
         // A literal without `${` is unchanged by expansion.
         let mut literal = DbPassword::from(sentinel());
         literal.expand_env().unwrap();
-        assert_eq!(literal.expose(), sentinel());
+        assert!(literal.expose() == sentinel(), "a different secret");
     }
 
     // Fail secure on the cleartext opt-in path: a closed port gives a

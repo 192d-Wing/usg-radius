@@ -18,7 +18,7 @@ use crate::ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use radius_proto::accounting::{AccountingError, AcctStatusType};
 use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::{
-    calculate_response_authenticator, decrypt_user_password,
+    calculate_response_authenticator, constant_time_eq, decrypt_user_password,
     verify_accounting_request_authenticator,
 };
 use radius_proto::{
@@ -33,6 +33,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
+use zeroize::Zeroizing;
 
 /// Copy every Proxy-State attribute from `request` into `response`,
 /// preserving their relative order (RFC 2865 §5.33).
@@ -324,7 +325,7 @@ pub enum AuthResult {
     /// request's User-Name.
     Accept {
         attributes: Vec<Attribute>,
-        msk: Option<Vec<u8>>,
+        msk: Option<Zeroizing<Vec<u8>>>,
         authorized_identity: Option<String>,
     },
     /// Authentication failed
@@ -419,7 +420,7 @@ pub trait AuthHandler: Send + Sync {
         challenge: &ChapChallenge,
     ) -> bool {
         // Default implementation: get password and verify CHAP
-        if let Some(password) = self.get_user_password(username) {
+        if let Some(password) = self.get_user_password(username).map(Zeroizing::new) {
             verify_chap_response(chap_response, &password, challenge)
         } else {
             false
@@ -436,6 +437,9 @@ pub trait AuthHandler: Send + Sync {
     /// holding the TEAP session-table write lock
     /// ([`radius_proto::eap::eap_teap::PasswordLookup`]); an implementation
     /// must not block or do I/O, or every TEAP conversation stalls behind it.
+    ///
+    /// Callers move the returned `String` into [`Zeroizing`] at once, so that
+    /// it is wiped on drop.
     fn get_user_password(&self, _username: &str) -> Option<String> {
         None // Default: not supported
     }
@@ -504,7 +508,7 @@ pub trait AuthHandler: Send + Sync {
             .map(|attr| attr.value.as_slice());
 
         // Delegate to authenticate_with_challenge for backward compatibility
-        self.authenticate_with_challenge(&username, password.as_deref(), state)
+        self.authenticate_with_challenge(&username, password.as_ref().map(|p| p.as_str()), state)
     }
 
     /// [`Self::authenticate_request`] with the identity of the RADIUS client
@@ -554,7 +558,7 @@ pub trait AuthHandler: Send + Sync {
 
 /// Simple in-memory authentication handler for testing
 pub struct SimpleAuthHandler {
-    users: std::collections::HashMap<String, String>,
+    users: std::collections::HashMap<String, Zeroizing<String>>,
 }
 
 impl Default for SimpleAuthHandler {
@@ -571,7 +575,8 @@ impl SimpleAuthHandler {
     }
 
     pub fn add_user(&mut self, username: impl Into<String>, password: impl Into<String>) {
-        self.users.insert(username.into(), password.into());
+        self.users
+            .insert(username.into(), Zeroizing::new(password.into()));
     }
 }
 
@@ -579,12 +584,12 @@ impl AuthHandler for SimpleAuthHandler {
     fn authenticate(&self, username: &str, password: &str) -> bool {
         self.users
             .get(username)
-            .map(|p| p == password)
+            .map(|p| constant_time_eq(p.as_bytes(), password.as_bytes()))
             .unwrap_or(false)
     }
 
     fn get_user_password(&self, username: &str) -> Option<String> {
-        self.users.get(username).cloned()
+        self.users.get(username).map(|p| p.as_str().to_owned())
     }
 }
 
@@ -597,7 +602,7 @@ pub struct ServerConfig {
     /// (`"shared"`), or nowhere (`"disabled"`).
     pub accounting_port: AccountingPort,
     /// Shared secret for authenticating clients (used if no client config provided)
-    pub secret: Vec<u8>,
+    pub secret: Zeroizing<Vec<u8>>,
     /// Authentication handler
     pub auth_handler: Arc<dyn AuthHandler>,
     /// Accounting handler (optional)
@@ -649,7 +654,7 @@ impl ServerConfig {
             // The library constructor keeps its single-socket contract:
             // Accounting-Request is accepted on the one bound socket.
             accounting_port: AccountingPort::Named(AccountingPortMode::Shared),
-            secret: secret.into(),
+            secret: Zeroizing::new(secret.into()),
             auth_handler,
             accounting_handler: None,
             config: None,
@@ -1481,7 +1486,7 @@ impl RadiusServer {
         // transport-agnostic processing pipeline, then send any response back over
         // UDP. RadSec calls `process_request` directly with the fixed "radsec"
         // secret and writes the response over its TLS stream.
-        let secret = config.get_secret_for_client(ip).to_vec();
+        let secret = Zeroizing::new(config.get_secret_for_client(ip).to_vec());
         if let Some(response_data) =
             Self::process_request(&data, addr, &secret, role, &config).await?
         {
@@ -1799,7 +1804,7 @@ impl RadiusServer {
 
                     // Forward to the home server using the resolved shared secret
                     // (per-client for UDP, "radsec" for RadSec).
-                    let secret = secret.to_vec();
+                    let secret = Zeroizing::new(secret.to_vec());
 
                     // Forward the request. The NAS's full address (IP *and*
                     // port) is what the relayed response is sent back to.
@@ -2759,7 +2764,7 @@ mod tests {
             accounting_port: AccountingPort::Named(AccountingPortMode::Disabled),
             clients: vec![crate::config::Client {
                 address: "127.0.0.1/32".to_string(),
-                secret: nas_secret.to_string(),
+                secret: nas_secret.into(),
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -2973,9 +2978,12 @@ mod tests {
         let pw = forwarded
             .find_attribute(AttributeType::UserPassword as u8)
             .expect("User-Password forwarded");
-        assert_eq!(
-            decrypt_user_password(&pw.value, home_secret.as_bytes(), &request_auth).unwrap(),
-            password
+        assert!(
+            decrypt_user_password(&pw.value, home_secret.as_bytes(), &request_auth)
+                .unwrap()
+                .as_str()
+                == password,
+            "forwarded User-Password"
         );
         let proxy_state = forwarded
             .find_attribute(AttributeType::ProxyState as u8)
@@ -3195,18 +3203,52 @@ mod tests {
         assert!(!shown.contains('@'));
     }
 
+    /// Only the exact password authenticates; a prefix or an extension of it
+    /// does not, nor does an unknown user.
+    #[test]
+    fn simple_auth_handler_accepts_only_the_exact_password() {
+        let password = format!("{:032x}", rand::random::<u128>());
+        let other = format!("{:032x}", rand::random::<u128>());
+        let mut handler = SimpleAuthHandler::new();
+        handler.add_user("alice", password.as_str());
+        assert!(handler.authenticate("alice", &password));
+        assert!(!handler.authenticate("alice", &other));
+        assert!(!handler.authenticate("alice", &password[..31]));
+        assert!(!handler.authenticate("alice", &format!("{password}0")));
+        assert!(!handler.authenticate("alice", &password[..0]));
+        assert!(!handler.authenticate("bob", &password));
+        assert!(
+            handler.get_user_password("alice").as_deref() == Some(password.as_str()),
+            "stored password"
+        );
+    }
+
     /// `Debug` of an Accept shows the MSK's length, never its octets.
     #[test]
     fn auth_result_debug_redacts_the_msk() {
+        fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let msk: Vec<u8> = (0..64).map(|_| rand::random()).collect();
         let accept = AuthResult::Accept {
             attributes: Vec::new(),
-            msk: Some(vec![0xAB; 64]),
+            msk: Some(Zeroizing::new(msk.clone())),
             authorized_identity: None,
         };
         let shown = format!("{accept:?}");
-        assert!(shown.contains("msk_len: Some(64)"), "{shown}");
-        assert!(shown.contains("authorized_identity: None"), "{shown}");
-        assert!(!shown.contains("171"), "{shown}");
+        assert!(shown.contains("msk_len: Some(64)"), "MSK length shown");
+        assert!(shown.contains("authorized_identity: None"), "no identity");
+        // Neither the Debug form of the octets nor of any 4-octet run.
+        let octets = format!("{msk:?}");
+        let runs = octets
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .collect::<Vec<_>>();
+        assert!(
+            !runs.windows(4).any(|w| shown.contains(&w.join(", "))),
+            "Debug printed the MSK"
+        );
+        if let AuthResult::Accept { msk: Some(msk), .. } = &accept {
+            zod(msk);
+        }
         assert_eq!(format!("{:?}", AuthResult::Discard), "Discard");
     }
 
@@ -3735,7 +3777,7 @@ mod tests {
             accounting_port,
             clients: vec![crate::config::Client {
                 address: "127.0.0.1/32".to_string(),
-                secret: nas_secret.to_string(),
+                secret: nas_secret.into(),
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -4214,7 +4256,7 @@ mod tests {
         let mut config = Config {
             clients: vec![crate::config::Client {
                 address: cidr.to_string(),
-                secret: nas_secret.to_string(),
+                secret: nas_secret.into(),
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -4693,7 +4735,7 @@ mod tests {
         /// User-Name (as an inner method could), which must not survive.
         inner_user_name: bool,
         /// MSK the Accept carries (none by default).
-        msk: Option<Vec<u8>>,
+        msk: Option<Zeroizing<Vec<u8>>>,
         /// When set, `try_accept_attributes` fails (a backend whose
         /// authorization lookup is down).
         attributes_unavailable: bool,
@@ -4716,7 +4758,7 @@ mod tests {
         }
 
         fn with_msk(mut self, msk: Vec<u8>) -> Self {
-            self.msk = Some(msk);
+            self.msk = Some(Zeroizing::new(msk));
             self
         }
 
@@ -5878,7 +5920,7 @@ mod tests {
             let secret_hex = random_secret_hex();
             let client = crate::config::Client {
                 address: "10.0.0.1/32".to_string(),
-                secret: secret_hex.clone(),
+                secret: secret_hex.clone().into(),
                 name: Some("nas".to_string()),
                 enabled: true,
                 nas_identifier: Some(EXPECTED_NAS.to_string()),
@@ -5930,7 +5972,7 @@ mod tests {
         fn accept(msk: Option<Vec<u8>>, authorized_identity: Option<String>) -> AuthResult {
             AuthResult::Accept {
                 attributes: Vec::new(),
-                msk,
+                msk: msk.map(Into::into),
                 authorized_identity,
             }
         }
