@@ -18,6 +18,8 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TEAP has only the Basic-Password-Auth inner method (zero IMSK); no EAP-MSCHAPv2 or inner EAP-TLS
 - ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
+- ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
+- ⚠️ Accounting is kept in memory per pod: file and PostgreSQL accounting, exports and retention are library API (part 2 below)
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
@@ -39,7 +41,7 @@ replaced by structured `connection` blocks, and PostgreSQL ≥ 18 with OpenSSL
 ≥ 3.5 is required. Follow-ups: SCRAM channel binding, revocation checking of
 the database certificate, an upstream sqlx hook for an injected rustls
 `ClientConfig` (which would retire the bridge), TLS client-certificate
-authentication, and wiring the PostgreSQL handlers into the binary.
+authentication, and wiring the PostgreSQL handlers into the binary (authentication done, see below; accounting is part 2).
 Also closed (unreleased): EAP-TLS binds the User-Name to the client
 certificate's SubjectAltName (rfc822Name, UPN, dNSName; RFC 5216 §5.2), with
 the Subject CN used only for certificates without such a SAN, fail closed on
@@ -91,6 +93,89 @@ Interop scenarios 24a–24e. Follow-ups:
 - Refusing, or logging, anonymous EAP-TEAP with a client certificate over
   TLS 1.2, where the certificate in clear names the hidden identity
 - A test of Phase 1 certificate re-binding on a resumed TEAP TLS session
+
+Also closed (unreleased): **authentication backends wired into the binary
+(part 1)**. `auth_backend` (`users` | `ldap` | `postgres`) selects exactly one
+backend with no chaining and fail-closed errors; the binary connects at
+startup or exits. LDAP (RFC 4511 / 4513 / 4515) and PostgreSQL serve PAP;
+CHAP gets Access-Reject; any `eap` block is refused with either backend,
+because EAP-TLS access is decided by the certificate, which neither store
+would check. PostgreSQL stored passwords are PBKDF2-HMAC-SHA-512
+PHC verifiers only (210000 ≤ i ≤ 10000000, salt ≥ 16, key ≥ 32 octets), with
+bounded concurrent derivations and unknown-user timing equalization at 210000
+iterations. Backend authorization attributes are encoded by data type from one
+allow-list, and a lookup failure is an Access-Reject. `ldap.bind_password`
+takes `${VAR}`, as do `users[].password` and the proxy home-server secrets, and
+`CHANGE_ME` placeholders are refused. `deploy/base`
+gained the PostgreSQL socket-directory initContainer and the optional backend
+CA mount, ships no users and does not start until its placeholder secrets are
+replaced. Interop scenarios 25–28 against OpenLDAP 2.6 and PostgreSQL 18.
+
+**Part 2: accounting persistence** (designed, not built):
+
+- [ ] `accounting_backend: "memory" | "file" | "postgres"` (default `memory`);
+  `file` requires `accounting_log_path`, `postgres` requires
+  `accounting_database`, and a key that is set but not selected is refused, as
+  for `auth_backend`
+- [ ] `accounting_retention_days` (≥ 1) accepted only with `postgres` and
+  enforced by a task that runs `cleanup_old_data` at startup and hourly
+  (errors logged, the task keeps going; idempotent across replicas); refused
+  with `file` and `memory`, pointing at external rotation. Today the key is
+  silently ignored, so this is a breaking change
+- [ ] RFC 2866 §2: send the Accounting-Response only after the record is
+  durably written (`sync_data()` for the file store; one transaction per
+  event for PostgreSQL, with `synchronous_commit = on` documented). On a write
+  failure send **no** response, log it and count it, so the NAS retransmits
+- [ ] Request cache: release the entry of an Accounting-Request that got no
+  response, so a byte-identical retransmission is processed again instead of
+  being dropped as in progress; cache and replay the Accounting-Response for
+  retransmissions (closes "Accounting-Request retransmissions are still
+  dropped" and prevents duplicate rows)
+- [ ] A composite handler that writes the durable store first and then the
+  in-memory live session view (`/api/v1/sessions`), whose duplicate-session
+  and unknown-session errors stop suppressing the response (today a Stop for
+  an unknown session gets no answer)
+- [ ] Fix the suspected latent PostgreSQL accounting bug: `nas_ip` and
+  `framed_ip` are bound as `TEXT` into `INET` columns (no assignment cast),
+  and `get_active_sessions` reads `INET` as `String`; use `$n::inet` and
+  `host(...)`. The live tests that would show it are `#[ignore]`d
+- [ ] Deploy: `accounting_backend` in the base Secret; file accounting on the
+  `logs` volume (per pod, lost with the pod; PostgreSQL recommended for
+  several replicas); PostgreSQL reuses the part 1 socket directory and CA mount
+- [ ] Interop: Start / Interim / Stop rows checked in PostgreSQL, a refused
+  insert that gets no Accounting-Response and leaves no row, and a file store
+  line per event
+
+**Authentication backend follow-ups**:
+
+- [ ] LDAP authorization (group or entry lookup) for EAP-TLS authorized
+  identities. This would lift the refusal of an `eap` block with
+  `auth_backend = "ldap"`
+- [ ] Check EAP-TLS certificate identities against the PostgreSQL users table.
+  This would lift the refusal of an `eap` block with
+  `auth_backend = "postgres"`
+- [ ] Verify-based EAP-TEAP Basic-Password-Auth (LDAP Bind or PBKDF2 verify
+  outside the TEAP session lock; needs a `radius-proto` inner-method API
+  change). This would lift the refusal of TEAP with `ldap` / `postgres`
+- [ ] Backend chaining with an explicit `on_not_found: next` (for example
+  break-glass local users in front of a directory), never falling through on
+  a backend error
+- [ ] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` so stored-password
+  verification runs inside the FIPS 140-3 validated module, keeping the PHC
+  policy check and the known-answer vectors
+- [ ] Make the timing-equalization dummy verifier follow the deployment's
+  iteration count (today it is pinned at 210000, the documented provisioning
+  count)
+- [ ] Zeroize the `${VAR}` expansion intermediates (the environment value and
+  the expanded `String`) for `ldap.bind_password` and the PostgreSQL passwords
+  (`TODO(gap)` in `BindPassword::expand_env` and `DbPassword::expand_env`)
+- [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
+  key held in `Zeroizing` instead of SHA-256(user, password)
+- [ ] Readiness tied to backend health (today the backend is checked only at
+  startup; a backend lost later gives Access-Reject while the pod is Ready)
+- [ ] A RadSec base or overlay in `deploy/` (certificate Secret, 2083/TCP
+  Service); the base runs `udp-insecure` so it starts without certificates
+- [ ] A test seam for the PBKDF2 semaphore timeout
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -165,8 +250,8 @@ Interop scenarios 24a–24e. Follow-ups:
 
 #### Enterprise Features (v0.6.0)
 
-- ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; library API, not built by the binary)
-- ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256)
+- ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; built by the binary through `auth_backend` since the unreleased backend wiring)
+- ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256 in the library; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
 - ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
 - ✅ Group membership queries and RADIUS attribute mapping
@@ -765,7 +850,7 @@ The following legacy methods will **not** be implemented due to modern alternati
 - ⚠️ Active Directory integration: AD DS (SChannel) cannot negotiate TLS 1.3 with ML-KEM-1024, so it needs a conformant TLS-terminating proxy (see [LDAP_INTEGRATION.md](../backends/LDAP_INTEGRATION.md#directory-server-requirements))
 - ✅ LDAPS (LDAP over SSL/TLS) support
 - ✅ **Transport hardening** (unreleased): StartTLS (RFC 4511 §4.14), TLS through `usg-fips-tls` (TLS 1.3, AES-256-GCM-SHA384, ML-KEM-1024 only; native-tls removed), `ca_path` trust anchors with host-name check, `verify_tls = false` rejected, cleartext Bind only with `allow_cleartext_bind`, redacted and zeroized `bind_password`, bounded attribute cache filled after a successful Bind, escaped log fields
-  - Open: revocation check of the directory certificate, `allow_cleartext_bind` limited to loopback, user Binds bounded by `max_connections`, group attributes returned with the Accept instead of a User-Name-keyed cache, username canonicalization, building the handler from the `ldap` config block in the binary, live-directory tests
+  - Open: revocation check of the directory certificate, `allow_cleartext_bind` limited to loopback, user Binds bounded by `max_connections`, group attributes returned with the Accept instead of a User-Name-keyed cache, username canonicalization, authorization for EAP-TLS identities, an Active Directory test (building the handler in the binary and an OpenLDAP interop test are done, unreleased)
 - ✅ Flexible search filters and attribute retrieval
 - ✅ Service account binding
 - ✅ Anonymous bind support

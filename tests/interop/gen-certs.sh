@@ -15,7 +15,9 @@
 # writes a separate ECDSA P-384 CA (pg-ca), a P-384 server certificate for both
 # interop PostgreSQL servers (pg-server, SAN pg.interop.test and
 # pg-classic.interop.test, no IP SAN) and an unrelated P-384 CA certificate
-# (pg-other-ca) whose key is discarded.
+# (pg-other-ca) whose key is discarded. For the LDAP backend scenarios (25,
+# 27a) it writes an ECDSA P-384 directory certificate under the main CA
+# (ldap-server, SAN ldap.interop.test and ldap-classic.interop.test).
 #
 #   gen-certs.sh [out-dir]    # default tests/interop/certs/; run.sh passes .runs/<project>/certs
 #
@@ -29,11 +31,12 @@ out=${1:-$here/certs}
 mkdir -p "$out" && out=$(cd "$out" && pwd)
 days=${INTEROP_CERT_DAYS:-30}
 
-# usg-proxy.crt, ca-wrongkey.crl, pg-server.crt and client-usg-upn.crt are the
-# newest files in the set: a certs/ dir from before any of them was added is
-# regenerated instead of reused.
+# usg-proxy.crt, ca-wrongkey.crl, pg-server.crt, client-usg-upn.crt and
+# ldap-server.crt are the newest files in the set: a certs/ dir from before any
+# of them was added is regenerated instead of reused.
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
     && [ -s "$out/pg-server.crt" ] && [ -s "$out/client-usg-upn.crt" ] \
+    && [ -s "$out/ldap-server.crt" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -94,6 +97,14 @@ extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
 subjectAltName = DNS:pg.interop.test, DNS:pg-classic.interop.test
+
+[ldap_server]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = DNS:ldap.interop.test, DNS:ldap-classic.interop.test
 CNF
 
 # CA (ECDSA P-256; both FreeRADIUS/OpenSSL and rustls accept it).
@@ -141,6 +152,18 @@ issue client-usg-revoked revoked@usg.test      client
 issue_san client-usg-san          "usg san test device"  client_san_email sanuser@usg.test
 issue_san client-usg-san-mismatch sanmismatch@usg.test   client_san_email someone-else@usg.test
 issue_san client-usg-upn          "usg upn test device"  client_san_upn   upnuser@USG.test
+
+# LDAP directory certificate (scenarios 25, 27a): ECDSA P-384 with SHA-384,
+# DNS SANs only, under the main test CA, which radius-server's LDAP backend
+# trusts through ldap.ca_path. Both interop directories present it.
+openssl ecparam -name secp384r1 -genkey -noout -out ldap-server.key
+openssl req -new -sha384 -key ldap-server.key -out ldap-server.csr \
+    -subj "/C=US/O=usg-radius interop/CN=ldap.interop.test"
+SAN_DNS=unused openssl x509 -req -sha384 -in ldap-server.csr -CA ca.crt -CAkey ca.key \
+    -CAcreateserial -out ldap-server.crt -days "$days" -extfile ext.cnf -extensions ldap_server
+rm -f ldap-server.csr
+openssl verify -CAfile ca.crt ldap-server.crt >/dev/null \
+    || { echo "gen-certs: ldap-server.crt does not verify under ca.crt" >&2; exit 1; }
 
 # CRL: revoke client-usg-revoked. `openssl ca` needs a database and config even
 # for a CA whose certificates were issued with `openssl x509 -req`; it records

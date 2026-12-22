@@ -37,35 +37,37 @@ cargo run --release
 
 ### Basic Configuration
 
-On first run, the server will create an example `config.json` file:
+If `config.json` does not exist, the server writes an example and exits 1. Every secret and password in it is a `CHANGE_ME_…` placeholder that the server refuses, so edit it first:
 
 ```json
 {
-  "listen_address": "0.0.0.0",
+  "listen_address": "::",
   "listen_port": 1812,
-  "secret": "testing123",
+  "secret": "<shared secret>",
   "users": [
     {
       "username": "admin",
-      "password": "admin123",
+      "password": "<admin password>",
       "attributes": {}
     }
   ]
 }
 ```
 
+An existing file that fails to load is never overwritten: the server prints the error and exits 1.
+
 ### Testing Authentication
 
 Using the built-in test client:
 
 ```bash
-cargo run --example simple_client admin admin123 testing123
+cargo run --example simple_client admin '<admin password>' '<shared secret>'
 ```
 
 Using `radtest` (from FreeRADIUS utils):
 
 ```bash
-radtest admin admin123 localhost 1812 testing123
+radtest admin '<admin password>' localhost 1812 '<shared secret>'
 ```
 
 ## Use Cases

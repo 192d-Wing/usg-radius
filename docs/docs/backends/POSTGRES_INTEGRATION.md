@@ -31,19 +31,26 @@ USG RADIUS supports authentication against PostgreSQL databases, enabling:
 - **Custom Attributes**: Return user-specific RADIUS attributes from the database
 - **Connection Pooling**: Efficient connection reuse for better performance
 - **Flexible Queries**: Customize SQL queries to match your schema
-- **Multiple Hash Algorithms**: Support for bcrypt and plain text (not recommended for production)
+- **Stored passwords**: PBKDF2-HMAC-SHA-512 verifiers in PHC format only (see [Password Hashing](#password-hashing))
 - **Encrypted transport**: Every connection uses TLS 1.3 with ML-KEM-1024 key exchange and `TLS_AES_256_GCM_SHA384`, verified against a CA you configure *(unreleased)*
 
 ---
 
 ## Availability
 
-The `postgres` and `accounting_database` blocks are validated when the configuration loads, but the `usg-radius` binary does not yet build a PostgreSQL authentication or accounting handler from them. PostgreSQL is available to applications that embed the `radius_server` library:
+Set `"auth_backend": "postgres"` next to the `postgres` block and the `usg-radius` binary authenticates against the database *(unreleased)*. The selection is explicit: a `postgres` block without `auth_backend = "postgres"` is refused at load (including a file that relied on the default `users`), and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback, so a database error is an Access-Reject.
 
-- `PostgresAuthHandler::new(config)` for authentication;
-- `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)` for accounting.
+At startup the server opens one TLS-bridged connection, so a wrong CA, host name, server TLS setting or role password stops the start: the server logs `Authentication backend could not be started: …` without the password and exits 1, and Kubernetes restarts the pod with backoff. `usg-radius --validate` runs the configuration checks without connecting.
 
-Both constructors validate the configuration, open one connection at once (so a wrong CA, host name, server TLS setting or password fails construction), and must run inside a Tokio runtime.
+What the PostgreSQL backend serves:
+
+| Request | Result |
+|---------|--------|
+| PAP (User-Password) | `query` fetches the verifier; the password is checked against it (see [Password Hashing](#password-hashing)); then `attributes_query`, if set, supplies the reply attributes |
+| CHAP | Access-Reject: the database holds verifiers, not the cleartext password CHAP needs (RFC 2865 §5.3) |
+| Any `eap` block (EAP-TLS, EAP-TEAP) | **Refused at load.** EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted: PostgreSQL would not be consulted to authorize the certificate identity. Use `auth_backend = "users"` for EAP. "Check EAP-TLS certificate identities against the PostgreSQL users table" on the [ROADMAP](../development/ROADMAP.md) would lift this |
+
+The `accounting_database` block is validated at load but **not read** by the binary: accounting stays in memory until accounting persistence (part 2 of this work) ships; see the [ROADMAP](../development/ROADMAP.md). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)` and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
 
 TLS to PostgreSQL needs a build with the `tls` cargo feature (a default feature) on a Unix platform. Other builds refuse every configuration that does not set `allow_cleartext`.
 
@@ -77,6 +84,7 @@ Create `config.json`:
   "listen_address": "::",
   "listen_port": 1812,
   "secret": "${RADIUS_SECRET}",
+  "auth_backend": "postgres",
 
   "postgres": {
     "connection": {
@@ -90,7 +98,7 @@ Create `config.json`:
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt"
+    "password_hash": "pbkdf2"
   }
 }
 ```
@@ -99,20 +107,24 @@ Create `config.json`:
 
 ### 3. Add a Test User
 
-```bash
-# Generate bcrypt hash (using Python)
-python3 -c "import bcrypt; print(bcrypt.hashpw(b'password123', bcrypt.gensalt()).decode())"
+Generate a PBKDF2-HMAC-SHA-512 verifier with the script in [Password Hashing](#password-hashing), then insert it:
 
-# Insert user
-psql "host=db.example.mil dbname=radius user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" <<EOF
-INSERT INTO users (username, password_hash, enabled) VALUES
-    ('testuser', '\$2b\$12\$YOUR_BCRYPT_HASH_HERE', true);
+```bash
+verifier=$(python3 make-verifier.py)   # type the password, then Enter
+psql "host=db.example.mil dbname=radius user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" \
+    -v verifier="$verifier" <<'EOF'
+INSERT INTO users (username, password_hash, enabled) VALUES ('testuser', :'verifier', true);
 EOF
 ```
 
-### 4. Build the Handler
+### 4. Start the Server
 
-Construct `PostgresAuthHandler` from the `postgres` block in your application (see [Availability](#availability)). The configuration loader expands `${DB_PASSWORD}` from the environment.
+```bash
+DB_PASSWORD=... RADIUS_SECRET=... usg-radius --validate config.json
+DB_PASSWORD=... RADIUS_SECRET=... usg-radius config.json
+```
+
+The startup log names the backend (`Authentication backend: postgres (…)`, host, port and database only). The configuration loader expands `${DB_PASSWORD}` from the environment.
 
 ---
 
@@ -170,10 +182,12 @@ The schema file (`examples/postgres-schema.sql`) includes:
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt"
+    "password_hash": "pbkdf2"
   }
 }
 ```
+
+`auth_backend` must be `"postgres"` alongside this block.
 
 ### Connection Options (`postgres.connection`, `accounting_database.connection`)
 
@@ -199,8 +213,8 @@ Unknown keys are refused, so a stray `sslmode` or `sslrootcert` fails the load i
 | `max_connections` | integer | 10 | Maximum connections in pool |
 | `timeout` | integer | 10 | Seconds to wait for a pooled connection |
 | `query` | string | see below | SQL query to retrieve user credentials |
-| `password_hash` | string | "bcrypt" | Password hashing algorithm |
-| `attributes_query` | string | null | Optional query for RADIUS attributes |
+| `password_hash` | string | required | Must be `"pbkdf2"` in a configuration file *(unreleased, breaking: bcrypt, argon2 and plain are refused, and there is no default)*. See [Password Hashing](#password-hashing). |
+| `attributes_query` | string | null | Optional query for RADIUS attributes; see [RADIUS Attributes](#radius-attributes). |
 
 The `url` key is no longer accepted; see [Migrating from the URL Form](#migrating-from-the-url-form).
 
@@ -271,7 +285,9 @@ Optionally return per-user RADIUS attributes:
 The attributes query must:
 
 - Accept username as parameter `$1`
-- Return columns: `attribute_type` (integer), `attribute_value` (string)
+- Return columns: `attribute_type` (integer), `attribute_value` (text)
+
+Each row is encoded by the attribute's data type; see [RADIUS Attributes](#radius-attributes) for the allowed types and value rules. A row the server cannot encode, or a failing query, makes the server send **Access-Reject** instead of the Access-Accept, audited as `auth_failure` "access-reject sent: authorization attributes unavailable". The log names the attribute type, never the value.
 
 ---
 
@@ -344,7 +360,7 @@ Anything else is a configuration error naming `socket_dir`. The private director
 3. Alternatively, mount the emptyDir at `/tmp` and have the same-uid initContainer create a 0700 subdirectory under it. Do not point `socket_dir` at the mount root.
 4. Keep `readOnlyRootFilesystem: true`.
 
-`deploy/base/radius-deployment.yaml` does not need this yet, because the binary does not build a PostgreSQL handler.
+`deploy/base/radius-deployment.yaml` implements this pattern: a memory `emptyDir` named `run` at `/run/usg-radius`, and a non-root initContainer `pg-socket-dir` (UID/GID 999, read-only root filesystem, all capabilities dropped) that runs `mkdir -p -m 0700 /run/usg-radius/pg`. Set `postgres.connection.socket_dir` to `/run/usg-radius/pg`. The database CA bundle goes in the optional Secret `radius-backend-ca`, mounted read-only at `/etc/radius-backend-ca` (for example `"ca_path": "/etc/radius-backend-ca/pg-ca.pem"`); see [Deployment](../deployment/DEPLOYMENT.md#ldap-or-postgresql-backend).
 
 ---
 
@@ -373,79 +389,81 @@ Only for a lab without TLS: set `"allow_cleartext": true` and leave out `ca_path
 
 ## Password Hashing
 
-### Bcrypt (Recommended)
+The binary accepts exactly one stored-password format *(unreleased, breaking)*: a PHC string for PBKDF2-HMAC-SHA-512 (NIST SP 800-132), with `"password_hash": "pbkdf2"`.
 
-Bcrypt is the recommended algorithm for production use.
+```text
+$pbkdf2-sha512$i=210000,l=64$<salt>$<key>
+```
 
-**Generate hash (Python):**
+- `<salt>` and `<key>` are standard base64 without `=` padding. The salt is fed to PBKDF2 as the octets its base64 decodes to, not as the base64 text.
+- Accepted: PHC id exactly `pbkdf2-sha512`, 210000 ≤ `i` ≤ 10000000, a salt of at least 16 octets, a derived key of at least 32 octets. **Provision every user at exactly `i=210000`, `l=64` with a 16-octet random salt.**
+- Refused before any derivation, with Access-Reject and a log line that names the rule but never the verifier: `pbkdf2-sha256`, `pbkdf2` (SHA-1), bcrypt (`$2b$…`), argon2, scrypt, plain text, a count outside the window, a short salt or key, or a malformed string. An existing bcrypt or argon2 table therefore has to be re-provisioned (users reset their passwords, or you re-hash from a source that holds the cleartext).
+
+Why exactly 210000 iterations: an unknown user, and a refused verifier, cost one derivation against a fixed dummy verifier at 210000 iterations, so they take as long as a wrong password for a user stored at 210000. A user stored at a higher count (for example 600000, which also applies when `i` is left out) takes measurably longer, and a party holding a NAS shared secret can then tell existing accounts from missing ones by timing.
+
+Other properties:
+
+- The derived key is compared in constant time.
+- Derivations run off the async runtime, bounded by a semaphore sized to the CPU count. A request that cannot get a slot within 5 s gets Access-Reject, never an Accept.
+- PBKDF2 runs in the RustCrypto `pbkdf2` / `sha2` crates, not inside the FIPS 140-3 validated aws-lc-rs module (the TLS stack uses the validated module). Moving PBKDF2 to aws-lc-rs is on the [ROADMAP](../development/ROADMAP.md).
+
+**Generate a verifier** (Python standard library only; the same construction as the project's independent known-answer vectors in [pbkdf2_sha512_phc_vectors.py](../../../tests/vectors/pbkdf2_sha512_phc_vectors.py)):
 
 ```python
-import bcrypt
-password = b'your_password'
-hash = bcrypt.hashpw(password, bcrypt.gensalt())
-print(hash.decode())
+# make-verifier.py: reads one password on stdin, prints its PHC verifier.
+import base64, hashlib, os, sys
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii").rstrip("=")
+
+password = sys.stdin.readline().rstrip("\n").encode("utf-8")
+salt = os.urandom(16)
+key = hashlib.pbkdf2_hmac("sha512", password, salt, 210000, 64)
+print("$pbkdf2-sha512$i=210000,l=64$%s$%s" % (b64(salt), b64(key)))
 ```
 
-**Generate hash (Node.js):**
-
-```javascript
-const bcrypt = require('bcrypt');
-bcrypt.hash('your_password', 10, function(err, hash) {
-    console.log(hash);
-});
-```
-
-**Configuration:**
-
-```json
-{
-  "postgres": {
-    "password_hash": "bcrypt"
-  }
-}
-```
-
-### Plain Text (NOT Recommended)
-
-Plain text passwords are **not recommended** for production.
-
-**Configuration:**
-
-```json
-{
-  "postgres": {
-    "password_hash": "plain"
-  }
-}
-```
-
-**Note**: Using plain text passwords will generate warnings in logs.
+The password is read from stdin so it does not appear in the process list or shell history. The script is an example for provisioning, not shipped with the server.
 
 ---
 
 ## RADIUS Attributes
 
-### Common RADIUS Attributes
+`attributes_query` rows, and LDAP `group_attribute_mapping` entries, are encoded by the attribute's data type from one allow-list *(unreleased)*. Write every value as text; the server converts it.
 
-| Type | Attribute | Description |
-|------|-----------|-------------|
-| 1 | User-Name | Username |
-| 6 | Service-Type | Service type (1=Login, 2=Framed, etc.) |
-| 7 | Framed-Protocol | Framed protocol (1=PPP, etc.) |
-| 8 | Framed-IP-Address | IP address to assign |
-| 11 | Filter-Id | Filter to apply |
-| 25 | Class | User class |
-| 27 | Session-Timeout | Session timeout in seconds |
-| 28 | Idle-Timeout | Idle timeout in seconds |
+### Allowed Attributes and Data Types
+
+| Data type | Encoding | Types |
+|-----------|----------|-------|
+| integer | strict decimal (digits only: no sign, space, units or hex) into 4 octets | 6 Service-Type (≥ 1), 7 Framed-Protocol (≥ 1), 10 Framed-Routing (0–3), 12 Framed-MTU (64–65535), 13 Framed-Compression (0–3), 27 Session-Timeout, 28 Idle-Timeout, 29 Termination-Action (0–1), 85 Acct-Interim-Interval |
+| IPv4 address | dotted quad into 4 octets | 8 Framed-IP-Address, 9 Framed-IP-Netmask |
+| text | 1–253 octets | 11 Filter-Id, 18 Reply-Message, 22 Framed-Route, 25 Class, 88 Framed-Pool |
+| tagged integer (RFC 2868) | tag 0x01 added by the server, value 1–0xFFFFFF in 3 octets | 64 Tunnel-Type, 65 Tunnel-Medium-Type |
+| tagged text (RFC 2868) | tag 0x01 added by the server, 1–252 octets | 81 Tunnel-Private-Group-ID |
+
+Rules:
+
+- Every other type is refused, including User-Name, User-Password, CHAP-Password, State, Proxy-State, EAP-Message, Message-Authenticator, Tunnel-Password, raw Vendor-Specific (26) and request-only types such as NAS-IP-Address.
+- Values must be non-empty and within the type's range and length (lengths are counted in octets).
+- Do not put the RFC 2868 tag in the value; the server always adds tag 1.
+- Single-valued types (6, 7, 8, 9, 10, 12, 27, 28, 29, 64, 65, 81, 85, 88) may appear once, or repeat with the same value; two different values are refused. Filter-Id, Framed-Compression, Reply-Message, Framed-Route and Class may repeat.
+- A policy that sets a single-valued attribute replaces the backend's value.
+
+A row that breaks any rule, or a failing query, makes the reply an **Access-Reject** (see [RADIUS Attributes Query](#radius-attributes-query)).
 
 ### Adding Attributes to Users
 
 ```sql
 INSERT INTO user_attributes (username, attribute_type, attribute_value) VALUES
-    ('john', 6, '2'),        -- Service-Type: Framed
-    ('john', 27, '3600'),    -- Session-Timeout: 1 hour
-    ('john', 8, '10.1.1.100'); -- Framed-IP-Address
+  ('alice', 6,  '2'),            -- Service-Type = Framed        (integer)
+  ('alice', 8,  '10.1.1.100'),   -- Framed-IP-Address            (dotted quad)
+  ('alice', 11, 'wifi-users'),   -- Filter-Id                    (text)
+  ('alice', 27, '3600'),         -- Session-Timeout = 1 hour     (integer, decimal)
+  ('alice', 64, '13'),           -- Tunnel-Type = VLAN           (tag 1 added by the server)
+  ('alice', 65, '6'),            -- Tunnel-Medium-Type = IEEE-802 (tag 1 added by the server)
+  ('alice', 81, '100');          -- Tunnel-Private-Group-ID = VLAN 100 (tag 1 added)
 ```
+
+Interop scenario 26g shows these encodings on the wire: FreeRADIUS's radclient decodes `Session-Timeout = 3600`, `Tunnel-Type:1 = VLAN`, `Tunnel-Medium-Type:1 = IEEE-802` and `Tunnel-Private-Group-Id:1 = "100"` from the Access-Accept.
 
 ### Querying Attributes
 
@@ -488,9 +506,11 @@ PGTEST_PASSWORD=... PGTEST_CA=/etc/radius/pg-ca.pem \
 
 `INTEROP_SUITE=pg tests/interop/run.sh` starts PostgreSQL 18 with the required TLS settings and a second server with classical groups only, and checks TLS 1.3 / `TLS_AES_256_GCM_SHA384` / ML-KEM-1024 from both ends, SCRAM-SHA-256 login through `PostgresAuthHandler`, the accounting `migrate()`, and that a wrong CA, a host-name mismatch, a classical server and `md5` / `password` pg_hba methods are all refused. See scenario 18 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md).
 
+`INTEROP_SUITE=backends tests/interop/run.sh` runs the `usg-radius` binary with `auth_backend = "postgres"` against PostgreSQL 18 (scenarios 26, 27b and 28b): PAP accept with typed attributes, wrong password, unknown user, CHAP, an off-list attribute row and a verifier below 210000 iterations each rejected, a classical-only database stopping the start, and a stopped database giving Access-Reject.
+
 ### Manual Testing
 
-Test authentication with `radtest` once your application has built the handler:
+Test authentication with `radtest` against a running server:
 
 ```bash
 # Install freeradius-utils
@@ -772,27 +792,15 @@ SELECT * FROM pg_indexes WHERE tablename = 'users';
 
 ### Password Verification Issues
 
-**Bcrypt error:**
+A correct password gets Access-Reject when the stored verifier is refused by policy. The server log names the rule, for example `stored verifier has fewer than 210000 PBKDF2 iterations`, `salt shorter than 16 octets` or an unsupported PHC id. Check the stored value:
 
-Verify bcrypt hash format:
-
-```python
-import bcrypt
-# Should start with $2a$, $2b$, or $2y$
-hash = '$2b$12$...'
+```sql
+SELECT username, split_part(password_hash, '$', 2) AS id, split_part(password_hash, '$', 3) AS params
+FROM users WHERE username = 'testuser';
+-- expected: id = pbkdf2-sha512, params = i=210000,l=64
 ```
 
-**Plain text not working:**
-
-Verify password_hash setting:
-
-```json
-{
-  "postgres": {
-    "password_hash": "plain"
-  }
-}
-```
+bcrypt (`$2b$…`), argon2 and other PBKDF2 variants must be re-provisioned with [the verifier script](#password-hashing). The configuration itself must have `"password_hash": "pbkdf2"`; any other value fails the load.
 
 ---
 
@@ -805,6 +813,7 @@ Verify password_hash setting:
   "listen_address": "::",
   "listen_port": 1812,
   "secret": "${RADIUS_SECRET}",
+  "auth_backend": "postgres",
 
   "postgres": {
     "connection": {
@@ -813,7 +822,8 @@ Verify password_hash setting:
       "username": "radius",
       "password": "${DB_PASSWORD}",
       "ca_path": "/etc/radius/pg-ca.pem"
-    }
+    },
+    "password_hash": "pbkdf2"
   }
 }
 ```
@@ -825,6 +835,7 @@ Verify password_hash setting:
   "listen_address": "::",
   "listen_port": 1812,
   "secret": "${RADIUS_SECRET}",
+  "auth_backend": "postgres",
   "strict_rfc_compliance": true,
 
   "log_level": "info",
@@ -853,7 +864,7 @@ Verify password_hash setting:
     "max_connections": 50,
     "timeout": 15,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt",
+    "password_hash": "pbkdf2",
     "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   },
 
@@ -883,25 +894,31 @@ jq -r '.users[] | "\(.username),\(.password)"' config.json > users.csv
 ### 2. Hash passwords
 
 ```python
-import csv
-import bcrypt
+import base64, csv, hashlib, os
 
-with open('users.csv', 'r') as f:
-    reader = csv.reader(f)
-    for username, password in reader:
-        hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-        print(f"INSERT INTO users (username, password_hash, enabled) VALUES ('{username}', '{hash}', true);")
+def b64(data):
+    return base64.b64encode(data).decode("ascii").rstrip("=")
+
+with open('users.csv', newline='') as f:
+    for username, password in csv.reader(f):
+        salt = os.urandom(16)
+        key = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 210000, 64)
+        verifier = "$pbkdf2-sha512$i=210000,l=64$%s$%s" % (b64(salt), b64(key))
+        print("%s\t%s" % (username, verifier))
 ```
+
+Delete `users.csv` once the import is done: it holds the cleartext passwords.
 
 ### 3. Import into PostgreSQL
 
 ```bash
-python3 hash_passwords.py | psql "host=db.example.mil dbname=radius user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem"
+python3 hash_passwords.py | psql "host=db.example.mil dbname=radius user=radius sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" \
+    -c "\copy users (username, password_hash) FROM pstdin"
 ```
 
 ### 4. Update configuration
 
-Remove `users` section and add `postgres` configuration.
+Remove the `users` list, add the `postgres` block and set `"auth_backend": "postgres"`. A `users` list beside `auth_backend = "postgres"` is refused at load.
 
 ---
 

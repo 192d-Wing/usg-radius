@@ -1,0 +1,43 @@
+{
+  "_comment": "Scenario 27a: the same LDAP backend pointed at ldap-classic, a directory that offers only classical groups (X25519, P-256) and allows TLS 1.2. The server offers ML-KEM-1024 alone, so the startup connection check must fail and the process exit non-zero (Authentication backend could not be started), never start without the directory.",
+  "listen_address": "0.0.0.0",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "transport": "udp-insecure",
+  "secret": "unused-default-secret",
+  "clients": [
+    {
+      "name": "nas (radclient)",
+      "address": "10.77.0.40/32",
+      "secret": "nas-backend-secret-5"
+    }
+  ],
+  "auth_backend": "ldap",
+  "log_level": "debug",
+  "strict_rfc_compliance": true,
+  "ldap": {
+    "urls": [
+      "ldaps://ldap-classic.interop.test:1636"
+    ],
+    "base_dn": "ou=people,dc=interop,dc=test",
+    "bind_dn": "cn=radius-svc,ou=services,dc=interop,dc=test",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
+    "search_filter": "(uid={username})",
+    "attributes": [
+      "uid",
+      "businessCategory"
+    ],
+    "group_attribute": "businessCategory",
+    "group_attribute_mapping": {
+      "cn=wifi,ou=groups,dc=interop,dc=test": [
+        {
+          "attr_type": 11,
+          "attr_value": "wifi-users"
+        }
+      ]
+    },
+    "timeout": 3,
+    "acquire_timeout": 3,
+    "ca_path": "/certs/ca.crt"
+  }
+}

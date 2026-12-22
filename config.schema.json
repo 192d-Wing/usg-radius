@@ -128,6 +128,12 @@
         "additionalProperties": false
       }
     },
+    "auth_backend": {
+      "type": "string",
+      "description": "The one credential backend: 'users' (the users list), 'ldap' (the ldap block) or 'postgres' (the postgres block). No chaining, no fallback: a backend error is an Access-Reject. Required when an ldap or postgres block is present; a block that is not selected, or a non-empty users list with 'ldap' or 'postgres', is refused at load. EAP-TEAP needs 'users'; any eap block is refused with 'ldap'",
+      "enum": ["users", "ldap", "postgres"],
+      "default": "users"
+    },
     "verbose": {
       "type": "boolean",
       "description": "Enable verbose logging (deprecated: use log_level instead). WARNING: May log sensitive information",
@@ -322,8 +328,8 @@
     },
     "postgres": {
       "type": "object",
-      "description": "PostgreSQL authentication backend. The removed url key is refused at load; use the connection block",
-      "required": ["connection"],
+      "description": "PostgreSQL authentication backend, used when auth_backend is 'postgres' (the block is refused otherwise). The removed url key is refused at load; use the connection block",
+      "required": ["connection", "password_hash"],
       "not": {
         "required": ["url"]
       },
@@ -351,9 +357,8 @@
         },
         "password_hash": {
           "type": "string",
-          "description": "Password hashing algorithm of the stored hashes. 'plain' is NOT recommended for production",
-          "default": "bcrypt",
-          "enum": ["bcrypt", "argon2", "pbkdf2", "plain"]
+          "description": "Verifier format of the stored hashes. Configuration files accept only 'pbkdf2': PHC strings $pbkdf2-sha512$i=<iterations>,l=<length>$<salt>$<hash> with at least 210000 iterations (PBKDF2-HMAC-SHA-512, NIST SP 800-132). Any other PHC id or a lower iteration count is an Access-Reject. bcrypt, argon2, plain and the library default (bcrypt) are refused at load",
+          "enum": ["pbkdf2"]
         },
         "attributes_query": {
           "type": ["string", "null"],

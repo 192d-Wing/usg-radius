@@ -4,6 +4,7 @@
   "accounting_port": 1813,
   "secret": "${RADIUS_SECRET}",
   "strict_rfc_compliance": true,
+  "auth_backend": "postgres",
 
   "log_level": "info",
   "audit_log_path": "/var/log/radius/audit.log",
@@ -30,12 +31,15 @@
       "database": "radius",
       "username": "radius",
       "password": "${DB_PASSWORD}",
-      "ca_path": "/etc/radius/pg-ca.pem"
+      "ca_path": "/etc/radius/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
     },
+    "_socket_dir_note": "Parent of the TLS bridge's private socket directory: owned by the server's uid (or root), mode 0700. deploy/base creates /run/usg-radius/pg with a non-root initContainer; a bare emptyDir (0777, no sticky bit) is refused.",
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt",
+    "password_hash": "pbkdf2",
+    "_password_hash_note": "Configuration files accept only pbkdf2. Store PHC strings $pbkdf2-sha512$i=<iterations>,l=64$<salt>$<hash> (PBKDF2-HMAC-SHA-512, 210000 to 10000000 iterations, a salt of at least 16 octets and a derived key of at least 32 octets; salt and hash unpadded standard base64, the salt decoded before use). Any other PHC id or parameters outside these bounds is an Access-Reject. examples/postgres-schema.sql shows a generator. See docs/docs/backends/POSTGRES_INTEGRATION.md.",
     "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   },
 

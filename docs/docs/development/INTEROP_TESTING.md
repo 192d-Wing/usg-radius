@@ -1,4 +1,4 @@
-# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test, PostgreSQL TLS against PostgreSQL 18
+# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test, PostgreSQL TLS against PostgreSQL 18, authentication backends against OpenLDAP and PostgreSQL 18
 
 Everything in `crates/radius-server/src/proxy` and `radius_proto::mppe` is
 unit-tested against this codebase's own encoder and decoder. This test closes
@@ -21,7 +21,11 @@ asserts outcomes those implementations compute on their own.
 - **PostgreSQL 18.7** (`postgres:18-trixie`, OpenSSL 3.5.10) for scenario 18:
   radius-server's PostgreSQL TLS bridge (TLS 1.3, ML-KEM-1024,
   `TLS_AES_256_GCM_SHA384`, SCRAM-SHA-256) as seen by the server's own
-  `pg_stat_ssl` and connection log.
+  `pg_stat_ssl` and connection log; and, in scenarios 26–28, as the user store
+  of the `usg-radius` binary with `auth_backend = "postgres"`.
+- **OpenLDAP 2.6** (Alpine 3.22, OpenSSL 3.5) for scenarios 25, 27a and 28a:
+  the `usg-radius` binary with `auth_backend = "ldap"` over `ldaps://`, as
+  seen by slapd's own stats log.
 
 The shared secret differs on every hop, so nothing passes by accident:
 
@@ -32,6 +36,10 @@ nas 10.77.0.40 ──[nas-proxy-secret-1]──▶ usg-proxy 10.77.0.20 ──[p
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home 10.77.0.30   (usg-radius as EAP-TLS / EAP-TEAP home server, no proxy)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-badcrl 10.77.0.31 (EAP-TLS home server whose CRL is signed by the wrong key)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-teapcert 10.77.0.32 (EAP-TEAP home server requiring a Phase 1 client certificate; runs as UID/GID 65534)
+nas 10.77.0.40 ──[nas-backend-secret-5]──▶ usg-home-ldap 10.77.0.33 ──[ldaps, TLS 1.3, ML-KEM-1024]──▶ ldap 10.77.0.53:1636     (auth_backend ldap)
+nas 10.77.0.40 ──[nas-backend-secret-5]──▶ usg-home-pg   10.77.0.34 ──[TLS bridge, TLS 1.3, ML-KEM-1024]──▶ postgres 10.77.0.50:5432 (auth_backend postgres)
+usg-ldap-classic 10.77.0.35 ──[must fail at startup]──▶ ldap-classic 10.77.0.54:1636      (classical groups only)
+usg-pg-classic   10.77.0.36 ──[must fail at startup]──▶ postgres-classic 10.77.0.51:5432 (classical groups only)
 ```
 
 On the RadSec hop the secret is the fixed `"radsec"` of RFC 6614 §2.3 and the
@@ -69,6 +77,7 @@ tail of each eapol_test / radclient log and the three servers' logs.
 | `INTEROP_PROJECT=name` | compose project name (default `usg-radius-interop-<path hash>-<pid>`, unique per run) |
 | `INTEROP_NET=10.77.5` | the /24 for the compose network (default: the first free `10.77.N`) |
 | `INTEROP_REGEN_CERTS=1` | regenerate the certificates of a reused `INTEROP_PROJECT` |
+| `INTEROP_SUITE=backends` | run only scenarios 25–28 (the binary's LDAP and PostgreSQL authentication backends) |
 | `INTEROP_SUITE=pg` | run only scenario 18 (PostgreSQL TLS): builds only the `postgres` and usg-radius images and starts no FreeRADIUS, eapol_test or RADIUS server. The default, `all`, runs every scenario |
 
 ### Concurrent runs
@@ -116,7 +125,12 @@ inside the `nas` container and holds every RADIUS assertion. Scenario 18 uses
 TLS settings, `pg_hba.conf`, and `init.sh`, which creates the roles with
 passwords `run.sh` generates per run) and `pg-probe/pg-tls-tests.sh`, which
 runs inside the `pg-probe` container and drives
-`crates/radius-server/examples/pg_tls_probe.rs`.
+`crates/radius-server/examples/pg_tls_probe.rs`. Scenarios 25–28 use `ldap/`
+(the OpenLDAP image: `Dockerfile`, `entrypoint.sh` with the `cnsa` and
+`classic` TLS profiles, `slapd.conf.in`, `directory.ldif.in`), the four
+usg-radius configurations `usg-radius/home-ldap.json`, `ldap-classic.json`,
+`home-pg.json` and `pg-classic-auth.json`, and `eapol_test/backend-tests.sh`,
+which runs inside the `nas` container (modes `up` and `outage`).
 
 ## In CI
 
@@ -159,9 +173,14 @@ usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions,
 §22–23; and the EAP-TEAP identity decisions of usg-home-teapcert and
 usg-home plus the three checks that usg-home-teapcert runs unprivileged,
 §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
-ten host-side checks of the PostgreSQL servers' logs: 242 in all.
+ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
+27 radclient assertions in the `nas` container (`backend-tests.sh up`), 13
+host-side checks of the directory's, the database's and the servers' logs,
+9 startup-refusal checks against classical-only peers and 4 outage
+assertions (`backend-tests.sh outage`): 295 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
-place, and 242/0 the same day with scenarios 24a–24e and the UID/GID checks.
+place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks, and
+295/0 the same day with scenarios 25–28.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -682,6 +701,87 @@ switched off, a named outer identity with a different inner identity, and
 the policy and audit records (`eap_teap_*` tests in `eap_auth.rs`). TLS 1.2
 with a Phase 1 certificate and an anonymous outer identity, and TEAP
 resumption, are not tested at all.
+
+### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
+
+Two more usg-radius instances run the release binary with a directory or a
+database as the user store, both over UDP from the `nas` container with
+`nas-backend-secret-5`, both as UID/GID 65534:
+
+- `usg-home-ldap` (`.33`, `usg-radius/home-ldap.json`): `auth_backend = "ldap"`
+  against `ldap` (`.53`, OpenLDAP 2.6 on OpenSSL 3.5, profile `cnsa`: TLS 1.3
+  only, `MLKEM1024` only, `TLS_AES_256_GCM_SHA384` only) over
+  `ldaps://ldap.interop.test:1636`, the directory certificate (ECDSA P-384,
+  `certs/ldap-server.crt`) checked against the test CA. A service account
+  searches `(uid={username})`; `ldapuser` binds as itself. Its
+  `businessCategory` group maps to Filter-Id `wifi-users`.
+  `bind_password` is `${LDAP_BIND_PASSWORD}`.
+- `usg-home-pg` (`.34`, `usg-radius/home-pg.json`): `auth_backend = "postgres"`
+  against scenario 18's `postgres` over the TLS bridge, with its socket
+  directory on a 0700 tmpfs. `pguser` has a PHC `pbkdf2-sha512` verifier at
+  210000 iterations built by `openssl kdf` in `postgres/init.sh` (an
+  independent producer) and five attribute rows (Filter-Id, Session-Timeout,
+  the VLAN triple). `pgbadattr` has the same password and a raw
+  Vendor-Specific row; `pgweak` has a correct verifier at 209999 iterations.
+- `usg-ldap-classic` (`.35`) and `usg-pg-classic` (`.36`) are started once each
+  against `ldap-classic` (`.54`, profile `classic`: TLS 1.2+, X25519 and P-256)
+  and `postgres-classic`.
+
+All passwords are generated per run and reach the containers only through the
+run's env file.
+
+In the `nas` container (`backend-tests.sh up`, 27 assertions; each Reject
+check also asserts that no Access-Accept arrived within radclient's 10 s, so
+silence fails the check):
+
+- **25a–e** (LDAP): correct PAP password → Access-Accept carrying
+  `Filter-Id = "wifi-users"`; wrong password, unknown user, CHAP with the
+  correct password (no cleartext in the directory) and User-Name `*` with the
+  user's password → Access-Reject.
+- **26a–d** (PostgreSQL): the same for `pguser`, with Filter-Id `pg-users`.
+- **26g**: radclient, decoding with FreeRADIUS's own dictionary, prints
+  `Session-Timeout = 3600`, `Tunnel-Type:1 = VLAN`,
+  `Tunnel-Medium-Type:1 = IEEE-802` and `Tunnel-Private-Group-Id:1 = "100"` on
+  the 26a Accept: the database rows are encoded by data type, with tag 1.
+- **26h**: `pgbadattr`'s correct password → Access-Reject without Filter-Id
+  (an off-list attribute row fails the authorization lookup).
+- **26i**: `pgweak`'s correct password → Access-Reject (verifier below the
+  210000-iteration floor).
+
+Host-side in `run.sh` (13 checks), from the servers' own logs, correlated by
+slapd connection id or PostgreSQL backend pid:
+
+- **25f**: every connection from usg-home-ldap negotiated TLS 1.3 /
+  `TLS_AES_256_GCM_SHA384`; the service account and `ldapuser` each bound with
+  a simple Bind inside TLS.
+- **25d**: the User-Name `*` reached slapd escaped, `filter="(uid=\2A)"`
+  (RFC 4515 §3).
+- **25g / 26f**: usg-home-ldap's and usg-home-pg's logs hold neither the
+  service or role password nor the user password.
+- **26e**: PostgreSQL authorized `radius` from usg-home-pg over TLS 1.3 /
+  `TLS_AES_256_GCM_SHA384`.
+- **26h / 26i**: usg-home-pg logged `Access-Reject sent: authorization
+  attributes unavailable`, named attribute type 26 but never the row's value,
+  and refused the verifier with `fewer than 210000 PBKDF2 iterations`.
+
+Scenario 27 (9 checks): `usg-ldap-classic` and `usg-pg-classic` each exit
+non-zero at startup with `Authentication backend could not be started`, with no
+password in their output; ldap-classic logged `no suitable key share` and
+closed the connection in the TLS handshake (27a), and postgres-classic found no
+usable key share (27b).
+
+Scenario 28 (`backend-tests.sh outage`, 4 assertions): `run.sh` stops `ldap`
+and `postgres`; a correct password to usg-home-ldap (28a) and usg-home-pg (28b)
+then gets Access-Reject, not silence and not an Accept.
+
+Not exercised here: StartTLS against a real directory, Active Directory,
+the PBKDF2 concurrency limit, timing
+equalization, and accounting through PostgreSQL (not wired into the binary).
+The fixes after this run that bounded backend integer ranges and widened the
+`CHANGE_ME` refusal were covered by unit tests; the fixture values stay
+inside the new ranges.
+
+`INTEROP_SUITE=backends tests/interop/run.sh` runs these scenarios alone.
 
 ### Server fixes this test drove out
 

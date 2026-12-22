@@ -30,6 +30,7 @@
       "enabled": false
     }
   ],
+  "auth_backend": "users",
   "users": [
     {
       "username": "admin",

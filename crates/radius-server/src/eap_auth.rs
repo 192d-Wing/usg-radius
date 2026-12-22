@@ -1912,6 +1912,15 @@ impl AuthHandler for EapAuthHandler {
         // Request Authenticator) and travel on `AuthResult::Accept::msk`.
         self.inner_handler.get_accept_attributes(username)
     }
+
+    fn try_accept_attributes(
+        &self,
+        username: &str,
+    ) -> Result<Vec<Attribute>, crate::server::AttributeLookupError> {
+        // The inner backend's fallible lookup (PostgreSQL `attributes_query`
+        // for an EAP-TLS authorized identity): a failure withholds the Accept.
+        self.inner_handler.try_accept_attributes(username)
+    }
 }
 
 /// Canonical encoding of who started an EAP conversation: the RADIUS client
@@ -2146,6 +2155,47 @@ mod tests {
                 .get_session("nonexistent")
                 .is_none()
         );
+    }
+
+    /// QA: EapAuthHandler forwards the fallible authorization lookup to the
+    /// wrapped backend in both directions: an inner failure stays a failure
+    /// (the server then withholds the Accept), and an inner success passes
+    /// the inner backend's attributes through unchanged.
+    #[test]
+    fn qa_try_accept_attributes_forwards_inner_result() {
+        use crate::server::AttributeLookupError;
+
+        struct Inner {
+            fail: bool,
+        }
+        impl AuthHandler for Inner {
+            fn authenticate(&self, _username: &str, _password: &str) -> bool {
+                false
+            }
+            fn get_accept_attributes(&self, _username: &str) -> Vec<Attribute> {
+                vec![Attribute::string(11, "inner-infallible").unwrap()]
+            }
+            fn try_accept_attributes(
+                &self,
+                _username: &str,
+            ) -> Result<Vec<Attribute>, AttributeLookupError> {
+                if self.fail {
+                    Err(AttributeLookupError)
+                } else {
+                    Ok(vec![Attribute::string(11, "inner-fallible").unwrap()])
+                }
+            }
+        }
+
+        let failing = EapAuthHandler::new(Arc::new(Inner { fail: true }));
+        assert_eq!(
+            failing.try_accept_attributes("peer"),
+            Err(AttributeLookupError)
+        );
+        let working = EapAuthHandler::new(Arc::new(Inner { fail: false }));
+        let attrs = working.try_accept_attributes("peer").unwrap();
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].value, b"inner-fallible");
     }
 
     #[test]

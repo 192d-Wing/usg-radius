@@ -1,0 +1,35 @@
+{
+  "_comment": "Scenario 27b: the same PostgreSQL backend pointed at postgres-classic (classical groups only, TLS 1.2 allowed). The bridge offers ML-KEM-1024 alone, so the startup connection must fail and the process exit non-zero, never start without the database.",
+  "listen_address": "0.0.0.0",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "transport": "udp-insecure",
+  "secret": "unused-default-secret",
+  "clients": [
+    {
+      "name": "nas (radclient)",
+      "address": "10.77.0.40/32",
+      "secret": "nas-backend-secret-5"
+    }
+  ],
+  "auth_backend": "postgres",
+  "log_level": "debug",
+  "strict_rfc_compliance": true,
+  "postgres": {
+    "connection": {
+      "host": "pg-classic.interop.test",
+      "port": 5432,
+      "database": "radius",
+      "username": "radius",
+      "password": "${PG_RADIUS_PASSWORD}",
+      "ca_path": "/certs/pg-ca.crt",
+      "connect_timeout_secs": 3,
+      "socket_dir": "/run/usg-radius"
+    },
+    "max_connections": 4,
+    "timeout": 3,
+    "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
+    "password_hash": "pbkdf2",
+    "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
+  }
+}

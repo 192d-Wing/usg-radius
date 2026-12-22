@@ -26,13 +26,26 @@ USG RADIUS can authenticate users against an LDAP directory with a search follow
 - **Cleartext refusal**: an `ldap://` URL without StartTLS is refused unless you set `allow_cleartext_bind` explicitly. A server list that mixes TLS and cleartext endpoints is always refused.
 - **Failover**: several server URLs are tried in order, and failing servers are tried last.
 - **Concurrency limit**: `max_connections` caps concurrent directory connections. Each authentication opens fresh connections; connections are not reused.
-- **Group mapping**: `group_attribute_mapping` maps directory groups (by default `memberOf` values) to RADIUS reply attributes. The user's attributes are cached only after a successful Bind, for at most `attribute_cache_ttl_secs`.
+- **Group mapping**: `group_attribute_mapping` maps directory groups (by default `memberOf` values) to RADIUS reply attributes, encoded by data type from an allow-list and checked at load. The user's attributes are cached only after a successful Bind, for at most `attribute_cache_ttl_secs`; a cache miss at Accept time is an Access-Reject.
 
 ---
 
 ## Availability
 
-The `ldap` block is parsed by the configuration loader, but the `usg-radius` binary does not yet build an LDAP handler from it. LDAP authentication is available to applications that embed the `radius_server` library and construct `LdapAuthHandler::new(config)`. That constructor validates the configuration and loads the CA bundle. It returns an error for an insecure or unusable configuration and sends nothing to the directory.
+Set `"auth_backend": "ldap"` next to the `ldap` block and the `usg-radius` binary authenticates against the directory *(unreleased)*. The selection is explicit: an `ldap` block without `auth_backend = "ldap"` is refused at load, and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback to `users` or any other store, so a directory error is an Access-Reject.
+
+At startup the server builds the handler (which validates the configuration and loads the CA bundle) and then connects: TCP, TLS handshake and the service-account Bind. Any failure logs `Authentication backend could not be started: …` without the password and exits 1, so Kubernetes restarts the pod with backoff. `usg-radius --validate` runs the same configuration checks (prefixed `ldap:`) without connecting.
+
+What the LDAP backend serves:
+
+| Request | Result |
+|---------|--------|
+| PAP (User-Password) | Search, then a simple Bind as the user with the supplied password |
+| CHAP | Access-Reject: a directory Bind needs the cleartext password, which CHAP does not carry (RFC 2865 §5.3) |
+| Any `eap` block | **Refused at load.** With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP, and EAP-TLS does not query the directory, so LDAP authorization would be silently absent. Remove the `eap` block, or use `auth_backend = "users"` (EAP is refused with `postgres` too). "LDAP authorization for EAP-TLS identities" on the [ROADMAP](../development/ROADMAP.md) would lift this |
+| `eap.enable_teap` | Refused at load: Basic-Password-Auth needs a stored cleartext password |
+
+Applications that embed the `radius_server` library can still construct `LdapAuthHandler::new(config)` themselves; the constructor sends nothing to the directory, and `check_connection()` performs the startup connect.
 
 ---
 
@@ -42,11 +55,12 @@ The `ldap` block is parsed by the configuration loader, but the `usg-radius` bin
 
 ```json
 {
+  "auth_backend": "ldap",
   "ldap": {
     "url": "ldaps://ldap.example.com:636",
     "base_dn": "dc=example,dc=com",
     "bind_dn": "cn=radius-service,ou=service-accounts,dc=example,dc=com",
-    "bind_password": "REPLACE-ME-not-a-real-password",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
     "search_filter": "(uid={username})",
     "attributes": ["dn", "cn", "uid", "memberOf"],
     "timeout": 10,
@@ -94,11 +108,13 @@ See `examples/configs/ldap.json` and `examples/configs/active-directory.json` fo
 | `max_connections` | integer | `10` | Concurrent directory connections. Must be ≥ 1. |
 | `acquire_timeout` | integer (seconds) | `10` | Wait for a free connection slot. Must be ≥ 1. |
 | `group_attribute` | string | `memberOf` | Attribute holding group DNs. |
-| `group_attribute_mapping` | object | `{}` | Group DN → list of `{"attr_type": <u8>, "attr_value": "<string>"}`. |
+| `group_attribute_mapping` | object | `{}` | Group DN → list of `{"attr_type": <u8>, "attr_value": "<string>"}`. `attr_value` is text that the server encodes by the attribute's data type (for example `"3600"` for Session-Timeout); only the types in the [allow-list](POSTGRES_INTEGRATION.md#allowed-attributes-and-data-types) are accepted, and a mapping that cannot be encoded is refused at load, naming the group and type, never the value. |
 | `attribute_cache_ttl_secs` | integer | `60` | How long a user's attributes stay cached after a successful Bind. Must be ≥ 1. |
 | `attribute_cache_max_entries` | integer | `10000` | Cache size limit. Must be ≥ 1. |
 
-`${VAR}` placeholders in `bind_password` are **not** expanded. The configuration loader expands them only in RADIUS shared secrets and the PostgreSQL `password` fields, so a `${VAR}` value would be sent to the directory literally. The example configurations therefore carry an obviously fake value. Supply the real password when you construct `LdapConfig`: read it from a mounted secret file (for example a Kubernetes Secret volume) or the process environment in the embedding application. Do not inline it in a JSON file that is kept in a ConfigMap, version control or backups.
+`${VAR}` in `bind_password` is expanded from the environment when the configuration loads *(unreleased)*, with the same single-pass rules as the shared secrets: write `"bind_password": "${LDAP_BIND_PASSWORD}"` and supply the variable from a Kubernetes Secret (`envFrom` / `secretKeyRef`). An unset variable fails the load naming the variable only, and a value that expands to empty is refused (an empty password would be an unauthenticated Bind, RFC 4513 §5.1.2). A value that still starts with `CHANGE_ME` is refused as a published placeholder.
+
+**Authorization attributes.** With `group_attribute_mapping` configured, the user's group attributes are read from the cache the user's own Bind filled. If the entry is missing at Accept time (expired or evicted), or two of the user's groups give different values for a single-valued attribute such as Session-Timeout, the server sends **Access-Reject** rather than an Accept without the group's attributes. A user in no mapped group is accepted with no group attributes.
 
 ---
 
@@ -116,7 +132,7 @@ See `examples/configs/ldap.json` and `examples/configs/active-directory.json` fo
 
 The LDAP client uses the same TLS profile as RadSec (CNSA 2.0): TLS 1.3 with `TLS_AES_256_GCM_SHA384` and ML-KEM-1024 key exchange only. There is no compatibility mode. A directory server that cannot negotiate this profile fails the handshake, and authentication is denied.
 
-- **OpenLDAP** built against OpenSSL 3.5 or later has the primitives the profile needs. Set `olcTLSProtocolMin: 3.4` (TLS 1.3) and enable the `MLKEM1024` group. This has not been tested against a live OpenLDAP server; the tests use an in-process directory on the same TLS stack.
+- **OpenLDAP** built against OpenSSL 3.5 or later has the primitives the profile needs. Set `olcTLSProtocolMin: 3.4` (TLS 1.3), `olcTLSECName: MLKEM1024` and `olcTLSCipherSuite: TLS_AES_256_GCM_SHA384`. Interop scenarios 25, 27a and 28a run the binary against OpenLDAP 2.6 on OpenSSL 3.5 (Alpine 3.22) over `ldaps://` with exactly these settings, and show that a directory offering only classical groups stops the server at startup; see [INTEROP_TESTING.md](../development/INTEROP_TESTING.md). StartTLS is tested against the in-process directory only.
 - **Active Directory Domain Services** (SChannel) cannot currently negotiate ML-KEM-1024, so it is **not supported** over LDAPS or StartTLS. Put a conformant TLS-terminating proxy in front of the domain controllers. Only the RADIUS-server-to-proxy hop is then covered by this profile: the proxy-to-DC hop runs on SChannel's parameters (or in cleartext) and is **outside the CNSA 2.0 profile**. Run the proxy on the domain controller itself or on a protected network segment, and record that hop as a residual risk.
 - **Server certificates**: issue them from a dedicated CA, and put only that CA in `ca_path`. Use RSA ≥ 3072 or ECDSA P-384 keys.
 

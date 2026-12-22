@@ -12,11 +12,80 @@ pub enum ConfigError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Parse error: {0}")]
-    Parse(#[from] serde_json::Error),
+    Parse(ParseErrorInfo),
     #[error("Invalid configuration: {0}")]
     Invalid(String),
     #[error("Environment variable not found: {0}")]
     EnvVarNotFound(String),
+}
+
+/// A value-free summary of a `serde_json` error (CRYPTO-009).
+///
+/// serde_json's own message can quote the offending scalar, e.g.
+/// ``invalid type: integer `123456`, expected a string`` for an unquoted
+/// shared secret. Only the error category and the position are kept, so
+/// neither `Display` nor `Debug` of a [`ConfigError`] can carry a secret
+/// from the file into a log or onto stderr (CLAUDE.md; NIST SP 800-53 SI-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseErrorInfo {
+    category: serde_json::error::Category,
+    line: usize,
+    column: usize,
+}
+
+impl ParseErrorInfo {
+    /// The serde_json error category.
+    pub fn category(&self) -> serde_json::error::Category {
+        self.category
+    }
+
+    /// 1-based line of the error, or 0 when it has no position.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// 1-based column of the error, or 0 when it has no position.
+    pub fn column(&self) -> usize {
+        self.column
+    }
+}
+
+impl std::fmt::Display for ParseErrorInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use serde_json::error::Category;
+        let what = match self.category {
+            Category::Io => "I/O error while reading JSON",
+            Category::Syntax => "invalid JSON syntax",
+            Category::Data => "a value has the wrong type or is not allowed for its key",
+            Category::Eof => "unexpected end of JSON input",
+        };
+        if self.line == 0 {
+            write!(f, "{what}")
+        } else {
+            write!(f, "{what} at line {}, column {}", self.line, self.column)
+        }
+    }
+}
+
+impl From<serde_json::Error> for ConfigError {
+    fn from(e: serde_json::Error) -> Self {
+        // The serde_json message is dropped here on purpose (CRYPTO-009).
+        // TODO(gap): the field path of a type error is not reported; that
+        // needs serde_path_to_error as a direct dependency.
+        ConfigError::Parse(ParseErrorInfo {
+            category: e.classify(),
+            line: e.line(),
+            column: e.column(),
+        })
+    }
+}
+
+impl ConfigError {
+    /// Whether this error is a missing configuration file (the only case in
+    /// which the binary may generate an example, SEC-009).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, ConfigError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
 }
 
 /// Whether `name` is a variable name `${...}` may reference:
@@ -64,6 +133,28 @@ pub(crate) fn expand_env_vars(s: &str) -> Result<String, ConfigError> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// [`expand_env_vars`] (single pass; the result is not expanded again) for
+/// one secret-bearing key. An unset variable, or a non-empty value that
+/// expands to an empty string, is an `Invalid` error naming the key (from
+/// `key`) and, for an unset variable, its name: text from the configuration
+/// file, never a value. A secret or password is never left empty by
+/// expansion.
+fn expand_secret_key(value: &str, key: impl Fn() -> String) -> Result<String, ConfigError> {
+    let expanded = expand_env_vars(value).map_err(|e| match e {
+        ConfigError::EnvVarNotFound(name) => {
+            ConfigError::Invalid(format!("{}: environment variable {name} is not set", key()))
+        }
+        other => other,
+    })?;
+    if expanded.is_empty() && !value.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{}: ${{VAR}} expansion produced an empty value",
+            key()
+        )));
+    }
+    Ok(expanded)
 }
 
 /// User configuration
@@ -212,9 +303,17 @@ pub struct Config {
     #[serde(default)]
     pub clients: Vec<Client>,
 
-    /// List of users for authentication
+    /// List of users for authentication (`auth_backend = "users"` only).
     #[serde(default)]
     pub users: Vec<User>,
+
+    /// The one credential backend the server authenticates against:
+    /// `"users"` (the in-memory `users` list, default), `"ldap"` (the `ldap`
+    /// block) or `"postgres"` (the `postgres` block). There is no chaining
+    /// and no fallback: a backend error is an Access-Reject. Required
+    /// whenever an `ldap` or `postgres` block is present.
+    #[serde(default)]
+    pub auth_backend: AuthBackend,
 
     /// Enable verbose logging (deprecated: use log_level instead)
     #[serde(default)]
@@ -353,6 +452,49 @@ pub struct Config {
     #[serde(default)]
     pub radsec: Option<RadSecConfig>,
 }
+
+/// Credential backend selector (`auth_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthBackend {
+    /// The in-memory `users` list (`SimpleAuthHandler`).
+    #[default]
+    Users,
+    /// The `ldap` block: search, then a simple Bind as the user over TLS.
+    Ldap,
+    /// The `postgres` block: PBKDF2-HMAC-SHA-512 verifiers in PostgreSQL.
+    Postgres,
+}
+
+impl AuthBackend {
+    /// The configuration value (`"users"`, `"ldap"`, `"postgres"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthBackend::Users => "users",
+            AuthBackend::Ldap => "ldap",
+            AuthBackend::Postgres => "postgres",
+        }
+    }
+}
+
+impl std::fmt::Display for AuthBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The only `postgres.password_hash` a configuration file may select:
+/// PBKDF2-HMAC-SHA-512 PHC strings (SP 800-132; HMAC-SHA-512 is CNSA 2.0).
+/// The library's `PostgresConfig` still accepts the other verifiers for
+/// embedders; the binary does not.
+pub const POSTGRES_PASSWORD_HASH: &str = "pbkdf2";
+
+/// Prefix of the published placeholder credentials in the shipped
+/// configurations (`deploy/base`). `Config::validate` refuses any configured
+/// secret or password (shared secrets, user passwords, proxy home-server
+/// secrets, `ldap.bind_password`, the PostgreSQL role passwords) that starts
+/// with it.
+pub const PLACEHOLDER_PREFIX: &str = "CHANGE_ME";
 
 /// RADIUS transport selector (SERVER-CONTRACT §1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -777,6 +919,7 @@ impl Default for Config {
             secret: default_secret(),
             clients: vec![],
             users: vec![],
+            auth_backend: AuthBackend::Users,
             verbose: false,
             log_level: None,
             audit_log_path: None,
@@ -814,7 +957,12 @@ impl Default for Config {
 impl Config {
     /// Load configuration from a JSON file
     ///
-    /// Supports environment variable expansion in secret fields using ${VAR_NAME} syntax.
+    /// Supports environment variable expansion using `${VAR_NAME}` syntax in
+    /// every secret-bearing key: the top-level `secret`, `clients[].secret`,
+    /// `users[].password`, `proxy.pools[].servers[].secret` (disabled pools
+    /// included), `ldap.bind_password`, `postgres.connection.password` and
+    /// `accounting_database.connection.password`. Expansion runs before
+    /// `validate()`, so an expanded `CHANGE_ME` value is still refused.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
         let contents = fs::read_to_string(path)?;
         let mut config: Config = serde_json::from_str(&contents)?;
@@ -823,6 +971,24 @@ impl Config {
         config.secret = expand_env_vars(&config.secret)?;
         for client in &mut config.clients {
             client.secret = expand_env_vars(&client.secret)?;
+        }
+        // SEC-008: user passwords and proxy hop secrets (RFC 2865 §3) are
+        // expanded too, so `${VAR}` there is never kept as literal text.
+        for (index, user) in config.users.iter_mut().enumerate() {
+            user.password =
+                expand_secret_key(&user.password, || format!("users[{index}].password"))?;
+        }
+        if let Some(proxy) = &mut config.proxy {
+            for (p, pool) in proxy.pools.iter_mut().enumerate() {
+                for (s, server) in pool.servers.iter_mut().enumerate() {
+                    server.secret = expand_secret_key(&server.secret, || {
+                        format!("proxy.pools[{p}].servers[{s}].secret")
+                    })?;
+                }
+            }
+        }
+        if let Some(pw) = config.ldap.as_mut().and_then(|l| l.bind_password.as_mut()) {
+            pw.expand_env()?;
         }
         if let Some(pg) = &mut config.postgres {
             pg.connection.password.expand_env()?;
@@ -833,6 +999,26 @@ impl Config {
 
         config.validate()?;
         Ok(config)
+    }
+
+    /// Write this configuration to `path` only if no file exists there
+    /// (`create_new`): an existing file, valid or not, is never truncated.
+    /// Fails with `ErrorKind::AlreadyExists` in that case.
+    pub fn to_new_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        use std::io::Write;
+        let contents = serde_json::to_string_pretty(self)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // SEC-011: the operator fills real secrets into this file in place,
+        // so it is created owner-only (0600) rather than umask-default.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(contents.as_bytes())?;
+        Ok(())
     }
 
     /// Save configuration to a JSON file
@@ -924,6 +1110,7 @@ impl Config {
         if self.secret.is_empty() {
             return Err(ConfigError::Invalid("Secret cannot be empty".to_string()));
         }
+        self.validate_no_placeholder_credentials()?;
 
         // Validate clients
         for client in &self.clients {
@@ -1063,6 +1250,7 @@ impl Config {
             acct.validate()
                 .map_err(|e| ConfigError::Invalid(e.to_string()))?;
         }
+        self.validate_auth_backend()?;
 
         // Proxy: pools, realms and every home server (address, secret,
         // transport, RadSec tls block) are checked here so a bad home server
@@ -1102,6 +1290,183 @@ impl Config {
         Ok(())
     }
 
+    /// Refuse a shared secret, user password, proxy home-server secret, LDAP
+    /// bind password or PostgreSQL password still set to a published
+    /// placeholder (one starting with [`PLACEHOLDER_PREFIX`], as in
+    /// `deploy/base`). Such a value is public, so a server that honours it
+    /// accepts anyone who reads the repository (CWE-798, CWE-1188; NIST
+    /// SP 800-53 IA-5(1)). Messages name the key, never the value.
+    fn validate_no_placeholder_credentials(&self) -> Result<(), ConfigError> {
+        let placeholder = |key: String| {
+            Err(ConfigError::Invalid(format!(
+                "{key} is still a {PLACEHOLDER_PREFIX} placeholder: replace it with a real \
+                 value (for example from a Kubernetes Secret or ${{VAR}} expansion) before \
+                 starting the server"
+            )))
+        };
+        if self.secret.starts_with(PLACEHOLDER_PREFIX) {
+            return placeholder("secret".to_string());
+        }
+        for client in &self.clients {
+            if client.secret.starts_with(PLACEHOLDER_PREFIX) {
+                return placeholder(format!("the secret of client {}", client.address));
+            }
+        }
+        for (index, user) in self.users.iter().enumerate() {
+            if user.password.starts_with(PLACEHOLDER_PREFIX) {
+                return placeholder(format!("users[{index}].password"));
+            }
+        }
+        // Every other credential the server presents or checks: proxy hop
+        // secrets (RFC 2865 §3; also used for CoA/Disconnect forwarded to a
+        // home server, RFC 5176 §2.3), the LDAP service-account Bind and the
+        // PostgreSQL role passwords. Disabled pools and blocks are checked
+        // too, so enabling one later cannot activate a public value.
+        if let Some(proxy) = &self.proxy {
+            for (p, pool) in proxy.pools.iter().enumerate() {
+                for (s, server) in pool.servers.iter().enumerate() {
+                    if server.secret.starts_with(PLACEHOLDER_PREFIX) {
+                        return placeholder(format!(
+                            "proxy.pools[{p}].servers[{s}].secret (home server {})",
+                            server.address
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(ldap) = &self.ldap
+            && ldap
+                .bind_password
+                .as_ref()
+                .is_some_and(|pw| pw.expose().starts_with(PLACEHOLDER_PREFIX))
+        {
+            return placeholder("ldap.bind_password".to_string());
+        }
+        if let Some(pg) = &self.postgres
+            && pg
+                .connection
+                .password
+                .expose()
+                .starts_with(PLACEHOLDER_PREFIX)
+        {
+            return placeholder("postgres.connection.password".to_string());
+        }
+        if let Some(acct) = &self.accounting_database
+            && acct
+                .connection
+                .password
+                .expose()
+                .starts_with(PLACEHOLDER_PREFIX)
+        {
+            return placeholder("accounting_database.connection.password".to_string());
+        }
+        Ok(())
+    }
+
+    /// `auth_backend` and the backend blocks (NIST SP 800-53 CM-6/CM-7):
+    /// exactly one backend authenticates, and a configuration in which an
+    /// operator could believe a directory or database is consulted when it
+    /// is not is refused. Messages name keys, never values.
+    fn validate_auth_backend(&self) -> Result<(), ConfigError> {
+        self.validate_backend_blocks()?;
+        self.validate_backend_eap()?;
+        if let Some(ldap) = &self.ldap {
+            ldap.validate()
+                .map_err(|e| ConfigError::Invalid(format!("ldap: {e}")))?;
+        }
+        if let Some(pg) = &self.postgres {
+            validate_postgres_password_hash(pg)?;
+        }
+        Ok(())
+    }
+
+    /// The selected backend has its block, no other backend block is
+    /// present, and `users` is only given to the `users` backend.
+    fn validate_backend_blocks(&self) -> Result<(), ConfigError> {
+        let selected = self.auth_backend;
+        for (backend, present) in [
+            (AuthBackend::Ldap, self.ldap.is_some()),
+            (AuthBackend::Postgres, self.postgres.is_some()),
+        ] {
+            if selected == backend && !present {
+                return Err(ConfigError::Invalid(format!(
+                    "auth_backend is \"{backend}\" but no {backend} block is configured: add \
+                     the {backend} block or set auth_backend = \"users\""
+                )));
+            }
+            if selected != backend && present {
+                let article = if backend == AuthBackend::Ldap {
+                    "an"
+                } else {
+                    "a"
+                };
+                return Err(ConfigError::Invalid(format!(
+                    "{article} {backend} block is set but auth_backend is \"{selected}\": set \
+                     auth_backend = \"{backend}\" or remove the {backend} block"
+                )));
+            }
+        }
+        if selected != AuthBackend::Users && !self.users.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "users is ignored when auth_backend is \"{selected}\": remove the users list \
+                 or set auth_backend = \"users\""
+            )));
+        }
+        Ok(())
+    }
+
+    /// EAP methods the selected backend cannot serve are refused here
+    /// rather than failing every conversation at run time.
+    fn validate_backend_eap(&self) -> Result<(), ConfigError> {
+        let Some(eap) = &self.eap else {
+            return Ok(());
+        };
+        let selected = self.auth_backend;
+        // RFC 9930 §3.6.3: Basic-Password-Auth is verified against a stored
+        // cleartext password, looked up under the TEAP session lock where no
+        // I/O is allowed. A directory (bind only) or a database of PBKDF2
+        // verifiers cannot supply one.
+        if eap.enable_teap && selected != AuthBackend::Users {
+            return Err(ConfigError::Invalid(format!(
+                "eap.enable_teap needs auth_backend = \"users\": EAP-TEAP Basic-Password-Auth \
+                 needs a stored cleartext password, which the {selected} backend cannot \
+                 provide; set eap.enable_teap = false or auth_backend = \"users\""
+            )));
+        }
+        // With an eap block every Access-Request becomes an EAP conversation
+        // (no PAP), and EAP-TLS authenticates by certificate without a
+        // directory query, so LDAP would never be consulted.
+        if selected == AuthBackend::Ldap {
+            return Err(ConfigError::Invalid(
+                "eap with auth_backend = \"ldap\" is not supported: with an eap block the \
+                 server answers every Access-Request with an EAP conversation and never \
+                 consults LDAP (EAP-TLS does not query the directory), so LDAP authorization \
+                 would be silently absent; remove the eap block, or set auth_backend = \
+                 \"users\""
+                    .to_string(),
+            ));
+        }
+        // NIST SP 800-53 AC-3, CM-6: EAP-TLS (RFC 5216 §5.3) decides access
+        // by the client certificate alone; PostgreSQL would supply attributes
+        // only, so a user disabled or removed in the users table would still
+        // be accepted. Refused until certificate identities are checked
+        // against the table.
+        // TODO(gap): EAP-TLS certificate identities are not checked against
+        // the PostgreSQL users table (ROADMAP); EAP with postgres is refused.
+        if selected == AuthBackend::Postgres {
+            return Err(ConfigError::Invalid(
+                "eap with auth_backend = \"postgres\" is not supported: with an eap block \
+                 EAP-TLS access is decided by the client certificate and PostgreSQL is not \
+                 consulted for it, so a user disabled or removed in the PostgreSQL users \
+                 table would still be accepted; remove the eap block or set auth_backend = \
+                 \"users\" (lifted by the ROADMAP item \"check EAP-TLS certificate \
+                 identities against the PostgreSQL users table\")"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Warnings for deprecated keys that are set: accepted, ignored, and
     /// reported at load (never an error, so existing files keep loading).
     fn deprecation_warnings(&self) -> Vec<&'static str> {
@@ -1116,38 +1481,43 @@ impl Config {
         warnings
     }
 
-    /// Create an example configuration file
+    /// Create an example configuration file.
+    ///
+    /// Every shared secret and password is a [`PLACEHOLDER_PREFIX`] value,
+    /// so a generated file is refused by `validate()` until the operator
+    /// replaces them (SEC-009; CWE-1188, CWE-798; NIST SP 800-53 IA-5(1)):
+    /// it can never start a server on published credentials.
     pub fn example() -> Self {
         Config {
             listen_address: "::".to_string(),
             listen_port: 1812,
             accounting_port: AccountingPort::default(),
-            secret: "testing123".to_string(),
+            secret: format!("{PLACEHOLDER_PREFIX}_shared_secret"),
             clients: vec![
                 Client {
                     address: "192.168.1.0/24".to_string(),
-                    secret: "client_secret_1".to_string(),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_1"),
                     name: Some("Internal Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "10.0.0.1".to_string(),
-                    secret: "client_secret_2".to_string(),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_2"),
                     name: Some("VPN Gateway".to_string()),
                     enabled: true,
                     nas_identifier: Some("vpn-gateway.example.com".to_string()),
                 },
                 Client {
                     address: "2001:db8::/32".to_string(),
-                    secret: "client_secret_3".to_string(),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_3"),
                     name: Some("IPv6 Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "::1".to_string(),
-                    secret: "client_secret_4".to_string(),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_4"),
                     name: Some("IPv6 Localhost".to_string()),
                     enabled: true,
                     nas_identifier: None,
@@ -1156,15 +1526,16 @@ impl Config {
             users: vec![
                 User {
                     username: "admin".to_string(),
-                    password: "admin123".to_string(),
+                    password: format!("{PLACEHOLDER_PREFIX}_admin_password"),
                     attributes: HashMap::new(),
                 },
                 User {
                     username: "user1".to_string(),
-                    password: "password1".to_string(),
+                    password: format!("{PLACEHOLDER_PREFIX}_user1_password"),
                     attributes: HashMap::new(),
                 },
             ],
+            auth_backend: AuthBackend::Users,
             verbose: false,
             log_level: Some("info".to_string()),
             audit_log_path: Some("/var/log/radius/audit.log".to_string()),
@@ -1209,9 +1580,74 @@ impl Config {
     }
 }
 
+/// Stored-password policy for `auth_backend = "postgres"` loaded from a
+/// file: PBKDF2 only (the PHC id and iteration floor are enforced at
+/// verify time). bcrypt (Blowfish) and Argon2 (BLAKE2b) are not
+/// NIST-approved, PBKDF2-HMAC-SHA-1/-SHA-256 are not CNSA 2.0, and `plain`
+/// stores cleartext (SP 800-53 IA-5(1)). The value is not echoed: a
+/// mis-pasted verifier could sit in it.
+fn validate_postgres_password_hash(
+    pg: &crate::postgres_auth::PostgresConfig,
+) -> Result<(), ConfigError> {
+    if pg.password_hash == POSTGRES_PASSWORD_HASH {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(
+        "postgres.password_hash must be \"pbkdf2\" (PBKDF2-HMAC-SHA-512 PHC strings, \
+         $pbkdf2-sha512$i=210000 or more); bcrypt, argon2, plain and the bcrypt default are \
+         not accepted"
+            .to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CRYPTO-009: a mistyped secret never reaches the error text.
+    #[test]
+    fn parse_error_does_not_quote_the_secret_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let digits = format!("{}{}", 123_456, std::process::id());
+        let word = format!("parse-secret-{}", std::process::id());
+        let cases = [
+            // An unquoted digits-only secret: serde quotes the integer.
+            format!("{{\"secret\": {digits}}}"),
+            // A string secret in a key that expects a different type.
+            format!("{{\"secret\": \"x\", \"listen_port\": \"{word}\"}}"),
+            // A string secret where serde reports an unknown enum variant.
+            format!("{{\"secret\": \"x\", \"auth_backend\": \"{word}\"}}"),
+        ];
+        for (i, contents) in cases.iter().enumerate() {
+            let path = dir.path().join(format!("c{i}.json"));
+            std::fs::write(&path, contents).unwrap();
+            let err = Config::from_file(&path).expect_err("must not parse");
+            let ConfigError::Parse(info) = &err else {
+                panic!("case {i}: expected a parse error, got {err}");
+            };
+            assert_eq!(info.category(), serde_json::error::Category::Data);
+            assert_eq!(info.line(), 1, "case {i}");
+            assert!(info.column() > 0, "case {i}");
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(&digits), "case {i}: {shown}");
+            assert!(!shown.contains(&word), "case {i}: {shown}");
+            assert!(shown.contains("line 1, column"), "case {i}: {shown}");
+        }
+    }
+
+    /// SEC-011: the generated example is created owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn to_new_file_creates_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.json");
+        Config::example().to_new_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // create_new: a second write fails and leaves the file alone.
+        assert!(Config::example().to_new_file(&path).is_err());
+    }
 
     #[test]
     fn test_default_config() {
@@ -1379,10 +1815,17 @@ mod tests {
                     .as_ref()
                     .is_some_and(|a| !a.connection.allow_cleartext);
             let needs_pg_tls_bridge = pg_tls && !cfg!(all(feature = "tls", unix));
+            // An ldaps:// or StartTLS directory needs the `tls` feature too.
+            let needs_ldap_tls = config
+                .ldap
+                .as_ref()
+                .is_some_and(|l| !l.allow_cleartext_bind)
+                && !cfg!(feature = "tls");
             if !shell_template
                 && !needs_revocation_feature
                 && !needs_tls_feature
                 && !needs_pg_tls_bridge
+                && !needs_ldap_tls
             {
                 config
                     .validate()
@@ -1398,6 +1841,326 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 8, "expected the example configs, found {seen}");
+    }
+
+    /// The deploy base's Secret carries a configuration that loads and
+    /// validates as shipped: an explicit transport (Config files default to
+    /// RadSec, and the base has no radsec block, so without it the server
+    /// exits at startup) and an explicit auth_backend.
+    #[test]
+    fn deploy_base_secret_config_validates() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/base/radius-config.secret.yaml"
+        );
+        let yaml = fs::read_to_string(path).unwrap();
+        let json: String = yaml
+            .lines()
+            .skip_while(|l| !l.trim_end().ends_with("config.json: |"))
+            .skip(1)
+            .map(|l| l.strip_prefix("    ").unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(raw["transport"], "udp-insecure");
+        assert_eq!(raw["auth_backend"], "users");
+        assert!(raw["_comment"].as_str().unwrap().contains("RadSec"));
+        // SEC-001: the base grants nothing. No user ships, so even a NAS
+        // holding the shared secret gets only Access-Rejects.
+        assert_eq!(raw["users"], serde_json::json!([]));
+
+        // SEC-001: as shipped, the placeholder shared secret is refused, so
+        // the pod does not start until the operator supplies a real one...
+        let config: Config = serde_json::from_value(raw.clone()).unwrap();
+        match config.validate() {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(msg.contains("placeholder"), "{msg}");
+                assert!(!msg.contains(&config.secret), "{msg}");
+            }
+            other => panic!("the placeholder secret must be refused, got {other:?}"),
+        }
+
+        // ...and once it is replaced, the rest of the base validates (Q5:
+        // UDP needs no certificates, so the base is otherwise startable).
+        let mut config = config;
+        let secret = random_test_secret();
+        config.secret = secret.clone();
+        for client in &mut config.clients {
+            client.secret = secret.clone();
+        }
+        config.validate().unwrap();
+        assert_eq!(config.transport, Transport::UdpInsecure);
+        assert!(config.users.is_empty());
+    }
+
+    /// Runtime-built shared secret (no credential literal in source).
+    fn random_test_secret() -> String {
+        ["cfg-test-secret-", &std::process::id().to_string()].concat()
+    }
+
+    /// SEC-001: a shared secret or user password that is still a published
+    /// `CHANGE_ME` placeholder is refused, naming the key and not the value.
+    #[test]
+    fn placeholder_credentials_are_refused() {
+        let placeholder = [PLACEHOLDER_PREFIX, "_", &std::process::id().to_string()].concat();
+        let real = random_test_secret();
+        let base = || Config {
+            secret: real.clone(),
+            ..Config::default()
+        };
+
+        let mut top = base();
+        top.secret = placeholder.clone();
+        let mut client = base();
+        client.clients = vec![Client {
+            address: "10.0.0.0/8".to_string(),
+            secret: placeholder.clone(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+        }];
+        let mut user = base();
+        user.users = vec![User {
+            username: "u".to_string(),
+            password: placeholder.clone(),
+            attributes: HashMap::new(),
+        }];
+        for (config, key) in [
+            (top, "secret"),
+            (client, "client 10.0.0.0/8"),
+            (user, "users[0].password"),
+        ] {
+            match config.validate() {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains("placeholder"), "{msg}");
+                    assert!(!msg.contains(&placeholder), "{msg}");
+                }
+                other => panic!("expected a placeholder refusal, got {other:?}"),
+            }
+        }
+        // Only the prefix is refused, not the text anywhere in a value.
+        let mut config = base();
+        config.secret = ["x", PLACEHOLDER_PREFIX].concat();
+        config.validate().unwrap();
+    }
+
+    /// QA gap 4: the placeholder refusal covers every other secret-bearing
+    /// key: a proxy home-server secret (in a disabled proxy, too), the LDAP
+    /// bind password and both PostgreSQL role passwords. Each refusal names
+    /// the key and never the value; a real value passes the check.
+    #[test]
+    fn placeholder_refused_in_every_secret_bearing_key() {
+        use crate::proxy::{HomeServerConfig, HomeServerPoolConfig, ProxyConfig};
+
+        let placeholder = [PLACEHOLDER_PREFIX, "-", &std::process::id().to_string()].concat();
+        let real = random_test_secret();
+        let base = || Config {
+            secret: real.clone(),
+            ..Config::default()
+        };
+        let proxy_with = |secret: &str| ProxyConfig {
+            enabled: false,
+            pools: vec![HomeServerPoolConfig {
+                name: "pool-a".to_string(),
+                strategy: Default::default(),
+                servers: vec![
+                    HomeServerConfig::udp("192.0.2.10:1812".to_string(), real.clone()),
+                    HomeServerConfig::udp("192.0.2.11:1812".to_string(), secret.to_string()),
+                ],
+            }],
+            ..ProxyConfig::default()
+        };
+        let acct_with = |password: &str| crate::pg_transport::AccountingDatabaseConfig {
+            connection: cleartext_pg(password),
+            max_connections: 10,
+            acquire_timeout_secs: 30,
+        };
+
+        let cases: Vec<(Config, &str)> = vec![
+            (
+                Config {
+                    proxy: Some(proxy_with(&placeholder)),
+                    ..base()
+                },
+                "proxy.pools[0].servers[1].secret (home server 192.0.2.11:1812)",
+            ),
+            (
+                with_backend(AuthBackend::Ldap, Some(lab_ldap(&placeholder)), None),
+                "ldap.bind_password",
+            ),
+            (
+                with_backend(
+                    AuthBackend::Postgres,
+                    None,
+                    Some(pbkdf2_pg(cleartext_pg(&placeholder))),
+                ),
+                "postgres.connection.password",
+            ),
+            (
+                Config {
+                    accounting_database: Some(acct_with(&placeholder)),
+                    ..base()
+                },
+                "accounting_database.connection.password",
+            ),
+        ];
+        for (mut config, key) in cases {
+            config.secret = real.clone();
+            match config.validate() {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains("placeholder"), "{msg}");
+                    assert!(!msg.contains(&placeholder), "{msg}");
+                }
+                other => panic!("expected a placeholder refusal for {key}, got {other:?}"),
+            }
+        }
+
+        // Controls: the same blocks with real values are not refused by the
+        // placeholder check.
+        let mut ok = base();
+        ok.proxy = Some(proxy_with(&real));
+        ok.accounting_database = Some(acct_with(&real));
+        ok.validate_no_placeholder_credentials().unwrap();
+        let mut ok = with_backend(AuthBackend::Ldap, Some(lab_ldap(&real)), None);
+        ok.secret = real.clone();
+        ok.validate_no_placeholder_credentials().unwrap();
+        let mut ok = with_backend(
+            AuthBackend::Postgres,
+            None,
+            Some(pbkdf2_pg(cleartext_pg(&real))),
+        );
+        ok.secret = real.clone();
+        ok.validate_no_placeholder_credentials().unwrap();
+    }
+
+    /// SEC-008: `from_file` expands `${VAR}` in `users[].password` and
+    /// `proxy.pools[].servers[].secret` (disabled pools included) with the
+    /// same single-pass expander as the other secrets. An unset variable or
+    /// an empty expansion is a load error naming the key and never a value,
+    /// and a `CHANGE_ME` value supplied through the variable is still refused.
+    #[test]
+    fn sec008_user_password_and_home_secret_are_expanded() {
+        use crate::proxy::{HomeServerConfig, HomeServerPoolConfig, ProxyConfig};
+
+        let pid = std::process::id();
+        let var = format!("USG_RADIUS_SEC008_{pid}");
+        let inner = format!("USG_RADIUS_SEC008_INNER_{pid}");
+        let reference = format!("${{{var}}}");
+        let real = random_test_secret();
+        let dir = tempfile::tempdir().unwrap();
+        let user_cfg = || Config {
+            secret: real.clone(),
+            users: vec![User {
+                username: "u".to_string(),
+                password: reference.clone(),
+                attributes: HashMap::new(),
+            }],
+            ..Config::default()
+        };
+        let proxy_cfg = || Config {
+            secret: real.clone(),
+            proxy: Some(ProxyConfig {
+                enabled: false,
+                pools: vec![HomeServerPoolConfig {
+                    name: "pool-a".to_string(),
+                    strategy: Default::default(),
+                    servers: vec![
+                        HomeServerConfig::udp("192.0.2.10:1812".to_string(), real.clone()),
+                        HomeServerConfig::udp("192.0.2.11:1812".to_string(), reference.clone()),
+                    ],
+                }],
+                ..ProxyConfig::default()
+            }),
+            ..Config::default()
+        };
+        // Load `config` from a file with `var` set to `value` (unset if None).
+        let load = |name: &str, config: Config, value: Option<&str>| {
+            let path = dir.path().join(format!("{name}.json"));
+            config.to_file(&path).unwrap();
+            // SAFETY: variable name unique to this test and process; removed below.
+            unsafe {
+                match value {
+                    Some(v) => env::set_var(&var, v),
+                    None => env::remove_var(&var),
+                }
+            }
+            let loaded = Config::from_file(&path);
+            // SAFETY: as above.
+            unsafe { env::remove_var(&var) };
+            loaded
+        };
+        let got = |c: &Config| c.users.first().map(|u| u.password.clone());
+        let got_home = |c: &Config| {
+            c.proxy
+                .as_ref()
+                .and_then(|p| p.pools.first())
+                .and_then(|p| p.servers.get(1))
+                .map(|s| s.secret.clone())
+        };
+        type Getter<'a> = &'a dyn Fn(&Config) -> Option<String>;
+        let cases: [(&str, &dyn Fn() -> Config, Getter, &str); 2] = [
+            ("user", &user_cfg, &got, "users[0].password"),
+            (
+                "home",
+                &proxy_cfg,
+                &got_home,
+                "proxy.pools[0].servers[1].secret",
+            ),
+        ];
+        for (name, make, get, key) in cases {
+            // Expanded to the environment value.
+            let loaded = load(name, make(), Some(&real)).unwrap();
+            assert!(get(&loaded) == Some(real.clone()), "{key}: not expanded");
+
+            // Single pass: a value that itself holds `${...}` is kept verbatim.
+            let nested = format!("x${{{inner}}}y");
+            let loaded = load(name, make(), Some(&nested)).unwrap();
+            assert!(get(&loaded) == Some(nested.clone()), "{key}: re-expanded");
+
+            // Unset variable: error names the key and variable, no value.
+            match load(name, make(), None) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains(&var), "{msg}");
+                    assert!(msg.contains("not set"), "{msg}");
+                }
+                Err(e) => panic!("{key}: expected Invalid for an unset variable, got {e}"),
+                Ok(_) => panic!("{key}: an unset variable was accepted"),
+            }
+
+            // Empty expansion: refused, never an empty secret.
+            match load(name, make(), Some("")) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains("empty"), "{msg}");
+                }
+                Err(e) => panic!("{key}: expected Invalid for an empty value, got {e}"),
+                Ok(_) => panic!("{key}: an empty expansion was accepted"),
+            }
+
+            // CHANGE_ME supplied through the environment: still refused after
+            // expansion, and the message does not carry the value.
+            let placeholder = [PLACEHOLDER_PREFIX, "_sec008_", &pid.to_string()].concat();
+            match load(name, make(), Some(&placeholder)) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains("placeholder"), "{msg}");
+                    assert!(
+                        !msg.contains(&placeholder),
+                        "{key}: message echoes the value"
+                    );
+                }
+                Err(e) => panic!("{key}: expected Invalid for a placeholder, got {e}"),
+                Ok(_) => panic!("{key}: an expanded placeholder was accepted"),
+            }
+        }
+
+        // A literal value without a reference is unchanged, and a literal
+        // empty user password is not turned into an expansion error.
+        assert_eq!(expand_secret_key(&real, || "k".to_string()).unwrap(), real);
+        assert_eq!(expand_secret_key("", || "k".to_string()).unwrap(), "");
     }
 
     #[test]
@@ -2483,6 +3246,17 @@ mod tests {
         }
     }
 
+    /// A postgres auth block with the only verifier a config file accepts.
+    fn pbkdf2_pg(
+        connection: crate::pg_transport::PgConnectionConfig,
+    ) -> crate::postgres_auth::PostgresConfig {
+        crate::postgres_auth::PostgresConfig {
+            connection,
+            password_hash: POSTGRES_PASSWORD_HASH.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn accounting_database_url_is_refused_without_echoing_it() {
         let pw = pg_sentinel();
@@ -2508,10 +3282,8 @@ mod tests {
     fn postgres_blocks_are_validated_at_load() {
         let pw = pg_sentinel();
         let ok = Config {
-            postgres: Some(crate::postgres_auth::PostgresConfig {
-                connection: cleartext_pg(&pw),
-                ..Default::default()
-            }),
+            auth_backend: AuthBackend::Postgres,
+            postgres: Some(pbkdf2_pg(cleartext_pg(&pw))),
             accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                 connection: cleartext_pg(&pw),
                 max_connections: 10,
@@ -2555,10 +3327,8 @@ mod tests {
         let auth_pw = pg_sentinel();
         let acct_pw = [auth_pw.as_str(), "-acct"].concat();
         let config = Config {
-            postgres: Some(crate::postgres_auth::PostgresConfig {
-                connection: cleartext_pg(&format!("${{{auth_var}}}")),
-                ..Default::default()
-            }),
+            auth_backend: AuthBackend::Postgres,
+            postgres: Some(pbkdf2_pg(cleartext_pg(&format!("${{{auth_var}}}")))),
             accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                 connection: cleartext_pg(&format!("${{{acct_var}}}")),
                 max_connections: 10,
@@ -2667,10 +3437,8 @@ mod tests {
         tls.allow_cleartext = false;
         tls.ca_path = Some("/etc/radius/pg-ca.pem".into());
         let auth = Config {
-            postgres: Some(crate::postgres_auth::PostgresConfig {
-                connection: tls.clone(),
-                ..Default::default()
-            }),
+            auth_backend: AuthBackend::Postgres,
+            postgres: Some(pbkdf2_pg(tls.clone())),
             ..Config::default()
         };
         let acct = Config {
@@ -2780,5 +3548,1046 @@ mod tests {
         assert!(!is_env_var_name("A-B"));
         assert!(!is_env_var_name("A B"));
         assert!(!is_env_var_name("\u{e9}"));
+    }
+
+    // ---------------------------------------------------------------------
+    // auth_backend selection and the backend refusal rules (plan §3.2).
+    // ---------------------------------------------------------------------
+
+    /// Runtime-built secret so no credential literal appears in source.
+    fn backend_sentinel(tag: &str) -> String {
+        ["cfg-backend-", tag, "-", &std::process::id().to_string()].concat()
+    }
+
+    /// A lab LDAP block (cleartext opt-in, so it validates in every build)
+    /// whose service password is `bind_password`.
+    fn lab_ldap(bind_password: &str) -> crate::ldap_auth::LdapConfig {
+        crate::ldap_auth::LdapConfig {
+            url: "ldap://127.0.0.1:389".to_string(),
+            bind_dn: Some("cn=svc,dc=example,dc=com".to_string()),
+            bind_password: Some(bind_password.into()),
+            allow_cleartext_bind: true,
+            ..Default::default()
+        }
+    }
+
+    fn eap_block(enable_teap: bool) -> EapConfig {
+        serde_json::from_str(&format!(
+            r#"{{"enable_tls": true, "enable_teap": {enable_teap},
+                "tls": {{"cert_path": "/certs/s.crt", "key_path": "/certs/s.key"}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// `base` with the given backend and blocks; everything else default.
+    fn with_backend(
+        backend: AuthBackend,
+        ldap: Option<crate::ldap_auth::LdapConfig>,
+        postgres: Option<crate::postgres_auth::PostgresConfig>,
+    ) -> Config {
+        Config {
+            auth_backend: backend,
+            ldap,
+            postgres,
+            ..Config::default()
+        }
+    }
+
+    fn invalid(config: &Config) -> String {
+        match config.validate() {
+            Err(ConfigError::Invalid(msg)) => msg,
+            Err(e) => panic!("expected Invalid, got {e}"),
+            Ok(()) => panic!("configuration was accepted"),
+        }
+    }
+
+    #[test]
+    fn auth_backend_defaults_to_users() {
+        let config: Config = serde_json::from_str(r#"{"secret": "s3cret"}"#).unwrap();
+        assert_eq!(config.auth_backend, AuthBackend::Users);
+        assert_eq!(Config::default().auth_backend, AuthBackend::Users);
+        assert_eq!(Config::example().auth_backend, AuthBackend::Users);
+    }
+
+    /// SEC-009: the generated example carries only CHANGE_ME placeholders,
+    /// so it is refused until edited; with them replaced it validates.
+    /// `to_new_file` never overwrites an existing file.
+    #[test]
+    fn example_is_refused_until_placeholders_are_replaced() {
+        let example = Config::example();
+        assert!(example.secret.starts_with(PLACEHOLDER_PREFIX));
+        assert!(
+            example
+                .clients
+                .iter()
+                .all(|c| c.secret.starts_with(PLACEHOLDER_PREFIX))
+        );
+        assert!(
+            example
+                .users
+                .iter()
+                .all(|u| u.password.starts_with(PLACEHOLDER_PREFIX))
+        );
+        match example.validate() {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("placeholder"), "{msg}"),
+            other => panic!("the example must be refused, got {other:?}"),
+        }
+
+        let mut edited = Config::example();
+        edited.secret = random_test_secret();
+        for client in &mut edited.clients {
+            client.secret = random_test_secret();
+        }
+        for user in &mut edited.users {
+            user.password = random_test_secret();
+        }
+        edited.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = b"{ not json".to_vec();
+        fs::write(&path, &original).unwrap();
+        match Config::example().to_new_file(&path) {
+            Err(ConfigError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists)
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let missing = dir.path().join("missing.json");
+        assert!(Config::from_file(&missing).unwrap_err().is_not_found());
+        assert!(!Config::from_file(&path).unwrap_err().is_not_found());
+        Config::example().to_new_file(&missing).unwrap();
+        assert!(matches!(
+            Config::from_file(&missing),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn auth_backend_parses_each_value() {
+        for (value, want) in [
+            ("users", AuthBackend::Users),
+            ("ldap", AuthBackend::Ldap),
+            ("postgres", AuthBackend::Postgres),
+        ] {
+            let config: Config =
+                serde_json::from_str(&format!(r#"{{"secret": "s", "auth_backend": "{value}"}}"#))
+                    .unwrap();
+            assert_eq!(config.auth_backend, want);
+            assert_eq!(want.to_string(), value);
+            assert_eq!(
+                serde_json::to_value(want).unwrap(),
+                serde_json::json!(value)
+            );
+        }
+    }
+
+    #[test]
+    fn auth_backend_unknown_value_is_refused() {
+        for value in ["LDAP", "file", "", "users,ldap"] {
+            let r = serde_json::from_str::<Config>(&format!(
+                r#"{{"secret": "s", "auth_backend": "{value}"}}"#
+            ));
+            assert!(r.is_err(), "{value:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn auth_backend_without_its_block_is_refused() {
+        for backend in [AuthBackend::Ldap, AuthBackend::Postgres] {
+            let msg = invalid(&with_backend(backend, None, None));
+            assert!(
+                msg.contains(&format!(
+                    "auth_backend is \"{backend}\" but no {backend} block is configured"
+                )),
+                "{msg}"
+            );
+            assert!(msg.contains("auth_backend = \"users\""), "{msg}");
+        }
+    }
+
+    #[test]
+    fn backend_block_without_selection_is_refused() {
+        let pw = backend_sentinel("unselected");
+        let ldap_only = with_backend(AuthBackend::Users, Some(lab_ldap(&pw)), None);
+        let msg = invalid(&ldap_only);
+        assert!(
+            msg.contains("an ldap block is set but auth_backend is \"users\""),
+            "{msg}"
+        );
+        assert!(msg.contains("set auth_backend = \"ldap\""), "{msg}");
+
+        let pg_only = with_backend(
+            AuthBackend::Ldap,
+            Some(lab_ldap(&pw)),
+            Some(pbkdf2_pg(cleartext_pg(&pw))),
+        );
+        let msg = invalid(&pg_only);
+        assert!(
+            msg.contains("a postgres block is set but auth_backend is \"ldap\""),
+            "{msg}"
+        );
+        assert!(msg.contains("set auth_backend = \"postgres\""), "{msg}");
+    }
+
+    #[test]
+    fn users_with_directory_backend_is_refused() {
+        let pw = backend_sentinel("users");
+        let user = User {
+            username: "alice".to_string(),
+            password: pw.clone(),
+            attributes: HashMap::new(),
+        };
+        for config in [
+            with_backend(AuthBackend::Ldap, Some(lab_ldap(&pw)), None),
+            with_backend(
+                AuthBackend::Postgres,
+                None,
+                Some(pbkdf2_pg(cleartext_pg(&pw))),
+            ),
+        ] {
+            assert!(config.validate().is_ok(), "control: valid without users");
+            let config = Config {
+                users: vec![user.clone()],
+                ..config
+            };
+            let msg = invalid(&config);
+            assert!(
+                msg.contains("users is ignored when auth_backend is"),
+                "{msg}"
+            );
+            assert!(msg.contains("remove the users list"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn teap_with_ldap_or_postgres_is_refused() {
+        let pw = backend_sentinel("teap");
+        for (config, backend) in [
+            (
+                with_backend(AuthBackend::Ldap, Some(lab_ldap(&pw)), None),
+                "ldap",
+            ),
+            (
+                with_backend(
+                    AuthBackend::Postgres,
+                    None,
+                    Some(pbkdf2_pg(cleartext_pg(&pw))),
+                ),
+                "postgres",
+            ),
+        ] {
+            let config = Config {
+                eap: Some(eap_block(true)),
+                ..config
+            };
+            let msg = invalid(&config);
+            assert!(
+                msg.contains("eap.enable_teap needs auth_backend = \"users\""),
+                "{msg}"
+            );
+            assert!(msg.contains(&format!("the {backend} backend")), "{msg}");
+            assert!(msg.contains("set eap.enable_teap = false"), "{msg}");
+        }
+        // Control: TEAP with the users backend.
+        let config = Config {
+            eap: Some(eap_block(true)),
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    /// Q3 (orchestrator ruling): with an eap block the server never consults
+    /// LDAP, so the combination is refused and the message says why.
+    #[test]
+    fn eap_with_ldap_is_refused() {
+        let pw = backend_sentinel("eap-ldap");
+        let config = Config {
+            eap: Some(eap_block(false)),
+            ..with_backend(AuthBackend::Ldap, Some(lab_ldap(&pw)), None)
+        };
+        let msg = invalid(&config);
+        assert!(
+            msg.contains("eap with auth_backend = \"ldap\" is not supported"),
+            "{msg}"
+        );
+        assert!(msg.contains("never consults LDAP"), "{msg}");
+        assert!(
+            msg.contains("EAP-TLS does not query the directory"),
+            "{msg}"
+        );
+        assert!(msg.contains("silently absent"), "{msg}");
+        assert!(msg.contains("remove the eap block"), "{msg}");
+        assert!(!msg.contains(&pw));
+    }
+
+    /// Round 4 (user decision): EAP-TLS with postgres is refused, since the
+    /// database would not authorize certificate identities; the message names
+    /// the keys, says why and points to the ROADMAP item that lifts it.
+    #[test]
+    fn eap_tls_with_postgres_is_refused() {
+        let pw = backend_sentinel("eap-pg");
+        let config = Config {
+            eap: Some(eap_block(false)),
+            ..with_backend(
+                AuthBackend::Postgres,
+                None,
+                Some(pbkdf2_pg(cleartext_pg(&pw))),
+            )
+        };
+        let msg = invalid(&config);
+        assert!(
+            msg.contains("eap with auth_backend = \"postgres\" is not supported"),
+            "{msg}"
+        );
+        assert!(msg.contains("decided by the client certificate"), "{msg}");
+        assert!(msg.contains("disabled or removed"), "{msg}");
+        assert!(msg.contains("remove the eap block"), "{msg}");
+        assert!(
+            msg.contains("check EAP-TLS certificate identities against the PostgreSQL users table"),
+            "{msg}"
+        );
+        assert!(!msg.contains(&pw));
+    }
+
+    /// Q2: a configuration file accepts only `password_hash = "pbkdf2"`; the
+    /// implicit default (bcrypt) and every other value are refused, naming
+    /// the key and never the value.
+    #[test]
+    fn postgres_password_hash_policy() {
+        let pw = backend_sentinel("hash");
+        let mut pg = pbkdf2_pg(cleartext_pg(&pw));
+        let ok = with_backend(AuthBackend::Postgres, None, Some(pg.clone()));
+        assert!(ok.validate().is_ok());
+
+        let pasted = ["$pbkdf2-sha256$i=1000$", pw.as_str()].concat();
+        for value in [
+            "bcrypt".to_string(),
+            "argon2".to_string(),
+            "plain".to_string(),
+            "PBKDF2".to_string(),
+            "pbkdf2-sha512".to_string(),
+            String::new(),
+            pasted.clone(),
+        ] {
+            pg.password_hash = value;
+            let msg = invalid(&with_backend(AuthBackend::Postgres, None, Some(pg.clone())));
+            assert!(
+                msg.contains("postgres.password_hash must be \"pbkdf2\""),
+                "{msg}"
+            );
+            assert!(!msg.contains(&pw), "{msg}");
+        }
+
+        // The block without the key: the library default (bcrypt) is refused.
+        let json = format!(
+            r#"{{"secret": "s", "auth_backend": "postgres", "postgres": {{"connection":
+                {{"host": "db.example.test", "database": "radius", "username": "radius",
+                  "password": "{pw}", "allow_cleartext": true}}}}}}"#
+        );
+        let config: Config = serde_json::from_str(&json).unwrap();
+        assert!(invalid(&config).contains("postgres.password_hash"));
+    }
+
+    #[test]
+    fn ldap_bind_password_expands_env() {
+        let pid = std::process::id();
+        let var = format!("USG_RADIUS_CFG_LDAP_BIND_{pid}");
+        let pw = backend_sentinel("ldap-env");
+        let config = with_backend(
+            AuthBackend::Ldap,
+            Some(lab_ldap(&format!("${{{var}}}"))),
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        config.to_file(&path).unwrap();
+
+        // SAFETY: variable name unique to this test and process; removed below.
+        unsafe { env::set_var(&var, &pw) };
+        let loaded = Config::from_file(&path);
+        // SAFETY: as above.
+        unsafe { env::remove_var(&var) };
+        let loaded = loaded.unwrap();
+        let ldap = loaded.ldap.as_ref().unwrap();
+        assert_eq!(ldap.bind_password.as_ref().unwrap().expose(), pw);
+        assert!(!format!("{loaded:?}").contains(&pw));
+    }
+
+    #[test]
+    fn ldap_bind_password_missing_var_names_variable_only() {
+        let pid = std::process::id();
+        let var = format!("USG_RADIUS_CFG_LDAP_UNSET_{pid}");
+        let before = backend_sentinel("before");
+        let config = with_backend(
+            AuthBackend::Ldap,
+            Some(lab_ldap(&format!("{before}${{{var}}}"))),
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        config.to_file(&path).unwrap();
+        let err = Config::from_file(&path).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::EnvVarNotFound(v) if *v == var),
+            "{err}"
+        );
+        assert!(!err.to_string().contains(&before), "{err}");
+        assert!(!format!("{err:?}").contains(&before), "{err:?}");
+    }
+
+    /// Every backend refusal names keys only: the bind and database
+    /// passwords (runtime sentinels) never appear in a message.
+    #[test]
+    fn backend_errors_never_echo_secrets() {
+        let pw = backend_sentinel("echo");
+        let ldap = || Some(lab_ldap(&pw));
+        let pg = || Some(pbkdf2_pg(cleartext_pg(&pw)));
+        let user = User {
+            username: "alice".to_string(),
+            password: pw.clone(),
+            attributes: HashMap::new(),
+        };
+        let mut bad_hash = pbkdf2_pg(cleartext_pg(&pw));
+        bad_hash.password_hash = "plain".to_string();
+        let mut bad_ldap = lab_ldap(&pw);
+        bad_ldap.timeout = 0;
+        let refused = [
+            with_backend(AuthBackend::Ldap, None, None),
+            with_backend(AuthBackend::Postgres, None, None),
+            with_backend(AuthBackend::Users, ldap(), None),
+            with_backend(AuthBackend::Users, None, pg()),
+            Config {
+                users: vec![user],
+                ..with_backend(AuthBackend::Ldap, ldap(), None)
+            },
+            Config {
+                eap: Some(eap_block(true)),
+                ..with_backend(AuthBackend::Postgres, None, pg())
+            },
+            Config {
+                eap: Some(eap_block(false)),
+                ..with_backend(AuthBackend::Ldap, ldap(), None)
+            },
+            with_backend(AuthBackend::Postgres, None, Some(bad_hash)),
+            with_backend(AuthBackend::Ldap, Some(bad_ldap), None),
+        ];
+        for config in refused {
+            let err = config.validate().unwrap_err();
+            assert!(!err.to_string().contains(&pw), "{err}");
+            assert!(!format!("{err:?}").contains(&pw), "{err:?}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // QA additions: the remaining refused combinations and boundaries.
+    // ---------------------------------------------------------------------
+
+    /// Both backend blocks present: refused whichever backend is selected,
+    /// naming the block that would be silently ignored.
+    #[test]
+    fn qa_both_backend_blocks_are_refused_for_every_selection() {
+        let pw = backend_sentinel("both");
+        for (selected, ignored) in [
+            (
+                AuthBackend::Users,
+                "an ldap block is set but auth_backend is \"users\"",
+            ),
+            (
+                AuthBackend::Ldap,
+                "a postgres block is set but auth_backend is \"ldap\"",
+            ),
+            (
+                AuthBackend::Postgres,
+                "an ldap block is set but auth_backend is \"postgres\"",
+            ),
+        ] {
+            let config = with_backend(
+                selected,
+                Some(lab_ldap(&pw)),
+                Some(pbkdf2_pg(cleartext_pg(&pw))),
+            );
+            let msg = invalid(&config);
+            assert!(msg.contains(ignored), "{msg}");
+            assert!(!msg.contains(&pw));
+        }
+    }
+
+    /// A postgres block under the default backend (the upgrade case: a file
+    /// that loaded before auth_backend existed) is refused, not ignored.
+    #[test]
+    fn qa_postgres_block_with_default_backend_is_refused() {
+        let pw = backend_sentinel("pg-default");
+        let json = format!(
+            r#"{{"secret": "s", "postgres": {{"password_hash": "pbkdf2", "connection":
+                {{"host": "db.example.test", "database": "radius", "username": "radius",
+                  "password": "{pw}", "allow_cleartext": true}}}}}}"#
+        );
+        let config: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(config.auth_backend, AuthBackend::Users);
+        let msg = invalid(&config);
+        assert!(
+            msg.contains("a postgres block is set but auth_backend is \"users\""),
+            "{msg}"
+        );
+        assert!(msg.contains("set auth_backend = \"postgres\""), "{msg}");
+        assert!(!msg.contains(&pw));
+    }
+
+    /// Controls for the EAP rules: an EAP-TLS-only block is fine with the
+    /// users backend, and an empty users list with ldap/postgres is fine.
+    #[test]
+    fn qa_eap_and_users_controls_are_accepted() {
+        let config = Config {
+            eap: Some(eap_block(false)),
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+        let pw = backend_sentinel("ctl");
+        let config = Config {
+            users: vec![],
+            ..with_backend(AuthBackend::Ldap, Some(lab_ldap(&pw)), None)
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    /// LdapConfig::validate runs inside Config::validate: its refusals are
+    /// prefixed "ldap: " and name no secret.
+    #[test]
+    fn qa_ldap_block_errors_surface_through_config_validate() {
+        let pw = backend_sentinel("ldap-rules");
+        let mut no_dn = lab_ldap(&pw);
+        no_dn.bind_dn = None;
+        let mut empty_pw = lab_ldap("");
+        empty_pw.bind_dn = Some("cn=svc,dc=example,dc=com".to_string());
+        let mut no_tls_verify = lab_ldap(&pw);
+        no_tls_verify.verify_tls = false;
+        for (ldap, want) in [
+            (no_dn, "bind_password is set without bind_dn"),
+            (empty_pw, "bind_password is empty"),
+            (no_tls_verify, "verify_tls = false is not supported"),
+        ] {
+            let msg = invalid(&with_backend(AuthBackend::Ldap, Some(ldap), None));
+            assert!(msg.starts_with("ldap: "), "{msg}");
+            assert!(msg.contains(want), "{msg}");
+            assert!(!msg.contains(&pw));
+        }
+    }
+
+    /// `${VAR}` that expands to an empty string must not become an empty
+    /// simple-bind password (RFC 4513 §5.1.2 unauthenticated bind): the
+    /// file is refused at load.
+    #[test]
+    fn qa_ldap_bind_password_env_expanding_to_empty_is_refused() {
+        let var = format!("USG_RADIUS_QA_LDAP_EMPTY_{}", std::process::id());
+        let config = with_backend(
+            AuthBackend::Ldap,
+            Some(lab_ldap(&format!("${{{var}}}"))),
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        config.to_file(&path).unwrap();
+        // SAFETY: variable name unique to this test and process; removed below.
+        unsafe { env::set_var(&var, "") };
+        let loaded = Config::from_file(&path);
+        // SAFETY: as above.
+        unsafe { env::remove_var(&var) };
+        match loaded {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(msg.contains("bind_password is empty"), "{msg}")
+            }
+            Err(e) => panic!("expected Invalid, got {e}"),
+            Ok(_) => panic!("an empty bind password was accepted"),
+        }
+    }
+
+    /// QA, SEC-001: the placeholder check runs after `${VAR}` expansion, on
+    /// the binary's load path. A secret delivered as `${RADIUS_SECRET}` whose
+    /// environment value is still a `CHANGE_ME` placeholder is refused, and
+    /// so is the deploy base's own config.json loaded from a file. The
+    /// message never carries the value.
+    #[test]
+    fn qa_placeholder_refused_after_env_expansion_and_from_file() {
+        let var = format!("USG_RADIUS_QA_PLACEHOLDER_{}", std::process::id());
+        let placeholder = [PLACEHOLDER_PREFIX, "_qa_", &std::process::id().to_string()].concat();
+        let real = random_test_secret();
+        let dir = tempfile::tempdir().unwrap();
+        for target in ["secret", "client"] {
+            let mut config = Config {
+                secret: real.clone(),
+                ..Config::default()
+            };
+            let reference = format!("${{{var}}}");
+            if target == "secret" {
+                config.secret = reference;
+            } else {
+                config.clients = vec![
+                    Client {
+                        address: "192.0.2.0/24".to_string(),
+                        secret: real.clone(),
+                        name: None,
+                        enabled: true,
+                        nas_identifier: None,
+                    },
+                    Client {
+                        address: "198.51.100.0/24".to_string(),
+                        secret: reference,
+                        name: None,
+                        enabled: false,
+                        nas_identifier: None,
+                    },
+                ];
+            }
+            let path = dir.path().join(format!("{target}.json"));
+            config.to_file(&path).unwrap();
+            // SAFETY: variable name unique to this test and process; removed below.
+            unsafe { env::set_var(&var, &placeholder) };
+            let loaded = Config::from_file(&path);
+            // SAFETY: as above.
+            unsafe { env::remove_var(&var) };
+            match loaded {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains("placeholder"), "{msg}");
+                    assert!(!msg.contains(&placeholder), "{msg}");
+                    if target == "client" {
+                        // The second (and disabled) client is checked too.
+                        assert!(msg.contains("198.51.100.0/24"), "{msg}");
+                    }
+                }
+                Err(e) => panic!("expected Invalid, got {e}"),
+                Ok(_) => {
+                    panic!("a placeholder {target} expanded from the environment was accepted")
+                }
+            }
+        }
+
+        // The deploy base as shipped, through `from_file` (`--validate`).
+        let yaml = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/base/radius-config.secret.yaml"
+        ))
+        .unwrap();
+        let json: String = yaml
+            .lines()
+            .skip_while(|l| !l.trim_end().ends_with("config.json: |"))
+            .skip(1)
+            .map(|l| l.strip_prefix("    ").unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shipped: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let shipped_secret = shipped["secret"].as_str().unwrap().to_string();
+        assert!(shipped_secret.starts_with(PLACEHOLDER_PREFIX));
+        let path = dir.path().join("deploy-base.json");
+        fs::write(&path, json).unwrap();
+        match Config::from_file(&path) {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(msg.contains("placeholder"), "{msg}");
+                assert!(!msg.contains(&shipped_secret), "{msg}");
+            }
+            Err(e) => panic!("expected Invalid, got {e}"),
+            Ok(_) => panic!("the deploy base loaded with its placeholder secret"),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // QA, final run (fix rounds 2-4): boundary and negative cases.
+    // ---------------------------------------------------------------------
+
+    /// Load `config` from a fresh file with each `(name, value)` set
+    /// (`None` = unset) only for the duration of the load.
+    fn qa_load_with_env(
+        dir: &tempfile::TempDir,
+        file: &str,
+        config: &Config,
+        vars: &[(&str, Option<&str>)],
+    ) -> Result<Config, ConfigError> {
+        let path = dir.path().join(format!("{file}.json"));
+        config.to_file(&path).unwrap();
+        // SAFETY: variable names are unique to the calling test and process;
+        // every one is removed again below.
+        unsafe {
+            for (name, value) in vars {
+                match value {
+                    Some(v) => env::set_var(name, v),
+                    None => env::remove_var(name),
+                }
+            }
+        }
+        let loaded = Config::from_file(&path);
+        // SAFETY: as above.
+        unsafe {
+            for (name, _) in vars {
+                env::remove_var(name);
+            }
+        }
+        loaded
+    }
+
+    /// SEC-008 boundaries: an expansion error names the *right* index (a
+    /// later user, a later pool), a value made only of references that all
+    /// expand to "" is refused as empty, and text that is not a `${NAME}`
+    /// reference (non-identifier, unterminated) stays literal and loads.
+    #[test]
+    fn qa_final_expansion_names_the_right_index_and_keeps_literals() {
+        use crate::proxy::{HomeServerConfig, HomeServerPoolConfig, ProxyConfig};
+
+        let pid = std::process::id();
+        let var_a = format!("USG_RADIUS_QAF_A_{pid}");
+        let var_b = format!("USG_RADIUS_QAF_B_{pid}");
+        let real = random_test_secret();
+        let dir = tempfile::tempdir().unwrap();
+        let user = |username: &str, password: String| User {
+            username: username.to_string(),
+            password,
+            attributes: HashMap::new(),
+        };
+        let users_cfg = |third: String| Config {
+            secret: real.clone(),
+            users: vec![
+                user("u0", real.clone()),
+                user("u1", real.clone()),
+                user("u2", third),
+            ],
+            ..Config::default()
+        };
+        let pools_cfg = |second_pool_secret: String| Config {
+            secret: real.clone(),
+            proxy: Some(ProxyConfig {
+                enabled: false,
+                pools: vec![
+                    HomeServerPoolConfig {
+                        name: "pool-a".to_string(),
+                        strategy: Default::default(),
+                        servers: vec![HomeServerConfig::udp("192.0.2.10:1812", real.clone())],
+                    },
+                    HomeServerPoolConfig {
+                        name: "pool-b".to_string(),
+                        strategy: Default::default(),
+                        servers: vec![
+                            HomeServerConfig::udp("192.0.2.20:1812", real.clone()),
+                            HomeServerConfig::udp("192.0.2.21:1812", second_pool_secret),
+                        ],
+                    },
+                ],
+                ..ProxyConfig::default()
+            }),
+            ..Config::default()
+        };
+        let reference = format!("${{{var_a}}}");
+        let both = format!("${{{var_a}}}${{{var_b}}}");
+
+        // Unset variable in users[2] / pools[1].servers[1]: the key names
+        // that index, not an earlier one.
+        for (file, config, key, wrong) in [
+            (
+                "u-unset",
+                users_cfg(reference.clone()),
+                "users[2].password",
+                "users[0]",
+            ),
+            (
+                "p-unset",
+                pools_cfg(reference.clone()),
+                "proxy.pools[1].servers[1].secret",
+                "pools[0]",
+            ),
+        ] {
+            match qa_load_with_env(&dir, file, &config, &[(&var_a, None)]) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(!msg.contains(wrong), "{msg}");
+                    assert!(msg.contains(&var_a) && msg.contains("not set"), "{msg}");
+                }
+                other => panic!("{key}: expected Invalid, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        // Two references, both set to "": the whole value expands to "" and
+        // is refused (never an empty secret or password).
+        for (file, config, key) in [
+            ("u-empty2", users_cfg(both.clone()), "users[2].password"),
+            (
+                "p-empty2",
+                pools_cfg(both.clone()),
+                "proxy.pools[1].servers[1].secret",
+            ),
+        ] {
+            match qa_load_with_env(
+                &dir,
+                file,
+                &config,
+                &[(&var_a, Some("")), (&var_b, Some(""))],
+            ) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key) && msg.contains("empty"), "{msg}");
+                }
+                other => panic!("{key}: expected Invalid, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        // A CHANGE_ME placeholder delivered through the environment into the
+        // second pool is refused naming that pool and server, not the value.
+        let placeholder = [PLACEHOLDER_PREFIX, "_qaf_", &pid.to_string()].concat();
+        match qa_load_with_env(
+            &dir,
+            "p-placeholder",
+            &pools_cfg(reference.clone()),
+            &[(&var_a, Some(&placeholder))],
+        ) {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(
+                    msg.contains("proxy.pools[1].servers[1].secret (home server 192.0.2.21:1812)"),
+                    "{msg}"
+                );
+                assert!(!msg.contains(&placeholder), "{msg}");
+            }
+            other => panic!(
+                "expected a placeholder refusal, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+
+        // Not a reference: `${1X}` (not an identifier) and an unterminated
+        // `${NAME` are literal text and load unchanged, with no variable set.
+        for literal in [
+            format!("{real}${{1X}}"),
+            format!("{real}${{{var_a}"),
+            format!("{real}$${{}}"),
+        ] {
+            let loaded = qa_load_with_env(
+                &dir,
+                "u-literal",
+                &users_cfg(literal.clone()),
+                &[(&var_a, None)],
+            )
+            .unwrap_or_else(|e| panic!("literal password refused: {e}"));
+            assert_eq!(loaded.users[2].password, literal);
+            let loaded = qa_load_with_env(
+                &dir,
+                "p-literal",
+                &pools_cfg(literal.clone()),
+                &[(&var_a, None)],
+            )
+            .unwrap_or_else(|e| panic!("literal home secret refused: {e}"));
+            assert_eq!(
+                loaded.proxy.as_ref().unwrap().pools[1].servers[1].secret,
+                literal
+            );
+        }
+    }
+
+    /// CHANGE_ME in every secret-bearing key, through the binary's load path:
+    /// `ldap.bind_password`, `postgres.connection.password` and
+    /// `accounting_database.connection.password` set to `${VAR}` whose
+    /// environment value is a placeholder are refused after expansion, the
+    /// message naming the key and never the value.
+    #[test]
+    fn qa_final_placeholder_through_env_in_backend_passwords() {
+        let pid = std::process::id();
+        let var = format!("USG_RADIUS_QAF_BACKEND_{pid}");
+        let reference = format!("${{{var}}}");
+        let placeholder = [PLACEHOLDER_PREFIX, "_qaf_backend_", &pid.to_string()].concat();
+        let real = random_test_secret();
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "ldap",
+                Config {
+                    secret: real.clone(),
+                    ..with_backend(AuthBackend::Ldap, Some(lab_ldap(&reference)), None)
+                },
+                "ldap.bind_password",
+            ),
+            (
+                "pg",
+                Config {
+                    secret: real.clone(),
+                    ..with_backend(
+                        AuthBackend::Postgres,
+                        None,
+                        Some(pbkdf2_pg(cleartext_pg(&reference))),
+                    )
+                },
+                "postgres.connection.password",
+            ),
+            (
+                "acct",
+                Config {
+                    secret: real.clone(),
+                    accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                        connection: cleartext_pg(&reference),
+                        max_connections: 10,
+                        acquire_timeout_secs: 30,
+                    }),
+                    ..Config::default()
+                },
+                "accounting_database.connection.password",
+            ),
+        ];
+        for (file, config, key) in cases {
+            match qa_load_with_env(&dir, file, &config, &[(&var, Some(&placeholder))]) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(key), "{msg}");
+                    assert!(msg.contains("placeholder"), "{msg}");
+                    assert!(
+                        !msg.contains(&placeholder),
+                        "{key}: message echoes the value"
+                    );
+                }
+                other => panic!("{key}: expected Invalid, got {:?}", other.map(|_| ())),
+            }
+            // Control: a real value through the same reference loads.
+            qa_load_with_env(&dir, file, &config, &[(&var, Some(&real))])
+                .unwrap_or_else(|e| panic!("{key}: a real value was refused: {e}"));
+        }
+    }
+
+    /// Round 4: EAP with postgres is refused for every eap block that
+    /// validates on its own (TLS only, TEAP only, both); with TEAP on, the
+    /// TEAP rule fires first. A method-less block is refused earlier by its
+    /// own rule. The users backend and postgres without eap are controls.
+    #[test]
+    fn qa_final_eap_with_postgres_refused_for_any_eap_block() {
+        let pw = backend_sentinel("qaf-eap-pg");
+        let block = |tls: bool, teap: bool| -> EapConfig {
+            serde_json::from_str(&format!(
+                r#"{{"enable_tls": {tls}, "enable_teap": {teap},
+                    "tls": {{"cert_path": "/certs/s.crt", "key_path": "/certs/s.key"}}}}"#
+            ))
+            .unwrap()
+        };
+        let pg = || {
+            with_backend(
+                AuthBackend::Postgres,
+                None,
+                Some(pbkdf2_pg(cleartext_pg(&pw))),
+            )
+        };
+        for (tls, teap, want) in [
+            (
+                true,
+                false,
+                "eap with auth_backend = \"postgres\" is not supported",
+            ),
+            (
+                false,
+                true,
+                "eap.enable_teap needs auth_backend = \"users\"",
+            ),
+            (true, true, "eap.enable_teap needs auth_backend = \"users\""),
+        ] {
+            let msg = invalid(&Config {
+                eap: Some(block(tls, teap)),
+                ..pg()
+            });
+            assert!(msg.contains(want), "tls={tls} teap={teap}: {msg}");
+            assert!(!msg.contains(&pw));
+            // Control: the same block with the users backend validates.
+            let users = Config {
+                eap: Some(block(tls, teap)),
+                ..Config::default()
+            };
+            assert!(users.validate().is_ok(), "tls={tls} teap={teap}");
+        }
+        // A method-less block is refused by its own rule before the backend.
+        let msg = invalid(&Config {
+            eap: Some(block(false, false)),
+            ..pg()
+        });
+        assert!(msg.contains("enable at least one EAP method"), "{msg}");
+        // Postgres without an eap block is accepted.
+        assert!(pg().validate().is_ok());
+    }
+
+    /// QA (round 5): CRYPTO-009 holds for nested secret keys, for non-string
+    /// scalar types and for the Syntax and Eof categories, and the error
+    /// keeps the line of the offending value (multi-line file).
+    #[test]
+    fn qa_r5_parse_error_value_free_for_nested_keys_and_all_categories() {
+        use serde_json::error::Category;
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let int = format!("{}{}", 987_654, pid);
+        let float = format!("{}{}.25", 4_321, pid);
+        let word = format!("qa-r5-secret-{pid}");
+        let cases: Vec<(&str, String, String, Category, usize)> = vec![
+            // clients[0].secret as an unquoted integer, on line 3.
+            (
+                "client-int",
+                format!(
+                    "{{\n\"secret\": \"x\",\n\"clients\": [{{\"address\": \"192.0.2.1\", \"secret\": {int}}}]\n}}"
+                ),
+                int.clone(),
+                Category::Data,
+                3,
+            ),
+            // users[0].password as a float, on line 2.
+            (
+                "user-float",
+                format!(
+                    "{{\"secret\": \"x\",\n\"users\": [{{\"username\": \"u\", \"password\": {float}}}]}}"
+                ),
+                float.clone(),
+                Category::Data,
+                2,
+            ),
+            // A syntax error right after a string secret (missing comma).
+            (
+                "syntax",
+                format!("{{\"secret\": \"{word}\" \"listen_port\": 1812}}"),
+                word.clone(),
+                Category::Syntax,
+                1,
+            ),
+            // Truncated file in the middle of the secret string.
+            (
+                "eof",
+                format!("{{\"secret\": \"{word}"),
+                word.clone(),
+                Category::Eof,
+                1,
+            ),
+        ];
+        for (name, contents, value, category, line) in cases {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, &contents).unwrap();
+            let err = Config::from_file(&path).expect_err(name);
+            let ConfigError::Parse(info) = &err else {
+                panic!("{name}: expected a parse error, got {err}");
+            };
+            assert_eq!(info.category(), category, "{name}");
+            assert_eq!(info.line(), line, "{name}");
+            let shown = format!("{err} {err:?} {info} {info:?}");
+            assert!(!shown.contains(&value), "{name}: {shown}");
+            // Not even a prefix of the value (serde could truncate).
+            assert!(!shown.contains(&value[..6]), "{name}: {shown}");
+            assert!(
+                shown.contains(&format!("at line {line}, column")),
+                "{name}: {shown}"
+            );
+        }
+        // Control: the same nested integer secret quoted as a string parses.
+        let ok = dir.path().join("ok.json");
+        std::fs::write(
+            &ok,
+            format!(
+                "{{\"secret\": \"{word}\", \"clients\": [{{\"address\": \"192.0.2.1\", \"secret\": \"{int}\"}}]}}"
+            ),
+        )
+        .unwrap();
+        assert!(Config::from_file(&ok).is_ok());
+        // A position-less error prints the category text only.
+        let bare = ParseErrorInfo {
+            category: Category::Data,
+            line: 0,
+            column: 0,
+        };
+        assert_eq!(
+            bare.to_string(),
+            "a value has the wrong type or is not allowed for its key"
+        );
     }
 }

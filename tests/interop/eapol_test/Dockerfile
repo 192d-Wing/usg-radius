@@ -1,5 +1,6 @@
 # NAS + supplicant for the interop test: eapol_test from wpa_supplicant 2.12
-# (w1.fi), plus radclient from freeradius-utils for the PAP checks and the
+# (w1.fi), plus radclient from freeradius-utils for the PAP checks (also the
+# PAP/CHAP checks of the backend scenarios, backend-tests.sh) and the
 # Status-Server readiness probes. 2.12 is the first release whose EAP-TEAP
 # follows RFC 9930 (its ChangeLog: "protocol changes based on RFC 9930"); 2.11
 # derived the Basic-Password-Auth MSK from S-IMCK[0] instead of S-IMCK[1] and
@@ -28,7 +29,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl3 libnl-3-200 libnl-genl-3-200 freeradius-utils ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/eapol_test /usr/local/bin/eapol_test
-COPY run-tests.sh retransmit-tests.sh /usr/local/bin/
+COPY run-tests.sh retransmit-tests.sh backend-tests.sh /usr/local/bin/
 COPY *.conf /etc/eapol_test/
-RUN chmod 0755 /usr/local/bin/run-tests.sh /usr/local/bin/retransmit-tests.sh && eapol_test 2>&1 | head -1
+RUN chmod 0755 /usr/local/bin/run-tests.sh /usr/local/bin/retransmit-tests.sh /usr/local/bin/backend-tests.sh \
+    && eapol_test 2>&1 | head -1
 ENTRYPOINT ["/usr/local/bin/run-tests.sh"]

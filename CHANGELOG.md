@@ -9,6 +9,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Config parse errors no longer echo the offending value.** A type error
+  in the config file (for example a secret written as an unquoted number)
+  used to be reported with serde's message, which quotes the value, on
+  stderr, in the log and in `--validate` output. Parse errors now report
+  only a fixed category text and the line and column. The field path is not
+  reported yet.
+- **The generated example config is created with mode 0600 on Unix.** It
+  used to get the umask default, typically world-readable, although it holds
+  the secret and password fields an operator then fills in.
+
+- **A config that fails to load is no longer replaced by an example with
+  published credentials.** On any load error (a JSON typo, a failed
+  validation, an unset variable) the server overwrote the existing config
+  file with the built-in example, which carried credentials published in
+  this repository (shared secret `testing123`, users such as
+  `admin`/`admin123`), and exited 0, so the next restart, for example by a
+  supervisor or Kubernetes, ran with them. Now only a missing file gets a
+  generated example. It is written with `create_new` (an existing file is
+  never truncated), every secret and password in it is a `CHANGE_ME`
+  placeholder that is refused until edited, and the process exits 1. Any
+  other error is reported on stderr and in the log, the process exits 1,
+  and the file is left untouched. If a server of yours ever started on a
+  config it had rewritten itself, rotate the shared secrets and remove the
+  example users.
+
+- **`${VAR}` in `users[].password` and `proxy.pools[].servers[].secret` is
+  now expanded; it used to be taken literally. Rotate affected credentials.**
+  Before this change these two keys were never expanded. Anyone who deployed
+  `examples/configs/small-business.json`, `eap-teap.json` or `docker.json`,
+  or wrote `${...}` in either key, was running with the literal text (for
+  example `${RADIUS_ADMIN_PASSWORD}`) as the user's password or the home
+  server's shared secret. That string is published in this repository and
+  easy to guess, so treat any such password or secret as exposed and rotate
+  it. Both keys now go through the same single-pass expander as the other
+  secrets (an expanded value is never expanded again). An unset variable, or
+  one that expands to an empty string, stops the server at startup with an
+  error that names the key and the variable, never a value. A `CHANGE_ME`
+  value supplied through a variable is still refused. There is no escape
+  syntax: a password or home-server secret that really contains `${NAME}`
+  (a valid identifier inside `${...}`) is now expanded, so change it.
+
+- **Backend reply attributes are encoded by type from an allow-list (RFC 2865
+  §5, §5.44; RFC 2868 §3; RFC 3579 §3.2).** PostgreSQL `user_attributes` rows
+  and LDAP `group_attribute_mapping` values used to be copied into the
+  Access-Accept as raw text whatever the attribute's type, so
+  `(27,'3600')` became a Session-Timeout of about 27 years, `(6,'2')` and
+  `(8,'10.1.1.100')` were malformed, the VLAN triple 64/65/81 lost its tag,
+  and a row could inject Message-Authenticator, EAP-Message, Proxy-State or a
+  raw Vendor-Specific (a forged MS-MPPE key). Values are now parsed and
+  encoded by data type: integer (strict decimal, within the RFC range) 6, 7,
+  10, 12, 13, 27, 28, 29, 85; IPv4 8, 9; text 11, 18, 22, 25, 88; tagged
+  integer 64, 65 and tagged text 81 (tag 1 added by the server). Every other
+  type, an empty or unparseable value, and two different values for a
+  single-valued type are refused: a bad LDAP mapping at config load, a bad
+  PostgreSQL row, a failed `attributes_query` or (with mappings configured)
+  an LDAP attribute-cache miss at request time. A refused lookup sends
+  Access-Reject (EAP-Failure under EAP, no MS-MPPE keys), audited as
+  `auth_failure` "access-reject sent: authorization attributes unavailable";
+  a retransmission gets the cached Reject. Pinned by wire-byte known-answer
+  vectors and interop scenario 26g.
+- **PostgreSQL password verification is bounded and timing-equalised
+  (NIST SP 800-132; CWE-204, CWE-400).** A stored `$pbkdf2-sha512$` verifier
+  is checked before any derivation: 210000 ≤ i ≤ 10000000, a salt of at
+  least 16 octets and a derived key of at least 32 octets; anything else is
+  an Access-Reject, logged without the hash. Derivations run off the async
+  runtime, at most one per CPU at a time, and a request that cannot start
+  one within 5 seconds is rejected. An unknown user or a refused verifier
+  costs one derivation against a fixed dummy verifier, so the response time
+  does not reveal which usernames exist. Pinned by known-answer vectors from
+  an independent Python producer, cross-checked with OpenSSL.
+- **Published placeholder credentials are refused (CWE-798).** A
+  configuration in which any of these starts with `CHANGE_ME` fails
+  `--validate` and startup: the top-level `secret`, `clients[].secret`,
+  `users[].password`, `proxy.pools[].servers[].secret` (disabled home
+  servers included; CoA forwarded to a home server uses this secret),
+  `ldap.bind_password`, `postgres.connection.password` and
+  `accounting_database.connection.password`. The message names the key (and
+  a home server's address), never the value, so a copied example or the
+  deploy base cannot answer under a secret that is public in this
+  repository.
+
 - **Optimisation barrier in `constant_time_eq` (CWE-208).** The helper that
   compares Response Authenticators, CHAP responses and TEAP Crypto-Binding
   MACs now passes each XOR and the accumulator through
@@ -368,6 +449,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The server authenticates against LDAP or PostgreSQL (`auth_backend`).**
+  The `ldap` and `postgres` blocks were parsed and validated but the binary
+  only ever used the in-memory `users` list. The new top-level
+  `auth_backend` (`users`, the default, `ldap` or `postgres`) selects exactly
+  one credential backend; there is no fallthrough, so a backend error is an
+  Access-Reject, never a retry against a weaker backend. The backend is
+  checked at startup (LDAP: connect, TLS and service bind; PostgreSQL: pool
+  connect through the TLS 1.3 / ML-KEM-1024 bridge) and the server exits
+  with "Authentication backend could not be started" if it cannot reach it.
+  The log and `--validate` name the selected backend without secrets. The
+  directory backends serve PAP; CHAP needs a cleartext password, which
+  neither backend holds, so it gets an Access-Reject. An `eap` block is
+  refused with either backend (see *Changed*). Verified end to end against OpenLDAP 2.6 and PostgreSQL 18 by
+  interop scenarios 25–28.
+- **`${VAR}` expansion in `ldap.bind_password`.** The LDAP service account
+  password can now come from the environment like the RADIUS secrets and
+  the PostgreSQL passwords; `examples/configs/ldap.json` and
+  `active-directory.json` use `${LDAP_BIND_PASSWORD}`.
+- **Deploy base: PostgreSQL socket directory and backend CA.**
+  `deploy/base/radius-deployment.yaml` adds a non-root `pg-socket-dir`
+  initContainer (same image, UID/GID 999, read-only root, no capabilities)
+  that creates `/run/usg-radius/pg` with mode 0700 in an in-memory `run`
+  volume, because the PostgreSQL TLS bridge refuses a group- or
+  world-writable `socket_dir` such as a bare emptyDir. An optional
+  `radius-backend-ca` Secret is mounted read-only at `/etc/radius-backend-ca`
+  for `ldap.ca_path` and `postgres.connection.ca_path`; the pod starts
+  without it. The server container now also sets `runAsNonRoot` and
+  UID/GID 999 itself.
+
 - **Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2).**
   A NAS retransmits an Access-Request when it lost the reply; the duplicate
   cache used to drop the retransmission, so the NAS never got an answer (and
@@ -535,6 +645,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `ldap` and `postgres` configuration blocks were ignored by the
+  binary.** A server configured for LDAP or PostgreSQL silently
+  authenticated against the `users` list instead, so the directory or
+  database was never consulted.
+  See *Added* (`auth_backend`).
+- **A PostgreSQL `attribute_type` above 255 no longer wraps to another
+  attribute.** The type was truncated to one octet, so 282 (256 + 26) became
+  a Vendor-Specific. Out-of-range types now fail the attribute lookup, and the
+  request gets an Access-Reject (see *Security*).
+- **`examples/postgres-schema.sql` and `postgres_schema.sql` match what the
+  server accepts.** The sample user had a bcrypt hash, which the server now
+  refuses, and the sample attribute rows encoded to wrong or malformed
+  values. The sample user is stored as a PHC `pbkdf2-sha512` string and is
+  inserted disabled (its password is published); the attribute rows use the
+  typed encoding.
+
 - The OCSP response parser compared ASN.1 tag numbers with raw identifier
   octets, so it could not decode a real responder's certStatus, version or
   response extensions (including the nonce), and parsed GeneralizedTime with a
@@ -593,6 +719,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`auth_backend` must be explicit when an `ldap` or `postgres` block is
+  present (breaking for existing `ldap`/`postgres` configs).** A file with
+  either block and no `auth_backend` used to load and authenticate against
+  `users`; it now fails to load and names the missing key, so adding the
+  block cannot silently change (or fail to change) who can log in.
+  `auth_backend: "users"` together with an `ldap` or `postgres` block, and a
+  selected backend without its block, are refused too. A backend that cannot
+  be reached at startup now stops the server (exit code 1).
+- **`postgres.password_hash` must be `"pbkdf2"`, and stored hashes must be
+  PHC `pbkdf2-sha512` (breaking).** `bcrypt`, `argon2` and plaintext are
+  refused at config load; `bcrypt` is still the library default, so a file
+  that omits the key is refused too (the JSON schema marks it required). At
+  verify time only `$pbkdf2-sha512$i=<n>,l=64$<salt>$<hash>` is accepted,
+  with 210000 ≤ n ≤ 10000000, salt ≥ 16 octets and key ≥ 32 octets;
+  `pbkdf2-sha256`, fewer iterations or any other verifier is an
+  Access-Reject. PBKDF2-HMAC-SHA-512 is the CNSA 2.0 hash in a NIST SP
+  800-132 KDF; re-hash existing users before upgrading (see
+  `examples/postgres-schema.sql` and
+  `tests/vectors/pbkdf2_sha512_phc_vectors.py`). The library's
+  `PostgresConfig` keeps its other hash options for library users.
+- **An `eap` block is refused with `auth_backend: "ldap"` or `"postgres"`
+  (breaking).** With an `eap` block the server answers every Access-Request
+  with an EAP conversation. EAP-TLS decides access by the client
+  certificate (and its revocation status) and never queries the directory or
+  the users table, so a user disabled or deleted in LDAP or PostgreSQL would
+  still be accepted with a valid certificate, and the operator would believe
+  the backend authorizes users when it does not. EAP-TEAP Basic-Password-Auth
+  and EAP-MD5 need the user's cleartext password, which neither backend
+  provides. Remove the `eap` block, or use `auth_backend: "users"`.
+  Authorizing EAP-TLS identities against LDAP or the PostgreSQL users table
+  is on the ROADMAP.
+- **`ConfigError::Parse` holds `ParseErrorInfo` (breaking for library
+  users).** The variant used to wrap `serde_json::Error`; it now carries
+  only the category, line and column (`ParseErrorInfo` with accessors), so
+  error text cannot leak config values. `From<serde_json::Error>` is still
+  implemented. Code that matched on or inspected the inner `serde_json::Error`
+  must use the new accessors.
+- **The first run without a config file exits 1, not 0 (breaking for
+  scripts that check the exit status).** The server still writes an example
+  config when the file is missing, but its secrets and passwords are
+  `CHANGE_ME` placeholders, so it cannot start until edited; any other load
+  error also exits 1 and no longer rewrites the file (see *Security*).
+- **`${NAME}` in `users[].password` and `proxy.pools[].servers[].secret` is
+  expanded (breaking for values that contain it literally).** There is no
+  escape syntax; see *Security*.
+- **Configurations with `CHANGE_ME` placeholders no longer start
+  (breaking).** A value starting with `CHANGE_ME` in the top-level `secret`,
+  `clients[].secret`, `users[].password`, `proxy.pools[].servers[].secret`
+  (disabled home servers included), `ldap.bind_password`,
+  `postgres.connection.password` or `accounting_database.connection.password`
+  is refused at load (see *Security*). Replace every placeholder before
+  upgrading.
+- **The deploy base is explicit and fail-closed (breaking for
+  `deploy/base` users).** `radius-config.secret.yaml` now sets
+  `"transport": "udp-insecure"` (config files default to RadSec, and the base
+  has no certificates, so it used to crash-loop) with a `_comment` steering
+  production to RadSec, sets `"auth_backend": "users"`, and ships
+  `"users": []` instead of a placeholder `admin`. The pod therefore refuses
+  to start until the `CHANGE_ME` shared secret is replaced, and then rejects
+  every request until users are added or `ldap`/`postgres` is selected.
+  `accounting_log_path` is still not read (accounting stays in memory per pod
+  until accounting persistence ships; see the ROADMAP).
+
 - **Minimum supported Rust is now 1.94** (was 1.92), because sqlx 0.9
   requires it. CI's test matrix, the server `Dockerfile` (`RUST_VERSION`)
   and the interop image are bumped to match.
@@ -622,10 +811,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `attribute_cache_max_entries`. `examples/configs/ldap.json` and
   `active-directory.json` set `ca_path` and `allow_cleartext_bind: false`.
   Builds without the `tls` feature refuse `ldaps://` and StartTLS with an
-  error that names the feature. Note that `bind_password` is not expanded
-  from `${VAR}`, so supply it from a mounted secret. The `radius-server`
-  binary does not build an LDAP handler from its config file, so this
-  affects library users only.
+  error that names the feature. With `auth_backend: "ldap"` the binary
+  applies the same validation at load (see *Added*).
 - **`LdapAuthHandler::new` and `LdapPool::new` return `Result`** (breaking
   for library users). They used to return the value directly. They now
   return `Err(LdapError::Config(_))` for an invalid configuration, so callers
@@ -866,6 +1053,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces it.
 
 ### Testing
+
+- Interop scenarios 25–28 (`INTEROP_SUITE=backends`, included in `all`):
+  usg-radius with `auth_backend` `ldap` against OpenLDAP 2.6 (TLS 1.3,
+  ML-KEM-1024 only) and `postgres` against PostgreSQL 18: PAP accept, wrong
+  password, unknown user, CHAP and `User-Name = *` rejects, the backend's
+  Filter-Id and typed Session-Timeout / VLAN attributes in the Accept (26g),
+  slapd and PostgreSQL log checks of the negotiated TLS, classical-only
+  directory and database peers refusing the start (27), and Access-Reject
+  with the backends stopped (28). Unit and end-to-end tests cover backend
+  selection, config refusals and the deploy base Secret.
 
 - rcgen fixtures for: a signed CRL accepted (ECDSA P-256, P-384, Ed25519); a
   CRL signed by the wrong key, a tampered CRL, a CRL from an issuer without

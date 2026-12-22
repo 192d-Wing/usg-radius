@@ -57,7 +57,10 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 In `deploy/overlays/<env>` set the image reference, VIP CIDRs, and BGP ASNs/peers, and
 replace the placeholder RADIUS config Secret in `deploy/base/radius-config.secret.yaml`
-(clients, secrets, users / auth backend).
+(clients, secrets, users / auth backend). The base refuses to start while any secret or
+password still starts with `CHANGE_ME`, and it ships no users. It runs plain UDP
+(`udp-insecure`) only so it starts without certificates; use RadSec in production, as
+described in [Deployment: Production Transport](./DEPLOYMENT.md#production-transport-radsec).
 
 ### 4. Apply
 
@@ -90,11 +93,11 @@ node withdraws the VIP route while pod-bearing nodes keep advertising it.
 
 ## Test Authentication
 
-From a host whose source IP matches a configured client, send an Access-Request to the VIP:
+After adding a user (here `alice`) to the config Secret, send an Access-Request to the VIP from a host whose source IP matches a configured client (UDP base only; a RadSec deployment needs a RadSec-capable test client):
 
 ```bash
 # radtest from freeradius-utils
-radtest alice password123 <VIP> 0 testing123
+radtest alice <alice's password> <VIP> 0 <client shared secret>
 
 # Expected:
 # Received Access-Accept ...
@@ -107,67 +110,69 @@ source IP** (not a node/pod IP), which is what client authorization is matched a
 
 ## Authentication Backends
 
-The auth backend is configured in the RADIUS config Secret. Common options:
+`auth_backend` in the RADIUS config Secret selects exactly one backend: `users` (the
+default), `ldap` or `postgres`. See
+[Backend Integrations](../backends/BACKEND_INTEGRATIONS.md#selecting-the-backend-auth_backend)
+for what each serves and the combinations that are refused.
 
 ### PostgreSQL
 
 ```json
 {
+  "auth_backend": "postgres",
   "postgres": {
     "connection": {
       "host": "db.example.mil",
       "database": "radiusdb",
       "username": "radius",
       "password": "${DB_PASSWORD}",
-      "ca_path": "/etc/radius/pg-ca.pem"
+      "ca_path": "/etc/radius-backend-ca/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
     },
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt"
+    "password_hash": "pbkdf2"
   }
 }
 ```
 
-The `usg-radius` binary validates this block but does not yet build a PostgreSQL handler from it (library API). Connections always use TLS 1.3 with ML-KEM-1024 and are verified against `ca_path`, so the database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with `scram-sha-256` authentication. The TLS bridge also needs a private, writable `socket_dir`; with `readOnlyRootFilesystem` see the Kubernetes guidance in [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#bridge-socket-directory-and-kubernetes).
+PAP only (CHAP is rejected). Stored passwords must be PBKDF2-HMAC-SHA-512 PHC verifiers
+at 210000 iterations; see
+[PostgreSQL Integration: Password Hashing](../backends/POSTGRES_INTEGRATION.md#password-hashing).
+Connections always use TLS 1.3 with ML-KEM-1024 and are verified against `ca_path`, so the
+database must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with
+`scram-sha-256` authentication. The base Deployment already creates `/run/usg-radius/pg`
+for the TLS bridge and mounts the optional `radius-backend-ca` Secret at
+`/etc/radius-backend-ca`. An `eap` block cannot be combined with PostgreSQL.
 
-See the schemas in [`examples/postgres_schema.sql`](../../../examples/postgres_schema.sql).
+See the schema in [`examples/postgres-schema.sql`](../../../examples/postgres-schema.sql).
 
 ### LDAP / Active Directory
 
 ```json
 {
-  "auth_handler": {
-    "type": "ldap",
-    "urls": ["ldaps://dc1.example.com:636", "ldaps://dc2.example.com:636"],
+  "auth_backend": "ldap",
+  "ldap": {
+    "urls": ["ldaps://ldap1.example.com:636", "ldaps://ldap2.example.com:636"],
     "base_dn": "DC=example,DC=com",
     "bind_dn": "CN=radius,CN=Users,DC=example,DC=com",
-    "bind_password": "service_account_password",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
     "search_filter": "(&(objectClass=user)(sAMAccountName={username}))",
     "group_attribute": "memberOf",
+    "ca_path": "/etc/radius-backend-ca/ldap-ca.pem",
     "max_connections": 10
   }
 }
 ```
 
+PAP only; an `eap` block cannot be combined with LDAP. The directory must negotiate
+TLS 1.3 with ML-KEM-1024, which Active Directory (SChannel) cannot; see
+[LDAP Integration](../backends/LDAP_INTEGRATION.md#directory-server-requirements).
+
 ### EAP-TLS (certificate-based)
 
-```json
-{
-  "auth_handler": {
-    "type": "eap",
-    "eap_methods": ["TLS"],
-    "tls_config": {
-      "ca_cert_path": "/etc/radius/certs/ca.pem",
-      "server_cert_path": "/etc/radius/certs/server.pem",
-      "server_key_path": "/etc/radius/certs/server-key.pem",
-      "client_cert_required": true,
-      "crl_check_enabled": true,
-      "crl_path": "/etc/radius/certs/crl.pem"
-    }
-  }
-}
-```
-
-Mount certificates and CRLs as additional Secrets/ConfigMaps in your overlay.
+Configure the `eap` block (with `auth_backend = "users"`; EAP is refused with `ldap` and `postgres`) as described in
+[Server Configuration: EAP Settings](../configuration/server.md#eap-settings), and mount
+the EAP certificates as an additional Secret in your overlay (`deploy/overlays/uk8w` shows one).
 
 ---
 

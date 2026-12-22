@@ -1,6 +1,6 @@
 use clap::Parser;
 use radius_server::server::AuthHandler;
-use radius_server::{Config, RadiusServer, ServerConfig, SimpleAuthHandler};
+use radius_server::{Config, RadiusServer, ServerConfig};
 use std::process;
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -245,6 +245,67 @@ fn spawn_http_server<F, Fut>(
     }
 }
 
+/// Wrap `inner` in an [`EapAuthHandler`](radius_server::EapAuthHandler) when
+/// `config.eap` is set; exits the process if EAP cannot be configured.
+fn with_eap(config: &Config, inner: Arc<dyn AuthHandler>) -> Arc<dyn AuthHandler> {
+    let Some(eap_cfg) = &config.eap else {
+        return inner;
+    };
+    #[cfg(not(feature = "tls"))]
+    {
+        let _ = (eap_cfg, inner);
+        error!("config.eap is set but the binary was built without the `tls` feature");
+        process::exit(1);
+    }
+    #[cfg(feature = "tls")]
+    {
+        let mut eap = radius_server::EapAuthHandler::new(inner);
+        if let Err(e) = eap.configure_from_config(eap_cfg) {
+            error!("Failed to configure EAP: {}", e);
+            process::exit(1);
+        }
+        log_eap_methods(eap_cfg);
+        Arc::new(eap)
+    }
+}
+
+/// Startup lines for the enabled EAP methods (paths and switches only).
+#[cfg(feature = "tls")]
+fn log_eap_methods(eap_cfg: &radius_server::config::EapConfig) {
+    if eap_cfg.enable_teap {
+        let teap_tls = eap_cfg.teap_tls.as_ref().unwrap_or(&eap_cfg.tls);
+        info!(
+            "EAP-TEAP enabled (cert: {}, client certificate {})",
+            teap_tls.cert_path,
+            if teap_tls.require_client_cert {
+                "required"
+            } else {
+                "not required"
+            }
+        );
+    }
+    if eap_cfg.enable_tls {
+        info!(
+            "EAP-TLS enabled (cert: {}, anonymous NAI {})",
+            eap_cfg.tls.cert_path,
+            if eap_cfg.tls.allow_anonymous_identity {
+                "allowed"
+            } else {
+                "not allowed"
+            }
+        );
+    }
+    if let Some(rev) = &eap_cfg.tls.revocation {
+        info!(
+            "EAP-TLS supplicant certificate revocation checking: mode {:?}, on_error {:?}, {} static CRL file(s), CRL fetch {}",
+            rev.mode,
+            rev.on_error,
+            rev.crl.static_files.len(),
+            if rev.crl.fetch { "on" } else { "off" }
+        );
+    }
+}
+
 /// USG RADIUS Server - RFC 2865 RADIUS Authentication Server
 #[derive(Parser, Debug)]
 // `version` is omitted here on purpose: the struct defines its own `-V/--version`
@@ -297,17 +358,39 @@ async fn main() {
                 process::exit(1);
             }
 
-            warn!("Could not load config file from: {}", cli.config_path);
+            // SEC-009 (CWE-636; NIST SP 800-53 SI-17): only a missing file
+            // gets an example, written with `create_new` so an existing file
+            // is never replaced. Every other error (parse, validation,
+            // CHANGE_ME, unset `${VAR}`) is reported and the file is left
+            // untouched. Either way the server does not start.
+            if !e.is_not_found() {
+                error!("Could not load config file {}: {}", cli.config_path, e);
+                eprintln!("Error: could not load {}: {}", cli.config_path, e);
+                process::exit(1);
+            }
+
+            warn!("Config file not found: {}", cli.config_path);
             info!("Creating example configuration at: {}", cli.config_path);
 
             let example_config = Config::example();
-            if let Err(e) = example_config.to_file(&cli.config_path) {
+            if let Err(e) = example_config.to_new_file(&cli.config_path) {
                 error!("Error creating example config: {}", e);
                 process::exit(1);
             }
 
-            info!("Please edit {} and restart the server", cli.config_path);
-            process::exit(0);
+            // The example's secrets and passwords are CHANGE_ME placeholders
+            // that `validate()` refuses, so it cannot start as written.
+            error!(
+                "Wrote an example configuration to {}: replace every CHANGE_ME secret and \
+                 password, then restart the server",
+                cli.config_path
+            );
+            eprintln!(
+                "Wrote an example configuration to {}: edit it (replace every CHANGE_ME \
+                 secret and password) and restart the server",
+                cli.config_path
+            );
+            process::exit(1);
         }
     };
 
@@ -319,6 +402,10 @@ async fn main() {
         println!("  Listen: {}:{}", config.listen_address, config.listen_port);
         println!("  Clients: {}", config.clients.len());
         println!("  Users: {}", config.users.len());
+        println!(
+            "  Auth backend: {}",
+            radius_server::backends::describe(&config)
+        );
         println!(
             "  Log level: {}",
             config.log_level.as_deref().unwrap_or("info")
@@ -363,12 +450,20 @@ async fn main() {
     info!("Loaded configuration from: {}", cli.config_path);
     info!("");
 
-    // Create authentication handler
-    let mut auth_handler = SimpleAuthHandler::new();
-    for user in &config.users {
-        auth_handler.add_user(&user.username, &user.password);
-        info!("Added user: {}", user.username);
-    }
+    // The one credential backend `auth_backend` selects (users, LDAP or
+    // PostgreSQL). Connect-or-fail: an unreachable or misconfigured backend
+    // stops the start here, and the platform's restart backoff retries.
+    let inner = match radius_server::backends::build_auth_handler(&config).await {
+        Ok(handler) => handler,
+        Err(e) => {
+            error!("Authentication backend could not be started: {e}");
+            process::exit(1);
+        }
+    };
+    info!(
+        "Authentication backend: {}",
+        radius_server::backends::describe(&config)
+    );
 
     // Display client configuration
     if config.clients.is_empty() {
@@ -386,62 +481,9 @@ async fn main() {
         }
     }
 
-    // If EAP is configured, wrap the SimpleAuthHandler in an EapAuthHandler so the
-    // server speaks EAP-TLS / EAP-TEAP. Otherwise use the plain PAP handler.
-    let handler: Arc<dyn AuthHandler> = match &config.eap {
-        None => Arc::new(auth_handler),
-        Some(eap_cfg) => {
-            #[cfg(not(feature = "tls"))]
-            {
-                let _ = eap_cfg;
-                error!("config.eap is set but the binary was built without the `tls` feature");
-                process::exit(1);
-            }
-            #[cfg(feature = "tls")]
-            {
-                use radius_server::EapAuthHandler;
-
-                let mut eap = EapAuthHandler::new(Arc::new(auth_handler));
-                if let Err(e) = eap.configure_from_config(eap_cfg) {
-                    error!("Failed to configure EAP: {}", e);
-                    process::exit(1);
-                }
-                if eap_cfg.enable_teap {
-                    let teap_tls = eap_cfg.teap_tls.as_ref().unwrap_or(&eap_cfg.tls);
-                    info!(
-                        "EAP-TEAP enabled (cert: {}, client certificate {})",
-                        teap_tls.cert_path,
-                        if teap_tls.require_client_cert {
-                            "required"
-                        } else {
-                            "not required"
-                        }
-                    );
-                }
-                if eap_cfg.enable_tls {
-                    info!(
-                        "EAP-TLS enabled (cert: {}, anonymous NAI {})",
-                        eap_cfg.tls.cert_path,
-                        if eap_cfg.tls.allow_anonymous_identity {
-                            "allowed"
-                        } else {
-                            "not allowed"
-                        }
-                    );
-                }
-                if let Some(rev) = &eap_cfg.tls.revocation {
-                    info!(
-                        "EAP-TLS supplicant certificate revocation checking: mode {:?}, on_error {:?}, {} static CRL file(s), CRL fetch {}",
-                        rev.mode,
-                        rev.on_error,
-                        rev.crl.static_files.len(),
-                        if rev.crl.fetch { "on" } else { "off" }
-                    );
-                }
-                Arc::new(eap)
-            }
-        }
-    };
+    // If EAP is configured, wrap the selected backend in an EapAuthHandler so
+    // the server speaks EAP-TLS / EAP-TEAP. Otherwise use it directly (PAP/CHAP).
+    let handler = with_eap(&config, inner);
 
     // Create server configuration with client validation
     // Load the authorization policy once and share the cell between the request

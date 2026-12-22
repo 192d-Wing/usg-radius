@@ -1,0 +1,45 @@
+# slapd configuration for the interop directory, rendered by entrypoint.sh
+# (@...@ placeholders). One mdb database, suffix dc=interop,dc=test.
+include         /etc/openldap/schema/core.schema
+include         /etc/openldap/schema/cosine.schema
+include         /etc/openldap/schema/inetorgperson.schema
+
+pidfile         /var/lib/openldap/run/slapd.pid
+argsfile        /var/lib/openldap/run/slapd.args
+
+modulepath      /usr/lib/openldap
+moduleload      back_mdb.so
+moduleload      pw-sha2.so
+
+# RFC 4513 5.1.1: no anonymous bind; every operation needs an authenticated
+# identity (the service account searches, users bind as themselves).
+disallow        bind_anon
+require         authc
+
+# TLS: the profile radius-server's LDAP client offers (cnsa), or a classical
+# one it must refuse (classic). The key is a 0600 copy owned by ldap.
+TLSCACertificateFile    /certs/ca.crt
+TLSCertificateFile      /certs/ldap-server.crt
+TLSCertificateKeyFile   /var/lib/openldap/run/ldap-server.key
+TLSProtocolMin          @TLS_PROTOCOL_MIN@
+TLSECName               @TLS_GROUPS@
+TLSCipherSuite          @TLS_CIPHERS@
+
+loglevel        stats
+
+database        mdb
+maxsize         10485760
+suffix          "dc=interop,dc=test"
+directory       /var/lib/openldap/openldap-data
+index           objectClass eq
+index           uid eq
+
+# Passwords are only ever compared by a Bind; the service account may read
+# (and so search) the tree; a user may read its own entry.
+access to attrs=userPassword
+        by anonymous auth
+        by * none
+access to *
+        by dn.exact="cn=radius-svc,ou=services,dc=interop,dc=test" read
+        by self read
+        by * none

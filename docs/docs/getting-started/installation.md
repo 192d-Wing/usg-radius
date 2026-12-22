@@ -113,24 +113,21 @@ Based on RFC 2865 (RADIUS)
 
 ## First Run
 
-On first run, the server will create an example configuration file:
+If the configuration file does not exist, the server writes an example and exits with status 1 without starting:
 
 ```bash
 cargo run --release
 ```
 
-Expected output:
+Expected output (log lines abbreviated):
 
-```
-USG RADIUS Server v0.1.0
-Based on RFC 2865 (RADIUS)
-
-Warning: Could not load config file: No such file or directory (os error 2)
+```text
+Config file not found: config.json
 Creating example configuration at: config.json
-Please edit config.json and restart the server
+Wrote an example configuration to config.json: edit it (replace every CHANGE_ME secret and password) and restart the server
 ```
 
-The server creates a default `config.json` file with example users and settings.
+The example is written only when the file is missing; an existing file is never overwritten. Every secret and password in it is a `CHANGE_ME_…` placeholder, which the server refuses, so it cannot start until you edit it. If an existing file fails to load or validate, the server prints the error, exits 1 and leaves the file untouched; `usg-radius --validate config.json` shows the same error.
 
 ## Configuration
 
@@ -140,18 +137,18 @@ Edit the generated `config.json` file:
 {
   "listen_address": "0.0.0.0",
   "listen_port": 1812,
-  "secret": "testing123",
+  "secret": "<shared secret, replacing CHANGE_ME_shared_secret>",
   "clients": [
     {
       "address": "192.168.1.0/24",
-      "secret": "client_secret_1",
+      "secret": "<client secret, replacing CHANGE_ME_client_secret_1>",
       "name": "Internal Network"
     }
   ],
   "users": [
     {
       "username": "admin",
-      "password": "admin123",
+      "password": "<password, replacing CHANGE_ME_admin_password>",
       "attributes": {}
     }
   ],
@@ -160,7 +157,7 @@ Edit the generated `config.json` file:
 ```
 
 !!! warning "Security"
-    Change the default secret and passwords before deploying to production!
+    The server refuses any secret or password that still starts with `CHANGE_ME`. Use long random values, or `${VAR}` references to environment variables.
 
 ## Starting the Server
 
@@ -189,7 +186,7 @@ Press Ctrl+C to stop
 Test the server using the included client:
 
 ```bash
-cargo run --example simple_client admin admin123 testing123
+cargo run --example simple_client admin '<admin password>' '<shared secret>'
 ```
 
 Expected output:
@@ -199,7 +196,7 @@ RADIUS Client Test
 ==================
 Server: 127.0.0.1:1812
 Username: admin
-Secret: testing123
+Secret: <shared secret>
 
 Sending Access-Request (54 bytes)...
 Received response (20 bytes)

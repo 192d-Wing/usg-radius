@@ -46,6 +46,8 @@
 pub mod access;
 pub mod accounting;
 pub mod audit;
+pub mod backend_attributes;
+pub mod backends;
 pub mod buffer_pool;
 pub mod cache;
 #[cfg(feature = "tls")]
@@ -82,7 +84,9 @@ pub use access::{
 pub use accounting::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
 pub use audit::{AuditEntry, AuditEventType, AuditLogger};
 pub use cache::{Admission, RequestCache, RequestFingerprint};
-pub use config::{AccountingPort, AccountingPortMode, Client, Config, ConfigError, User};
+pub use config::{
+    AccountingPort, AccountingPortMode, AuthBackend, Client, Config, ConfigError, User,
+};
 pub use eap_auth::EapAuthHandler;
 pub use ldap_auth::{BindPassword, LdapAuthHandler, LdapConfig, LdapError};
 pub use pg_transport::{
@@ -95,7 +99,8 @@ pub use policy::{
 pub use postgres_auth::{PostgresAuthHandler, PostgresConfig, PostgresError};
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use server::{
-    AuthHandler, AuthResult, RadiusServer, ServerConfig, ServerError, SimpleAuthHandler,
+    AttributeLookupError, AuthHandler, AuthResult, RadiusServer, ServerConfig, ServerError,
+    SimpleAuthHandler,
 };
 
 // Observability exports (health + metrics HTTP servers)

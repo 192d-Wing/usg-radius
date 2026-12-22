@@ -54,8 +54,26 @@ deploy/
    docker buildx build --platform linux/amd64,linux/arm64 \
      -t <registry>/usg-radius-server:<tag> --push .
    ```
-3. Edit the overlay: image, VIP CIDRs, BGP ASNs/peers. Replace the placeholder
-   secret in `base/radius-config.secret.yaml`.
+3. Edit the overlay: image, VIP CIDRs, BGP ASNs/peers. Then edit the config in
+   `base/radius-config.secret.yaml`:
+   - Replace the `CHANGE_ME` shared secret (top-level `secret` and every
+     `clients[].secret`). The server refuses to start, and the pod crash-loops
+     with "... is still a CHANGE_ME placeholder", until you do.
+   - Choose `auth_backend`: `users` (the base ships `"users": []`, so every
+     request is rejected until you add users), `ldap` or `postgres` (add that
+     block and remove `users`). For LDAP/PostgreSQL, create the optional
+     `radius-backend-ca` Secret (mounted at `/etc/radius-backend-ca`, so
+     `ca_path` is e.g. `/etc/radius-backend-ca/pg-ca.pem`) and, for PostgreSQL,
+     set `connection.socket_dir` to `/run/usg-radius/pg` (created 0700 by the
+     `pg-socket-dir` initContainer). PostgreSQL users must store
+     `$pbkdf2-sha512$...` PHC hashes (`examples/postgres-schema.sql`).
+   - The base runs plain UDP (`"transport": "udp-insecure"`) so it starts
+     without certificates. Use RadSec (`"transport": "radsec"`, a certificate
+     Secret and a 2083/TCP Service) in production; see
+     `docs/docs/deployment/DEPLOYMENT.md`.
+
+   Check the result before applying, e.g.
+   `usg-radius --validate config.json` on the extracted JSON.
 4. Deploy:
    ```bash
    kubectl apply -k deploy/overlays/k8s    # or deploy/overlays/k3s

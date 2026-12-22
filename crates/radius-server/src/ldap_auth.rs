@@ -25,7 +25,8 @@
 //! PKI roots), with the URL host matched against its SANs. TLS needs the
 //! crate's `tls` feature; without it every TLS URL is rejected.
 
-use crate::server::AuthHandler;
+use crate::backend_attributes::encode_backend_attributes;
+use crate::server::{AttributeLookupError, AuthHandler};
 use dashmap::DashMap;
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use radius_proto::attributes::Attribute;
@@ -80,6 +81,18 @@ impl BindPassword {
 
     fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Expand `${VAR}` references from the environment, keeping the result in
+    /// [`Zeroizing`] storage (the old value is wiped when replaced). A
+    /// missing variable is an error naming the variable, never a value.
+    pub(crate) fn expand_env(&mut self) -> Result<(), crate::config::ConfigError> {
+        // TODO(gap): as for `DbPassword::expand_env`, the `env::var` value and
+        // the intermediate `String` built by `expand_env_vars` are not
+        // zeroized (the process environment already holds the value).
+        let expanded = Zeroizing::new(crate::config::expand_env_vars(&self.0)?);
+        self.0 = expanded;
+        Ok(())
     }
 }
 
@@ -136,7 +149,7 @@ pub struct LdapConfig {
     pub bind_dn: Option<String>,
 
     /// Bind password for searching (redacted in `Debug`, zeroized on drop).
-    /// `${VAR}` placeholders are not expanded.
+    /// `${VAR}` placeholders are expanded by `Config::from_file`.
     #[serde(default)]
     pub bind_password: Option<BindPassword>,
 
@@ -205,10 +218,22 @@ pub struct LdapConfig {
 /// Mapping from LDAP group to RADIUS attribute
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupAttributeMapping {
-    /// RADIUS attribute type number
+    /// RADIUS attribute type number; must be on the backend reply-attribute
+    /// allow-list ([`crate::backend_attributes`]).
     pub attr_type: u8,
-    /// RADIUS attribute value
+    /// RADIUS attribute value as text, encoded by the attribute's data type
+    /// (for example `"3600"` for Session-Timeout, `"13"` for Tunnel-Type).
     pub attr_value: String,
+}
+
+/// The `(type, value)` pairs of a list of group mappings, for
+/// [`encode_backend_attributes`].
+fn mapping_pairs<'a>(
+    mappings: impl IntoIterator<Item = &'a GroupAttributeMapping>,
+) -> impl Iterator<Item = (i64, &'a str)> {
+    mappings
+        .into_iter()
+        .map(|m| (i64::from(m.attr_type), m.attr_value.as_str()))
 }
 
 /// Substitute a RADIUS User-Name into the operator's search filter template.
@@ -419,7 +444,24 @@ impl LdapConfig {
             );
         }
 
+        self.validate_group_attribute_mapping()?;
         Ok(endpoints)
+    }
+
+    /// Every group mapping must be an attribute the backend allow-list can
+    /// encode (RFC 2865 §5, RFC 2868 §3; see [`crate::backend_attributes`]).
+    /// Within one group, a single-valued attribute may not be given two
+    /// values. A conflict between two groups depends on the user's
+    /// memberships, so it is refused at Accept time instead.
+    fn validate_group_attribute_mapping(&self) -> Result<(), LdapError> {
+        let mut groups: Vec<_> = self.group_attribute_mapping.iter().collect();
+        groups.sort_by(|a, b| a.0.cmp(b.0));
+        for (group, mappings) in groups {
+            encode_backend_attributes(mapping_pairs(mappings)).map_err(|e| {
+                LdapError::Config(format!("group_attribute_mapping for {group}: {e}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Classify one server URL. `url::Url` is the parser ldap3 itself uses,
@@ -1067,6 +1109,19 @@ impl LdapAuthHandler {
         })
     }
 
+    /// Open one pooled connection and drop it: TCP, StartTLS or the TLS 1.3
+    /// handshake (CA and SAN checked, RFC 4513 §3.1.3), and the service Bind
+    /// when `bind_dn` is set. The binary calls this at startup so an
+    /// unreachable or misconfigured directory fails the start instead of
+    /// rejecting every request.
+    ///
+    /// # Errors
+    /// The [`LdapError`] of the last server tried; it never carries the bind
+    /// password.
+    pub async fn check_connection(&self) -> Result<(), LdapError> {
+        self.pool.acquire().await.map(drop)
+    }
+
     /// Search for the user with a pooled connection; returns the entry's DN
     /// and attributes. Nothing is cached here: the caller caches only after
     /// the user's own Bind succeeds.
@@ -1173,52 +1228,55 @@ impl AuthHandler for LdapAuthHandler {
     // LDAP uses bind authentication which doesn't provide access to plaintext passwords
     // The default implementation in AuthHandler will return false
 
+    /// Library callers that cannot handle a failure get no attributes; the
+    /// server uses [`Self::try_accept_attributes`] and sends an Access-Reject
+    /// on `Err` (RFC 2865 §4.3), never an Accept without the attributes.
     fn get_accept_attributes(&self, username: &str) -> Vec<Attribute> {
-        let mut attributes = Vec::new();
+        self.try_accept_attributes(username).unwrap_or_default()
+    }
 
-        // Retrieve cached user attributes
-        if let Some(user_attrs) = self.user_attrs_cache.get(username, Instant::now()) {
-            // Get group memberships from the configured group attribute (default: memberOf)
-            if let Some(groups) = user_attrs.get(&self.config.group_attribute) {
-                debug!(
-                    username = %LogEscaped(username),
-                    groups = ?groups,
-                    "Retrieved group memberships from LDAP"
-                );
-
-                // Map each group to RADIUS attributes based on configuration
-                for group in groups {
-                    if let Some(mappings) = self.config.group_attribute_mapping.get(group) {
-                        for mapping in mappings {
-                            // Create RADIUS attribute from mapping
-                            match Attribute::string(mapping.attr_type, &mapping.attr_value) {
-                                Ok(attr) => {
-                                    debug!(
-                                        username = %LogEscaped(username),
-                                        group = %LogEscaped(group),
-                                        attr_type = mapping.attr_type,
-                                        attr_value = %LogEscaped(&mapping.attr_value),
-                                        "Mapped LDAP group to RADIUS attribute"
-                                    );
-                                    attributes.push(attr);
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        username = %LogEscaped(username),
-                                        group = %LogEscaped(group),
-                                        attr_type = mapping.attr_type,
-                                        error = ?e,
-                                        "Failed to create RADIUS attribute from group mapping"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    /// The group-mapped attributes of a user who has just bound. The
+    /// attributes come from the cache that the Bind filled. With mappings
+    /// configured, a cache miss (an evicted or expired entry) is an error,
+    /// not an attribute-less Accept (NIST SP 800-53 AC-3). A user whose
+    /// entry has no group attribute, or no mapped group, has no attributes.
+    /// That is a legitimate result, not a failure. Two groups that give one
+    /// single-valued attribute different values are also an error.
+    fn try_accept_attributes(
+        &self,
+        username: &str,
+    ) -> Result<Vec<Attribute>, AttributeLookupError> {
+        if self.config.group_attribute_mapping.is_empty() {
+            return Ok(Vec::new());
         }
-
-        attributes
+        let Some(user_attrs) = self.user_attrs_cache.get(username, Instant::now()) else {
+            warn!(
+                username = %LogEscaped(username),
+                "LDAP attributes of an authenticated user are no longer cached"
+            );
+            return Err(AttributeLookupError);
+        };
+        let groups = user_attrs
+            .get(&self.config.group_attribute)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        debug!(
+            username = %LogEscaped(username),
+            groups = groups.len(),
+            "Mapping LDAP group memberships to RADIUS attributes"
+        );
+        let mappings = groups
+            .iter()
+            .filter_map(|group| self.config.group_attribute_mapping.get(group))
+            .flatten();
+        encode_backend_attributes(mapping_pairs(mappings)).map_err(|e| {
+            warn!(
+                username = %LogEscaped(username),
+                error = %e,
+                "LDAP group mappings cannot be encoded for this user"
+            );
+            AttributeLookupError
+        })
     }
 
     fn get_reject_attributes(&self, _username: &str) -> Vec<Attribute> {
@@ -1264,7 +1322,7 @@ fn select_single_entry<T>(entries: Vec<T>, username: &str) -> Result<T, LdapErro
 /// BER the client sends by hand (RFC 4511 §4.2, §4.5, §4.12) and answers
 /// Bind, Search and the StartTLS ExtendedRequest, counting what it saw.
 #[cfg(test)]
-mod fake_ldap {
+pub(crate) mod fake_ldap {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
@@ -1273,11 +1331,11 @@ mod fake_ldap {
     use tokio::net::{TcpListener, TcpStream};
 
     /// RFC 4511 §4.14.1: the StartTLS requestName.
-    pub(super) const OID_STARTTLS: &[u8] = b"1.3.6.1.4.1.1466.20037";
+    pub(crate) const OID_STARTTLS: &[u8] = b"1.3.6.1.4.1.1466.20037";
 
     /// What the server observed.
     #[derive(Default)]
-    pub(super) struct Counters {
+    pub(crate) struct Counters {
         pub accepts: AtomicUsize,
         pub cleartext_binds: AtomicUsize,
         pub tls_binds: AtomicUsize,
@@ -1294,7 +1352,7 @@ mod fake_ldap {
 
     /// What one TLS handshake negotiated.
     #[cfg(feature = "tls")]
-    pub(super) type Negotiated = (
+    pub(crate) type Negotiated = (
         Option<rustls::ProtocolVersion>,
         Option<rustls::CipherSuite>,
         Option<rustls::NamedGroup>,
@@ -1312,13 +1370,13 @@ mod fake_ldap {
     }
 
     impl Counters {
-        pub(super) fn get(counter: &AtomicUsize) -> usize {
+        pub(crate) fn get(counter: &AtomicUsize) -> usize {
             counter.load(Ordering::SeqCst)
         }
     }
 
     /// How the connection is protected.
-    pub(super) enum Mode {
+    pub(crate) enum Mode {
         None,
         #[cfg(feature = "tls")]
         Ldaps(Arc<rustls::ServerConfig>),
@@ -1329,7 +1387,7 @@ mod fake_ldap {
         StartTlsRefused(u8),
     }
 
-    pub(super) struct Script {
+    pub(crate) struct Script {
         pub mode: Mode,
         /// DN of the single entry every search returns.
         pub entry_dn: String,
@@ -1342,7 +1400,7 @@ mod fake_ldap {
     }
 
     impl Script {
-        pub(super) fn new(mode: Mode) -> Self {
+        pub(crate) fn new(mode: Mode) -> Self {
             Script {
                 mode,
                 entry_dn: "uid=alice,dc=example,dc=com".to_string(),
@@ -1354,7 +1412,7 @@ mod fake_ldap {
     }
 
     /// Listen on an ephemeral loopback port; returns the port and counters.
-    pub(super) async fn spawn(script: Script) -> (u16, Arc<Counters>) {
+    pub(crate) async fn spawn(script: Script) -> (u16, Arc<Counters>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let counters = Arc::new(Counters::default());
@@ -2482,6 +2540,42 @@ mod tests {
         }
     }
 
+    // Startup connect-or-fail (`check_connection`): the service Bind
+    // succeeds against the directory, a refused one is a Bind error and a
+    // closed port a Connection error; neither error carries the password.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_connection_binds_or_fails_closed() {
+        const SVC_DN: &str = "cn=svc,dc=example,dc=com";
+        let pw = test_password();
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.accounts = vec![(SVC_DN.to_string(), pw.clone())];
+        let (port, counters) = fake_ldap::spawn(script).await;
+
+        let mut config = cleartext_config(port);
+        config.bind_dn = Some(SVC_DN.to_string());
+        config.bind_password = Some(pw.as_str().into());
+        let handler = LdapAuthHandler::new(config.clone()).unwrap();
+        handler.check_connection().await.unwrap();
+        assert_eq!(Counters::get(&counters.cleartext_binds), 1);
+
+        let wrong = [pw.as_str(), "x"].concat();
+        config.bind_password = Some(wrong.as_str().into());
+        match LdapAuthHandler::new(config)
+            .unwrap()
+            .check_connection()
+            .await
+        {
+            Err(e @ LdapError::Bind(_)) => assert!(!e.to_string().contains(&wrong), "{e}"),
+            other => panic!("expected a Bind error, got {other:?}"),
+        }
+
+        let handler = LdapAuthHandler::new(unreachable_config()).unwrap();
+        assert!(matches!(
+            handler.check_connection().await,
+            Err(LdapError::Connection(_))
+        ));
+    }
+
     // Attributes are cached (and so applied to an Access-Accept) only after
     // the user's own Bind succeeded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2515,6 +2609,211 @@ mod tests {
         assert_eq!(accept[0].attr_type, 11);
         assert_eq!(accept[0].value, b"staff");
         assert_eq!(handler.user_attrs_cache.len(), 1);
+    }
+
+    fn mapping(attr_type: u8, attr_value: &str) -> GroupAttributeMapping {
+        GroupAttributeMapping {
+            attr_type,
+            attr_value: attr_value.to_string(),
+        }
+    }
+
+    fn user_groups(groups: &[&str]) -> UserAttrs {
+        HashMap::from([(
+            "memberOf".to_string(),
+            groups.iter().map(|g| (*g).to_string()).collect(),
+        )])
+    }
+
+    // RFC-004 / SEC-003: with mappings configured, an attribute-cache miss
+    // is an error (the server sends an Access-Reject), not an attribute-less
+    // Accept. A user in no mapped group legitimately has no attributes.
+    // Mappings are encoded by data type (RFC 2868 §3.1 tagged integer), and
+    // two groups that disagree on a single-valued attribute are an error.
+    #[tokio::test]
+    async fn try_accept_attributes_fails_closed() {
+        const VLAN_DN: &str = "cn=vlan,ou=groups,dc=example,dc=com";
+        let handler = LdapAuthHandler::new(cleartext_config(1)).unwrap();
+        assert_eq!(handler.try_accept_attributes("alice"), Ok(Vec::new()));
+
+        let mut config = cleartext_config(1);
+        config.group_attribute_mapping.insert(
+            STAFF_DN.to_string(),
+            vec![mapping(64, "13"), mapping(27, "3600")],
+        );
+        config
+            .group_attribute_mapping
+            .insert(VLAN_DN.to_string(), vec![mapping(27, "60")]);
+        let handler = LdapAuthHandler::new(config).unwrap();
+
+        assert_eq!(
+            handler.try_accept_attributes("alice"),
+            Err(AttributeLookupError)
+        );
+        assert!(handler.get_accept_attributes("alice").is_empty());
+
+        let now = Instant::now();
+        handler
+            .user_attrs_cache
+            .insert("alice", user_groups(&[STAFF_DN]), now);
+        let attrs = handler.try_accept_attributes("alice").unwrap();
+        let wire: Vec<Vec<u8>> = attrs.iter().map(|a| a.encode().unwrap()).collect();
+        assert_eq!(
+            wire,
+            [
+                vec![64, 6, 0x01, 0x00, 0x00, 0x0d],
+                vec![27, 6, 0x00, 0x00, 0x0e, 0x10]
+            ]
+        );
+
+        handler
+            .user_attrs_cache
+            .insert("bob", user_groups(&["cn=other"]), now);
+        assert_eq!(handler.try_accept_attributes("bob"), Ok(Vec::new()));
+        handler
+            .user_attrs_cache
+            .insert("carol", HashMap::new(), now);
+        assert_eq!(handler.try_accept_attributes("carol"), Ok(Vec::new()));
+
+        handler
+            .user_attrs_cache
+            .insert("dave", user_groups(&[STAFF_DN, VLAN_DN]), now);
+        assert_eq!(
+            handler.try_accept_attributes("dave"),
+            Err(AttributeLookupError)
+        );
+    }
+
+    // RFC-001 / RFC-002: a mapping the backend allow-list cannot encode is
+    // refused when the configuration is validated, naming the group and the
+    // attribute type, never the value.
+    #[test]
+    fn unencodable_group_mappings_are_refused_at_validation() {
+        let value = ["mapped-", &test_password()].concat();
+        for mappings in [
+            vec![mapping(80, &value)],
+            vec![mapping(79, &value)],
+            vec![mapping(26, &value)],
+            vec![mapping(1, &value)],
+            vec![mapping(33, &value)],
+            vec![mapping(11, "")],
+            vec![mapping(27, &value)],
+            vec![mapping(8, &value)],
+            vec![mapping(11, &"v".repeat(254))],
+            vec![mapping(27, "3600"), mapping(27, "60")],
+        ] {
+            let mut config = cleartext_config(1);
+            config
+                .group_attribute_mapping
+                .insert(STAFF_DN.to_string(), mappings);
+            match config.validate() {
+                Err(e @ LdapError::Config(_)) => {
+                    let shown = e.to_string();
+                    assert!(shown.contains("group_attribute_mapping"), "{shown}");
+                    assert!(!shown.contains(&value), "{shown}");
+                }
+                other => panic!("expected a Config error, got {other:?}"),
+            }
+        }
+        let mut config = cleartext_config(1);
+        config.group_attribute_mapping.insert(
+            STAFF_DN.to_string(),
+            vec![mapping(11, "staff"), mapping(81, "100")],
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    // QA, RFC-004: an attribute-cache entry past `attribute_cache_ttl_secs`
+    // is a miss, so with mappings configured it is an error (Reject), not an
+    // attribute-less Accept. A live entry for the same user is a hit.
+    #[tokio::test]
+    async fn qa_expired_attribute_cache_entry_fails_closed() {
+        let mut config = cleartext_config(1);
+        config.attribute_cache_ttl_secs = 5;
+        config
+            .group_attribute_mapping
+            .insert(STAFF_DN.to_string(), vec![mapping(11, "staff")]);
+        let handler = LdapAuthHandler::new(config).unwrap();
+        let Some(stale) = Instant::now().checked_sub(Duration::from_secs(6)) else {
+            return; // monotonic clock younger than the TTL: nothing to test
+        };
+        handler
+            .user_attrs_cache
+            .insert("alice", user_groups(&[STAFF_DN]), stale);
+        assert_eq!(
+            handler.try_accept_attributes("alice"),
+            Err(AttributeLookupError)
+        );
+        assert!(handler.get_accept_attributes("alice").is_empty());
+        handler
+            .user_attrs_cache
+            .insert("alice", user_groups(&[STAFF_DN]), Instant::now());
+        let attrs = handler.try_accept_attributes("alice").unwrap();
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].value, b"staff");
+    }
+
+    // QA, RFC 2865 §5.44: two groups that give a single-valued attribute
+    // the same value are not a conflict (one copy is sent); multi-valued
+    // attributes from two groups are both sent. The cache entry of one
+    // user never supplies another user's attributes.
+    #[tokio::test]
+    async fn qa_group_mappings_merge_across_groups() {
+        const VLAN_DN: &str = "cn=vlan,ou=groups,dc=example,dc=com";
+        let mut config = cleartext_config(1);
+        config.group_attribute_mapping.insert(
+            STAFF_DN.to_string(),
+            vec![mapping(27, "3600"), mapping(11, "staff")],
+        );
+        config.group_attribute_mapping.insert(
+            VLAN_DN.to_string(),
+            vec![mapping(27, "3600"), mapping(11, "vlan")],
+        );
+        let handler = LdapAuthHandler::new(config).unwrap();
+        handler
+            .user_attrs_cache
+            .insert("alice", user_groups(&[STAFF_DN, VLAN_DN]), Instant::now());
+        let attrs = handler.try_accept_attributes("alice").unwrap();
+        let session_timeouts = attrs.iter().filter(|a| a.attr_type == 27).count();
+        let mut filters: Vec<&[u8]> = attrs
+            .iter()
+            .filter(|a| a.attr_type == 11)
+            .map(|a| a.value.as_slice())
+            .collect();
+        filters.sort_unstable();
+        assert_eq!(session_timeouts, 1);
+        assert_eq!(filters, [b"staff".as_slice(), b"vlan".as_slice()]);
+        assert_eq!(
+            handler.try_accept_attributes("bob"),
+            Err(AttributeLookupError),
+            "alice's entry must not answer for bob"
+        );
+    }
+
+    // QA, RFC-004: `LdapAuthHandler::new` (the binary's startup path)
+    // refuses an unencodable mapping too, not only `LdapConfig::validate`.
+    #[test]
+    fn qa_handler_construction_refuses_unencodable_mappings() {
+        let value = ["mapped-", &test_password()].concat();
+        for bad in [
+            mapping(79, &value),
+            mapping(29, "2"),
+            mapping(64, "16777216"),
+        ] {
+            let mut config = cleartext_config(1);
+            config
+                .group_attribute_mapping
+                .insert(STAFF_DN.to_string(), vec![bad]);
+            match LdapAuthHandler::new(config) {
+                Err(e @ LdapError::Config(_)) => {
+                    let shown = e.to_string();
+                    assert!(shown.contains("group_attribute_mapping"), "{shown}");
+                    assert!(!shown.contains(&value), "{shown}");
+                }
+                Err(e) => panic!("expected a Config error, got {e}"),
+                Ok(_) => panic!("an unencodable mapping was accepted"),
+            }
+        }
     }
 
     // A directory that accepts the Bind but never answers cannot hang the

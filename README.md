@@ -12,6 +12,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **Accounting**: Accounting-Request and Accounting-Response on a dedicated 1813/udp socket (`accounting_port`, RFC 2866 §2) with full session lifecycle
 - **EAP Support**: EAP-TLS (RFC 5216) and EAP-TEAP (RFC 7170) over EAP-Message (Type 79) for 802.1X, with fragmentation, MSK/EMSK derivation and Access-Challenge multi-round flows
 - **CHAP and PAP**: CHAP-Password (RFC 2865 §5.3) and User-Password authentication
+- **Authentication Backends**: `auth_backend` selects one credential store: the in-memory `users` list, an LDAP directory (RFC 4511 / 4513 / 4515, `ldaps://` or StartTLS on TLS 1.3 with ML-KEM-1024) or PostgreSQL 18+ (PBKDF2-HMAC-SHA-512 verifiers, TLS 1.3 with ML-KEM-1024). LDAP and PostgreSQL serve PAP only; CHAP gets Access-Reject and EAP is refused with either (EAP needs `users`). No chaining, fail closed, connect-or-fail at startup
 - **RadSec Transport**: RADIUS over mutually authenticated TLS 1.3 (RFC 6614) with ML-KEM-1024 key exchange; the default transport for config files, with `udp-insecure` as an explicit fallback. The proxy also reaches home servers over RadSec (`transport: "radsec"` per home server: one persistent connection, fixed `"radsec"` hop secret, Status-Server watchdog per RFC 6613, no UDP fallback)
 - **CoA / Disconnect**: Server-originated Change-of-Authorization and Disconnect (RFC 5176) over RadSec, triggered from the management API
 - **Status Server**: RFC 5997 Status-Server with Message-Authenticator verification; Access-Accept on the authentication port, Accounting-Response on the accounting port; the proxy answers probes itself and probes its home servers the same way
@@ -22,7 +23,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 ### Accounting Features (v0.4.0)
 
 - **Session Lifecycle Management**: Start, interim-update, and stop session tracking
-- **PostgreSQL Backend**: Async backend with connection pooling (library API; the binary keeps accounting in memory), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
+- **PostgreSQL Backend**: Async accounting store with connection pooling (library API; the binary keeps accounting in memory until accounting persistence ships, see the roadmap), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
 - **Comprehensive Attributes**: All RFC 2866 accounting attributes including gigaword counters
 - **Data Export**: CSV and JSON export functionality with automatic unit conversion
   - User usage aggregation (bandwidth and session statistics)
@@ -52,12 +53,13 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 ## Supported RFCs
 
 - **RFC 2865**: Remote Authentication Dial In User Service (RADIUS) - PAP, CHAP, Access-Challenge, strict attribute validation
-- **RFC 2866**: RADIUS Accounting - Full implementation with PostgreSQL backend
+- **RFC 2866**: RADIUS Accounting - Accounting-Request/Response on a dedicated socket; the binary keeps sessions in memory (file and PostgreSQL stores are library API)
 - **RFC 2548**: Microsoft Vendor-Specific Attributes - MS-MPPE-Send-Key / MS-MPPE-Recv-Key on EAP Access-Accepts (WPA-Enterprise key delivery)
 - **RFC 2868**: Tunnel Attributes - Tunnel-Password codec and proxy re-encryption
 - **RFC 2869**: RADIUS Extensions - Message-Authenticator, Gigaword counters
 - **RFC 3579**: RADIUS Support for EAP - EAP-Message, Message-Authenticator required on EAP requests
 - **RFC 3748**: Extensible Authentication Protocol (EAP) - Core framework and state machine
+- **RFC 4511 / RFC 4513 / RFC 4515**: LDAP authentication backend - search, then simple Bind as the user over `ldaps://` or StartTLS (TLS 1.3, ML-KEM-1024, directory certificate checked against `ca_path`), User-Name escaped in the search filter; PAP only
 - **RFC 5176**: Dynamic Authorization Extensions - Server-originated CoA/Disconnect over RadSec
 - **RFC 5216**: EAP-TLS - Certificate-based authentication with RFC 5705 key export; the client certificate's SubjectAltName (rfc822Name, UPN, dNSName), or its Subject CN when it has none, must identify the User-Name (§5.2)
 - **RFC 5997**: RADIUS Status-Server - Message-Authenticator required and verified, reply code by port, never forwarded by the proxy
@@ -80,31 +82,34 @@ cargo build --release
 
 ## Quick Start
 
-1. Run the server (it will create an example config file on first run):
+1. Run the server. If `config.json` does not exist, it writes an example and exits 1
+   (an existing file is never overwritten; a file that fails to load is reported and
+   the server exits 1):
 
 ```bash
 cargo run
 ```
 
-2. Edit the generated `config.json` file:
+2. Edit the generated `config.json` file. Every secret and password in it is a
+   `CHANGE_ME_…` placeholder, which the server refuses until you replace it:
 
 ```json
 {
   "listen_address": "::",
   "listen_port": 1812,
   "accounting_port": 1813,
-  "secret": "testing123",
+  "secret": "<shared secret>",
   "clients": [
     {
       "address": "192.168.1.0/24",
-      "secret": "client_secret_1",
+      "secret": "<client secret>",
       "name": "Internal Network"
     }
   ],
   "users": [
     {
       "username": "admin",
-      "password": "admin123",
+      "password": "<admin password>",
       "attributes": {}
     }
   ],
@@ -112,7 +117,7 @@ cargo run
 }
 ```
 
-3. Restart the server:
+3. Start the server again:
 
 ```bash
 cargo run
@@ -209,7 +214,7 @@ You can test the server using the `radtest` tool from FreeRADIUS:
 sudo apt-get install freeradius-utils
 
 # Test authentication
-radtest admin admin123 localhost 1812 testing123
+radtest admin '<admin password>' localhost 1812 '<shared secret>'
 ```
 
 Expected output for successful authentication:
@@ -365,7 +370,7 @@ impl AuthHandler for DatabaseAuthHandler {
 
 2. **MD5**: RADIUS uses MD5 for authentication, which is considered weak by modern standards. Consider this when deploying in security-sensitive environments.
 
-3. **Plaintext Passwords**: The example configuration stores passwords in plaintext. In production, integrate with a proper authentication backend.
+3. **Plaintext Passwords**: The `users` list stores passwords in plaintext. In production, select `auth_backend: "ldap"` or `"postgres"` (PBKDF2-HMAC-SHA-512 verifiers) for PAP; see [Backend Integrations](docs/docs/backends/BACKEND_INTEGRATIONS.md).
 
 4. **Network Security**: RADIUS does not encrypt the entire packet. Use VPNs or other network security measures for sensitive deployments.
 

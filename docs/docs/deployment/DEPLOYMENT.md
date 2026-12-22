@@ -14,6 +14,9 @@ canonical reference [`deploy/README.md`](../../../deploy/README.md), the
 - [Command Line Interface](#command-line-interface)
 - [Deploying on Kubernetes](#deploying-on-kubernetes)
 - [Configuration](#configuration)
+- [What the Base Ships](#what-the-base-ships)
+- [Production Transport: RadSec](#production-transport-radsec)
+- [LDAP or PostgreSQL Backend](#ldap-or-postgresql-backend)
 - [Security Hardening](#security-hardening)
 - [Monitoring](#monitoring)
 - [Troubleshooting](#troubleshooting)
@@ -123,8 +126,9 @@ source IP and makes Cilium advertise the VIP only from nodes with a Ready pod, a
 
 | Port | Proto | Purpose                | Exposed on VIP |
 |------|-------|------------------------|----------------|
-| 1812 | UDP   | RADIUS authentication  | yes            |
-| 1813 | UDP   | RADIUS accounting      | yes            |
+| 1812 | UDP   | RADIUS authentication (base, `udp-insecure`) | yes |
+| 1813 | UDP   | RADIUS accounting (base, `udp-insecure`)     | yes |
+| 2083 | TCP   | RadSec (production; added by your overlay, see below) | yes |
 | 2812 | TCP   | health (`/health/*`)   | no (ClusterIP) |
 | 3812 | TCP   | metrics (`/metrics`)   | no (ClusterIP) |
 
@@ -177,7 +181,174 @@ handshake, idle period or writes exceed their timeouts; see
 ```
 
 Secrets can be injected via environment variables referenced in the config (e.g.
-`RADIUS_SECRET`), sourced from a Kubernetes Secret.
+`RADIUS_SECRET`), sourced from a Kubernetes Secret. `${VAR}` is expanded in every
+secret-bearing key: `secret`, `clients[].secret`, `users[].password`,
+`proxy.pools[].servers[].secret`, `ldap.bind_password` and the PostgreSQL `password`
+fields; an unset or empty variable stops the start.
+
+---
+
+## What the Base Ships
+
+`deploy/base` is a starting point, not a deployable production configuration
+*(unreleased changes)*:
+
+- **It does not start as shipped.** The `radius-config` Secret carries
+  `CHANGE_ME_…` shared secrets, and the server refuses to load any shared secret, user
+  password or backend password that starts with `CHANGE_ME`
+  (`secret is still a CHANGE_ME placeholder: …`). Replace them, for example with
+  `"secret": "${RADIUS_SECRET}"` and an `env` entry from a Secret you create, a
+  SealedSecret, or an external secrets operator.
+- **No user ships.** `"auth_backend": "users"` with `"users": []` rejects every request
+  until you add users (each with a real password) or select `ldap` / `postgres`.
+- **It runs plain UDP.** `"transport": "udp-insecure"` is set explicitly only so the base
+  starts without certificates (config files otherwise default to RadSec). UDP RADIUS is
+  **not FIPS-approved** and is spoofable: User-Password hiding and the authenticators are
+  protected only by MD5 and the shared secret. **Production must use RadSec**; see the
+  next section.
+- **Accounting is in memory, per pod.** `accounting_log_path` is set but not read yet;
+  file and PostgreSQL accounting are part 2 of the backend work on the
+  [ROADMAP](../development/ROADMAP.md).
+- **Prepared for LDAP and PostgreSQL.** The pod has an in-memory `run` volume at
+  `/run/usg-radius` with a non-root initContainer (`pg-socket-dir`, UID/GID 999,
+  read-only root filesystem, all capabilities dropped) that creates
+  `/run/usg-radius/pg` with mode 0700 for the PostgreSQL TLS bridge, and an optional
+  Secret `radius-backend-ca` mounted read-only at `/etc/radius-backend-ca`. Both
+  containers and the pod run as non-root UID/GID 999. The base starts without the CA
+  Secret.
+
+Always run `usg-radius --validate` on the final config before rolling it out; it prints
+the selected authentication backend and any backend warning.
+
+---
+
+## Production Transport: RadSec
+
+RadSec (RFC 6614: RADIUS over mutually authenticated TLS 1.3 with ML-KEM-1024) replaces
+the shared-secret and source-IP trust of UDP with certificates. Use it for every NAS that
+supports it. Three pieces:
+
+**1. A certificate Secret** with the server chain, its key and the CA that issues the NAS
+client certificates:
+
+```bash
+kubectl -n radius create secret generic radius-radsec-cert \
+  --from-file=server.pem --from-file=server-key.pem --from-file=nas-ca.pem
+```
+
+**2. The config** in the `radius-config` Secret (replace `"transport": "udp-insecure"`):
+
+```json
+{
+  "transport": "radsec",
+  "radsec": {
+    "listen_address": "::",
+    "listen_port": 2083,
+    "cert_path": "/etc/radius-radsec/server.pem",
+    "key_path": "/etc/radius-radsec/server-key.pem",
+    "client_ca_path": "/etc/radius-radsec/nas-ca.pem"
+  }
+}
+```
+
+Under RadSec the UDP listeners are not used: authentication, accounting and
+Status-Server share the TLS connection on 2083/tcp. See
+[Transport Security (RadSec)](../security/overview.md#transport-security-radsec) for the
+optional `radsec.revocation` block and the connection limits.
+
+**3. An overlay patch** that mounts the Secret (outside the read-only `/etc/radius`
+mount), exposes 2083/TCP on the container and puts 2083/TCP on the VIP Service:
+
+```yaml
+patches:
+  - target:
+      kind: Deployment
+      name: usg-radius-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: radsec-cert
+          secret:
+            secretName: radius-radsec-cert
+            defaultMode: 0440
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: radsec-cert
+          mountPath: /etc/radius-radsec
+          readOnly: true
+      - op: add
+        path: /spec/template/spec/containers/0/ports/-
+        value:
+          containerPort: 2083
+          protocol: TCP
+          name: radsec
+  - target:
+      kind: Service
+      name: usg-radius-server
+    patch: |-
+      - op: replace
+        path: /spec/ports
+        value:
+          - name: radsec
+            port: 2083
+            targetPort: radsec
+            protocol: TCP
+```
+
+This recipe is documentation: no overlay in `deploy/` ships it, and it has not been
+rendered with `kubectl kustomize` as part of this change. Keep
+`externalTrafficPolicy: Local` and Cilium DSR on the Service so the server sees the
+NAS address. NASes that cannot speak RadSec stay on a separate
+`udp-insecure` deployment; restrict their source addresses at the router and give each a
+strong, unique secret.
+
+---
+
+## LDAP or PostgreSQL Backend
+
+`auth_backend` selects one credential backend; see
+[Backend Integrations](../backends/BACKEND_INTEGRATIONS.md#selecting-the-backend-auth_backend).
+In the `radius-config` Secret, remove the `users` list, add the backend block and pass its
+password from the environment:
+
+```json
+{
+  "auth_backend": "postgres",
+  "postgres": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radius",
+      "username": "radius",
+      "password": "${DB_PASSWORD}",
+      "ca_path": "/etc/radius-backend-ca/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
+    },
+    "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
+    "password_hash": "pbkdf2"
+  }
+}
+```
+
+For LDAP use `"auth_backend": "ldap"`, `"bind_password": "${LDAP_BIND_PASSWORD}"` and
+`"ca_path": "/etc/radius-backend-ca/ldap-ca.pem"`. Neither backend can be combined with an
+`eap` block.
+
+```bash
+kubectl -n radius create secret generic radius-backend-ca \
+  --from-file=pg-ca.pem      # and/or --from-file=ldap-ca.pem
+kubectl -n radius create secret generic radius-backend-env \
+  --from-literal=DB_PASSWORD='…'   # or LDAP_BIND_PASSWORD
+```
+
+Add the env Secret to the container in your overlay (`envFrom: [{secretRef: {name:
+radius-backend-env}}]`). The server connects to the backend at startup and exits 1 if it
+cannot (TLS handshake, CA, host name, password); the pod then restarts with backoff, so a
+wrong setting shows as CrashLoopBackOff with `Authentication backend could not be
+started: …` in the log (never the password). Readiness is not tied to the backend after
+startup: a backend lost later turns every request into an Access-Reject while the pod
+stays Ready.
 
 ---
 
@@ -262,7 +433,10 @@ kubectl -n radius logs -f deploy/usg-radius-server
   DSR the server sees the real NAS IP. If you see a node/pod IP in the logs, DSR/ETP is
   misconfigured (check `cilium/values-*.yaml` and the Service annotation
   `service.cilium.io/forwarding-mode: dsr`).
-- Verify the shared secret matches and the user exists in the configured backend.
+- Verify the shared secret matches and the user exists in the configured backend
+  (`auth_backend`). With LDAP or PostgreSQL, CHAP is always rejected (PAP only), and a
+  PostgreSQL user whose stored verifier is not `$pbkdf2-sha512$i=210000,…` is rejected
+  even with the right password; the log names the rule.
 
 ### Rate limiting
 
