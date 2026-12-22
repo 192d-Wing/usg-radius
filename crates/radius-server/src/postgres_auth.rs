@@ -998,7 +998,10 @@ mod tests {
         config.timeout = 2;
         match PostgresAuthHandler::new(config).await {
             Err(e @ PostgresError::Connection(_)) => {
-                assert!(!e.to_string().contains(&sentinel_password()), "{e}");
+                assert!(
+                    !e.to_string().contains(&sentinel_password()),
+                    "error must not echo the input"
+                );
             }
             Err(e) => panic!("expected Connection, got {e}"),
             Ok(_) => panic!("expected an error, got a handler"),
@@ -1070,8 +1073,14 @@ mod tests {
             let result = check_pbkdf2_phc(&parsed);
             assert_eq!(result.is_ok(), accepted, "{id_params}");
             if let Err(e) = result {
-                assert!(!e.to_string().contains(hash_b64), "{e}");
-                assert!(!format!("{e:?}").contains(hash_b64), "{e:?}");
+                assert!(
+                    !e.to_string().contains(hash_b64),
+                    "error Display must not echo the stored key"
+                );
+                assert!(
+                    !format!("{e:?}").contains(hash_b64),
+                    "error Debug must not echo the stored key"
+                );
             }
         }
         // A refused verifier is an error before any derivation, even with
@@ -1083,7 +1092,10 @@ mod tests {
         // Garbage is an error that does not echo the input.
         let garbage = ["not-a-phc-", &sentinel_password()].concat();
         let e = verify_pbkdf2_sha512(&kat_password(KAT_ASCII_PASSWORD), &garbage).unwrap_err();
-        assert!(!e.to_string().contains(&sentinel_password()), "{e}");
+        assert!(
+            !e.to_string().contains(&sentinel_password()),
+            "error must not echo the input"
+        );
     }
 
     fn rows(pairs: &[(i32, &str)]) -> Vec<(i32, String)> {
@@ -1194,7 +1206,10 @@ mod tests {
                 Err(e) => e,
                 Ok(v) => panic!("weak verifier evaluated (result {v})"),
             };
-            assert!(matches!(e, PostgresError::PasswordVerification(_)), "{e:?}");
+            assert!(
+                matches!(e, PostgresError::PasswordVerification(_)),
+                "expected a PasswordVerification error"
+            );
             let key_b64 = phc.rsplit('$').next().unwrap();
             for shown in [e.to_string(), format!("{e:?}")] {
                 assert!(!shown.contains(key_b64));
@@ -1283,7 +1298,10 @@ mod tests {
             POLICY_BELOW_FLOOR_PHC,
         )
         .unwrap_err();
-        assert!(e.to_string().contains("fewer than"), "{e}");
+        assert!(
+            e.to_string().contains("fewer than"),
+            "expected the iteration-floor refusal"
+        );
         assert!(pbkdf2_concurrency() >= 1);
     }
 
