@@ -1943,8 +1943,10 @@ thread_local! {
 /// the supplied password has the stored password's length. Both sides are
 /// hashed with SHA-384 (CNSA 2.0) first; the two 48-octet digests always
 /// have equal length, so the comparison always runs over all 48 octets.
-/// SHA-384 is used here only to normalise the length before comparison,
-/// not for storage or key derivation. Residual: SHA-384 time grows per
+/// A fast, unsalted hash is acceptable because SHA-384 only normalises the
+/// length here: it is not password storage or key derivation, the digests
+/// live for this one comparison, are never stored or sent, and are wiped on
+/// drop. Revisit this if they are ever kept or compared elsewhere. Residual: SHA-384 time grows per
 /// 128-octet block, so lengths leak only at that granularity (every
 /// password under 112 octets hashes in a single compression).
 fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
