@@ -7,14 +7,17 @@
 //! the server configuration, `POLICY_FILE` and the management access policy.
 //!
 //! Two kinds of unknown key are allowed: a key that starts with `_`, at any
-//! depth, is a comment, and `$schema` is allowed at the document root.
+//! depth, is a comment, and `$schema` is allowed at the document root. A map
+//! with free keys (`users[].attributes`, `ldap.group_attribute_mapping`) has
+//! no unknown keys: there a key that starts with `_` is an entry like any
+//! other, not a comment.
 //!
 //! The document is parsed in one pass, straight into the target type: an
 //! intermediate `serde_json::Value` would hold unwiped copies of the secrets
 //! and would let the last of two duplicate keys win.
 
 use crate::config::ParseErrorInfo;
-use crate::log_escape::LogEscaped;
+use crate::log_escape::{LogEscaped, TRUNCATION_MARKER};
 use serde::de::DeserializeOwned;
 use serde_ignored::Path;
 use std::fmt::{self, Write as _};
@@ -85,6 +88,31 @@ impl StrictJsonError {
             StrictJsonError::Json(e) => LogEscaped(&e.to_string()).to_string(),
         }
     }
+}
+
+/// Longest text [`policy_message`] returns, marker included.
+const MAX_POLICY_MESSAGE: usize = 2048;
+
+/// A policy validation message for a log or a terminal. It quotes ids and
+/// values of the file, so control, format and bidi characters are escaped as
+/// by [`LogEscaped`] (CWE-117, CWE-150). Quotes are kept, because the message
+/// has its own, and the bound is higher, because one message lists every
+/// supported attribute.
+pub(crate) fn policy_message(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let start = out.len();
+        match c {
+            '\'' | '"' => out.push(c),
+            _ => out.extend(c.escape_debug()),
+        }
+        if out.len() > MAX_POLICY_MESSAGE - TRUNCATION_MARKER.len() {
+            out.truncate(start);
+            out.push_str(TRUNCATION_MARKER);
+            break;
+        }
+    }
+    out
 }
 
 impl fmt::Display for StrictJsonError {
@@ -402,6 +430,17 @@ mod tests {
             shown.push_str(&format!("{e} {e:?} {e:#?}"));
             assert!(!shown.contains(&value), "an error quotes the value");
         }
+    }
+
+    #[test]
+    fn policy_message_is_escaped_and_bounded() {
+        assert_eq!(
+            policy_message("set 'a\n\u{1b}[2J\u{202e}' \\ \"b\""),
+            r#"set 'a\n\u{1b}[2J\u{202e}' \\ "b""#
+        );
+        let long = policy_message(&"\n".repeat(100_000));
+        assert!(long.len() <= MAX_POLICY_MESSAGE);
+        assert!(long.ends_with(TRUNCATION_MARKER));
     }
 
     /// The policy loaders keep serde's text, escaped.

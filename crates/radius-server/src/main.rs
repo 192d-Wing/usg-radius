@@ -42,8 +42,9 @@ fn load_policy() -> (
                 error!("POLICY_FILE {path} could not be read: {e}");
                 process::exit(1);
             }
-            // Validated on load with the SAME rules the PUT API enforces, so a
-            // structurally-invalid file can't be loaded and then enforced.
+            // Validated on load, so a structurally-invalid file can't be loaded
+            // and then enforced. The rules are those of the PUT API, plus one:
+            // an unknown key is refused here, while the API ignores it.
             Ok(s) => match radius_server::PolicyConfig::from_json(&s) {
                 Ok(p) => {
                     info!("Loaded authorization policy from {path}");

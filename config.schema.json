@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/anthropics/usg-radius/config.schema.json",
   "title": "USG RADIUS Server Configuration",
-  "description": "Configuration schema for the USG RADIUS authentication server. The server refuses a file with an unknown key at load. A key that starts with _ is a comment and is allowed in every block",
+  "description": "Configuration schema for the USG RADIUS authentication server. The server refuses a file with an unknown key at load. A key that starts with _ is a comment and is allowed in every block. In the two maps with free keys (users[].attributes and ldap.group_attribute_mapping) it is an entry, not a comment",
   "type": "object",
   "properties": {
     "$schema": {
@@ -49,14 +49,14 @@
     },
     "secret": {
       "type": "string",
-      "description": "Default shared secret for client authentication. IMPORTANT: Use strong, random secrets (16+ characters) in production",
+      "description": "Default shared secret for transport udp-insecure, used for every source when clients is empty. The default testing123 is a public value: when both keys are omitted, anyone can send valid requests. Always set it with udp-insecure, to a random value of 16 or more characters",
       "minLength": 1,
       "default": "testing123",
       "examples": ["MyVerySecureSecret2024!"]
     },
     "clients": {
       "type": "array",
-      "description": "List of authorized RADIUS clients (NAS devices, VPN gateways, etc.)",
+      "description": "List of authorized RADIUS clients (NAS devices, VPN gateways, etc.). With transport udp-insecure, an empty or omitted list accepts requests from every address with the default secret; otherwise a request from a source that matches no enabled entry is dropped. With transport radsec the client certificate decides who may connect, not this list; only name and nas_identifier are used",
       "default": [],
       "items": {
         "type": "object",
@@ -122,7 +122,7 @@
           },
           "attributes": {
             "type": "object",
-            "description": "Additional RADIUS attributes to return on successful authentication",
+            "description": "Not applied in this version: the attributes are never sent in an Access-Accept, so they restrict nothing. The management API lists them with the user. Leave it empty",
             "default": {},
             "additionalProperties": {
               "type": "string"
@@ -334,7 +334,7 @@
           "description": "Path to the CA bundle (PEM) used to verify NAS client certificates (mTLS)"
         },
         "revocation": {
-          "description": "CRL/OCSP revocation checking of NAS client certificates. Omit it for chain validation only",
+          "description": "CRL/OCSP revocation checking of NAS client certificates. When omitted only the chain is validated, so a revoked certificate is accepted until it expires",
           "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
         }
       },
@@ -425,7 +425,7 @@
         },
         "bind_dn": {
           "type": ["string", "null"],
-          "description": "DN of the service account that searches for users. Requires bind_password. Omit both for an anonymous search",
+          "description": "DN of the service account that searches for users. Requires bind_password. When both are omitted the search is anonymous, which needs a directory that lets anyone read user entries",
           "default": null,
           "minLength": 1,
           "examples": ["cn=radius,ou=services,dc=example,dc=com"]
@@ -459,12 +459,12 @@
         },
         "starttls": {
           "type": "boolean",
-          "description": "Upgrade ldap:// connections with StartTLS (RFC 4511 section 4.14) before any Bind. Refused together with an ldaps:// URL",
+          "description": "Upgrade ldap:// connections with StartTLS (RFC 4511 section 4.14) before any Bind. Without it an ldap:// URL is refused, unless allow_cleartext_bind is true. Refused together with an ldaps:// URL",
           "default": false
         },
         "allow_cleartext_bind": {
           "type": "boolean",
-          "description": "LAB USE ONLY: allow a Bind over ldap:// without StartTLS, which sends passwords in cleartext",
+          "description": "LAB USE ONLY: allow a Bind over ldap:// without StartTLS. The service password and every user password then cross the network in cleartext, and the directory is not authenticated, so anyone on the path can read them or answer in its place",
           "default": false
         },
         "ca_path": {
@@ -556,7 +556,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Turn the proxy on. At least one pool is then required",
+          "description": "Turn the proxy on. At least one pool is then required. With false every request is handled locally and the realm rules have no effect",
           "default": false
         },
         "cache_ttl": {
@@ -633,7 +633,7 @@
                     },
                     "transport": {
                       "type": "string",
-                      "description": "'udp' is RADIUS over UDP with the shared secret; 'radsec' is RADIUS over mutually authenticated TLS 1.3 (RFC 6614)",
+                      "description": "'udp' is RADIUS over UDP with the shared secret, without encryption of the packet and not FIPS-approved; 'radsec' is RADIUS over mutually authenticated TLS 1.3 (RFC 6614)",
                       "enum": ["udp", "radsec"],
                       "default": "udp"
                     },
@@ -663,7 +663,7 @@
                           "minLength": 1
                         },
                         "revocation": {
-                          "description": "CRL/OCSP revocation checking of the home server's certificate. Omit it for chain validation only",
+                          "description": "CRL/OCSP revocation checking of the home server's certificate. When omitted only the chain is validated, so a revoked certificate is accepted until it expires",
                           "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
                         }
                       },
@@ -741,7 +741,7 @@
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Probe the home servers. false is refused when a home server uses transport 'radsec', where the probe is the connection's watchdog (RFC 6613 section 2.6)",
+              "description": "Probe the home servers. With false a home server that stops answering is never marked down and keeps getting requests. false is refused when a home server uses transport 'radsec', where the probe is the connection's watchdog (RFC 6613 section 2.6)",
               "default": true
             },
             "interval": {
@@ -793,7 +793,7 @@
             },
             "failover_on_timeout": {
               "type": "boolean",
-              "description": "Reserved for failover to another home server. It has no effect in this version: a retry goes to the same home server",
+              "description": "Reserved for failover to another home server. It has no effect in this version: with true as with false, a retry goes to the same home server",
               "default": true
             }
           },
@@ -816,7 +816,7 @@
         },
         "enable_tls": {
           "type": "boolean",
-          "description": "Enable EAP-TLS (type 13)",
+          "description": "Enable EAP-TLS (type 13). Set tls.require_client_cert to true with it: otherwise EAP-TLS accepts any supplicant",
           "default": false
         },
         "enable_teap": {
@@ -847,11 +847,11 @@
     },
     "mgmt": {
       "type": ["object", "null"],
-      "description": "Security of the management API. Without this block the API is plain HTTP and open to every caller, and a warning is logged",
+      "description": "Security of the management API. Without this block, or without access_policy_file in it, every caller that can connect can read the state, replace the authorization policy and disconnect sessions; a warning is logged. Without tls it is plain HTTP",
       "properties": {
         "tls": {
           "type": ["object", "null"],
-          "description": "TLS of the management listener. When omitted the listener is plain HTTP. Needs a build with the tls feature",
+          "description": "TLS of the management listener. When omitted the listener is plain HTTP: callers have no certificate, and anyone on the path can read and change requests. Needs a build with the tls feature",
           "required": ["cert_path", "key_path"],
           "properties": {
             "cert_path": {
@@ -866,7 +866,7 @@
             },
             "client_ca_path": {
               "type": ["string", "null"],
-              "description": "CA bundle (PEM) for client certificates. When set, every client must present a certificate that chains to it (mTLS). When omitted, no client certificate is requested",
+              "description": "CA bundle (PEM) for client certificates. When set, every client must present a certificate that chains to it (mTLS). When omitted no client certificate is requested, so TLS does not identify the caller",
               "default": null
             }
           },
@@ -875,7 +875,7 @@
         },
         "access_policy_file": {
           "type": ["string", "null"],
-          "description": "Path to the access policy (JSON). When set, every request is authorized against it and denied by default. Reloaded on SIGHUP",
+          "description": "Path to the access policy (JSON). When set, every request is authorized against it and denied by default. When omitted no request is checked: every caller that can connect has full access, and with mgmt.tls.client_ca_path that is every holder of a certificate from that CA. Reloaded on SIGHUP",
           "default": null,
           "examples": ["/etc/radius/access-policy.json"]
         },
@@ -905,16 +905,16 @@
         },
         "ca_path": {
           "type": ["string", "null"],
-          "description": "CA bundle (PEM) for supplicant certificates. Required when require_client_cert is true",
+          "description": "CA bundle (PEM) for supplicant certificates. Required when require_client_cert is true and not used when it is false: setting it alone verifies nothing",
           "default": null
         },
         "require_client_cert": {
           "type": "boolean",
-          "description": "Require a supplicant certificate that chains to ca_path",
+          "description": "Require a supplicant certificate that chains to ca_path and names the user. EAP-TLS deployments must set it to true: with false the server asks for no certificate, and EAP-TLS accepts any supplicant under any User-Name. For the EAP-TEAP tunnel (teap_tls, or tls when teap_tls is omitted) false is usual: the tunnel then authenticates only the server, and the user is authenticated by the inner password",
           "default": false
         },
         "revocation": {
-          "description": "CRL/OCSP revocation checking of supplicant certificates. Requires require_client_cert and ca_path. Omit it for chain validation only",
+          "description": "CRL/OCSP revocation checking of supplicant certificates. Requires require_client_cert and ca_path. When omitted only the chain is validated, so a revoked certificate is accepted until it expires",
           "anyOf": [{ "$ref": "#/definitions/revocation" }, { "type": "null" }]
         },
         "allow_anonymous_identity": {
@@ -938,7 +938,7 @@
         },
         "on_error": {
           "type": "string",
-          "description": "What to do when the status cannot be determined. 'fail_closed' rejects the peer; 'fail_open' accepts it and logs a warning. A revoked certificate is always rejected",
+          "description": "What to do when the status cannot be determined. 'fail_closed' rejects the peer; 'fail_open' accepts it and logs a warning, so a revoked certificate is accepted whenever its status cannot be fetched, which an attacker on the path can cause. A certificate reported as revoked is always rejected",
           "enum": ["fail_closed", "fail_open"],
           "default": "fail_closed"
         },
@@ -958,7 +958,7 @@
             },
             "fetch": {
               "type": "boolean",
-              "description": "Fetch CRLs from the certificate's CRL Distribution Points when no current static CRL covers its issuer",
+              "description": "Fetch CRLs from the certificate's CRL Distribution Points when no current static CRL covers its issuer. With false a certificate that no static CRL covers has no known status by CRL, so on_error decides",
               "default": true
             },
             "fetch_timeout_secs": {
@@ -1013,7 +1013,7 @@
             },
             "nonce": {
               "type": "boolean",
-              "description": "Send a nonce (RFC 8954) and require the responder to return it",
+              "description": "Send a nonce (RFC 8954) and require the responder to return it. With false an earlier response can be replayed until its nextUpdate, which hides a later revocation. Turn it off only for a responder that does not support nonces",
               "default": true
             },
             "max_response_size_bytes": {

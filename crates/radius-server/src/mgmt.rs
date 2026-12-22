@@ -853,7 +853,10 @@ pub async fn start_mgmt_server(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .validate_without_identity()
-            .map_err(|e| format!("management access policy refused: {e}"))?;
+            .map_err(|e| {
+                let e = crate::strict_json::policy_message(&e);
+                format!("management access policy refused: {e}")
+            })?;
     }
 
     if security.access_policy.is_none() {

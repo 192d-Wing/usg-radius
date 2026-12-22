@@ -832,8 +832,16 @@ fn default_eap_max_sessions() -> usize {
 pub struct EapTlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// CA bundle (PEM) for supplicant certificates. Required with
+    /// `require_client_cert`; not used, and nothing is verified, without it.
     #[serde(default)]
     pub ca_path: Option<String>,
+    /// Require a supplicant certificate that chains to `ca_path` and names
+    /// the user. Default false: the server asks for no certificate, and
+    /// EAP-TLS accepts any supplicant under any User-Name, so EAP-TLS
+    /// deployments must set it to true. For the EAP-TEAP tunnel false is
+    /// usual: the tunnel then authenticates only the server, and the inner
+    /// Basic-Password-Auth authenticates the user.
     #[serde(default)]
     pub require_client_cert: bool,
     /// CRL/OCSP revocation checking of supplicant certificates. Requires

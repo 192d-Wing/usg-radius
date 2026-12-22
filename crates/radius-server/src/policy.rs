@@ -10,6 +10,7 @@
 //! drive from the management API's dry-run endpoint. Wiring the engine into the live
 //! request path (enforcement) is a separate step.
 
+use crate::strict_json::policy_message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -348,10 +349,11 @@ impl PolicyConfig {
     }
 
     /// Parse and [`validate`](Self::validate) a policy file. Unknown keys are
-    /// refused; see [`crate::strict_json`].
+    /// refused; see [`crate::strict_json`]. The error text is escaped for a
+    /// log or a terminal.
     pub fn from_json(json: &str) -> Result<Self, String> {
         let policy: Self = crate::strict_json::from_str(json).map_err(|e| e.policy_text())?;
-        policy.validate()?;
+        policy.validate().map_err(|e| policy_message(&e))?;
         Ok(policy)
     }
 
@@ -1059,5 +1061,15 @@ mod tests {
             PolicyConfig::from_json(&policy_with_condition(r#"{"type":"any","conditions":[]}"#))
                 .unwrap_err();
         assert!(err.contains("at least one sub-condition"), "{err}");
+    }
+
+    #[test]
+    fn from_json_escapes_validation_errors() {
+        let err =
+            PolicyConfig::from_json(r#"{"default_profile":"x\n\u001b[2Jforged"}"#).unwrap_err();
+        assert_eq!(
+            err,
+            r"default_profile 'x\n\u{1b}[2Jforged' is not a defined profile"
+        );
     }
 }

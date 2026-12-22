@@ -778,3 +778,232 @@ fn eap_session_resumption_is_logged_at_startup() {
         assert!(log.contains(&line));
     }
 }
+
+/// A policy file that `--validate` refuses stops the start too, for the same
+/// stated reason, and the value of an unknown key is in neither output.
+#[cfg(feature = "observability")]
+#[test]
+fn policy_files_are_refused_alike_at_start_and_by_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("access.json");
+    let policy = dir.path().join("policy.json");
+    let value = runtime_secret("policy-value");
+    let set = |extra: serde_json::Value| {
+        let mut set = serde_json::json!({"id": "s", "name": "s", "rules": []});
+        set.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::json!({"policy_sets": [set]})
+    };
+    let open = serde_json::json!({"statements": []});
+    // A start that is not refused stops here instead of running on.
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    for (access_policy, policy_config, reason) in [
+        (
+            serde_json::json!({"statements": [{
+                "effect": "Allow", "action": ["*"], "resource": ["*"], "contition": [value],
+            }]}),
+            serde_json::json!({}),
+            "unknown keys: statements[0].contition (",
+        ),
+        (
+            open.clone(),
+            set(serde_json::json!({"enabld": value})),
+            "unknown keys: policy_sets[0].enabld (",
+        ),
+        (
+            open,
+            set(serde_json::json!({"condition": {"type": "always", "value": value}})),
+            "a condition of type `always` does not take `value`",
+        ),
+    ] {
+        std::fs::write(&access, access_policy.to_string()).unwrap();
+        std::fs::write(&policy, policy_config.to_string()).unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "secret": runtime_secret("alike"), "transport": "udp-insecure",
+                "listen_address": "127.0.0.1", "listen_port": port,
+                "accounting_port": "disabled", "mgmt": {"access_policy_file": access},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for extra in [None, Some("--validate")] {
+            let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+                .arg(&config)
+                .args(extra)
+                .env("RUST_LOG", "trace")
+                .env("POLICY_FILE", &policy)
+                .env("HEALTH_PORT", "0")
+                .env("METRICS_PORT", "0")
+                .env("MGMT_PORT", "0")
+                .output()
+                .expect("run usg-radius");
+            assert_eq!(out.status.code(), Some(1), "{extra:?}: {reason}");
+            let all = all_output(&out);
+            assert!(all.contains(reason), "{extra:?}: {reason}: not reported");
+            assert!(!all.contains(&value), "{extra:?}: {reason}: value shown");
+        }
+    }
+}
+
+/// A running server, stopped when dropped.
+#[cfg(all(feature = "observability", unix))]
+struct Running {
+    child: std::process::Child,
+    log: std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(all(feature = "observability", unix))]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(all(feature = "observability", unix))]
+impl Running {
+    fn start(config: &std::path::Path, mgmt_port: u16) -> Self {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+            .arg(config)
+            .env("RUST_LOG", "info")
+            .env_remove("POLICY_FILE")
+            .env("HEALTH_PORT", "0")
+            .env("METRICS_PORT", "0")
+            .env("MGMT_PORT", mgmt_port.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run usg-radius");
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, log) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Running { child, log }
+    }
+
+    /// The next log line that has `text`; `None` if the server stops or 30
+    /// seconds pass without one.
+    fn line_with(&self, text: &str) -> Option<String> {
+        while let Ok(line) = self.log.recv_timeout(std::time::Duration::from_secs(30)) {
+            if line.contains(text) {
+                return Some(line);
+            }
+        }
+        None
+    }
+
+    fn hang_up(&self) {
+        let status = Command::new("kill")
+            .args(["-HUP", &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+    }
+}
+
+/// The status code of `GET path` on the management API.
+#[cfg(all(feature = "observability", unix))]
+fn mgmt_get(port: u16, path: &str) -> Option<u16> {
+    use std::io::{Read, Write};
+    let timeout = Some(std::time::Duration::from_secs(10));
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(timeout).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    response.split(' ').nth(1)?.parse().ok()
+}
+
+/// SIGHUP to the running server with a misspelled `condition` on an `Allow`:
+/// the policy in force stays, and requests are decided by it. Without the
+/// refusal the new policy would allow every caller. The corrected file is
+/// then taken.
+#[cfg(all(feature = "observability", unix))]
+#[test]
+fn sighup_with_an_unknown_key_keeps_the_policy_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("access.json");
+    let config = dir.path().join("config.json");
+    let write_policy = |action: &str, condition_key: &str| {
+        let policy = serde_json::json!({"statements": [{
+            "effect": "Allow", "action": [action], "resource": ["*"],
+            condition_key: [{
+                "operator": "IpAddress", "key": "request:SourceIp", "values": ["127.0.0.0/8"],
+            }],
+        }]});
+        std::fs::write(&access, policy.to_string()).unwrap();
+    };
+    write_policy("radius:GetStatus", "condition");
+
+    // Another process can take a port between its choice and its use.
+    let mut started = None;
+    for _ in 0..3 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("[::]:0").unwrap();
+        let (port, mgmt_port) = (
+            udp.local_addr().unwrap().port(),
+            tcp.local_addr().unwrap().port(),
+        );
+        drop((udp, tcp));
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "secret": runtime_secret("hup"), "transport": "udp-insecure",
+                "listen_address": "127.0.0.1", "listen_port": port,
+                "accounting_port": "disabled", "mgmt": {"access_policy_file": access},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let server = Running::start(&config, mgmt_port);
+        // The handler is installed before this line; a SIGHUP before it
+        // would end the process.
+        if server.line_with("SIGHUP will reload").is_none() {
+            continue;
+        }
+        let up = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            mgmt_get(mgmt_port, "/api/v1/status") == Some(200)
+        });
+        if up {
+            started = Some((server, mgmt_port));
+            break;
+        }
+    }
+    let (server, port) = started.expect("the server did not start");
+    assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(403));
+
+    write_policy("*", "contition");
+    server.hang_up();
+    let line = server.line_with("access-policy reload").expect("no result");
+    assert!(line.contains("keeping current"), "{line}");
+    assert!(
+        line.contains("unknown keys: statements[0].contition"),
+        "{line}"
+    );
+    assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(403));
+    assert_eq!(mgmt_get(port, "/api/v1/status"), Some(200));
+
+    write_policy("*", "condition");
+    server.hang_up();
+    assert!(
+        server
+            .line_with("reloaded management access policy")
+            .is_some()
+    );
+    assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(200));
+}

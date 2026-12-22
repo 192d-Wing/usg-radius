@@ -9,6 +9,7 @@
 
 use radius_server::Config;
 use radius_server::config::ConfigError;
+use radius_server::strict_json;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IntoDeserializer, Visitor};
 use serde_json::{Value, json};
@@ -774,4 +775,388 @@ fn effective_defaults_match_the_server() {
             assert_eq!(listed[path], value, "{path}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unknown keys, in every block the probe finds
+// ---------------------------------------------------------------------------
+
+/// The key the generated document uses in a map.
+const MAP_KEY: &str = "entry";
+
+/// A document with every field of every block, built from the probe's
+/// answers, so a new block or field is covered without a change here. Every
+/// free string is `text`.
+fn full_document(nodes: &Nodes, path: &str, text: &str) -> Value {
+    match &nodes[path].kind {
+        Kind::Bool => json!(true),
+        Kind::Int(_) | Kind::Any => json!(1),
+        Kind::Str => json!(text),
+        Kind::Enum(variants) => json!(variants[0]),
+        Kind::Seq => json!([full_document(nodes, &format!("{path}[]"), text)]),
+        Kind::Map => json!({MAP_KEY: full_document(nodes, &format!("{path}.*"), text)}),
+        Kind::Struct(fields) => fields
+            .iter()
+            .map(|f| {
+                let value = full_document(nodes, &format!("{path}.{f}"), text);
+                ((*f).to_string(), value)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+    }
+}
+
+/// The blocks: probe path and field names.
+fn blocks(nodes: &Nodes) -> Vec<(&str, &'static [&'static str])> {
+    let found: Vec<_> = nodes
+        .iter()
+        .filter_map(|(path, node)| match node.kind {
+            Kind::Struct(fields) => Some((path.as_str(), fields)),
+            _ => None,
+        })
+        .collect();
+    assert!(found.len() >= 25, "only {} blocks probed", found.len());
+    found
+}
+
+/// The block at a probe path in a [`full_document`].
+fn block_mut<'v>(document: &'v mut Value, path: &str) -> &'v mut serde_json::Map<String, Value> {
+    let pointer = path
+        .replace(".*", &format!("/{MAP_KEY}"))
+        .replace("[]", "/0")
+        .replace('.', "/");
+    document
+        .pointer_mut(&pointer)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("no block at {path}"))
+}
+
+/// A key of a block as an error message writes it.
+fn shown(path: &str, key: &str) -> String {
+    let path = path
+        .replace(".*", &format!(".{MAP_KEY}"))
+        .replace("[]", "[0]");
+    format!("{path}.{key}").trim_start_matches('.').to_string()
+}
+
+/// `Config::from_json` refuses `document` for the key `expected` alone, and
+/// no form of the error has `text`.
+fn assert_refused_for(document: &Value, expected: &str, text: &str) {
+    match Config::from_json(&document.to_string()) {
+        Err(ConfigError::UnknownKeys(keys)) => {
+            assert_eq!(keys.paths(), [expected]);
+            let e = ConfigError::UnknownKeys(keys);
+            assert!(
+                !format!("{e} {e:?} {e:#?}").contains(text),
+                "{expected}: the error quotes a value"
+            );
+        }
+        Err(_) => panic!("{expected}: refused, but not as an unknown key"),
+        Ok(_) => panic!("{expected}: loaded"),
+    }
+}
+
+/// An added key is refused in every block, whatever its value. `$schema` is
+/// allowed only at the root.
+#[test]
+fn an_unknown_key_is_refused_in_every_block() {
+    let nodes = facts().nodes;
+    let text = runtime_secret();
+    let full = full_document(&nodes, "", &text);
+    assert!(
+        strict_json::from_str::<Config>(&full.to_string()).is_ok(),
+        "the document without unknown keys does not parse"
+    );
+    for (path, _) in blocks(&nodes) {
+        for value in [
+            json!(text),
+            json!({"a": [text]}),
+            json!([[text]]),
+            json!(null),
+        ] {
+            let mut document = full.clone();
+            block_mut(&mut document, path).insert("unknown".into(), value);
+            assert_refused_for(&document, &shown(path, "unknown"), &text);
+        }
+        let mut document = full.clone();
+        block_mut(&mut document, path).insert("$schema".into(), json!(text));
+        if path.is_empty() {
+            assert!(strict_json::from_str::<Config>(&document.to_string()).is_ok());
+        } else {
+            assert_refused_for(&document, &shown(path, "$schema"), &text);
+        }
+    }
+}
+
+/// Every key of every block, misspelled or in capitals, is refused by name:
+/// a setting never falls back to its default, and a required key is not
+/// reported as merely missing.
+#[test]
+fn every_misspelled_key_is_refused_by_path() {
+    let nodes = facts().nodes;
+    let text = runtime_secret();
+    let full = full_document(&nodes, "", &text);
+    let mut checked = 0;
+    for (path, fields) in blocks(&nodes) {
+        for field in fields {
+            for wrong in [format!("{field}x"), field.to_uppercase()] {
+                let mut document = full.clone();
+                let block = block_mut(&mut document, path);
+                let value = block.remove(*field).unwrap();
+                assert!(block.insert(wrong.clone(), value).is_none());
+                assert_refused_for(&document, &shown(path, &wrong), &text);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 300, "only {checked} keys checked");
+}
+
+/// A comment is accepted in every block, also under the name of a real key.
+#[test]
+fn a_comment_key_is_accepted_in_every_block() {
+    let nodes = facts().nodes;
+    let mut document = full_document(&nodes, "", "text");
+    for (path, fields) in blocks(&nodes) {
+        let block = block_mut(&mut document, path);
+        block.insert("_comment".into(), json!({"any": ["thing", null]}));
+        block.insert("_".into(), json!(1));
+        for field in fields {
+            block.insert(format!("_{field}"), json!(null));
+        }
+        if let Err(e) = strict_json::from_str::<Config>(&document.to_string()) {
+            panic!("{path}: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drift, at every place in the schema
+// ---------------------------------------------------------------------------
+
+/// Pointers of every object of the schema that has `properties`, except the
+/// `if`/`then`/`else` rules, which describe no block.
+fn schema_objects(node: &Value, pointer: &str, found: &mut Vec<String>) {
+    let Some(object) = node.as_object() else {
+        return;
+    };
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        found.push(pointer.to_string());
+        for (name, value) in properties {
+            schema_objects(value, &format!("{pointer}/properties/{name}"), found);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(value) = object.get(key) {
+            schema_objects(value, &format!("{pointer}/{key}"), found);
+        }
+    }
+    if let Some(definitions) = object.get("definitions").and_then(Value::as_object) {
+        for (name, value) in definitions {
+            schema_objects(value, &format!("{pointer}/definitions/{name}"), found);
+        }
+    }
+}
+
+/// [`comparison_reports_drift`] shows each kind of drift once; this shows
+/// that no block or property of the schema is outside the comparison.
+#[test]
+fn drift_is_reported_at_every_block_and_property() {
+    let facts = facts();
+    let good = schema();
+    let mut pointers = Vec::new();
+    schema_objects(&good, "", &mut pointers);
+    assert!(pointers.len() >= 20, "only {} objects", pointers.len());
+    let reported = |pointer: &str, what: &str, change: &dyn Fn(&mut Value)| {
+        let mut changed = good.clone();
+        change(changed.pointer_mut(pointer).unwrap());
+        assert!(
+            !differences(&changed, &facts).is_empty(),
+            "{pointer}: {what}: not reported"
+        );
+    };
+    for pointer in &pointers {
+        reported(pointer, "keys allowed", &|o| {
+            o["additionalProperties"] = json!(true)
+        });
+        reported(pointer, "comments refused", &|o| {
+            o["patternProperties"] = json!({})
+        });
+        reported(pointer, "property added", &|o| {
+            o["properties"]["bogus"] = json!({"type": "string"});
+        });
+        let object = good.pointer(pointer).unwrap();
+        for name in object["properties"].as_object().unwrap().keys() {
+            reported(pointer, &format!("{name} removed"), &|o| {
+                o["properties"].as_object_mut().unwrap().remove(name);
+            });
+            if name != "$schema" {
+                reported(pointer, &format!("{name} retyped"), &|o| {
+                    o["properties"][name] = json!({"type": "number"});
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Documents against the schema
+// ---------------------------------------------------------------------------
+
+/// Where `value` breaks the schema `node`, by path and without values. Only
+/// the keywords `config.schema.json` uses; another one is a problem too, so
+/// that it is not skipped unseen. `format` is not checked.
+fn schema_problems(root: &Value, node: &Value, value: &Value, path: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut fail = |what: &str| problems.push(format!("{path}: {what}"));
+    let mut below = Vec::new();
+    let valid = |node: &Value| schema_problems(root, node, value, path).is_empty();
+    let has_type = |t: &str| match t {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_u64() || value.is_i64(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    };
+    let Some(keywords) = node.as_object() else {
+        // `false` allows nothing.
+        return if node == false {
+            vec![format!("{path}: not allowed")]
+        } else {
+            problems
+        };
+    };
+    for (keyword, rule) in keywords {
+        let ok = match keyword.as_str() {
+            "$ref" => {
+                let target = rule.as_str().unwrap().strip_prefix('#').unwrap();
+                below.extend(schema_problems(
+                    root,
+                    root.pointer(target).unwrap(),
+                    value,
+                    path,
+                ));
+                true
+            }
+            "type" => match rule {
+                Value::Array(types) => types.iter().any(|t| has_type(t.as_str().unwrap())),
+                _ => has_type(rule.as_str().unwrap()),
+            },
+            "enum" => rule.as_array().unwrap().contains(value),
+            "const" => rule == value,
+            "anyOf" => rule.as_array().unwrap().iter().any(valid),
+            "oneOf" => rule.as_array().unwrap().iter().filter(|n| valid(n)).count() == 1,
+            "if" => {
+                let branch = if valid(rule) { "then" } else { "else" };
+                if let Some(branch) = keywords.get(branch) {
+                    below.extend(schema_problems(root, branch, value, path));
+                }
+                true
+            }
+            "minimum" => value.as_u64().is_none_or(|n| n >= rule.as_u64().unwrap()),
+            "maximum" => value.as_u64().is_none_or(|n| n <= rule.as_u64().unwrap()),
+            "minLength" => value
+                .as_str()
+                .is_none_or(|s| s.chars().count() as u64 >= rule.as_u64().unwrap()),
+            "required" => value.as_object().is_none_or(|o| {
+                let names = rule.as_array().unwrap();
+                names.iter().all(|n| o.contains_key(n.as_str().unwrap()))
+            }),
+            "items" => {
+                for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+                    below.extend(schema_problems(root, rule, item, &format!("{path}[{i}]")));
+                }
+                true
+            }
+            "properties" => {
+                for (name, member) in value.as_object().into_iter().flatten() {
+                    if let Some(rule) = rule.get(name) {
+                        let at = format!("{path}.{name}");
+                        below.extend(schema_problems(root, rule, member, &at));
+                    }
+                }
+                true
+            }
+            "patternProperties" => *rule == json!({"^_": {}}),
+            "additionalProperties" => {
+                for (name, member) in value.as_object().into_iter().flatten() {
+                    let listed = keywords.get("properties").and_then(|p| p.get(name));
+                    let comment = keywords.contains_key("patternProperties");
+                    if listed.is_none() && !(comment && name.starts_with('_')) {
+                        let at = format!("{path}.{name}");
+                        below.extend(schema_problems(root, rule, member, &at));
+                    }
+                }
+                true
+            }
+            "$schema" | "$id" | "title" | "description" | "default" | "examples"
+            | "definitions" | "deprecated" | "format" | "then" | "else" => true,
+            _ => false,
+        };
+        if !ok {
+            fail(keyword);
+        }
+    }
+    problems.extend(below);
+    problems
+}
+
+/// The example the binary writes for a missing file has every key the schema
+/// lists for its blocks, in the schema's terms (the file has `null` for unset
+/// options), and only keys the server knows. A key added to it is noticed.
+#[test]
+fn generated_example_is_valid_against_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .arg(&path)
+        .env_remove("POLICY_FILE")
+        .output()
+        .expect("run usg-radius");
+    assert_eq!(out.status.code(), Some(1));
+    let written = std::fs::read_to_string(&path).unwrap();
+    if let Err(e) = strict_json::from_str::<Config>(&written) {
+        panic!("{e}");
+    }
+
+    let schema = schema();
+    let mut example: Value = serde_json::from_str(&written).unwrap();
+    let problems = schema_problems(&schema, &schema, &example, "");
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    let listed = schema["properties"].as_object().unwrap();
+    for key in listed.keys().filter(|k| *k != "$schema") {
+        assert!(example.get(key).is_some(), "{key}: not in the example");
+    }
+
+    example["clients"][0]["unknown"] = json!(1);
+    assert_eq!(
+        schema_problems(&schema, &schema, &example, ""),
+        [".clients[0].unknown: not allowed"]
+    );
+}
+
+/// The shipped configurations are valid against the schema, not only loaded
+/// by the server: an editor that uses the schema shows no error in them.
+#[test]
+fn shipped_configurations_are_valid_against_the_schema() {
+    let schema = schema();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut paths = vec![root.join("config.example.json")];
+    for dir in ["examples", "examples/configs", "tests/interop/usg-radius"] {
+        let entries = std::fs::read_dir(root.join(dir)).unwrap();
+        paths.extend(entries.map(|e| e.unwrap().path()).filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.ends_with(".json") && !name.starts_with("access-policy")
+        }));
+    }
+    assert!(paths.len() >= 18, "only {} files found", paths.len());
+    let mut problems = Vec::new();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        problems.extend(schema_problems(&schema, &schema, &value, &name));
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
