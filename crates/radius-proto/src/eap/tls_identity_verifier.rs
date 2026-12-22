@@ -1031,8 +1031,8 @@ mod tests {
                 .export_keying_material(b"EXPORTER_EAP_TLS_Key_Material", None, 64)
                 .is_err()
         );
-        assert_eq!(server.get_msk(), None);
-        assert_eq!(server.get_emsk(), None);
+        assert!(server.get_msk().is_none());
+        assert!(server.get_emsk().is_none());
         assert_eq!(server.session_id(), None);
         assert_eq!(server.authorized_identity(), None);
         assert_eq!(server.take_fatal_alert(), None, "taken once");
@@ -1077,7 +1077,7 @@ mod tests {
             );
             assert_eq!(server.take_fatal_alert(), None, "taken once");
             assert!(server.extract_keys().is_err());
-            assert_eq!(server.get_msk(), None);
+            assert!(server.get_msk().is_none());
             assert_eq!(server.session_id(), None);
         }
     }

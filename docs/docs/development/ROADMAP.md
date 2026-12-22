@@ -67,8 +67,9 @@ Follow-ups:
     MUST for TLS 1.3; RFC 5216 §2.1.3 SHOULD for TLS 1.2). rustls calls no
     verifier on resumption and cannot send a fatal alert on an established
     connection. Revocation and expiry are not re-checked on resumption
-    either, and rustls sets no age limit, so a revoked certificate can keep
-    resuming until eviction or a restart. **Decision needed.** Options:
+    either, and rustls sets no age limit. Each resumption stores new tickets,
+    so a revoked certificate can keep resuming until a restart. EAP-TEAP
+    shares the cache when `eap.teap_tls` is absent (RFC 9190 §5.11). **Decision needed.** Options:
     (a) disable resumption for EAP-TLS: a few lines, closes all of it, costs
     a full handshake and revocation check per re-authentication and departs
     from an RFC 9190 §2.1.3 RECOMMENDED; (b) re-run the certificate verifier

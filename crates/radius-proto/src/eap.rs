@@ -1704,8 +1704,9 @@ pub mod eap_tls {
     /// §6.2.1). A protected TLS 1.3 record always has the outer type
     /// application_data(23), so there the alert is recognised by its length:
     /// 2 octets of alert, 1 of inner content type and the 16-octet AEAD tag
-    /// of every TLS 1.3 suite (RFC 8446 §5.2). Nothing else this server
-    /// queues has a 2-octet body.
+    /// of every TLS 1.3 suite (RFC 8446 §5.2). No handshake message
+    /// or application data this server sends has a 2-octet body, and a false
+    /// match would only delay the reject by one round.
     #[cfg(feature = "tls")]
     fn ends_with_alert(mut records: &[u8]) -> bool {
         const HEADER_LEN: usize = 5;
@@ -1937,9 +1938,13 @@ pub mod eap_tls {
             // certificate chain) needs several.
             let mut unread = tls_data.as_slice();
             loop {
-                let read = conn
-                    .read_tls(&mut unread)
-                    .map_err(|e| EapError::TlsError(format!("Failed to read TLS: {}", e)))?;
+                let read = match conn.read_tls(&mut unread) {
+                    Ok(read) => read,
+                    Err(e) => {
+                        self.abort(None);
+                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
+                    }
+                };
 
                 // The identity verifier needs the negotiated version (RFC
                 // 9190 §2.1.8); the client's Certificate always arrives at
@@ -1960,6 +1965,7 @@ pub mod eap_tls {
                 }
                 if read == 0 {
                     // rustls reads nothing after a close_notify.
+                    self.abort(None);
                     return Err(EapError::TlsError(
                         "TLS data after the end of the connection".to_string(),
                     ));
@@ -1975,8 +1981,10 @@ pub mod eap_tls {
 
             // Get TLS response data
             let mut response_buffer = Vec::new();
-            conn.write_tls(&mut response_buffer)
-                .map_err(|e| EapError::TlsError(format!("Failed to write TLS: {}", e)))?;
+            if let Err(e) = conn.write_tls(&mut response_buffer) {
+                self.abort(None);
+                return Err(EapError::TlsError(format!("Failed to write TLS: {}", e)));
+            }
 
             if response_buffer.is_empty() {
                 Ok(None)
@@ -1992,6 +2000,8 @@ pub mod eap_tls {
             self.aborted = true;
             self.commitment_sent = false;
             self.authorized_identity = None;
+            self.context.msk = None;
+            self.context.emsk = None;
             self.fatal_alert = queued.filter(|q| ends_with_alert(q));
         }
 
@@ -2012,8 +2022,8 @@ pub mod eap_tls {
         /// `protocol_version` and so on).
         ///
         /// Once handshake keys are in use in TLS 1.3 it is an encrypted
-        /// record (outer type application_data), before that and in TLS 1.2
-        /// a plaintext alert record. Server handshake records queued in the
+        /// record (outer type application_data), before that and in a full TLS
+        /// 1.2 handshake a plaintext alert record. Server handshake records queued in the
         /// same round precede it. `None` when rustls sent no alert: the
         /// failure was the peer's own fatal alert, or not a TLS error.
         ///

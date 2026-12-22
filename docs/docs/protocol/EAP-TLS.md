@@ -465,26 +465,33 @@ Limits:
 *(unreleased)* When the TLS stack itself refuses a full handshake, the server
 sends the fatal alert rustls queued, in the same exchange as above: the alert
 in an EAP-TLS Request, one Response of any kind, then Access-Reject with
-EAP-Failure.
+EAP-Failure. (As always, a Response with a stale Identifier is discarded, and an
+EAP-Response/Identity starts a new conversation.)
 
 | Failure | Alert |
 |---------|-------|
 | Certificate from a CA not in `ca_path` | `unknown_ca` (48) |
+| Certificate signed by another key under a trusted CA's name | `decrypt_error` (51) |
+| Certificate expired | `certificate_expired` (45) |
 | Certificate revoked | `certificate_revoked` (44) |
 | Revocation status undeterminable, `on_error` `fail_closed` | `certificate_unknown` (46) |
 | No certificate although `require_client_cert` is on | `certificate_required` (116) |
 | CertificateVerify signature wrong | `decrypt_error` (51) |
 | No common TLS version, cipher suite or group | `handshake_failure` (40) or `protocol_version` (70) |
 
+- The table lists the common cases; rustls picks the alert. Over TLS 1.2 it
+  also sends `certificate_required`, which RFC 5246 does not define.
 - The alert is encrypted when TLS 1.3 keys exist; a refused ClientHello and
   every TLS 1.2 failure before ChangeCipherSpec get a plaintext record.
 - No alert is sent when the peer sent the fatal alert itself (for example
-  because it does not trust the server certificate), or when the EAP-TLS packet
-  is invalid before TLS sees it. Those get Access-Reject at once.
+  because it does not trust the server certificate), when the EAP-TLS packet is
+  invalid before TLS sees it, or when a TLS message in mid-handshake is empty or
+  truncated. Those get Access-Reject at once.
 - A peer that never answers the alert is dropped by the EAP session's idle
-  timeout.
-- The server logs `continue_eap_tls: TLS processing error` with the cause at
-  error level, and `sent TLS alert before EAP-Failure` with
+  timeout. The `auth_failure` audit record is written with the Access-Reject, so
+  for such a peer only the log line below records the failure.
+- The server logs `continue_eap_tls: TLS processing error` with the cause and the
+  escaped User-Name at error level, and `sent TLS alert before EAP-Failure` with
   `alert="from_tls_stack"` at debug level (`alert="access_denied"` for an
   identity reject).
 - EAP-TEAP does the same for a failed Phase 1 handshake (RFC 9930 §3.9.2). TLS

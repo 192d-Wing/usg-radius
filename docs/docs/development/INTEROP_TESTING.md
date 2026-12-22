@@ -707,10 +707,9 @@ reasons `anonymous_realm_mismatch` (23a), `anonymous_no_peer_id` (23b) and
 `sanuser`, `usg san test device` or `eaptls@usg.test`.
 
 One more host check covers scenarios 20 and 23a–23c together. usg-home logged
-exactly four `continue_eap_tls: sent TLS alert before EAP-Failure` lines, all
-with `alert="access_denied"`. Because the count is exact, the revoked
-certificates of scenarios 5 and 7, which the chain verifier refuses, are shown
-to forward no alert.
+exactly four `continue_eap_tls: sent TLS alert before EAP-Failure` lines with
+`alert="access_denied"`. Failures that are not identity rejects, such as the
+revoked certificates of scenarios 5 and 7, are counted separately (§31).
 
 Not exercised here (unit and end-to-end tests only): dNSName SANs, the
 ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
@@ -805,7 +804,7 @@ and that no server trusts.
 | 31a | nas → usg-home, TLS 1.3 | Untrusted CA; the client flight arrives in fragments (`fragment_size=300`) | `unknown CA` |
 | 31b | nas → usg-proxy → usg-home, TLS 1.2 | Untrusted CA, fragmented | `unknown CA` |
 | 31c | nas → usg-home | ClientHello offers TLS 1.1 only | `handshake failure` |
-| 31d | nas → usg-home-teapcert (EAP-TEAP) | Required Phase 1 certificate missing | 116, `certificate_required` |
+| 31d | nas → usg-home-teapcert (EAP-TEAP) | Required Phase 1 certificate missing | `unknown` (see below) |
 | 31e | nas → usg-home-teapcert (EAP-TEAP) | Phase 1 certificate from the untrusted CA | `unknown CA` |
 
 Every scenario (44 assertions) checks a non-zero exit, `FAILURE`, no
@@ -814,7 +813,9 @@ line, and that the alert came before the EAP-Failure. 31a and 31b also check
 that the client flight really was fragmented. In 31c rustls answers
 `handshake_failure`, not `protocol_version`, because a TLS 1.1 ClientHello has
 no `signature_algorithms`, which rustls checks first. OpenSSL 3.0 has no name
-for alert 116, so 31d matches its number.
+for `certificate_required` (116) and logs `unknown`, so 31d shows only that a
+fatal alert without a name arrived; the unit test
+`eap_teap_phase1_failures_send_their_alert_then_reject` proves which one.
 
 Host side: usg-home logged exactly four `access_denied` alerts (20, 23a–23c)
 and five of rustls's own (5, 7, 31a–31c) and none on EAP-TEAP; usg-home-teapcert

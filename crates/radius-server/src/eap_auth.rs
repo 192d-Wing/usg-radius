@@ -864,7 +864,7 @@ impl EapAuthHandler {
                     .read()
                     .unwrap()
                     .get(session_id)
-                    .is_none_or(|t| t.negotiated_version().is_some()),
+                    .is_none_or(|t| t.is_aborted() || t.negotiated_version().is_some()),
                 Some(EapType::Tls) => self
                     .tls_sessions
                     .read()
@@ -1359,7 +1359,7 @@ impl EapAuthHandler {
                 if let Some(reason) = identity_reject {
                     Self::log_identity_reject(session_id, reason, username);
                 } else {
-                    error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
+                    error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
                 }
                 // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: deliver the fatal alert
                 // rustls queued before the EAP-Failure. Without one (the
@@ -1376,7 +1376,7 @@ impl EapAuthHandler {
                     );
                     return AuthResult::Reject;
                 };
-                // RFC 9190 Figure 6: the peer's next Response, whatever it
+                // RFC 9190 §2.1.4, Figures 4 and 6: the peer's next Response, whatever it
                 // holds, gets Access-Reject with EAP-Failure (the
                 // `is_aborted` check above). A larger alert goes out through
                 // the pending-fragment path. No keys exist.
@@ -1810,7 +1810,7 @@ impl EapAuthHandler {
             }
 
             Err(e) => {
-                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
+                error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
                 // RFC 9930 §3.9.2: deliver the fatal alert rustls queued for
                 // a failed Phase 1 handshake before the EAP-Failure. Identity
                 // decisions are made in Phase 2 and never get here.
@@ -4450,53 +4450,65 @@ mod eap_tls_mppe_tests {
     #[test]
     fn eap_teap_phase1_alert_fragments_and_any_answer_rejects() {
         let pki = gen_pki();
-        let failure = TlsFailure::UntrustedCert;
-        let user = user_identity("teapmtu");
-        let mut handler = failure.teap_handler(&pki, &user);
-        handler.set_max_fragment_size(16);
-        let config = failure.peer_config(&pki, &user, &[&rustls::version::TLS13]);
-        let mut peer = TeapPeer::from_config(config, 4096);
+        for nak in [false, true] {
+            let failure = TlsFailure::UntrustedCert;
+            let user = user_identity("teapmtu");
+            let mut handler = failure.teap_handler(&pki, &user);
+            handler.set_max_fragment_size(16);
+            // A method a Nak could switch to.
+            handler
+                .configure_tls(
+                    "",
+                    TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+                )
+                .unwrap();
+            let config = failure.peer_config(&pki, &user, &[&rustls::version::TLS13]);
+            let mut peer = TeapPeer::from_config(config, 4096);
 
-        let mut request = access_request_from_nas(
-            1,
-            &EapPacket::identity_response(1, &user),
-            None,
-            &user,
-            "test-nas",
-            None,
-        );
-        for _ in 0..512 {
-            let AuthResult::Challenge {
-                state, attributes, ..
-            } = handler.authenticate_request(&request, secret())
-            else {
-                panic!("conversation ended before a TLS alert");
-            };
-            let challenge = packet_with(Code::AccessChallenge, request.identifier, attributes);
-            let eap_request = eap_from_radius_packet(&challenge).unwrap().unwrap();
-            let mut eap_response = peer.respond(&eap_request);
-            let done = peer.received_alert.is_some();
-            if done {
-                eap_response.data = Vec::new();
-            }
-            request = access_request_from_nas(
-                request.identifier.wrapping_add(1),
-                &eap_response,
-                Some(&state),
+            let mut request = access_request_from_nas(
+                1,
+                &EapPacket::identity_response(1, &user),
+                None,
                 &user,
                 "test-nas",
                 None,
             );
-            if done {
-                break;
+            for _ in 0..512 {
+                let AuthResult::Challenge {
+                    state, attributes, ..
+                } = handler.authenticate_request(&request, secret())
+                else {
+                    panic!("conversation ended before a TLS alert");
+                };
+                let challenge = packet_with(Code::AccessChallenge, request.identifier, attributes);
+                let eap_request = eap_from_radius_packet(&challenge).unwrap().unwrap();
+                let mut eap_response = peer.respond(&eap_request);
+                let done = peer.received_alert.is_some();
+                if done && nak {
+                    eap_response.eap_type = Some(EapType::Nak);
+                    eap_response.data = vec![EapType::Tls.as_u8()];
+                } else if done {
+                    eap_response.data = Vec::new();
+                }
+                request = access_request_from_nas(
+                    request.identifier.wrapping_add(1),
+                    &eap_response,
+                    Some(&state),
+                    &user,
+                    "test-nas",
+                    None,
+                );
+                if done {
+                    break;
+                }
             }
+            assert_eq!(peer.received_alert, Some(AlertDescription::UnknownCA));
+            assert_eq!(
+                handler.authenticate_request(&request, secret()),
+                AuthResult::Reject
+            );
+            assert_eq!(handler.active_session_count(), 0);
         }
-        assert_eq!(peer.received_alert, Some(AlertDescription::UnknownCA));
-        assert_eq!(
-            handler.authenticate_request(&request, secret()),
-            AuthResult::Reject
-        );
-        assert_eq!(handler.active_session_count(), 0);
     }
 
     /// A library registration from a raw `ServerConfig` has no verifier to
