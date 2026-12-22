@@ -369,9 +369,10 @@ old session gets a full handshake, not an error, so supplicants need no change.
   check, so more server CPU. With OCSP or CRL fetching on, the check can add a
   network request. For EAP-TEAP the inner authentication always ran.
 - **Standards.** RFC 9190 §2.1.3 recommends that the server accept resumption
-  and says it MAY require a full handshake instead. EAP-TEAP deviates
-  from a MUST: RFC 9930 §3.5 and RFC 9427 §4 say implementations MUST support
-  resumption. RFC 9427 §4 lets a server forbid it for policy reasons but
+  and says it MAY require a full handshake instead. Two other texts say MUST,
+  and this server deviates from them: RFC 9427 §4 says EAP servers MUST support
+  resumption for all TLS-based EAP methods, and RFC 9930 §3.5 says the same for
+  EAP-TEAP. RFC 9427 §4 also lets a server forbid it for policy reasons, but
   recommends enabling it. A TEAP peer that offers a session gets a full
   handshake and Phase 2, as RFC 9930 §3.5 describes for a declined offer.
 - **Library callers.** `EapTlsServer::new` ignores the session store, ticketer

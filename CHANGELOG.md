@@ -1052,8 +1052,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-authentication and, with `revocation` set, a revocation check each time, which can be a network
   request. Sites with many re-authentications and OCSP should check that the
   responder can take the load. RFC 9190 §2.1.3 recommends resumption but
-  allows this. RFC 9930 §3.5 says TEAP implementations MUST support it, so
-  for EAP-TEAP this is a documented deviation. Library: `EapTlsServer::new`
+  allows this. RFC 9427 §4 says EAP servers MUST support it for all TLS-based
+  methods, and RFC 9930 §3.5 says so for EAP-TEAP, so this is a documented
+  deviation; RFC 9427 §4 lets a server forbid it by policy. Library: `EapTlsServer::new`
   ignores the session store, ticketer and ticket counts of the
   `ServerConfig` it is given.
 - **Management access policies with `request:SourceIp` conditions start to

@@ -66,7 +66,8 @@ Follow-ups:
   - ~~A TLS alert, and revocation and expiry checks, on **resumed** sessions~~ —
     **done** *(unreleased)* by disabling TLS session resumption for EAP-TLS and
     EAP-TEAP: every authentication is a full handshake. This departs from the
-    RFC 9190 §2.1.3 RECOMMENDED and the RFC 9930 §3.5 MUST. If
+    RFC 9190 §2.1.3 RECOMMENDED, the RFC 9427 §4 MUST and, for EAP-TEAP, the
+    RFC 9930 §3.5 MUST. If
     re-authentication load calls for resumption, it needs a session store that
     re-verifies the stored chain, revocation status and identity before it
     offers a session, keeps EAP-TLS and EAP-TEAP sessions apart (RFC 9427 §4),
