@@ -66,7 +66,8 @@ pub struct MgmtSecurity {
     /// Held behind a lock so it can be hot-reloaded from disk.
     pub access_policy: Option<SharedAccessPolicy>,
     /// Trust forwarded `X-Auth-Request-*` identity headers when building the
-    /// principal even if no client certificate authenticated the peer.
+    /// principal even if no client certificate authenticated the peer. The
+    /// default is false.
     pub trust_forwarded_identity: bool,
     /// Where authorization denials are recorded (if configured).
     pub audit: Option<Arc<AuditLogger>>,
@@ -749,6 +750,38 @@ async fn coa(State(st): State<MgmtState>, Json(body): Json<CoaBody>) -> Response
     }
 }
 
+/// The startup warning for an access policy on a listener that does not verify
+/// client certificates (`mtls` false), if one is due.
+#[cfg(feature = "observability")]
+fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'static str> {
+    let policy = security.access_policy.as_ref()?;
+    if mtls {
+        return None;
+    }
+    if security.trust_forwarded_identity {
+        return Some(
+            "mgmt.trust_forwarded_identity is true and the management listener does not verify \
+             client certificates (mgmt.tls.client_ca_path): any caller that reaches it can set \
+             the X-Auth-Request-* headers and be any user or group to the access policy, unless \
+             something in front authenticates every caller",
+        );
+    }
+    policy
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .uses_forwarded_identity()
+        .then_some(
+            "the management access policy has identity:* conditions, but the X-Auth-Request-* \
+             headers are ignored: the listener does not verify client certificates and \
+             mgmt.trust_forwarded_identity is false (the default). Statements that require a \
+             user or group, Deny statements included, never apply, and negative conditions \
+             (StringNotEquals, StringNotLike) on identity:* keys always hold. Set \
+             mgmt.tls.client_ca_path (needs a build with the `tls` feature), or set \
+             mgmt.trust_forwarded_identity to true if something in front of the listener \
+             authenticates every caller",
+        )
+}
+
 /// Start the management API server on `addr`.
 ///
 /// Serving mode is chosen from `config.mgmt.tls`:
@@ -786,6 +819,11 @@ pub async fn start_mgmt_server(
     let tls = config.mgmt.as_ref().and_then(|m| m.tls.clone());
     #[cfg(not(feature = "tls"))]
     let tls: Option<crate::config::MgmtTlsConfig> = None;
+
+    let mtls = tls.as_ref().is_some_and(|t| t.client_ca_path.is_some());
+    if let Some(warning) = forwarded_identity_warning(&security, mtls) {
+        tracing::warn!("{warning}");
+    }
 
     let app = create_mgmt_server(
         config,
@@ -1217,6 +1255,52 @@ mod tests {
             )
             .allowed
         );
+    }
+
+    #[test]
+    fn forwarded_identity_warning_covers_policy_without_mtls() {
+        let security = |key: Option<&str>, trust_forwarded_identity| MgmtSecurity {
+            access_policy: key.map(|key| {
+                Arc::new(RwLock::new(Arc::new(AccessPolicy {
+                    version: None,
+                    statements: vec![Statement {
+                        sid: None,
+                        effect: AEffect::Allow,
+                        action: vec!["*".into()],
+                        resource: vec!["*".into()],
+                        condition: vec![ConditionEntry {
+                            operator: ConditionOp::StringEquals,
+                            key: key.into(),
+                            values: vec!["x".into()],
+                        }],
+                    }],
+                })))
+            }),
+            trust_forwarded_identity,
+            audit: None,
+        };
+        let warning = |key, trust, mtls| forwarded_identity_warning(&security(key, trust), mtls);
+
+        for key in ["identity:User", "identity:Email", "identity:Group"] {
+            assert!(
+                warning(Some(key), true, false)
+                    .unwrap()
+                    .contains("any user or group")
+            );
+            assert!(
+                warning(Some(key), false, false)
+                    .unwrap()
+                    .contains("are ignored")
+            );
+            assert_eq!(warning(Some(key), true, true), None);
+            assert_eq!(warning(Some(key), false, true), None);
+        }
+        // Without an identity condition only the trusting setting is worth a warning.
+        assert!(warning(Some("tls:ClientCN"), true, false).is_some());
+        assert_eq!(warning(Some("tls:ClientCN"), false, false), None);
+        // No policy: the UNAUTHENTICATED warning covers it.
+        assert_eq!(warning(None, true, false), None);
+        assert!(!MgmtSecurity::default().trust_forwarded_identity);
     }
 
     #[test]

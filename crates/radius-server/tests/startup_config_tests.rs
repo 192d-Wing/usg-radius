@@ -336,3 +336,108 @@ fn proxy_realms_differing_only_in_case_are_refused() {
     assert!(!all.contains(&secret), "output echoes the secret");
     assert!(!all.contains(&home_secret), "output echoes the home secret");
 }
+
+/// The log of a server started with this `mgmt` block and an access policy
+/// that requires a group, up to the line that says the management API starts.
+#[cfg(feature = "observability")]
+fn mgmt_startup_log(trust_forwarded_identity: Option<bool>) -> String {
+    // The RADIUS port is free when chosen, but another process can take it
+    // before the server binds it, which stops the server.
+    let mut log = String::new();
+    for _ in 0..3 {
+        let started;
+        (started, log) = try_mgmt_startup_log(trust_forwarded_identity);
+        if started {
+            return log;
+        }
+    }
+    panic!("the management API did not start:\n{log}");
+}
+
+#[cfg(feature = "observability")]
+fn try_mgmt_startup_log(trust_forwarded_identity: Option<bool>) -> (bool, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("access-policy.json");
+    std::fs::write(
+        &policy,
+        serde_json::json!({"statements": [{
+            "effect": "Allow", "action": ["radius:*"], "resource": ["*"],
+            "condition": [
+                {"operator": "StringEquals", "key": "identity:Group", "values": ["operators"]}
+            ],
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut mgmt = serde_json::json!({"access_policy_file": policy});
+    if let Some(trust) = trust_forwarded_identity {
+        mgmt["trust_forwarded_identity"] = trust.into();
+    }
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| s.local_addr())
+        .unwrap()
+        .port();
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "secret": runtime_secret("mgmt"), "transport": "udp-insecure",
+            "listen_address": "127.0.0.1", "listen_port": port, "accounting_port": "disabled",
+            "mgmt": mgmt,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Port 0: the test needs the log, not a known address.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .arg(&config)
+        .env("RUST_LOG", "info")
+        .env("HEALTH_PORT", "0")
+        .env("METRICS_PORT", "0")
+        .env("MGMT_PORT", "0")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run usg-radius");
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut log = String::new();
+    let mut started = false;
+    while !started && let Ok(line) = rx.recv_timeout(Duration::from_secs(30)) {
+        started = line.contains("Starting management API on");
+        log.push_str(&line);
+        log.push('\n');
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    (started, log)
+}
+
+/// The warnings about forwarded identity headers reach the log of the binary,
+/// which loads its configuration before it sets up logging.
+#[cfg(feature = "observability")]
+#[test]
+fn mgmt_forwarded_identity_warning_is_logged_at_startup() {
+    const SPOOFABLE: &str = "be any user or group to the access policy";
+    const IGNORED: &str = "headers are ignored";
+    for (trust, expected, other) in [
+        (None, IGNORED, SPOOFABLE),
+        (Some(false), IGNORED, SPOOFABLE),
+        (Some(true), SPOOFABLE, IGNORED),
+    ] {
+        let log = mgmt_startup_log(trust);
+        assert_eq!(log.matches(expected).count(), 1, "{trust:?}:\n{log}");
+        assert!(!log.contains(other), "{trust:?}:\n{log}");
+    }
+}

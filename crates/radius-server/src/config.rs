@@ -681,10 +681,11 @@ pub struct MgmtConfig {
     pub access_policy_file: Option<String>,
     /// Trust `X-Auth-Request-*` identity headers (forwarded by oauth2-proxy via the
     /// BFF) when building the ABAC principal, even when no client certificate
-    /// authenticated the peer. Defaults to true, so without mTLS any caller that
-    /// reaches the listener can claim an identity. When false, the headers are
-    /// honored only over a verified client certificate.
-    #[serde(default = "default_true")]
+    /// authenticated the peer. Defaults to false: the headers are honored only
+    /// over a verified client certificate (CWE-290, CWE-1188). With true and no
+    /// mTLS, any caller that reaches the listener can claim any identity, so set
+    /// it only behind something that authenticates every caller.
+    #[serde(default)]
     pub trust_forwarded_identity: bool,
 }
 
@@ -1432,30 +1433,16 @@ impl Config {
                 .map_err(|e| ConfigError::Invalid(format!("proxy: {e}")))?;
         }
 
-        // Validate management API security config.
-        if let Some(mgmt) = &self.mgmt {
-            if let Some(tls) = &mgmt.tls
-                && (tls.cert_path.is_empty() || tls.key_path.is_empty())
-            {
-                return Err(ConfigError::Invalid(
-                    "mgmt.tls requires both cert_path and key_path".to_string(),
-                ));
-            }
-            // Enforcing authorization while accepting unauthenticated, spoofable
-            // identity headers is a foot-gun — warn loudly but don't hard-fail
-            // (the operator may terminate mTLS at a trusted mesh).
-            let mtls = mgmt
-                .tls
-                .as_ref()
-                .map(|t| t.client_ca_path.is_some())
-                .unwrap_or(false);
-            if mgmt.access_policy_file.is_some() && !mtls && mgmt.trust_forwarded_identity {
-                tracing::warn!(
-                    "mgmt.access_policy_file is set without mTLS (client_ca_path) but \
-                     trust_forwarded_identity=true: identity headers are spoofable without \
-                     a verified client certificate"
-                );
-            }
+        // Validate management API security config. `trust_forwarded_identity`
+        // without mTLS is warned about when the listener starts
+        // (`start_mgmt_server`): the binary loads the config before it sets up
+        // logging, so a warning here is lost.
+        if let Some(tls) = self.mgmt.as_ref().and_then(|m| m.tls.as_ref())
+            && (tls.cert_path.is_empty() || tls.key_path.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "mgmt.tls requires both cert_path and key_path".to_string(),
+            ));
         }
 
         Ok(())
@@ -3164,6 +3151,26 @@ mod tests {
         )
         .unwrap();
         assert!(teap_only.validate().is_ok());
+    }
+
+    /// Forwarded identity headers are trusted without a client certificate
+    /// only when the operator says so.
+    #[test]
+    fn mgmt_forwarded_identity_is_untrusted_unless_set() {
+        let trusts = |mgmt: &str| {
+            let json = format!(r#"{{"secret": "s3cret", "mgmt": {mgmt}}}"#);
+            let config: Config = serde_json::from_str(&json).unwrap();
+            config.validate().unwrap();
+            config.mgmt.unwrap().trust_forwarded_identity
+        };
+        assert!(!trusts("{}"));
+        assert!(!trusts(r#"{"access_policy_file": "/p.json"}"#));
+        assert!(!trusts(
+            r#"{"access_policy_file": "/p.json", "tls": {"cert_path": "c", "key_path": "k"}}"#
+        ));
+        assert!(!trusts(r#"{"trust_forwarded_identity": false}"#));
+        assert!(trusts(r#"{"trust_forwarded_identity": true}"#));
+        assert!(!MgmtConfig::default().trust_forwarded_identity);
     }
 
     #[test]

@@ -188,6 +188,15 @@ impl AccessPolicy {
         Ok(())
     }
 
+    /// Does any statement have a condition on the forwarded identity
+    /// (`identity:User`, `identity:Email`, `identity:Group`)?
+    pub fn uses_forwarded_identity(&self) -> bool {
+        self.statements
+            .iter()
+            .flat_map(|s| &s.condition)
+            .any(|c| c.key.starts_with("identity:"))
+    }
+
     /// Evaluate `(action, resource)` against the context with IAM semantics:
     /// explicit Deny wins, else any Allow grants, else default Deny.
     pub fn evaluate(&self, action: &str, resource: &str, ctx: &AccessContext) -> AccessDecision {
