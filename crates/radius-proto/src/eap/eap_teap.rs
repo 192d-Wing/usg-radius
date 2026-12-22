@@ -1381,6 +1381,19 @@ impl EapTeapServer {
         self.tls_server.has_pending_fragments()
     }
 
+    /// Whether the Phase 1 TLS handshake failed: only a reject can follow
+    /// (see [`EapTlsServer::is_aborted`]).
+    pub fn is_aborted(&self) -> bool {
+        self.tls_server.is_aborted()
+    }
+
+    /// The fatal TLS alert of a failed Phase 1 handshake, at most once (RFC
+    /// 9930 §3.9.2; see [`EapTlsServer::take_fatal_alert`]). Never set for
+    /// an identity decision, which EAP-TEAP makes in Phase 2.
+    pub fn take_fatal_alert(&mut self) -> Option<Vec<u8>> {
+        self.tls_server.take_fatal_alert()
+    }
+
     /// Pop the next queued outbound fragment, as a TEAP packet with the
     /// negotiated version (see [`EapTlsServer::next_outgoing_fragment`]).
     pub fn next_outgoing_fragment(&mut self) -> Option<TeapPacket> {

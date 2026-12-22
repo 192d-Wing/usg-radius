@@ -403,12 +403,14 @@ mod tests {
     }
 
     fn pki() -> Pki {
+        pki_named("USG verifier test CA")
+    }
+
+    fn pki_named(ca_cn: &str) -> Pki {
         let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "USG verifier test CA");
+        ca_params.distinguished_name.push(DnType::CommonName, ca_cn);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca_params, ca_key);
         let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
@@ -923,7 +925,7 @@ mod tests {
         let err = handshake(&mut server, &mut peer).unwrap_err();
         assert!(matches!(err, EapError::TlsError(_)));
         assert!(server.is_aborted());
-        let alert = server.take_identity_reject_alert().expect("alert record");
+        let alert = server.take_fatal_alert().expect("alert record");
         assert_eq!(
             peer.negotiated_cipher_suite().map(|s| s.suite()),
             Some(suite)
@@ -1029,11 +1031,11 @@ mod tests {
                 .export_keying_material(b"EXPORTER_EAP_TLS_Key_Material", None, 64)
                 .is_err()
         );
-        assert_eq!(server.get_msk(), None);
-        assert_eq!(server.get_emsk(), None);
+        assert!(server.get_msk().is_none());
+        assert!(server.get_emsk().is_none());
         assert_eq!(server.session_id(), None);
         assert_eq!(server.authorized_identity(), None);
-        assert_eq!(server.take_identity_reject_alert(), None, "taken once");
+        assert_eq!(server.take_fatal_alert(), None, "taken once");
         let ack = EapTlsPacket::new(TlsFlags::new(false, false, false), None, Vec::new());
         assert!(matches!(
             server.process_client_message(&ack),
@@ -1045,27 +1047,73 @@ mod tests {
         ));
     }
 
-    /// Scope: a handshake failure other than the identity binding (here an
-    /// untrusted certificate) forwards no alert.
+    /// A failure other than the identity binding (here an untrusted
+    /// certificate) hands out the alert rustls chose, unknown_ca(48), with
+    /// no identity reason. TLS 1.2 octets from RFC 5246 §7.2.
     #[test]
-    fn non_identity_tls_error_forwards_no_alert() {
+    fn non_identity_tls_error_yields_its_own_alert() {
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let pki = pki();
+            // Another name: under the same one the signature would fail first.
+            let rogue = pki_named("USG rogue CA");
+            let user = mailbox("rogueuser");
+            let auth = client_cert(&rogue, "device", vec![email_san(&user)]);
+            let config = client_config(&pki, auth, &[version], &[]);
+            let rule = TlsIdentityRule::for_outer(&user, false);
+            let mut server =
+                EapTlsServer::with_identity_binding(&template(&pki), rule, true).unwrap();
+            let mut peer = client(config);
+            assert!(handshake(&mut server, &mut peer).is_err());
+            assert!(server.is_aborted());
+            assert_eq!(server.identity_reject_reason(), None);
+            let alert = server.take_fatal_alert().expect("alert record");
+            if version.version == ProtocolVersion::TLSv1_2 {
+                assert_eq!(alert, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x30]);
+            }
+            peer.read_tls(&mut &alert[..]).unwrap();
+            assert_eq!(
+                peer.process_new_packets().unwrap_err(),
+                Error::AlertReceived(AlertDescription::UnknownCA)
+            );
+            assert_eq!(server.take_fatal_alert(), None, "taken once");
+            assert!(server.extract_keys().is_err());
+            assert!(server.get_msk().is_none());
+            assert_eq!(server.session_id(), None);
+        }
+    }
+
+    /// The peer's own fatal alert ends the handshake without one from the
+    /// server, also when it follows a ClientHello whose answer rustls has
+    /// already queued: that flight must not go out in an alert's place.
+    #[test]
+    fn peer_alert_yields_no_server_alert() {
+        // fatal(2) handshake_failure(40), RFC 5246 §7.2.
+        const PEER_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
         let pki = pki();
-        let rogue = self::pki();
-        let template = template(&pki);
-        let user = mailbox("rogueuser");
-        let config = client_config(
-            &pki,
-            client_cert(&rogue, "device", vec![email_san(&user)]),
-            &[&rustls::version::TLS13],
-            &[],
-        );
-        let rule = TlsIdentityRule::for_outer(&user, false);
-        let mut server = EapTlsServer::with_identity_binding(&template, rule, true).unwrap();
-        let mut peer = client(config);
-        assert!(handshake(&mut server, &mut peer).is_err());
-        assert!(server.is_aborted());
-        assert_eq!(server.identity_reject_reason(), None);
-        assert_eq!(server.take_identity_reject_alert(), None);
+        for pipelined in [false, true] {
+            let auth = client_cert(&pki, "device", vec![email_san(&mailbox("peer"))]);
+            let mut peer = client(client_config(&pki, auth, &[&rustls::version::TLS12], &[]));
+            let mut server =
+                EapTlsServer::with_identity_binding(&template(&pki), named("peer"), true).unwrap();
+            server.initialize_connection().unwrap();
+            let mut hello = Vec::new();
+            peer.write_tls(&mut hello).unwrap();
+            let packet = |data| EapTlsPacket::new(TlsFlags::new(false, false, false), None, data);
+            let last = if pipelined {
+                [hello.as_slice(), &PEER_ALERT].concat()
+            } else {
+                assert!(
+                    server
+                        .process_client_message(&packet(hello))
+                        .unwrap()
+                        .is_some()
+                );
+                PEER_ALERT.to_vec()
+            };
+            assert!(server.process_client_message(&packet(last)).is_err());
+            assert!(server.is_aborted(), "pipelined: {pipelined}");
+            assert_eq!(server.take_fatal_alert(), None, "pipelined: {pipelined}");
+        }
     }
 
     /// The in-handshake check and the post-handshake binding agree on a

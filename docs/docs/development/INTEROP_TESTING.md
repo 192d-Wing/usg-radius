@@ -167,15 +167,15 @@ image build (default 2).
 
 ## What is checked
 
-205 assertions inside the `nas` container across scenarios 1–17, 19–24 and 32–34
-(102 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 10 in scenarios 32–34), plus 43
+261 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–34
+(114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
+19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34), plus 45
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
-the count of TLS alerts it sent, §20–23; and the EAP-TEAP identity decisions
-of usg-home-teapcert and usg-home, the absence of TLS alerts on
-usg-home-teapcert, and the three checks that usg-home-teapcert runs
+the count of TLS alerts it sent, §5, §7, §20–23 and §31; and the EAP-TEAP
+identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
+usg-home-teapcert (§31d and §31e only) and of usg-home (none on EAP-TEAP), and the three checks that usg-home-teapcert runs
 unprivileged, §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
 ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 27 radclient assertions in the `nas` container (`backend-tests.sh up`), 13
@@ -185,7 +185,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 66: 24 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered` and `outage`) and 42 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 407 in all.
+startup of over-privileged roles and the not-stored metric: 465 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -194,8 +194,10 @@ with scenarios 3a–3b and 317/0 with the TLS alert assertions (scenarios 4,
 both, after the final review fix. On the accounting branch: 342/0 with
 scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
-the tree merged with the log-escaping and secret-wiping changes. With
-scenarios 32–34: 407/0 on 2026-12-22.
+the tree merged with the log-escaping and secret-wiping changes. With the
+alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
+and 16): 451/0 on 2026-12-22. With scenarios 32–34, on the tree merged with
+those: 465/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -291,6 +293,8 @@ with it straight to usg-radius:
 - `EAP: Status notification: completion (param=failure)`: the Access-Reject
   carries an EAP-Failure (RFC 3579 §2.6.3), so the supplicant terminates the
   method on the reject rather than by timeout.
+- Before that EAP-Failure the supplicant's OpenSSL read the server's fatal
+  `certificate revoked` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4).
 
 ### 6 — EAP-TLS through the proxy to usg-radius as the home server
 
@@ -305,7 +309,8 @@ with it straight to usg-radius:
 ### 7 — Revoked supplicant certificate through the proxy
 
 The same revoked identity through the proxy: `FAILURE`, non-zero exit, and the
-EAP-Failure relayed by the proxy (`completion (param=failure)`). Together with
+EAP-Failure relayed by the proxy (`completion (param=failure)`), after the
+same `certificate revoked` alert. Together with
 scenario 6 this shows the CRL check is enforced by the home server regardless
 of the path the request took.
 
@@ -512,7 +517,7 @@ accepts:
   Without signature verification this forged "nothing is revoked" CRL would
   have admitted every certificate the CA issued, including the revoked one.
 - `EAP: Status notification: completion (param=failure)`: rejected with
-  EAP-Failure, not by timeout.
+  EAP-Failure, not by timeout, after a fatal `certificate unknown` alert.
 - Host side, from `run.sh`: usg-home-badcrl's log carries `ca-wrongkey.crl:
   CRL from …: signature does not verify with the issuer\'s key` (the log
   escapes the apostrophe), so the rejection is for the forged signature and not
@@ -724,10 +729,9 @@ reasons `anonymous_realm_mismatch` (23a), `anonymous_no_peer_id` (23b) and
 `sanuser`, `usg san test device` or `eaptls@usg.test`.
 
 One more host check covers scenarios 20 and 23a–23c together. usg-home logged
-exactly four `continue_eap_tls: sent TLS alert before EAP-Failure` lines, all
-with `alert="access_denied"`. Because the count is exact, the revoked
-certificates of scenarios 5 and 7, which the chain verifier refuses, are shown
-to forward no alert.
+exactly four `continue_eap_tls: sent TLS alert before EAP-Failure` lines with
+`alert="access_denied"`. Failures that are not identity rejects, such as the
+revoked certificates of scenarios 5 and 7, are counted separately (§31).
 
 Not exercised here (unit and end-to-end tests only): dNSName SANs, the
 ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
@@ -791,7 +795,8 @@ usg-home-teapcert logged `matched_by=rfc822_name` (24a), `reason=san_mismatch`
 `authorized_identity="teapuser@usg.test"` (24d) and
 `reason=anonymous_realm_mismatch` (24e); and no TEAP refusal line on either
 server names `sanuser`, `otheruser`, `realmuser` or the certificate CN; and
-usg-home-teapcert logged no `sent TLS alert before EAP-Failure` line.
+usg-home-teapcert logged a `sent TLS alert before EAP-Failure` line only for
+its two failed Phase 1 handshakes (§31), none for 24b or 24c.
 
 `usg-home-teapcert` is the one usg-radius service that runs unprivileged
 (`user: "65534:65534"` in `compose.yaml`; the image has no `USER`). Three
@@ -808,6 +813,35 @@ switched off, a named outer identity with a different inner identity, and
 the policy and audit records (`eap_teap_*` tests in `eap_auth.rs`). TLS 1.2
 with a Phase 1 certificate and an anonymous outer identity, and TEAP
 resumption, are not tested at all.
+
+### 31 — TLS alerts of failed handshakes (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930 §3.9.2)
+
+Each handshake is refused by rustls. The server must send rustls's fatal alert
+in an EAP-Request and the EAP-Failure only after the supplicant answered.
+`gen-certs.sh` issues `client-usg-untrusted` from a CA that is then discarded
+and that no server trusts.
+
+| Scenario | Path | Failure | Alert the peer read |
+|----------|------|---------|---------------------|
+| 31a | nas → usg-home, TLS 1.3 | Untrusted CA; the client flight arrives in fragments (`fragment_size=300`) | `unknown CA` |
+| 31b | nas → usg-proxy → usg-home, TLS 1.2 | Untrusted CA, fragmented | `unknown CA` |
+| 31c | nas → usg-home | ClientHello offers TLS 1.1 only | `handshake failure` |
+| 31d | nas → usg-home-teapcert (EAP-TEAP) | Required Phase 1 certificate missing | `unknown` (see below) |
+| 31e | nas → usg-home-teapcert (EAP-TEAP) | Phase 1 certificate from the untrusted CA | `unknown CA` |
+
+Every scenario (44 assertions) checks a non-zero exit, `FAILURE`, no
+Access-Accept, no `MS-MPPE-` key, the alert description in OpenSSL's own log
+line, and that the alert came before the EAP-Failure. 31a and 31b also check
+that the client flight really was fragmented. In 31c rustls answers
+`handshake_failure`, not `protocol_version`, because a TLS 1.1 ClientHello has
+no `signature_algorithms`, which rustls checks first. OpenSSL 3.0 has no name
+for `certificate_required` (116) and logs `unknown`, so 31d shows only that a
+fatal alert without a name arrived; the unit test
+`eap_teap_phase1_failures_send_their_alert_then_reject` proves which one.
+
+Host side: usg-home logged exactly four `access_denied` alerts (20, 23a–23c)
+and five of rustls's own (5, 7, 31a–31c) and none on EAP-TEAP; usg-home-teapcert
+logged exactly two (31d, 31e).
 
 ### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
 

@@ -68,16 +68,13 @@ MSG_PRINTED_FAILURE='eapol_test printed FAILURE, not SUCCESS'
 MSG_EAP_FAILURE='EAP-Failure received (rejected, not timed out)'
 PAT_EAP_FAILURE='EAP: Status notification: completion (param=failure)'
 
-# The server's fatal access_denied TLS alert on an EAP-TLS identity reject, as
-# wpa_supplicant 2.12 logs it (eap.c TLS_ALERT status event; tls_openssl.c
-# ssl_info_cb), and the peer's ACK of the RFC 9190 commitment (eap_tls.c),
+# The server's fatal TLS alert (access_denied on an EAP-TLS identity reject,
+# otherwise the one rustls chose), as wpa_supplicant 2.12 logs it (eap.c
+# TLS_ALERT status event; tls_openssl.c ssl_info_cb), and the peer's ACK of the RFC 9190 commitment (eap_tls.c),
 # which a rejected peer must never log.
 PAT_REMOTE_ALERT='EAP: Status notification: remote TLS alert'
-PAT_ACCESS_DENIED_ALERT="$PAT_REMOTE_ALERT (param=access denied)"
-PAT_SSL_ACCESS_DENIED='SSL: SSL3 alert: read (remote end reported an error):fatal:access denied'
+PAT_SSL_FATAL_ALERT='SSL: SSL3 alert: read (remote end reported an error):fatal'
 PAT_COMMITMENT_ACK='EAP-TLS: ACKing protected success indication'
-MSG_ALERT_RECEIVED="peer received the server's fatal access_denied TLS alert (RFC 5216 2.1.3, RFC 9190 2.1.4)"
-MSG_ALERT_OPENSSL='OpenSSL reported the alert as fatal access denied'
 MSG_ALERT_BEFORE_FAILURE='the TLS alert arrived before the EAP-Failure'
 MSG_NO_COMMITMENT='peer never received the RFC 9190 commitment'
 MSG_NO_TLS_ALERT='peer received no TLS alert (Phase 2 failure is the protected Result=Failure, RFC 9930 3.9)'
@@ -92,18 +89,26 @@ first_line_precedes() { # first_line_precedes <log> <first> <second>
         END { exit !(fa && fb && fa < fb) }
     ' "$_flp_log"
 }
-# The EAP-TLS identity-reject scenarios share their alert checks: the peer
-# logged the access_denied alert (wpa_supplicant and OpenSSL), before the
-# EAP-Failure, and never got the commitment.
-check_access_denied_alert() { # check_access_denied_alert <log>
-    _cada_log=$1
-    check "$MSG_ALERT_RECEIVED" grep -qF "$PAT_ACCESS_DENIED_ALERT" "$_cada_log"
-    check "$MSG_ALERT_OPENSSL" grep -qF "$PAT_SSL_ACCESS_DENIED" "$_cada_log"
+# The peer logged the server's fatal alert <description> (OpenSSL's wording),
+# in wpa_supplicant and in OpenSSL, before the EAP-Failure.
+check_tls_alert() { # check_tls_alert <log> <description>
+    _cta_log=$1 _cta_desc=$2
+    _cta_status="$PAT_REMOTE_ALERT (param=$_cta_desc)"
+    check "peer received the server's fatal TLS alert: $_cta_desc (RFC 5216 2.1.3, RFC 9190 2.1.4, RFC 9930 3.9.2)" \
+        grep -qF "$_cta_status" "$_cta_log"
+    check "OpenSSL reported the alert as fatal $_cta_desc" \
+        grep -qxF "$PAT_SSL_FATAL_ALERT:$_cta_desc" "$_cta_log"
     check "$MSG_ALERT_BEFORE_FAILURE" \
-        first_line_precedes "$_cada_log" "$PAT_ACCESS_DENIED_ALERT" "$PAT_EAP_FAILURE"
-    check "$MSG_NO_COMMITMENT" sh -c "! grep -qF '$PAT_COMMITMENT_ACK' '$_cada_log'"
+        first_line_precedes "$_cta_log" "$_cta_status" "$PAT_EAP_FAILURE"
 }
-# The EAP-TEAP rejects send no TLS alert by design (RFC 9930 3.6.6, 3.9; #113).
+# The same for a rejected EAP-TLS conversation, which never got the commitment.
+check_eap_tls_alert() { # check_eap_tls_alert <log> <description>
+    _ceta_log=$1 _ceta_desc=$2
+    check_tls_alert "$_ceta_log" "$_ceta_desc"
+    check "$MSG_NO_COMMITMENT" sh -c "! grep -qF '$PAT_COMMITMENT_ACK' '$_ceta_log'"
+}
+check_access_denied_alert() { check_eap_tls_alert "$1" 'access denied'; } # <log>
+# EAP-TEAP Phase 2 rejects send no TLS alert by design (RFC 9930 3.6.6, 3.9; #113).
 check_no_tls_alert() { # check_no_tls_alert <log>
     _cnta_log=$1
     check "$MSG_NO_TLS_ALERT" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$_cnta_log'"
@@ -296,6 +301,7 @@ summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
+check_eap_tls_alert "$LOG" 'certificate revoked'
 
 # ---------------------------------------------------------------------------
 section "6. EAP-TLS: eapol_test -> usg-radius proxy -> usg-radius home server (valid certificate)"
@@ -319,6 +325,7 @@ summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
 check "EAP-Failure relayed through the proxy (rejected, not timed out)" grep -q "$PAT_EAP_FAILURE" "$LOG"
+check_eap_tls_alert "$LOG" 'certificate revoked'
 
 # ---------------------------------------------------------------------------
 section "8. EAP-TLS: supplicant-side fragmentation (fragment_size=300) -> usg-radius home server"
@@ -476,6 +483,8 @@ summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
+# An undeterminable status is not "revoked": certificate_unknown (RFC 8446 6.2).
+check_eap_tls_alert "$LOG" 'certificate unknown'
 
 # ---------------------------------------------------------------------------
 section "17. EAP-TLS and PAP: eapol_test/radclient -> usg-radius proxy -> FreeRADIUS over RadSec (RFC 6614)"
@@ -744,6 +753,70 @@ check_anon_rejected "$LOG" "$rc"
 check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+
+# ---------------------------------------------------------------------------
+section "31a. EAP-TLS: certificate from an untrusted CA, fragmented client flight, TLS 1.3 -> usg-radius home server (rejected)"
+# TLS failures rustls detects itself (31a-31e): its alert reaches the peer
+# before the EAP-Failure. run.sh counts them in the servers' logs.
+LOG=$LOGDIR/eap-tls-untrusted-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-untrusted.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check "control: the supplicant really fragmented" grep -q 'more fragments will follow' "$LOG"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check_eap_tls_alert "$LOG" 'unknown CA'
+
+# ---------------------------------------------------------------------------
+section "31b. EAP-TLS: certificate from an untrusted CA, TLS 1.2 -> usg-radius proxy -> usg-radius home server (rejected)"
+LOG=$LOGDIR/eap-tls-untrusted-tls12-via-proxy.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-untrusted-tls12.conf -a "$PROXY" -p 1812 \
+    -s "$NAS_PROXY_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check "control: the supplicant really fragmented" grep -q 'more fragments will follow' "$LOG"
+check "TLS 1.2 negotiated" grep -q 'Using TLS version TLSv1.2' "$LOG"
+check_eap_tls_alert "$LOG" 'unknown CA'
+
+# ---------------------------------------------------------------------------
+section "31c. EAP-TLS: ClientHello offering TLS 1.1 only -> usg-radius home server (rejected)"
+# A TLS 1.1 ClientHello has no signature_algorithms extension, which rustls
+# checks before the version, so its alert is handshake_failure rather than
+# protocol_version. Nothing is encrypted yet: the alert is a plaintext record.
+LOG=$LOGDIR/eap-tls-tls11-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg-tls11.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check_eap_tls_alert "$LOG" 'handshake failure'
+
+# ---------------------------------------------------------------------------
+section "31d. EAP-TEAP: required Phase 1 client certificate missing -> usg-radius (rejected)"
+# The alert is certificate_required(116), for which this OpenSSL (3.0) has no
+# name; the unit test eap_teap_phase1_failures_send_their_alert_then_reject
+# checks the description.
+LOG=$LOGDIR/eap-teap-nocert-usg-home.log
+eapol_test -c /etc/eapol_test/eap-teap-usg-nocert.conf -a "$USG_HOME_TEAPCERT" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check_tls_alert "$LOG" 'unknown'
+
+# ---------------------------------------------------------------------------
+section "31e. EAP-TEAP: Phase 1 certificate from an untrusted CA -> usg-radius (rejected)"
+LOG=$LOGDIR/eap-teap-untrusted-usg-home.log
+eapol_test -c /etc/eapol_test/eap-teap-usg-untrusted.conf -a "$USG_HOME_TEAPCERT" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check_tls_alert "$LOG" 'unknown CA'
 
 # ---------------------------------------------------------------------------
 # Scenarios 32 to 34 (proxy-tests.sh prints their headings): two NASes with the

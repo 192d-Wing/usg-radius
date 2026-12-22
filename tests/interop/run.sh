@@ -191,7 +191,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 32-34 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-34 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -408,20 +408,22 @@ host_check "usg-home rejected the anonymous NAI over TLS 1.2 (reason anonymous_r
 host_check "usg-home's anonymous-NAI reject lines carry no certificate identity" \
     anonymous_rejects_hide_cert "$home_log"
 
-# TLS alert on EAP-TLS identity rejects (RFC 5216 2.1.3, RFC 9190 2.1.4): one
-# debug line per alert, alert="access_denied". usg-home has exactly four
-# identity rejects (scenarios 20, 23a, 23b, 23c); the revoked-certificate
-# rejects (5, 7) are refused by the chain verifier and forward no alert.
-ALERT_SENT_MSG='continue_eap_tls: sent TLS alert before EAP-Failure'
+# TLS alerts before the EAP-Failure (RFC 5216 2.1.3, RFC 9190 2.1.4, RFC 9930
+# 3.9.2): one debug line per alert. usg-home has exactly four identity rejects
+# (alert="access_denied": scenarios 20, 23a, 23b, 23c) and five handshakes
+# rustls refused itself (alert="from_tls_stack": 5, 7, 31a, 31b, 31c).
+ALERT_SENT_MSG='sent TLS alert before EAP-Failure'
 ALERT_SENT_COUNT=4
-access_denied_alerts_sent() { # <log> <count>: exactly <count> alert lines, all access_denied
-    local log=$1 want=$2 lines
-    lines=$(grep -F "$ALERT_SENT_MSG" <<<"$log") || return 1
-    [[ $(grep -cE 'alert="?access_denied"?([^a-z0-9_]|$)' <<<"$lines") -eq $want ]] \
-        && [[ $(wc -l <<<"$lines") -eq $want ]]
+STACK_ALERT_COUNT=5
+alerts_sent() { # <log> <method> <alert> <count>: exactly <count> alert lines of that kind
+    local log=$1 method=$2 alert=$3 want=$4 lines
+    lines=$(grep -F "$method: $ALERT_SENT_MSG" <<<"$log") || return 1
+    [[ $(grep -cE "alert=\"?$alert\"?([^a-z0-9_]|\$)" <<<"$lines") -eq $want ]]
 }
 host_check "usg-home sent an access_denied TLS alert on each EAP-TLS identity reject ($ALERT_SENT_COUNT: scenarios 20, 23a-23c)" \
-    access_denied_alerts_sent "$home_log" "$ALERT_SENT_COUNT"
+    alerts_sent "$home_log" continue_eap_tls access_denied "$ALERT_SENT_COUNT"
+host_check "usg-home sent rustls's own TLS alert on each other failed EAP-TLS handshake ($STACK_ALERT_COUNT: scenarios 5, 7, 31a-31c)" \
+    alerts_sent "$home_log" continue_eap_tls from_tls_stack "$STACK_ALERT_COUNT"
 
 # EAP-TEAP identity binding (scenario 24), from the servers' side: the Phase 1
 # certificate bound to the inner identity, the reason for each refusal, and
@@ -448,8 +450,12 @@ host_check "usg-home-teapcert refused an inner identity outside the outer realm 
     teap_lines_with "$teapcert_log" "continue_eap_teap: inner identity refused" 'reason="?anonymous_realm_mismatch"?([^a-z0-9_]|$)'
 host_check "usg-home-teapcert's refusal lines carry no inner or certificate identity" \
     teap_refusals_hide_identities "$teapcert_log"
-host_check "usg-home-teapcert sent no TLS alert on its EAP-TEAP identity rejects (scenario 24b)" \
-    not_in_log "$ALERT_SENT_MSG" "$teapcert_log"
+# Its two failed Phase 1 handshakes send one alert each; its identity rejects
+# (24b, 24c) send none, so the count is exact.
+host_check "usg-home-teapcert sent a TLS alert on its two failed Phase 1 handshakes only (scenarios 31d, 31e; none on 24b, 24c)" \
+    alerts_sent "$teapcert_log" continue_eap_teap from_tls_stack 2
+host_check "usg-home sent no TLS alert on EAP-TEAP (scenarios 13, 24e)" \
+    not_in_log "continue_eap_teap: $ALERT_SENT_MSG" "$home_log"
 host_check "usg-home authorized the anonymous EAP-TEAP conversation as the inner identity (authorized_identity=teapuser@usg.test, scenario 24d)" \
     accept_authorized_as "$home_log" 'teapuser@usg\.test'
 host_check "usg-home refused an inner identity outside the outer realm without a client certificate (reason anonymous_realm_mismatch, scenario 24e)" \
