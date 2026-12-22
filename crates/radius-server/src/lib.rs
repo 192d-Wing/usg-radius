@@ -84,7 +84,7 @@ pub use access::{
 };
 pub use accounting::durable::DurableAccounting;
 pub use accounting::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
-pub use audit::{AuditEntry, AuditEventType, AuditLogger};
+pub use audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};
 pub use cache::{Admission, RequestCache, RequestFingerprint};
 pub use config::{
     AccountingBackend, AccountingPort, AccountingPortMode, AuthBackend, Client, Config,

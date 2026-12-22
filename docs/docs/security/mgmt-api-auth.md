@@ -19,8 +19,10 @@ Browser ──OIDC──> oauth2-proxy ──X-Auth-Request-*──> BFF ──m
 * **mTLS** authenticates the *channel* — the calling service (typically the UI's
   BFF) presents a client certificate verified against a configured CA.
 * The BFF forwards the **oauth2-proxy / Keycloak identity** (`X-Auth-Request-User`,
-  `-Email`, `-Groups`). These headers are honored **only over a verified mTLS
-  channel** (or if you explicitly opt in), so they can't be spoofed.
+  `-Email`, `-Groups`). These headers are always honored over a verified mTLS
+  channel. **By default they are also honored without a client certificate**, and
+  then any caller that reaches the listener can set them: see
+  `trust_forwarded_identity` below.
 * The mgmt API maps the request to a granular **action + resource**, builds an ABAC
   **context** from the cert and identity, and evaluates the **access policy**.
 
@@ -45,9 +47,17 @@ Add an `mgmt` block to `config.json`:
 * `tls.client_ca_path` **present** ⇒ client certificates are **required** and
   verified (true mTLS). Absent ⇒ server-only TLS.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
-* `trust_forwarded_identity` (default `true`): honor the forwarded OIDC headers.
-  They are still only trusted when a client cert authenticated the peer — set this
-  `false` to require the human identity to come *only* over mTLS.
+* `trust_forwarded_identity` (default `true`): honor the forwarded OIDC headers
+  **even when no client certificate authenticated the peer**. Set it to `false` to
+  honor them only over mTLS. `false` is the safer value when `client_ca_path` is
+  set: it changes nothing for a client whose certificate the server can read, and
+  it also covers a certificate that passes TLS verification but cannot be parsed,
+  and a binary built without the `tls` feature, which serves plain HTTP. Without
+  `client_ca_path`, leave it `true` only if something in front of the listener (for
+  example a service mesh) authenticates every caller and removes these headers from
+  requests it does not trust: otherwise anyone can claim to be any user or group.
+  With an access policy, no `client_ca_path` and this `true`, the server only logs
+  a warning at startup.
 
 A configured-but-unreadable/invalid access policy file is **fatal at startup** (the
 server refuses to run rather than enforce a partially-parsed policy).
@@ -163,15 +173,55 @@ plain HTTP.
 ## Auditing
 
 Authorization denials are logged at `WARN` and written to the JSON audit log
-(`audit_log_path`) as `UnauthorizedClient` events, including the principal, action,
+(`audit_log_path`) as `unauthorized_client` events, including the principal, action,
 resource, and the reason (which statement denied, or implicit default-deny).
 
-In the log line `principal` and `reason` are quoted and escaped, so a certificate
-CN with a line break or `key=value` text cannot forge a line or a field
-*(unreleased)*:
+Both say where the principal came from *(unreleased)*. `identity_source` is set by
+the server, never by the caller:
+
+| Request | `principal` (log) / `username` (audit) | `identity_source` | Other field |
+|---|---|---|---|
+| Client certificate with a CN | the CN | `client_certificate_cn` | `forwarded_user`, if a user was forwarded |
+| Client certificate without a CN | its SHA-256 fingerprint, as in `tls:Fingerprint` | `client_certificate_fingerprint` | `forwarded_user`, if a user was forwarded |
+| No certificate, `trust_forwarded_identity` on, user forwarded | the forwarded user | `forwarded_header` | |
+| No certificate, `trust_forwarded_identity` off | `unknown` | `none` | `unverified_user`, if the caller sent a name |
+| No identity | `unknown` | `none` | |
+
+How far to trust each name:
+
+* Only the two `client_certificate_*` sources are cryptographically verified.
+* `forwarded_user` is what the certificate holder (usually the UI's BFF) said. It is
+  as reliable as that service.
+* `forwarded_header` was accepted because of the configuration. Without a trusted
+  proxy in front of the listener, anyone can have typed it.
+* `unverified_user` was ignored by the access policy. Treat it as a lead, not as the
+  person who made the request.
+
+A field with no value is left out. A forwarded name with non-ASCII characters is
+ignored by the access policy and is not recorded either. In the audit record each name is cut at 512
+bytes, and a cut name ends in `...[truncated]`.
+
+In the log line the names and `reason` are quoted and escaped, so a certificate CN
+with a line break or `key=value` text cannot forge a line or a field *(unreleased)*:
 
 ```plain
-WARN radius_server::mgmt: mgmt access DENIED action="radius:GetStatus" resource="arn:usgradius:mgmt:::status" principal="usg-radius-bff" reason="implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)"
+WARN radius_server::mgmt: mgmt access DENIED action="radius:GetStatus" resource="arn:usgradius:mgmt:::status" principal="usg-radius-bff" identity_source="client_certificate_cn" forwarded_user="alice" reason="implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)"
+```
+
+The audit record of the same request (one line in the file):
+
+```json
+{
+  "timestamp": 1798000000,
+  "timestamp_iso": "2026-12-23T04:26:40Z",
+  "event_type": "unauthorized_client",
+  "username": "usg-radius-bff",
+  "identity_source": "client_certificate_cn",
+  "forwarded_user": "alice",
+  "client_ip": "192.0.2.7",
+  "details": "mgmt radius:GetStatus on arn:usgradius:mgmt:::status: implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)",
+  "server_version": "0.13.0"
+}
 ```
 
 ## Verify

@@ -599,9 +599,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they are now quoted. `error` fields in the EAP handler had no length
   limit and now have it, and an EAP-Nak line lists at most 16 desired types.
   Names from an authorization policy written through the management API are
-  quoted. What is authorized, and the JSON audit record, do not change. Not
-  covered: log events of libraries, such as the PostgreSQL notices that
-  `sqlx` logs.
+  quoted. What is authorized does not change. Not covered: log events of
+  libraries, such as the PostgreSQL notices that `sqlx` logs.
+- **A denied management API request is no longer attributed to a name the
+  caller made up (CWE-290, NIST SP 800-53 AU-3).** Without a client
+  certificate, `mgmt access DENIED` and its audit record took the principal
+  from the `X-Auth-Request-User` header even with
+  `trust_forwarded_identity: false`, when the access policy ignores that
+  header. Any caller could put another person's name in the audit trail. Such
+  a name is now recorded only as `unverified_user`, and a new
+  `identity_source` field, which the caller cannot set, says where the
+  principal came from. In records of earlier versions, treat the `username`
+  of a management API denial as unverified, even when it equals a known
+  certificate CN: the record does not say where the name came from. See *Changed* for the format. What is authorized does not change.
 
 ### Added
 
@@ -1032,6 +1042,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `realm=None` when the User-Name has no realm, and
   `realm="example.com"` instead of `realm=Some("example.com")` when it has
   one. Update any parser, alert or SIEM rule that matches the old forms.
+- **Management API denials have new fields, and some have another principal
+  (check log and audit parsers).** This applies to the `mgmt access DENIED`
+  log line and the `unauthorized_client` audit record of a management API
+  denial; other records do not change.
+  - New `identity_source`: `client_certificate_cn`,
+    `client_certificate_fingerprint`, `forwarded_header` or `none`. In the
+    log line it follows `principal`.
+  - New `forwarded_user`, only with a client certificate: the user that its
+    holder, usually the UI's BFF, forwarded. It used to be lost.
+  - New `unverified_user`, only without a client certificate and with
+    `trust_forwarded_identity: false`: the name the caller claimed. The
+    principal is then `unknown`; it used to be that name.
+  - For a certificate without a CN the principal is its SHA-256 fingerprint;
+    it used to be the forwarded user or `unknown`.
+  - In the audit record these names are cut at 512 bytes.
+
+  A log parser that expects `reason` right after `principal` must be updated.
+  For users of the `radius-server` crate, `AuditEntry` has three new public
+  fields and there is a new `IdentitySource` enum.
 - **More log fields are quoted (breaking for log parsers).** These fields
   used to be written bare:
   - Management API: `principal` on `mgmt access DENIED` (`principal=bff`
