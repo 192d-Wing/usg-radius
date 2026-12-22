@@ -1,10 +1,18 @@
 //! Live tests of migration 3: NAS identity, Accounting-On and event times
 //! (RFC 2866 5.1, 5.2, 5.13). Same setup as the parent module.
 
-use super::regressions::success;
-use super::*;
-use radius_proto::Attribute;
+use super::regressions::{self, success};
+use super::{
+    CLOSED_ROWS, COUNT_EVENTS, COUNT_SESSIONS, MIGRATION_APPEND_ONLY, MIGRATION_NAS_IDENTITY,
+    MIGRATION_TABLES, OLD_VERSION, SESSION, SHAPE, Store, StoreCheckError, USER, WRITER,
+    assert_refused, execute, nas, ok, packet, role_violations, run,
+};
+use crate::accounting::AccountingHandler;
+use crate::accounting::postgres::PostgresAccountingHandler;
 use radius_proto::attributes::AttributeType;
+use radius_proto::{Attribute, Packet};
+use std::net::IpAddr;
+use std::sync::Arc;
 
 /// `session|nas_ip|nas_id|active`, one per session row.
 const ROWS: &str = "SELECT coalesce(string_agg(concat_ws('|', session_id, host(nas_ip), \
@@ -279,9 +287,20 @@ async fn a_version_2_store_is_upgraded_in_place() {
                 Err(StoreCheckError::Schema(v)) if v.contains(&OLD_VERSION)
             ));
         }
-        for _ in 0..2 {
-            store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
-        }
+        // Run again, it leaves the settings row alone (xmin), and it never
+        // lowers a later version.
+        let version = "SELECT concat_ws('|', schema_version, xmin) \
+             FROM @s.radius_accounting_settings";
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
+        let migrated = store.read(version).await;
+        assert!(migrated.starts_with("3|"), "{migrated}");
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
+        assert_eq!(store.read(version).await, migrated, "run again");
+        let settings = "UPDATE @s.radius_accounting_settings SET schema_version =";
+        store.admin(&format!("{settings} 4")).await;
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
+        assert!(store.read(version).await.starts_with("4|"), "lowered");
+        store.admin(&format!("{settings} 3")).await;
         store.grant().await;
         assert!(role_violations(&handler).await.is_empty());
 

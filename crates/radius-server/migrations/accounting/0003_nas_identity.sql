@@ -87,4 +87,4 @@ BEGIN
 END
 $$;
 
-UPDATE radius_accounting_settings SET schema_version = GREATEST(schema_version, 3);
+UPDATE radius_accounting_settings SET schema_version = 3 WHERE schema_version < 3;

@@ -846,11 +846,12 @@ not_in_text() { # <fixed string> <text>
 }
 
 file_nas_ids() { # <file text>: every line names the NAS by its NAS-Identifier
-    [[ $(grep -cF '"nas_id":"id:interop-nas"' <<<"$1") -eq 3 ]]
+    local file=$1
+    [[ $(grep -cF '"nas_id":"id:interop-nas"' <<<"$file") -eq 3 ]]
 }
 file_stop_is_delayed() { # <file text>: the stop line has the delay, and event_time is that much before timestamp
-    local line arrival event
-    line=$(grep -F '"event":"stop"' <<<"$1") || return 1
+    local file=$1 line arrival event
+    line=$(grep -F '"event":"stop"' <<<"$file") || return 1
     arrival=$(sed -n 's/.*"timestamp":\([0-9]*\).*/\1/p' <<<"$line")
     event=$(sed -n 's/.*"event_time":\([0-9]*\).*/\1/p' <<<"$line")
     [[ $line == *"\"acct_delay_time\":$ACCT_FILE_DELAY"[,\}]* && -n $arrival && -n $event ]] &&

@@ -324,10 +324,11 @@ acct_recovered_checks() { # 29n: no sticky failure once the store accepts again
 
 # nas_event <label> <NAS-IP-Address> <status> <session id> <Acct-Delay-Time>
 nas_event() {
-    local log=$LOGDIR/acct-nas-$2-$3-$4-$5.log
-    radius_acct "$log" "$USG_HOME_PG" 5 "$(acct_attrs "$3" "$4" "nas-$2" "NAS-IP-Address = $2
-Acct-Delay-Time = $5")"
-    check "$1: $MSG_ACCT_RESPONSE" grep -qF "$PAT_ACCT_RESPONSE" "$log"
+    local label=$1 nas=$2 status=$3 session=$4 delay=$5
+    local log=$LOGDIR/acct-nas-$nas-$status-$session-$delay.log
+    radius_acct "$log" "$USG_HOME_PG" 5 "$(acct_attrs "$status" "$session" "nas-$nas" "NAS-IP-Address = $nas
+Acct-Delay-Time = $delay")"
+    check "$label: $MSG_ACCT_RESPONSE" grep -qF "$PAT_ACCT_RESPONSE" "$log"
 }
 acct_nas_checks() { # 29af-29aj: run.sh checks the rows these leave
     section "29af-29aj. Three NASes behind one address -> usg-radius -> PostgreSQL (RFC 2866 5.1, 5.2, 5.5)"
