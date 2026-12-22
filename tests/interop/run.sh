@@ -731,11 +731,11 @@ acct_pg_log_checks() { # 29h, 29i, 29o
 }
 
 expect_refused() { # <description> <role> <sql> <error substring>: PASS if PostgreSQL refuses it to that role
-    local desc=$1 out rc
-    if out=$(acct_sql "SET ROLE $2; $3" 2>&1); then rc=0; else rc=$?; fi
-    if [[ $rc -ne 0 ]] && has_line "$4" "$out"; then echo "PASS  $desc"; else
+    local desc=$1 role=$2 sql=$3 want=$4 out rc
+    if out=$(acct_sql "SET ROLE $role; $sql" 2>&1); then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 ]] && has_line "$want" "$out"; then echo "PASS  $desc"; else
         echo "FAIL  $desc" >&2
-        echo "      expected a refusal with: $4" >&2
+        echo "      expected a refusal with: $want" >&2
         echo "      got (rc=$rc): $out" >&2
         exit 1
     fi
