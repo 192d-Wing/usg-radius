@@ -167,11 +167,11 @@ image build (default 2).
 
 ## What is checked
 
-251 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31
+261 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–34
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31), plus 41
+19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34), plus 45
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
-§14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+§14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23 and §31; and the EAP-TEAP
 identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
@@ -185,7 +185,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 467 in all.
+startup of over-privileged roles and the not-stored metric: 481 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -196,9 +196,9 @@ scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
 the tree merged with the log-escaping and secret-wiping changes. With the
 alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
-and 16): 451/0 on 2026-12-22.
-With the NAS identity and Acct-Delay-Time checks (29af–29aj, 30g): 467/0 on
-2026-12-22 on the tree merged with those alerts.
+and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (29af–29aj, 30g): 467/0 on
+2026-12-22 on the tree merged with those alerts. With scenarios 32–34, on the
+tree merged with all of the above: 481/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -451,6 +451,27 @@ Message-Authenticator under the home secret; the unit tests in
 `crates/radius-server/src/proxy/health.rs` additionally run the probe against
 a fake home server that verifies the Message-Authenticator and signs its
 reply.
+
+### 32, 33 & 34 — The proxy's own Identifiers and User-Password octets (RFC 2865 §3, §5.2; RFC 6613 §2.6.5)
+
+`eapol_test/proxy-tests.sh` is a raw NAS in bash (helpers in `rawnas.sh`), because
+radclient chooses its own Identifiers and takes text passwords.
+
+- **31** (UDP, `freeradius.test`) and **32** (RadSec, `radsec.test`): two
+  sockets send an Access-Request with the same Identifier, 77. The first has a
+  wrong password; FreeRADIUS holds its Access-Reject back for `reject_delay`
+  (1 s), so it is still in progress when the second arrives. Each socket must
+  get its own answer (Access-Reject, Access-Accept) under Identifier 77 with a
+  valid Response Authenticator and Message-Authenticator (four assertions per
+  transport). With the NAS's Identifier forwarded unchanged, FreeRADIUS takes
+  the second UDP request for a conflicting packet and never answers the first
+  (checked against the code before this change); over RadSec it answers both,
+  so there the Identifiers in its log are what shows the change. `run.sh` then
+  checks FreeRADIUS's log: different Identifiers for the two, no conflicting
+  packet, and on the RadSec connection Identifier 0 for Status-Server only
+  (four host checks).
+- **33**: a User-Password of 20 octets that is not UTF-8 (two blocks) is
+  accepted by FreeRADIUS after re-keying (two assertions).
 
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 

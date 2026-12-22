@@ -14,6 +14,7 @@ use radius_proto::{
     packet::{Code, Packet},
 };
 use radius_server::ratelimit::{RateLimitConfig, RateLimiter};
+use rand::RngExt;
 use std::hint::black_box;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -119,15 +120,18 @@ fn bench_password_crypto(c: &mut Criterion) {
     let mut group = c.benchmark_group("password_crypto");
     group.throughput(Throughput::Elements(1));
 
-    let password = "MySecurePassword123!";
+    // 20 characters: two blocks.
+    let password: String = (0..20)
+        .map(|_| char::from(rand::rng().random_range(b'a'..=b'z')))
+        .collect();
     let secret = b"testing123";
     let authenticator = [0x42u8; 16];
 
     group.bench_function("encrypt", |b| {
-        b.iter(|| black_box(encrypt_user_password(password, secret, &authenticator)));
+        b.iter(|| black_box(encrypt_user_password(&password, secret, &authenticator).unwrap()));
     });
 
-    let encrypted = encrypt_user_password(password, secret, &authenticator);
+    let encrypted = encrypt_user_password(&password, secret, &authenticator).unwrap();
     group.bench_function("decrypt", |b| {
         b.iter(|| black_box(decrypt_user_password(&encrypted, secret, &authenticator)));
     });

@@ -4,6 +4,7 @@
 
 use crate::log_escape::LogEscaped;
 use crate::proxy::home_server::HomeServer;
+use crate::proxy::pool::HomeServerPool;
 use crate::proxy::realm::{Realm, extract_realm, is_matchable_realm, strip_realm};
 use radius_proto::Packet;
 use radius_proto::attributes::AttributeType;
@@ -22,7 +23,10 @@ pub enum RoutingDecision {
     },
     /// Authenticate locally (no realm match)
     Local,
-    /// Reject immediately (realm found but no route)
+    /// The pool for this request has no server that is up and has room now.
+    /// Not forwarded and not authenticated locally.
+    NoServer,
+    /// Reject immediately (no usable User-Name)
     Reject,
 }
 
@@ -44,22 +48,30 @@ fn stripped_user_name(username: &str) -> Option<String> {
     }
 }
 
+/// Where a request goes that no realm rule matches (`proxy.default_realm`).
+#[derive(Default)]
+pub enum DefaultRoute {
+    /// Authenticate locally (`"local"`, or the key is absent).
+    #[default]
+    Local,
+    /// Proxy to this pool, with the User-Name unchanged.
+    Pool(Arc<HomeServerPool>),
+}
+
 /// Router
 pub struct Router {
     /// Configured realms (in order of priority)
     realms: Vec<Realm>,
-    /// Default realm for unmatched requests
-    /// "local" = authenticate locally
-    /// realm name = proxy to that realm's pool
-    default_realm: Option<String>,
+    /// Where unmatched requests go
+    default_route: DefaultRoute,
 }
 
 impl Router {
     /// Create a new router
-    pub fn new(realms: Vec<Realm>, default_realm: Option<String>) -> Self {
+    pub fn new(realms: Vec<Realm>, default_route: DefaultRoute) -> Self {
         Router {
             realms,
-            default_realm,
+            default_route,
         }
     }
 
@@ -140,7 +152,7 @@ impl Router {
                 pool = %configured_realm.name,
                 "No available servers in pool"
             );
-            return RoutingDecision::Reject;
+            return RoutingDecision::NoServer;
         };
 
         let stripped_username = if configured_realm.strip_realm {
@@ -161,44 +173,24 @@ impl Router {
         }
     }
 
-    /// Handle default realm routing
+    /// Route a request that no realm rule matched.
     fn handle_default_realm(&self) -> RoutingDecision {
-        match &self.default_realm {
-            Some(default) if default == "local" => {
-                debug!("Using default realm: local authentication");
-                RoutingDecision::Local
-            }
-            Some(default) => {
-                // Try to find the default realm in configured realms
-                for realm in &self.realms {
-                    if &realm.name == default {
-                        match realm.pool.select_server() {
-                            Some(home_server) => {
-                                debug!(
-                                    default_realm = %default,
-                                    home_server = %home_server.name,
-                                    "Using default realm routing"
-                                );
-                                return RoutingDecision::Proxy {
-                                    home_server,
-                                    stripped_username: None,
-                                };
-                            }
-                            None => {
-                                warn!(default_realm = %default, "No available servers in default realm pool");
-                                return RoutingDecision::Reject;
-                            }
-                        }
-                    }
-                }
-
-                warn!(default_realm = %default, "Default realm not found in configuration");
-                RoutingDecision::Reject
-            }
-            None => {
-                debug!("No default realm configured, authenticating locally");
-                RoutingDecision::Local
-            }
+        let DefaultRoute::Pool(pool) = &self.default_route else {
+            debug!("Using default realm: local authentication");
+            return RoutingDecision::Local;
+        };
+        let Some(home_server) = pool.select_server() else {
+            warn!(pool = %pool.name, "No available servers in the default realm's pool");
+            return RoutingDecision::NoServer;
+        };
+        debug!(
+            pool = %pool.name,
+            home_server = %home_server.name,
+            "Using default realm routing"
+        );
+        RoutingDecision::Proxy {
+            home_server,
+            stripped_username: None,
         }
     }
 
@@ -218,7 +210,7 @@ impl Router {
 
 impl Default for Router {
     fn default() -> Self {
-        Router::new(vec![], Some("local".to_string()))
+        Router::new(vec![], DefaultRoute::Local)
     }
 }
 
@@ -292,7 +284,7 @@ mod tests {
         };
 
         let realm = Realm::new(realm_config, pool).unwrap();
-        let router = Router::new(vec![realm], Some("local".to_string()));
+        let router = Router::new(vec![realm], DefaultRoute::Local);
 
         let request = create_test_request("CORPORATE\\john");
         let decision = router.route_request(&request);
@@ -324,7 +316,7 @@ mod tests {
         };
 
         let realm = Realm::new(realm_config, pool).unwrap();
-        let router = Router::new(vec![realm], None);
+        let router = Router::new(vec![realm], DefaultRoute::Local);
 
         let request = create_test_request("user@example.com");
         let decision = router.route_request(&request);
@@ -356,7 +348,7 @@ mod tests {
             strip_realm: true,
         };
         let realm = Realm::new(realm_config, pool).unwrap();
-        let router = Router::new(vec![realm], None);
+        let router = Router::new(vec![realm], DefaultRoute::Local);
 
         match router.route_request(&create_test_request("@example.com")) {
             RoutingDecision::Proxy {
@@ -396,7 +388,7 @@ mod tests {
 
     #[test]
     fn test_router_no_realm_default_local() {
-        let router = Router::new(vec![], Some("local".to_string()));
+        let router = Router::new(vec![], DefaultRoute::Local);
 
         let request = create_test_request("plainuser");
         let decision = router.route_request(&request);
@@ -409,7 +401,7 @@ mod tests {
 
     #[test]
     fn test_router_no_realm_no_default() {
-        let router = Router::new(vec![], None);
+        let router = Router::new(vec![], DefaultRoute::Local);
 
         let request = create_test_request("plainuser");
         let decision = router.route_request(&request);
@@ -422,7 +414,7 @@ mod tests {
 
     #[test]
     fn test_router_realm_not_found() {
-        let router = Router::new(vec![], Some("local".to_string()));
+        let router = Router::new(vec![], DefaultRoute::Local);
 
         let request = create_test_request("user@unknown.com");
         let decision = router.route_request(&request);
@@ -447,7 +439,7 @@ mod tests {
         };
 
         let realm = Realm::new(realm_config, pool).unwrap();
-        let router = Router::new(vec![realm], None);
+        let router = Router::new(vec![realm], DefaultRoute::Local);
 
         assert!(router.has_realm("test_realm"));
         assert!(!router.has_realm("other_realm"));
@@ -488,7 +480,7 @@ mod tests {
                 pool,
                 false,
             )],
-            Some("local".to_string()),
+            DefaultRoute::Local,
         );
         let user = format!("{}@{}", "papuser", "FreeRADIUS.Test");
         let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
@@ -499,7 +491,10 @@ mod tests {
     #[test]
     fn mixed_case_realm_strip_keeps_local_part_case() {
         let pool = create_test_pool("usg", "usg_server");
-        let router = Router::new(vec![suffix_realm("usg.test", "usg.test", pool, true)], None);
+        let router = Router::new(
+            vec![suffix_realm("usg.test", "usg.test", pool, true)],
+            DefaultRoute::Local,
+        );
         let user = format!("{}@{}", "Alice", "USG.TEST");
         let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
         assert_eq!(server, "usg_server");
@@ -509,17 +504,15 @@ mod tests {
     #[test]
     fn non_ascii_realm_takes_the_default_realm() {
         let user = format!("{}@{}", "u", "\u{212A}elvin.test");
-        for default in [Some("local".to_string()), None] {
-            let pool = create_test_pool("kelvin", "kelvin_server");
-            let router = Router::new(
-                vec![suffix_realm("kelvin.test", "kelvin.test", pool, false)],
-                default,
-            );
-            assert!(matches!(
-                router.route_request(&create_test_request(&user)),
-                RoutingDecision::Local
-            ));
-        }
+        let pool = create_test_pool("kelvin", "kelvin_server");
+        let router = Router::new(
+            vec![suffix_realm("kelvin.test", "kelvin.test", pool, false)],
+            DefaultRoute::Local,
+        );
+        assert!(matches!(
+            router.route_request(&create_test_request(&user)),
+            RoutingDecision::Local
+        ));
     }
 
     #[test]
@@ -527,7 +520,7 @@ mod tests {
         let pool = create_test_pool("example_pool", "example_server");
         let router = Router::new(
             vec![suffix_realm("example.com", "example.com", pool, false)],
-            Some("local".to_string()),
+            DefaultRoute::Local,
         );
         let user = format!("{}@{}", "u", "notexample.com");
         assert!(matches!(
@@ -579,7 +572,7 @@ mod tests {
                     true,
                 ),
             ],
-            Some("local".to_string()),
+            DefaultRoute::Local,
         );
         let user = format!("{}\\{}", "CoRp", "Bob");
         let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
@@ -612,7 +605,7 @@ mod tests {
                     false,
                 ),
             ],
-            None,
+            DefaultRoute::Local,
         );
         let user = format!("{}@{}", "u", "A.SUB.Example.Com");
         let (server, _) = proxied(router.route_request(&create_test_request(&user)));
@@ -623,33 +616,23 @@ mod tests {
     }
 
     /// A non-matchable realm (non-ASCII, LONG S, a space) takes the
-    /// default realm. When the default realm is a configured entry the
-    /// request goes to that entry's pool, never stripped: the realm match
-    /// did not happen.
+    /// default realm. When that is a pool the request goes there with its
+    /// User-Name unchanged: no realm entry matched, so none can strip it.
     #[test]
     fn non_matchable_realm_follows_a_proxied_default_realm() {
         let router = Router::new(
-            vec![
-                typed_realm(
-                    "s",
-                    "suffix",
-                    "s.test",
-                    create_test_pool("s", "s_server"),
-                    true,
-                ),
-                typed_realm(
-                    "fallback",
-                    "exact",
-                    "fallback.test",
-                    create_test_pool("fallback", "fallback_server"),
-                    true,
-                ),
-            ],
-            Some("fallback".to_string()),
+            vec![typed_realm(
+                "s",
+                "suffix",
+                "s.test",
+                create_test_pool("s", "s_server"),
+                true,
+            )],
+            DefaultRoute::Pool(create_test_pool("fallback", "fallback_server")),
         );
         // An over-length realm cannot arrive: User-Name is at most 253
         // octets (RFC 2865 §5, RFC 7542 §2.3); the gate test in realm.rs covers 254.
-        for realm in ["\u{17F}.test", "x.\u{17F}.test", "a b.s.test"] {
+        for realm in ["\u{17F}.test", "x.\u{17F}.test", "a b.s.test", "other.test"] {
             let user = format!("{}@{}", "u", realm);
             let (server, stripped) = proxied(router.route_request(&create_test_request(&user)));
             assert_eq!(server, "fallback_server");
@@ -658,22 +641,22 @@ mod tests {
     }
 
     /// The routing change keeps the fail-secure outcomes: a realm that
-    /// matches but whose pool has no available server is rejected, not sent
-    /// to the default realm or authenticated locally.
+    /// matches but whose pool has no available server goes nowhere: not to the
+    /// default realm and not to local authentication.
     #[test]
-    fn matched_realm_with_exhausted_pool_rejects() {
+    fn matched_realm_with_exhausted_pool_has_no_server() {
         let pool = create_test_pool("down", "down_server");
         for server in &pool.servers {
             server.mark_down();
         }
         let router = Router::new(
             vec![suffix_realm("down.test", "down.test", pool, false)],
-            Some("local".to_string()),
+            DefaultRoute::Local,
         );
         let user = format!("{}@{}", "u", "DOWN.Test");
         assert!(matches!(
             router.route_request(&create_test_request(&user)),
-            RoutingDecision::Reject
+            RoutingDecision::NoServer
         ));
     }
 
@@ -740,7 +723,7 @@ mod tests {
         }
         let router = Router::new(
             vec![suffix_realm("down.test", "down.test", down, false)],
-            Some("local".to_string()),
+            DefaultRoute::Local,
         );
         for (user, message) in [
             ("u@x\"y.other.test", "Realm found but no matching"),

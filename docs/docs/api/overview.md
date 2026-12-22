@@ -77,7 +77,7 @@ let encrypted = encrypt_user_password(
     "password",
     secret,
     &req_auth
-);
+).unwrap();
 
 // Calculate response authenticator
 let resp_auth = calculate_response_authenticator(
@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "password",
         b"secret",
         &req_auth
-    );
+    ).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)?
     );

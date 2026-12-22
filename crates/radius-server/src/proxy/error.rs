@@ -30,6 +30,12 @@ pub enum ProxyError {
     #[error("Proxy cache full: {0} outstanding requests")]
     CacheFull(usize),
 
+    /// Every RADIUS Identifier on the path to a home server is held by a
+    /// request in flight (RFC 2865 §3, RFC 6613 §2.6.5). The request is not
+    /// forwarded.
+    #[error("no free RADIUS Identifier towards home server {0}")]
+    IdentifiersExhausted(String),
+
     /// Request correlation failed (Proxy-State not found)
     #[error("Request correlation failed: Proxy-State not found")]
     CorrelationFailed,

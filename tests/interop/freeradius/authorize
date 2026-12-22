@@ -24,3 +24,8 @@ mixedcase@FreeRADIUS.Test  Cleartext-Password := "pap-password-123"
 # accepts it and the Reply-Message gives the misroute away.
 mixedcase@notfreeradius.test  Cleartext-Password := "pap-password-123"
     Reply-Message = "label-boundary misroute"
+
+# User-Password is octets (RFC 2865 5.2). This one is not UTF-8 (octal escapes
+# for E9 and FF) and takes two blocks; proxy-tests.sh sends it (scenario 34).
+octets@freeradius.test     Cleartext-Password := "n\351t-\377utf8-0123456789"
+    Reply-Message = "PAP octets via usg-radius proxy OK"

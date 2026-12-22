@@ -65,12 +65,12 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **RFC 5176**: Dynamic Authorization Extensions - Server-originated CoA/Disconnect over RadSec
 - **RFC 5216**: EAP-TLS - Certificate-based authentication with RFC 5705 key export; the client certificate's SubjectAltName (rfc822Name, UPN, dNSName), or its Subject CN when it has none, must identify the User-Name (§5.2)
 - **RFC 5997**: RADIUS Status-Server - Message-Authenticator required and verified, reply code by port, never forwarded by the proxy
-- **RFC 6613**: RADIUS over TCP - connection rules applied to RadSec links from the proxy to its home servers (no retransmission over a connection, close on protocol violation, Status-Server watchdog, Identifier tracking) and, on the inbound listener, configurable connection limits and idle timeout with over-limit requests delayed, then discarded with the connection closed; NAS Identifiers are forwarded unchanged (no rewriting on the upstream hop)
+- **RFC 6613**: RADIUS over TCP - connection rules applied to RadSec links from the proxy to its home servers (no retransmission over a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers per connection) and, on the inbound listener, configurable connection limits and idle timeout with over-limit requests delayed, then discarded with the connection closed
 - **RFC 6614**: RADIUS over TLS (RadSec) - TLS 1.3 mutual authentication, default transport; outbound from the proxy to `transport: "radsec"` home servers with the fixed `"radsec"` hop secret and home-server certificate revocation checking
 - **RFC 7170**: EAP-TEAP - TLS tunnel and TLV protocol with Crypto-Binding and MSK derivation (inner methods with real keying material pending); the inner (Phase 2) identity is the authorized identity, a Phase 1 client certificate must name it, and anonymous outer identities (RFC 9930 §2) are opt-in through `eap.teap_tls.allow_anonymous_identity`
 - **RFC 9190**: EAP-TLS 1.3 - Version-correct exporter labels, EAP-Key-Name and the §2.5 commitment message; anonymous NAIs (§2.1.8, `@realm` / `anonymous@realm` per RFC 7542 §2.4) opt-in through `eap.tls.allow_anonymous_identity` (default off, so such peers are rejected unless enabled), authorized as the certificate's mailbox SAN
 
-See [RFC Compliance](docs/docs/protocol/RFC-COMPLIANCE.md) for the gap analysis, including what is not yet implemented (DTLS, CoA over UDP, delta CRLs, Identifier rewriting on the proxy's upstream hop, certificate hot-rotation).
+See [RFC Compliance](docs/docs/protocol/RFC-COMPLIANCE.md) for the gap analysis, including what is not yet implemented (DTLS, CoA over UDP, delta CRLs, certificate hot-rotation).
 
 ## Installation
 

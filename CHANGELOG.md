@@ -829,9 +829,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proxy logs that the connection negotiated TLS 1.3, `TLS_AES_256_GCM_SHA384`
   and ML-KEM-1024 (`group=Some(MLKEM1024)`), that FreeRADIUS verified the
   proxy's client certificate, and that the RadSec realm never reached UDP
-  1812. Known gaps: the NAS's Identifier is forwarded unchanged on the one
-  connection (no Identifier rewriting on the upstream hop, as on the UDP
-  socket); a stapled OCSP response is ignored (revocation is decided by
+  1812. Known gaps: a stapled OCSP response is ignored (revocation is decided by
   `tls.revocation` alone); CRL-DP/OCSP fetches run inside the handshake; the
   proxy is active only under the `udp-insecure` NAS listener, as before.
 
@@ -936,6 +934,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first 4096 octets of a reassembled client message reached the TLS stack, so
   a supplicant with a long certificate chain or large RSA certificates could
   not authenticate.
+- **Two NASes using the same Identifier no longer collide behind the proxy
+  (RFC 2865 §3, RFC 6613 §2.6.5).** The proxy forwarded the NAS's Identifier,
+  so a home server could take a second NAS's request for a conflicting
+  duplicate and drop one of them. Each forwarded request now has an Identifier
+  of the proxy's own on that UDP path or RadSec connection, and the NAS's is
+  restored in the reply. Retransmissions keep theirs. A reply under another
+  Identifier is dropped. When no Identifier is free (256 per UDP home server
+  address, 255 per RadSec connection) the request is not forwarded and not
+  authenticated locally.
+- **Status-Server probes on RadSec links always use Identifier 0**, which no
+  forwarded request uses (RFC 6613 §2.6.5), so a busy link is still probed.
+- **A request the proxy could not forward is processed when the NAS
+  retransmits it.** This is the case when no server of the pool is up with
+  room, or the proxy's cache is full. The request used to stay in the
+  duplicate cache, which dropped the retransmissions.
+- **A request too large to forward with the proxy's Proxy-State no longer
+  waits in the proxy cache** until it expires.
+- **A User-Password that is not UTF-8 can be proxied (RFC 2865 §5.2).** It is
+  re-encrypted as octets with its padding. The maximum of 128 octets is
+  enforced.
+- **`proxy.default_realm` proxies to the pool it names.** It was checked
+  against pool names but looked up among realm entries, so a pool without a
+  realm entry of the same name rejected every request that fell to it. Such
+  requests are now sent to that pool.
+- **`DOM\user@` is stripped to `user@`**, matching the realm `DOM` it is routed
+  on. It was forwarded as `DOM\user`.
 - **PostgreSQL usage reports no longer panic, and the JSON report is valid
   JSON.** The usage totals, session statistics, daily and hourly usage, top
   users, `export_user_usage_csv` and `generate_usage_report_json` read
@@ -1045,6 +1069,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Proxy realm rules refused at load (breaking).** A configuration with one
+  of these no longer starts; `--validate` reports it:
+  - a `suffix` pattern with fewer than two labels, such as `edu` or `.edu`
+    (RFC 7542 §3 forbids routing on a single label). Write the partner's
+    domain (`example.edu`), or use `default_realm` for a roaming federation;
+  - a `regex` pattern that names a code point above U+007F through an escape
+    (`\x{212A}`), which matched ASCII realms by case folding. Use A-labels;
+  - a `default_realm` that is also the `name` of a realm entry with a
+    different `pool`. It used to mean that entry's pool and now means the pool
+    of that name. Set it to the pool you mean and rename the entry.
+- **A proxy regex rule that is not anchored with `^...$` logs a warning at
+  startup** naming the realm entry. Its meaning is unchanged.
+- **A UDP home server with `max_outstanding` above 256 logs a warning at
+  startup**: 256 requests can be in flight to it.
+- **Library API (breaking).** `encrypt_user_password` takes octets
+  (`impl AsRef<[u8]>`) and returns a `Result`; `decrypt_user_password` refuses
+  more than 128 octets; `rekey_user_password` is new. `Router::new` takes a
+  `DefaultRoute`. `ProxyCacheEntry` has the fields `nas_identifier` and
+  `identifier`. `LinkParams::identifier_ttl`,
+  `RadsecLinkHandle::free_identifier` and `RadsecLinkHandle::in_flight` are
+  removed. `RoutingDecision` has the variant `NoServer`, returned where an
+  exhausted pool gave `Reject`. `ServerError` has the variant
+  `ProxyAtCapacity` and `ProxyError` the variant `IdentifiersExhausted`.
 - **Management access policies with `request:SourceIp` conditions start to
   work as written (check them before upgrading).** You are affected if
   `mgmt.access_policy_file` has such a condition, with any operator, and the
@@ -1659,6 +1706,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces it.
 
 ### Testing
+
+- Known-answer vector for both legs of the proxy
+  (`crates/radius-server/testdata/proxy-hop.txt`), and interop scenarios 31 to
+  33: two NASes with the same Identifier at once over UDP and RadSec, and a
+  User-Password that is not UTF-8.
 
 - CI lints the tests of the build without default features
   (`cargo clippy -p radius-server --no-default-features --all-targets`).

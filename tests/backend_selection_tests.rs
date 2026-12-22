@@ -78,7 +78,7 @@ fn pap_request(username: &str, password: &str, secret: &[u8]) -> Packet {
     let req_auth = generate_request_authenticator();
     let mut packet = Packet::new(Code::AccessRequest, 1, req_auth);
     packet.add_attribute(Attribute::string(AttributeType::UserName as u8, username).unwrap());
-    let hidden = encrypt_user_password(password, secret, &req_auth);
+    let hidden = encrypt_user_password(password, secret, &req_auth).unwrap();
     packet.add_attribute(Attribute::new(AttributeType::UserPassword as u8, hidden).unwrap());
     packet.add_attribute(
         Attribute::new(AttributeType::NasIpAddress as u8, vec![127, 0, 0, 1]).unwrap(),

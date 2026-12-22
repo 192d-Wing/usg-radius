@@ -5,6 +5,7 @@
 
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::HomeServer;
+use crate::proxy::identifiers::IdentifierLease;
 use dashmap::DashMap;
 use radius_proto::Packet;
 use std::net::SocketAddr;
@@ -40,11 +41,17 @@ pub fn generate_proxy_state_key() -> ProxyStateKey {
 #[derive(Clone)]
 pub struct ProxyCacheEntry {
     /// The request as forwarded to the home server: the NAS's packet with our
-    /// Proxy-State appended and User-Password / Message-Authenticator re-keyed
-    /// for the home server secret (see `rewrite_request_for_home_server`). Its
-    /// Request Authenticator is the NAS's, unchanged, so the response leg can
-    /// use it for both hops. Retries resend this packet as is.
+    /// Proxy-State appended, the proxy's own Identifier, and User-Password /
+    /// Message-Authenticator re-keyed for the home server secret (see
+    /// `rewrite_request_for_home_server`). Its Request Authenticator is the
+    /// NAS's, unchanged, so the response leg can use it for both hops. Retries
+    /// resend this packet as is, under the same Identifier (RFC 2865 §4.1).
     pub original_request: Packet,
+    /// The Identifier the NAS used, restored in the reply to it.
+    pub nas_identifier: u8,
+    /// Holds `original_request.identifier` for as long as this entry or a
+    /// copy of it exists, so no other request on the same path can use it.
+    pub identifier: Arc<IdentifierLease>,
     /// Original source address (NAS)
     pub original_source: SocketAddr,
     /// Home server this request was sent to
@@ -258,6 +265,8 @@ mod tests {
     fn create_test_entry(home_server: Arc<HomeServer>) -> ProxyCacheEntry {
         ProxyCacheEntry {
             original_request: create_test_packet(),
+            nas_identifier: 1,
+            identifier: home_server.identifiers().allocate().unwrap(),
             original_source: "192.168.1.100:12345".parse().unwrap(),
             home_server,
             sent_at: Instant::now(),

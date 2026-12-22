@@ -819,6 +819,13 @@ check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 check_tls_alert "$LOG" 'unknown CA'
 
 # ---------------------------------------------------------------------------
+# Scenarios 32 to 34 (proxy-tests.sh prints their headings): two NASes with the
+# same Identifier at once over UDP and RadSec, and a non-UTF-8 User-Password.
+# run.sh checks the Identifiers FreeRADIUS saw.
+PROXY=$PROXY NAS_PROXY_SECRET=$NAS_PROXY_SECRET proxy-tests.sh
+failures=$((failures + $?))
+
+# ---------------------------------------------------------------------------
 section "result"
 if [ "$failures" -eq 0 ]; then
     echo "ALL CHECKS PASSED"

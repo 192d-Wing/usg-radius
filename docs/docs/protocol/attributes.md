@@ -64,7 +64,7 @@ let encrypted = encrypt_user_password(
     "password123",
     secret,
     &authenticator
-);
+).unwrap();
 let attr = Attribute::new(2, encrypted)?;
 ```
 

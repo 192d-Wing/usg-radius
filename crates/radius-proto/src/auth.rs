@@ -165,55 +165,95 @@ fn user_password_keystream(secret: &[u8], previous: &[u8]) -> Zeroizing<[u8; 16]
     Zeroizing::new(md5::compute(data.as_slice()).0)
 }
 
-/// Encrypt User-Password attribute per RFC 2865 Section 5.2
-///
-/// The password is first padded to a multiple of 16 bytes, then XORed with
-/// MD5(secret + request_authenticator) for the first 16 bytes, and
-/// MD5(secret + previous_block) for subsequent blocks.
-pub fn encrypt_user_password(password: &str, secret: &[u8], authenticator: &[u8; 16]) -> Vec<u8> {
-    let password_bytes = password.as_bytes();
+/// Longest User-Password in octets, before and after hiding (RFC 2865 §5.2:
+/// "between 16 and 128 octets long, inclusive").
+pub const MAX_USER_PASSWORD_LEN: usize = 128;
 
-    // Pad password to multiple of 16 bytes (an empty password to one block)
-    let padded_len = password_bytes.len().div_ceil(16).max(1) * 16;
-    let mut padded = Zeroizing::new(Vec::with_capacity(padded_len));
-    padded.extend_from_slice(password_bytes);
-    padded.resize(padded_len, 0);
-
-    let mut result = Vec::with_capacity(padded_len);
+/// The RFC 2865 §5.2 chain over whole blocks: `c(i) = p(i) xor MD5(S + c(i-1))`
+/// with `c(0)` the Request Authenticator.
+fn hide_user_password(padded: &[[u8; 16]], secret: &[u8], authenticator: &[u8; 16]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(padded.len() * 16);
     let mut previous_block = *authenticator;
-
-    for chunk in padded.as_chunks::<16>().0 {
+    for chunk in padded {
         let keystream = user_password_keystream(secret, &previous_block);
         for ((c, p), k) in previous_block.iter_mut().zip(chunk).zip(keystream.iter()) {
             *c = p ^ k;
         }
         result.extend_from_slice(&previous_block);
     }
-
     result
 }
 
-/// Decrypt User-Password attribute per RFC 2865 Section 5.2
-///
-/// The password is returned in [`Zeroizing`] and wiped when dropped, as is
-/// everything decrypted on the error paths.
-pub fn decrypt_user_password(
+/// The inverse of [`hide_user_password`], padding included. Refuses a value
+/// that is not 1 to 8 blocks of 16 octets (RFC 2865 §5.2).
+fn unhide_user_password(
     encrypted: &[u8],
     secret: &[u8],
     authenticator: &[u8; 16],
-) -> Result<Zeroizing<String>, String> {
-    if !encrypted.len().is_multiple_of(16) || encrypted.is_empty() {
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if !encrypted.len().is_multiple_of(16)
+        || encrypted.is_empty()
+        || encrypted.len() > MAX_USER_PASSWORD_LEN
+    {
         return Err("Invalid encrypted password length".to_string());
     }
 
-    let mut result: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(encrypted.len()));
+    let mut result = Zeroizing::new(Vec::with_capacity(encrypted.len()));
     let mut previous_block = authenticator;
-
     for chunk in encrypted.as_chunks::<16>().0 {
         let keystream = user_password_keystream(secret, previous_block);
         result.extend(chunk.iter().zip(keystream.iter()).map(|(c, k)| c ^ k));
         previous_block = chunk;
     }
+    Ok(result)
+}
+
+/// Encrypt User-Password attribute per RFC 2865 Section 5.2
+///
+/// The password is octets (a `&str` is taken as its UTF-8 octets). It is first
+/// padded to a multiple of 16 bytes, then XORed with
+/// MD5(secret + request_authenticator) for the first 16 bytes, and
+/// MD5(secret + previous_block) for subsequent blocks.
+///
+/// # Errors
+/// The password is longer than [`MAX_USER_PASSWORD_LEN`].
+pub fn encrypt_user_password(
+    password: impl AsRef<[u8]>,
+    secret: &[u8],
+    authenticator: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let password = password.as_ref();
+    if password.len() > MAX_USER_PASSWORD_LEN {
+        return Err("Password longer than 128 octets".to_string());
+    }
+
+    // Pad password to multiple of 16 bytes (an empty password to one block)
+    let padded_len = password.len().div_ceil(16).max(1) * 16;
+    let mut padded = Zeroizing::new(Vec::with_capacity(padded_len));
+    padded.extend_from_slice(password);
+    padded.resize(padded_len, 0);
+
+    Ok(hide_user_password(
+        padded.as_chunks::<16>().0,
+        secret,
+        authenticator,
+    ))
+}
+
+/// Decrypt User-Password attribute per RFC 2865 Section 5.2, for a password
+/// that is text.
+///
+/// The password is returned in [`Zeroizing`] and wiped when dropped, as is
+/// everything decrypted on the error paths.
+///
+/// # Errors
+/// The value is not 1 to 8 blocks of 16 octets, or the password is not UTF-8.
+pub fn decrypt_user_password(
+    encrypted: &[u8],
+    secret: &[u8],
+    authenticator: &[u8; 16],
+) -> Result<Zeroizing<String>, String> {
+    let mut result = unhide_user_password(encrypted, secret, authenticator)?;
 
     // Remove padding (null bytes at the end)
     while result.last() == Some(&0) {
@@ -227,10 +267,78 @@ pub fn decrypt_user_password(
         .map_err(|e| format!("Invalid UTF-8 in password: {}", e))
 }
 
+/// Re-encrypt a User-Password from one shared secret to another under the same
+/// Request Authenticator, as a proxy does (RFC 2865 §2.3).
+///
+/// The password is octets of any value and is not interpreted. The padding is
+/// kept, so the result has the length of the input and a password that ends in
+/// zero octets survives. The plaintext exists only in a buffer that is wiped.
+///
+/// # Errors
+/// The value is not 1 to 8 blocks of 16 octets (RFC 2865 §5.2).
+pub fn rekey_user_password(
+    encrypted: &[u8],
+    from_secret: &[u8],
+    to_secret: &[u8],
+    authenticator: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let padded = unhide_user_password(encrypted, from_secret, authenticator)?;
+    Ok(hide_user_password(
+        padded.as_chunks::<16>().0,
+        to_secret,
+        authenticator,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::packet::Code;
+
+    /// RFC 2865 §5.2: the password is octets. Re-keying keeps every value,
+    /// its length and its padding, at each allowed length.
+    #[test]
+    fn rekey_user_password_is_octet_transparent() {
+        use rand::RngExt;
+        let from: [u8; 16] = rand::random();
+        let to: [u8; 24] = rand::random();
+        let authenticator: [u8; 16] = rand::random();
+        for blocks in 1..=8 {
+            // Never UTF-8 (no sequence has an octet from 0xF8 up) and ending
+            // in a zero octet.
+            let mut password: Vec<u8> = (0..blocks * 16).map(|_| rand::random()).collect();
+            password[0] = rand::rng().random_range(0xf8..=0xff);
+            *password.last_mut().unwrap() = 0;
+            let hidden = encrypt_user_password(&password, &from, &authenticator).unwrap();
+            let rekeyed = rekey_user_password(&hidden, &from, &to, &authenticator).unwrap();
+            assert!(
+                rekeyed == encrypt_user_password(&password, &to, &authenticator).unwrap(),
+                "re-keyed value differs, {blocks} blocks"
+            );
+            assert!(decrypt_user_password(&rekeyed, &to, &authenticator).is_err());
+        }
+    }
+
+    /// RFC 2865 §5.2: 16 to 128 octets in whole blocks, for every function.
+    #[test]
+    fn user_password_length_limits() {
+        let secret: [u8; 16] = rand::random();
+        let authenticator: [u8; 16] = rand::random();
+        let password: [u8; 129] = rand::random();
+        assert!(encrypt_user_password(&password[..128], &secret, &authenticator).is_ok());
+        assert!(encrypt_user_password(password, &secret, &authenticator).is_err());
+        for len in [0, 1, 15, 17, 127, 129, 144, 240] {
+            let value = vec![0u8; len];
+            assert!(
+                rekey_user_password(&value, &secret, &secret, &authenticator).is_err(),
+                "re-key accepts {len} octets"
+            );
+            assert!(
+                decrypt_user_password(&value, &secret, &authenticator).is_err(),
+                "decrypt accepts {len} octets"
+            );
+        }
+    }
 
     #[test]
     fn test_generate_authenticator() {
@@ -244,11 +352,15 @@ mod tests {
 
     #[test]
     fn test_password_encryption_decryption() {
-        let password = "mysecretpassword";
+        use rand::RngExt;
+        // Exactly one block, so without padding.
+        let password: String = (0..16)
+            .map(|_| char::from(rand::rng().random_range(b'!'..=b'~')))
+            .collect();
         let secret = b"sharedsecret";
         let authenticator = [1u8; 16];
 
-        let encrypted = encrypt_user_password(password, secret, &authenticator);
+        let encrypted = encrypt_user_password(&password, secret, &authenticator).unwrap();
         let decrypted = decrypt_user_password(&encrypted, secret, &authenticator).unwrap();
 
         assert!(
@@ -268,7 +380,7 @@ mod tests {
             let password: String = (0..len)
                 .map(|_| char::from(rand::rng().random_range(b'!'..=b'~')))
                 .collect();
-            let encrypted = encrypt_user_password(&password, &secret, &authenticator);
+            let encrypted = encrypt_user_password(&password, &secret, &authenticator).unwrap();
             assert_eq!(encrypted.len(), len.div_ceil(16).max(1) * 16);
             // RFC 2865 §5.2: b1 = MD5(S + RA), c(1) = p1 xor b1.
             let b1 = md5::compute([secret, authenticator].concat()).0;
@@ -290,7 +402,7 @@ mod tests {
         let secret: [u8; 16] = rand::random();
         let authenticator: [u8; 16] = rand::random();
         let password = char::from(b'a' + rand::random::<u8>() % 26).to_string();
-        let encrypted = encrypt_user_password(&password, &secret, &authenticator);
+        let encrypted = encrypt_user_password(&password, &secret, &authenticator).unwrap();
         zod(&decrypt_user_password(&encrypted, &secret, &authenticator).unwrap());
         zod(&user_password_keystream(&secret, &authenticator));
 
@@ -311,11 +423,11 @@ mod tests {
 
     #[test]
     fn test_password_encryption_empty() {
-        let password = "";
+        let password = String::new();
         let secret = b"sharedsecret";
         let authenticator = [1u8; 16];
 
-        let encrypted = encrypt_user_password(password, secret, &authenticator);
+        let encrypted = encrypt_user_password(password, secret, &authenticator).unwrap();
         assert_eq!(encrypted.len(), 16); // Should be padded to 16 bytes
     }
 
@@ -395,7 +507,7 @@ mod tests {
         let ciphertext = hex::decode(example.next().unwrap()).unwrap();
 
         assert!(
-            encrypt_user_password(password, secret, &authenticator) == ciphertext,
+            encrypt_user_password(password, secret, &authenticator).unwrap() == ciphertext,
             "ciphertext differs from the RFC 2865 §7.1 example"
         );
         assert!(
@@ -441,7 +553,7 @@ mod tests {
                 }
 
                 assert!(
-                    encrypt_user_password(&password, &secret, &authenticator) == expected,
+                    encrypt_user_password(&password, &secret, &authenticator).unwrap() == expected,
                     "ciphertext differs from the formula, password length {len}"
                 );
                 assert!(
