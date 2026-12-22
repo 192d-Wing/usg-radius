@@ -36,6 +36,7 @@ mod bridge;
 #[cfg(all(feature = "tls", unix))]
 mod wire;
 
+use crate::log_escape::LogEscaped;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use std::fmt;
@@ -495,9 +496,9 @@ pub async fn connect_pool(
     }
 
     warn!(
-        host = %conn.host.escape_debug(),
+        host = ?LogEscaped(&conn.host),
         port = conn.port,
-        database = %conn.database.escape_debug(),
+        database = ?LogEscaped(&conn.database),
         "PostgreSQL cleartext connection enabled by allow_cleartext; credentials and query data \
          cross the network unencrypted"
     );
@@ -523,9 +524,9 @@ async fn connect_tls(
     let started = std::time::Instant::now();
     let bridge = bridge::PgTlsBridge::start(conn, max_connections)?;
     tracing::debug!(
-        host = %conn.host.escape_debug(),
+        host = ?LogEscaped(&conn.host),
         port = conn.port,
-        database = %conn.database.escape_debug(),
+        database = ?LogEscaped(&conn.database),
         "Opening PostgreSQL pool over the TLS bridge"
     );
     match pool_options
@@ -585,6 +586,22 @@ pub(crate) fn test_db_config_from_env() -> AccountingDatabaseConfig {
         max_connections: 5,
         acquire_timeout_secs: 10,
         allow_privileged_role: false,
+    }
+}
+
+/// A pool that never connects (nothing listens on port 1), for tests of code
+/// around the queries.
+#[cfg(test)]
+pub(crate) fn unconnected_pool() -> PgTransportPool {
+    let options = PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(1);
+    PgTransportPool {
+        pool: PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy_with(options),
+        #[cfg(all(feature = "tls", unix))]
+        bridge: None,
     }
 }
 

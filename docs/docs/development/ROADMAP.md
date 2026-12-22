@@ -80,12 +80,11 @@ Follow-ups:
     `configure_tls_with_client_auth`) get no in-handshake check and no alert;
     the binary always uses a template
 - Log output (CWE-117), after the unreleased escaping of peer-supplied text
-  in `server.rs`, `eap_auth.rs`, `radsec.rs` and `proxy/`:
-  - Escape the client certificate CN on `mgmt access DENIED` and the TLS
-    handshake error in `mgmt.rs`; both are still logged raw
-  - Quote the escaped log fields in `ldap_auth.rs`, `postgres_auth.rs` and
-    `accounting/` (`?LogEscaped` instead of `%LogEscaped`), so a space or
-    `=` in a value cannot look like another field
+  in every module of `radius-server`:
+  - Escape or drop log events of dependencies, first the PostgreSQL notices
+    that `sqlx` logs as received (`sqlx::postgres::notice`)
+  - DEL, C1 controls, U+2028, U+2029 and bidirectional characters in the JSON
+    audit record, which `serde_json` leaves as they are
 - Deriving the client-certificate requirement from the rustls verifier
   instead of a caller-supplied flag (`configure_tls_with_server_config`
   always registers "optional")

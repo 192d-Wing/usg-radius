@@ -2176,7 +2176,7 @@ impl RadiusServer {
                             crate::policy::Effect::Reject => {
                                 warn!(
                                     username = ?LogEscaped(auth_user),
-                                    reason = %decision.reason,
+                                    reason = ?LogEscaped(&decision.reason),
                                     "Authorization policy denied access"
                                 );
 
@@ -2236,7 +2236,7 @@ impl RadiusServer {
                                     match crate::policy_enforce::reply_attribute(ra) {
                                         Some(a) => add_policy_reply_attribute(&mut response, a),
                                         None => tracing::debug!(
-                                            attribute = %ra.name,
+                                            attribute = ?LogEscaped(&ra.name),
                                             "policy reply attribute not encodable; skipped"
                                         ),
                                     }
@@ -6109,6 +6109,30 @@ mod tests {
             let log =
                 log_for_handler(Arc::new(FixedResult(accept(None, None))), Some(policy)).await;
             assert_field_escaped_on(&log, "Authorization policy denied access", USERNAME);
+        }
+
+        /// server.rs `Authorization policy denied access` and `policy reply
+        /// attribute not encodable`: names from a policy written through the
+        /// management API stay inside one quoted field.
+        #[tokio::test]
+        async fn policy_logs_quote_policy_names() {
+            use crate::log_escape::test_support::{assert_hostile_field_contained, hostile_value};
+            use crate::policy::{Effect, user_name_equals_policy};
+
+            let handler = || Arc::new(FixedResult(accept(None, None)));
+            let mut policy = user_name_equals_policy(&forged_value("r"), Effect::Reject);
+            policy.authz_profiles[0].name = hostile_value("profile");
+            let log = log_for_handler(handler(), Some(policy)).await;
+            assert_hostile_field_contained(&log, "Authorization policy denied access", "reason");
+
+            let mut policy = user_name_equals_policy(&forged_value("r"), Effect::Accept);
+            policy.authz_profiles[0].attributes[0].name = hostile_value("Class");
+            let log = log_for_handler(handler(), Some(policy)).await;
+            assert_hostile_field_contained(
+                &log,
+                "policy reply attribute not encodable",
+                "attribute",
+            );
         }
 
         /// server.rs `Processing accounting request`: User-Name and

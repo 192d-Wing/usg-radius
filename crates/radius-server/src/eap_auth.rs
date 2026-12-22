@@ -84,6 +84,11 @@ struct TlsRealmConfig {
 #[cfg(feature = "tls")]
 const TEAP_KEY_PREFIX: &str = "teap_";
 
+/// Most desired types of an EAP-Nak written to the log; the peer chooses how
+/// many it sends, up to the size of the EAP packet.
+#[cfg(feature = "tls")]
+const NAK_TYPES_LOGGED: usize = 16;
+
 /// Pick the registration a new conversation uses from `configs`: the entry
 /// at `default_key` when present, otherwise the only entry for which
 /// `of_kind` holds. With no default and several candidates the choice would
@@ -735,7 +740,7 @@ impl EapAuthHandler {
     /// Resolve the session a RADIUS State attribute refers to, without
     /// changing its LRU position. `None` when there is no State or it names
     /// no live session (expired, evicted, finished or never ours).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tls"))]
     fn resolve_session(&self, state: Option<&[u8]>) -> Option<String> {
         let session_id = Self::session_id_for_state(state)?;
         let manager = self.session_manager.read().unwrap();
@@ -911,7 +916,8 @@ impl EapAuthHandler {
                 username = ?LogEscaped(username),
                 session_id,
                 declined = ?declined,
-                desired = ?nak.data,
+                desired = ?&nak.data[..nak.data.len().min(NAK_TYPES_LOGGED)],
+                desired_len = nak.data.len(),
                 "EAP-Nak: peer accepts no method configured here; rejecting"
             );
             return AuthResult::Reject;
@@ -983,14 +989,14 @@ impl EapAuthHandler {
         let mut tls_server = match tls_server {
             Ok(tls_server) => tls_server,
             Err(e) => {
-                error!(session_id, error = ?e, "start_eap_tls: per-conversation TLS config failed");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_tls: per-conversation TLS config failed");
                 return AuthResult::Reject;
             }
         };
         tls_server.set_client_cert_required(client_cert_required);
         tls_server.set_allow_anonymous_identity(allow_anonymous_identity);
         if let Err(e) = tls_server.initialize_connection() {
-            error!(session_id, error = ?e, "start_eap_tls: initialize_connection failed");
+            error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_tls: initialize_connection failed");
             return AuthResult::Reject;
         }
 
@@ -1027,7 +1033,7 @@ impl EapAuthHandler {
                 }
             }
             Err(e) => {
-                error!(session_id, error = ?e, "start_eap_tls: eap_to_radius_attributes failed");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_tls: eap_to_radius_attributes failed");
                 AuthResult::Reject
             }
         }
@@ -1043,7 +1049,7 @@ impl EapAuthHandler {
             teap_server.set_max_phase2_rounds(rounds);
         }
         if let Err(e) = teap_server.initialize_connection() {
-            error!(session_id, error = ?e, "start_eap_teap: initialize_connection failed");
+            error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_teap: initialize_connection failed");
             return AuthResult::Reject;
         }
         self.teap_sessions
@@ -1084,7 +1090,7 @@ impl EapAuthHandler {
                 }
             }
             Err(e) => {
-                error!(session_id, error = ?e, "start_eap_teap: eap_to_radius_attributes failed");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_teap: eap_to_radius_attributes failed");
                 AuthResult::Reject
             }
         }
@@ -1249,7 +1255,7 @@ impl EapAuthHandler {
         let tls_packet = match EapTlsPacket::from_eap_data(&eap_response.data) {
             Ok(p) => p,
             Err(e) => {
-                error!(session_id, error = ?e, "continue_eap_tls: malformed EAP-TLS packet");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: malformed EAP-TLS packet");
                 return AuthResult::Reject;
             }
         };
@@ -1319,7 +1325,7 @@ impl EapAuthHandler {
                     let record = match tls_server.write_commitment_record() {
                         Ok(r) => r,
                         Err(e) => {
-                            error!(session_id, error = ?e, "continue_eap_tls: failed to build commitment message");
+                            error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: failed to build commitment message");
                             return AuthResult::Reject;
                         }
                     };
@@ -1361,7 +1367,7 @@ impl EapAuthHandler {
                     );
                     return self.reject_with_tls_alert(session_id, tls_server, alert, next_id);
                 }
-                error!(session_id, error = ?e, "continue_eap_tls: TLS processing error");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
                 AuthResult::Reject
             }
         }
@@ -1379,7 +1385,7 @@ impl EapAuthHandler {
                 attributes: attrs,
             },
             Err(e) => {
-                error!(session_id, error = ?e, "continue_eap_tls: eap_to_radius_attributes failed");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: eap_to_radius_attributes failed");
                 AuthResult::Reject
             }
         }
@@ -1518,7 +1524,7 @@ impl EapAuthHandler {
         let mut attrs = match radius_proto::eap::eap_to_radius_attributes(&success) {
             Ok(a) => a,
             Err(e) => {
-                error!(session_id, error = ?e, "finish_eap_tls_success: failed to wrap EAP-Success");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "finish_eap_tls_success: failed to wrap EAP-Success");
                 return AuthResult::Reject;
             }
         };
@@ -1668,7 +1674,7 @@ impl EapAuthHandler {
                 }
             }
             Err(e) => {
-                error!(session_id, error = ?e, "continue_eap_teap: failed to wrap EAP-Success");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: failed to wrap EAP-Success");
                 AuthResult::Reject
             }
         }
@@ -1722,7 +1728,7 @@ impl EapAuthHandler {
                     attributes: attrs,
                 }),
                 Err(e) => {
-                    error!(session_id, error = ?e, "continue_eap_teap: eap_to_radius_attributes failed");
+                    error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: eap_to_radius_attributes failed");
                     None
                 }
             }
@@ -1731,7 +1737,7 @@ impl EapAuthHandler {
         let teap_packet = match TeapPacket::from_eap_data(&eap_response.data) {
             Ok(p) => p,
             Err(e) => {
-                error!(session_id, error = ?e, "continue_eap_teap: malformed EAP-TEAP packet");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: malformed EAP-TEAP packet");
                 return AuthResult::Reject;
             }
         };
@@ -1806,7 +1812,7 @@ impl EapAuthHandler {
             }
 
             Err(e) => {
-                error!(session_id, error = ?e, "continue_eap_teap: TEAP processing error");
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
                 AuthResult::Reject
             }
         }
@@ -7914,5 +7920,87 @@ mod eap_tls_mppe_tests {
         let (result, log) = forged_conversation(&[(EapType::Md5Challenge, 0)]);
         assert_eq!(result, AuthResult::Reject);
         assert_field_escaped_on(&log, "Unsupported EAP type from peer", USERNAME_FIELD);
+    }
+
+    /// The log line of an EAP-Nak lists at most [`NAK_TYPES_LOGGED`] of the
+    /// desired types, with their number.
+    #[test]
+    fn eap_nak_log_is_bounded() {
+        let handler = teap_and_tls_handler();
+        let (result, log) = capture_logs(|| {
+            let start = forged_request(1, &EapPacket::identity_response(1, "alice"), None);
+            let (state, id) = open_challenge(handler.authenticate_request(&start, secret()));
+            let nak = EapPacket::new(EapCode::Response, id, Some(EapType::Nak), vec![0; 1_000]);
+            handler.authenticate_request(&forged_request(2, &nak, Some(&state)), secret())
+        });
+        assert_eq!(result, AuthResult::Reject);
+        let lines = lines_with(&log, "EAP-Nak: peer accepts no method configured here");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("desired_len=1000"));
+        assert_eq!(lines[0].matches("0, ").count(), NAK_TYPES_LOGGED - 1);
+    }
+
+    /// `continue_eap_tls: TLS processing error`: the error embeds the CRL
+    /// Distribution Point URI of the client certificate when it cannot be
+    /// used. It stays inside one quoted field and is cut at the bound. The
+    /// URI does not parse, so nothing is fetched.
+    #[cfg(feature = "revocation")]
+    #[test]
+    fn eap_tls_error_log_is_quoted_and_bounded() {
+        use crate::config::{CrlSettings, EapConfig, EapTlsConfig, RevocationConfig};
+        use crate::log_escape::test_support::{assert_hostile_field_contained, hostile_value};
+        use crate::log_escape::{LOG_FIELD_MAX_BYTES, TRUNCATION_MARKER};
+        use rcgen::{CertificateParams, CrlDistributionPoint, DnType, KeyPair};
+
+        const FAILED: &str = "continue_eap_tls: TLS processing error";
+        let pki = gen_pki();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+        handler
+            .configure_from_config(&EapConfig {
+                enable_tls: true,
+                enable_teap: false,
+                session_idle_timeout_secs: 120,
+                max_sessions: 4096,
+                tls: EapTlsConfig {
+                    cert_path: pki.cert_path.clone(),
+                    key_path: pki.key_path.clone(),
+                    ca_path: Some(pki.ca_path.clone()),
+                    require_client_cert: true,
+                    revocation: Some(RevocationConfig {
+                        crl: CrlSettings {
+                            fetch: true,
+                            ..CrlSettings::default()
+                        },
+                        ..RevocationConfig::default()
+                    }),
+                    allow_anonymous_identity: false,
+                },
+                teap_tls: None,
+            })
+            .unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "usg long uri device");
+        params.crl_distribution_points = vec![CrlDistributionPoint {
+            uris: vec![hostile_value("crl") + &"u".repeat(2_000)],
+        }];
+        let cert = params.signed_by(&key, &pki.ca_issuer).unwrap();
+        let mut peer = Supplicant::with_client_cert(
+            &pki,
+            cert.der().clone(),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        );
+
+        let user = user_identity("longuri");
+        let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user));
+        assert!(matches!(result, AuthResult::Reject), "expected Reject");
+        assert_hostile_field_contained(&log, FAILED, "error");
+        let lines = lines_with(&log, FAILED);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(TRUNCATION_MARKER), "cut at the bound");
+        assert!(lines[0].len() < 2 * LOG_FIELD_MAX_BYTES);
     }
 }

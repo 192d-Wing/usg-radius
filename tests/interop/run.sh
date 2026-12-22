@@ -202,7 +202,9 @@ compose run --rm --no-deps nas
 # EAP-Failure. Scraped from its log, which the nas container cannot see.
 echo "== checking usg-home-badcrl rejected the CRL for its signature"
 badcrl_log=$(compose logs --no-color usg-home-badcrl 2>/dev/null | strip_ansi) || true
-if grep -q "ca-wrongkey.crl: CRL from .*: signature does not verify with the issuer's key" <<<"$badcrl_log"; then
+# The error field is escaped and quoted (CWE-117), so the apostrophe is logged
+# as \'.
+if grep -q "ca-wrongkey.crl: CRL from .*: signature does not verify with the issuer\\\\'s key" <<<"$badcrl_log"; then
     echo "PASS  usg-home-badcrl logged the CRL signature failure (RFC 5280 6.3.3)"
 else
     echo "FAIL  usg-home-badcrl log has no 'signature does not verify with the issuer's key' line for ca-wrongkey.crl" >&2

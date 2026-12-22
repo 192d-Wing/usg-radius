@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 
 use super::wire::{self, GateStep};
 use super::{Negotiated, PgConnectError, PgConnectionConfig, PgTlsFailure};
+use crate::log_escape::LogEscaped;
 
 /// `sun_path` capacity on macOS (104; Linux has 108). A path that does not
 /// fit, including its NUL, is refused rather than truncated.
@@ -332,7 +333,7 @@ async fn accept_loop(
                 let stream = match accepted {
                     Ok((stream, _)) => stream,
                     Err(e) => {
-                        debug!(error = %e, "PostgreSQL TLS bridge: accept failed");
+                        debug!(error = ?LogEscaped(&e.to_string()), "PostgreSQL TLS bridge: accept failed");
                         // Back off so a persistent error (EMFILE) cannot spin.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
@@ -352,7 +353,7 @@ async fn accept_loop(
                 }
                 let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                     warn!(
-                        host = %upstream.host.escape_debug(),
+                        host = ?LogEscaped(&upstream.host),
                         port = upstream.port,
                         "PostgreSQL TLS bridge connection limit reached; connection dropped"
                     );
@@ -393,15 +394,15 @@ async fn serve_connection(uds: UnixStream, up: &Upstream, shared: &Shared) {
     if let Err(failure) = result {
         match failure {
             PgTlsFailure::DisallowedParameters(_) | PgTlsFailure::AuthMethodRefused(_) => warn!(
-                host = %up.host.escape_debug(),
+                host = ?LogEscaped(&up.host),
                 port = up.port,
-                error = %failure,
+                error = ?LogEscaped(&failure.to_string()),
                 "PostgreSQL TLS bridge refused the server"
             ),
             _ => debug!(
-                host = %up.host.escape_debug(),
+                host = ?LogEscaped(&up.host),
                 port = up.port,
-                error = %failure,
+                error = ?LogEscaped(&failure.to_string()),
                 "PostgreSQL TLS bridge connection failed"
             ),
         }
@@ -465,7 +466,7 @@ async fn establish(up: &Upstream) -> Result<(TlsStream<TcpStream>, Negotiated), 
         return Err(PgTlsFailure::DisallowedParameters(e.to_string()));
     }
     debug!(
-        host = %up.host.escape_debug(),
+        host = ?LogEscaped(&up.host),
         port = up.port,
         version = ?negotiated.version,
         suite = ?negotiated.suite,
@@ -1872,5 +1873,27 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(get(&c.ssl_requests_kat), 1);
+    }
+
+    /// CWE-117: the handshake error embeds the subjectAltNames of a server
+    /// certificate that does not match `host`; it stays inside one quoted
+    /// field. The current-thread runtime keeps the bridge task on the thread
+    /// whose log is captured.
+    #[tokio::test]
+    async fn handshake_failure_log_quotes_certificate_names() {
+        use crate::log_escape::test_support::{
+            LogCapture, assert_hostile_field_contained, hostile_value,
+        };
+        let chain = gen_chain_with(&[&hostile_value("db")], false);
+        let paths = chain.write_to_tempdir();
+        let (port, _c) = spawn_mock(Ssl::Accept, fips_server(&chain), Auth::Ok).await;
+        let capture = LogCapture::start();
+        assert!(matches!(
+            connect(&conn_config(port, &paths)).await,
+            Err(PgConnectError::Tls(PgTlsFailure::Handshake(_)))
+        ));
+        let log = capture.text();
+        assert_hostile_field_contained(&log, "PostgreSQL TLS bridge connection failed", "error");
+        assert!(log.contains("host=\"localhost\""), "host is quoted");
     }
 }

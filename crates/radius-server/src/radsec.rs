@@ -799,7 +799,7 @@ mod tests {
 
     use super::*;
 
-    use rustls::pki_types::{PrivateKeyDer, ServerName};
+    use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, RootCertStore};
 
     use crate::radsec_frame::RADIUS_HEADER_LEN;
@@ -998,7 +998,8 @@ mod tests {
         chain.client_cert_pem = client.pem();
         chain.client_key_pem = client_key.serialize_pem();
         chain.client_cert_der = client.der().clone();
-        chain.client_key_der = PrivateKeyDer::Pkcs8(client_key.serialize_der().into());
+        chain.client_key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(client_key.serialize_der().into());
         chain.crl_der = crl.der().as_ref().to_vec();
 
         let (addr, _registry, _dir) = start_listener_with(&chain, true).await;

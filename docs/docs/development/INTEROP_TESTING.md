@@ -492,7 +492,8 @@ accepts:
 - `EAP: Status notification: completion (param=failure)`: rejected with
   EAP-Failure, not by timeout.
 - Host side, from `run.sh`: usg-home-badcrl's log carries `ca-wrongkey.crl:
-  CRL from …: signature does not verify with the issuer's key`, so the
+  CRL from …: signature does not verify with the issuer\'s key` (the log escapes
+  the apostrophe), so the
   rejection is for the forged signature and not for a configuration mistake
   that would also end in EAP-Failure.
 

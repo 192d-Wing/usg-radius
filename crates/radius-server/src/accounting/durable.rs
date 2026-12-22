@@ -97,12 +97,12 @@ fn note_live(event: &'static str, result: Result<AccountingResult, AccountingErr
         Ok(AccountingResult::Success) => {}
         Ok(AccountingResult::Failure(reason)) => debug!(
             event,
-            reason = %LogEscaped(&reason),
+            reason = ?LogEscaped(&reason),
             "accounting live view did not apply the event; the record is not affected"
         ),
         Err(e) => debug!(
             event,
-            error = %LogEscaped(&e.to_string()),
+            error = ?LogEscaped(&e.to_string()),
             "accounting live view did not apply the event; the record is not affected"
         ),
     }
@@ -543,5 +543,32 @@ mod tests {
         }
         assert!(ACCOUNTING_RECORDS_NOT_STORED.load(Ordering::Relaxed) >= before + 2);
         assert_eq!(live.session_count(), 0);
+    }
+
+    /// CWE-117: a live-view refusal or error, which can carry peer text,
+    /// stays inside one quoted field.
+    #[test]
+    fn live_view_log_quotes_reason_and_error() {
+        use crate::log_escape::test_support::{
+            assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        const LIVE: &str = "accounting live view did not apply the event";
+        let (_, log) = capture_logs(|| {
+            note_live(
+                "start",
+                Ok(AccountingResult::Failure(hostile_value("refused"))),
+            );
+        });
+        assert_hostile_field_contained(&log, LIVE, "reason");
+        let (_, log) = capture_logs(|| {
+            note_live(
+                "start",
+                Err(AccountingError::InvalidAttributeValue {
+                    attribute: "x",
+                    reason: hostile_value("bad"),
+                }),
+            );
+        });
+        assert_hostile_field_contained(&log, LIVE, "error");
     }
 }

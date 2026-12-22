@@ -44,7 +44,7 @@ use zeroize::Zeroizing;
 ///
 /// Every payload can carry peer-supplied text (the RADIUS User-Name, a
 /// directory diagnostic message), so `Display` escapes control and format
-/// characters: an `error = %e` log field cannot start a forged log line.
+/// characters: an `error = ?LogEscaped(&e.to_string())` log field cannot start a forged log line.
 /// No variant ever carries a password.
 #[derive(Error, Debug)]
 pub enum LdapError {
@@ -646,7 +646,7 @@ impl LdapPool {
         for endpoint in &endpoints {
             if endpoint.transport == LdapTransport::Cleartext {
                 warn!(
-                    url = %endpoint.url,
+                    url = ?LogEscaped(&endpoint.url),
                     "LDAP cleartext simple bind enabled by allow_cleartext_bind; passwords cross \
                      the network unencrypted"
                 );
@@ -695,7 +695,7 @@ impl LdapPool {
         if entry.state == ServerHealth::Down
             && entry.consecutive_successes >= self.successes_before_up
         {
-            info!(url = %url, "LDAP server recovered");
+            info!(url = ?LogEscaped(url), "LDAP server recovered");
             entry.state = ServerHealth::Up;
         }
     }
@@ -712,7 +712,7 @@ impl LdapPool {
         if entry.state == ServerHealth::Up
             && entry.consecutive_failures >= self.failures_before_down
         {
-            warn!(url = %url, "LDAP server marked as down after {} failures", self.failures_before_down);
+            warn!(url = ?LogEscaped(url), "LDAP server marked as down after {} failures", self.failures_before_down);
             entry.state = ServerHealth::Down;
         }
     }
@@ -793,7 +793,7 @@ impl LdapPool {
         // Start connection driver
         tokio::spawn(async move {
             if let Err(e) = conn.drive().await {
-                error!(error = %LogEscaped(&e.to_string()), "LDAP connection driver error");
+                error!(error = ?LogEscaped(&e.to_string()), "LDAP connection driver error");
             }
         });
         Ok(ldap)
@@ -822,8 +822,8 @@ impl LdapPool {
             // the life of the process, not only at construction. The DN is
             // escaped; the password is never logged.
             warn!(
-                url = %LogEscaped(&endpoint.url),
-                dn = %LogEscaped(dn),
+                url = ?LogEscaped(&endpoint.url),
+                dn = ?LogEscaped(dn),
                 "LDAP simple bind sent over cleartext ldap:// (allow_cleartext_bind)"
             );
         }
@@ -854,14 +854,14 @@ impl LdapPool {
         let mut last_error = None;
 
         for endpoint in servers {
-            debug!(url = %endpoint.url, "Attempting LDAP connection");
+            debug!(url = ?LogEscaped(&endpoint.url), "Attempting LDAP connection");
 
             // Try to connect to this server
             match self.try_connect_and_bind(&endpoint).await {
                 Ok(ldap) => {
                     // Connection successful
                     self.record_success(&endpoint.url);
-                    info!(url = %endpoint.url, "LDAP connection established");
+                    info!(url = ?LogEscaped(&endpoint.url), "LDAP connection established");
 
                     return Ok(LdapConnection {
                         ldap,
@@ -871,7 +871,7 @@ impl LdapPool {
                 Err(e) => {
                     // Connection failed, record and try next server
                     self.record_failure(&endpoint.url);
-                    warn!(url = %endpoint.url, error = %e, "LDAP connection failed, trying next server");
+                    warn!(url = ?LogEscaped(&endpoint.url), error = ?LogEscaped(&e.to_string()), "LDAP connection failed, trying next server");
                     last_error = Some(e);
                 }
             }
@@ -902,7 +902,7 @@ impl LdapPool {
         if dn.is_empty() {
             debug!("Anonymous bind to LDAP connection");
         } else {
-            debug!(bind_dn = %LogEscaped(dn), "Bound LDAP connection");
+            debug!(bind_dn = ?LogEscaped(dn), "Bound LDAP connection");
         }
 
         Ok(ldap)
@@ -928,21 +928,21 @@ impl LdapPool {
             return Err(LdapError::AuthFailed);
         }
 
-        debug!(dn = %LogEscaped(user_dn), "Creating LDAP connection for user authentication");
+        debug!(dn = ?LogEscaped(user_dn), "Creating LDAP connection for user authentication");
 
         // Try servers in prioritized order (healthy first)
         let servers = self.get_prioritized_servers();
         let mut last_error = None;
 
         for endpoint in servers {
-            debug!(url = %endpoint.url, dn = %LogEscaped(user_dn), "Attempting user authentication");
+            debug!(url = ?LogEscaped(&endpoint.url), dn = ?LogEscaped(user_dn), "Attempting user authentication");
 
             let mut ldap = match self.open(&endpoint).await {
                 Ok(ldap) => ldap,
                 Err(e) => {
                     // Connection (or TLS handshake / StartTLS) failed
                     self.record_failure(&endpoint.url);
-                    warn!(url = %endpoint.url, error = %e, "Connection failed for auth, trying next server");
+                    warn!(url = ?LogEscaped(&endpoint.url), error = ?LogEscaped(&e.to_string()), "Connection failed for auth, trying next server");
                     last_error = Some(e);
                     continue;
                 }
@@ -955,7 +955,7 @@ impl LdapPool {
                         Ok(_) => {
                             // Authentication successful
                             self.record_success(&endpoint.url);
-                            debug!(url = %endpoint.url, "User authentication successful");
+                            debug!(url = ?LogEscaped(&endpoint.url), "User authentication successful");
                             Ok(ldap)
                         }
                         // Authentication failed (wrong credentials)
@@ -967,7 +967,7 @@ impl LdapPool {
                 Err(e) => {
                     // Bind request failed (connection issue or timeout)
                     self.record_failure(&endpoint.url);
-                    warn!(url = %endpoint.url, error = %e, "Bind request failed, trying next server");
+                    warn!(url = ?LogEscaped(&endpoint.url), error = ?LogEscaped(&e.to_string()), "Bind request failed, trying next server");
                     last_error = Some(e);
                 }
             }
@@ -1128,9 +1128,9 @@ impl LdapAuthHandler {
         let filter = build_search_filter(&self.config.search_filter, username);
 
         debug!(
-            username = %LogEscaped(username),
-            base_dn = %LogEscaped(&self.config.base_dn),
-            filter = %LogEscaped(&filter),
+            username = ?LogEscaped(username),
+            base_dn = ?LogEscaped(&self.config.base_dn),
+            filter = ?LogEscaped(&filter),
             "Searching for user in LDAP (using pooled connection)"
         );
 
@@ -1152,8 +1152,8 @@ impl LdapAuthHandler {
         let entry = SearchEntry::construct(first);
 
         debug!(
-            username = %LogEscaped(username),
-            dn = %LogEscaped(&entry.dn),
+            username = ?LogEscaped(username),
+            dn = ?LogEscaped(&entry.dn),
             "Found user in LDAP"
         );
 
@@ -1162,16 +1162,16 @@ impl LdapAuthHandler {
 
     /// Authenticate user with LDAP bind
     async fn authenticate_ldap(&self, user_dn: &str, password: &str) -> Result<(), LdapError> {
-        debug!(dn = %LogEscaped(user_dn), "Attempting LDAP bind for user authentication");
+        debug!(dn = ?LogEscaped(user_dn), "Attempting LDAP bind for user authentication");
 
         // Use pool's connect_for_auth method which handles bind
         match self.pool.connect_for_auth(user_dn, password).await {
             Ok(_ldap) => {
-                info!(dn = %LogEscaped(user_dn), "LDAP authentication successful");
+                info!(dn = ?LogEscaped(user_dn), "LDAP authentication successful");
                 Ok(())
             }
             Err(e) => {
-                warn!(dn = %LogEscaped(user_dn), error = %e, "LDAP authentication failed");
+                warn!(dn = ?LogEscaped(user_dn), error = ?LogEscaped(&e.to_string()), "LDAP authentication failed");
                 Err(e)
             }
         }
@@ -1195,7 +1195,7 @@ impl AuthHandler for LdapAuthHandler {
                 let (user_dn, attrs) = match self.find_user(username).await {
                     Ok(found) => found,
                     Err(e) => {
-                        debug!(username = %LogEscaped(username), error = %e, "Failed to find user");
+                        debug!(username = ?LogEscaped(username), error = ?LogEscaped(&e.to_string()), "Failed to find user");
                         return false;
                     }
                 };
@@ -1209,7 +1209,7 @@ impl AuthHandler for LdapAuthHandler {
                         true
                     }
                     Err(e) => {
-                        debug!(username = %LogEscaped(username), error = %e, "Authentication failed");
+                        debug!(username = ?LogEscaped(username), error = ?LogEscaped(&e.to_string()), "Authentication failed");
                         false
                     }
                 }
@@ -1244,7 +1244,7 @@ impl AuthHandler for LdapAuthHandler {
         }
         let Some(user_attrs) = self.user_attrs_cache.get(username, Instant::now()) else {
             warn!(
-                username = %LogEscaped(username),
+                username = ?LogEscaped(username),
                 "LDAP attributes of an authenticated user are no longer cached"
             );
             return Err(AttributeLookupError);
@@ -1254,7 +1254,7 @@ impl AuthHandler for LdapAuthHandler {
             .map(Vec::as_slice)
             .unwrap_or_default();
         debug!(
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             groups = groups.len(),
             "Mapping LDAP group memberships to RADIUS attributes"
         );
@@ -1264,8 +1264,8 @@ impl AuthHandler for LdapAuthHandler {
             .flatten();
         encode_backend_attributes(mapping_pairs(mappings)).map_err(|e| {
             warn!(
-                username = %LogEscaped(username),
-                error = %e,
+                username = ?LogEscaped(username),
+                error = ?LogEscaped(&e.to_string()),
                 "LDAP group mappings cannot be encoded for this user"
             );
             AttributeLookupError
@@ -1295,7 +1295,7 @@ fn select_single_entry<T>(entries: Vec<T>, username: &str) -> Result<T, LdapErro
     let count = entries.len();
     if count > 1 {
         warn!(
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             count,
             "Multiple users found in LDAP, rejecting ambiguous match"
         );
@@ -1305,7 +1305,7 @@ fn select_single_entry<T>(entries: Vec<T>, username: &str) -> Result<T, LdapErro
     }
 
     let Some(entry) = entries.into_iter().next() else {
-        warn!(username = %LogEscaped(username), "User not found in LDAP");
+        warn!(username = ?LogEscaped(username), "User not found in LDAP");
         return Err(LdapError::UserNotFound(username.to_string()));
     };
     Ok(entry)
@@ -1390,6 +1390,8 @@ pub(crate) mod fake_ldap {
         pub accounts: Vec<(String, String)>,
         /// Read a Bind and never answer it.
         pub hang_on_bind: bool,
+        /// diagnosticMessage of a refused Bind.
+        pub diagnostic: String,
     }
 
     impl Script {
@@ -1400,6 +1402,7 @@ pub(crate) mod fake_ldap {
                 member_of: Vec::new(),
                 accounts: Vec::new(),
                 hang_on_bind: false,
+                diagnostic: String::new(),
             }
         }
     }
@@ -1491,7 +1494,7 @@ pub(crate) mod fake_ldap {
                         c.starttls_kat_mismatches.fetch_add(1, Ordering::SeqCst);
                     }
                     let rc = starttls_rc.unwrap_or(2);
-                    let resp = message(msgid, &enc(0x78, &ldap_result(rc)));
+                    let resp = message(msgid, &enc(0x78, &ldap_result(rc, "")));
                     s.write_all(&resp).await.ok()?;
                     s.flush().await.ok()?;
                     if rc == 0 {
@@ -1510,7 +1513,13 @@ pub(crate) mod fake_ldap {
                         std::future::pending::<()>().await;
                     }
                     let rc = bind_result_code(op_body, script);
-                    let resp = message(msgid, &enc(0x61, &ldap_result(rc)));
+                    let resp = message(
+                        msgid,
+                        &enc(
+                            0x61,
+                            &ldap_result(rc, if rc == 0 { "" } else { &script.diagnostic }),
+                        ),
+                    );
                     s.write_all(&resp).await.ok()?;
                     s.flush().await.ok()?;
                 }
@@ -1528,7 +1537,7 @@ pub(crate) mod fake_ldap {
                         &[enc(0x04, script.entry_dn.as_bytes()), enc(0x30, &attr)].concat(),
                     );
                     s.write_all(&message(msgid, &entry)).await.ok()?;
-                    let done = message(msgid, &enc(0x65, &ldap_result(0)));
+                    let done = message(msgid, &enc(0x65, &ldap_result(0, "")));
                     s.write_all(&done).await.ok()?;
                     s.flush().await.ok()?;
                 }
@@ -1642,8 +1651,9 @@ pub(crate) mod fake_ldap {
     }
 
     /// LDAPResult body: resultCode, empty matchedDN and diagnosticMessage.
-    fn ldap_result(rc: u8) -> Vec<u8> {
-        vec![0x0a, 0x01, rc, 0x04, 0x00, 0x04, 0x00]
+    fn ldap_result(rc: u8, diagnostic: &str) -> Vec<u8> {
+        let head = vec![0x0a, 0x01, rc, 0x04, 0x00];
+        [head, enc(0x04, diagnostic.as_bytes())].concat()
     }
 
     fn message(msgid: &[u8], op: &[u8]) -> Vec<u8> {
@@ -2969,6 +2979,87 @@ mod tests {
         assert!(out.contains("u\\r\\nFORGED-USER"));
         assert!(out.contains("x\\r\\nFORGED-DN"));
         assert!(!out.contains(&pw));
+    }
+
+    // CWE-117: the User-Name, the filter built from it and the directory's DN
+    // each stay inside one quoted field on the real authenticate() path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_fields_with_peer_or_directory_text_are_quoted() {
+        use crate::log_escape::test_support::{
+            assert_field_escaped_on, assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        let pw = test_password();
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.entry_dn = hostile_value("uid=x");
+        script.accounts = vec![(script.entry_dn.clone(), pw.clone())];
+        let (port, _counters) = fake_ldap::spawn(script).await;
+        let handler = LdapAuthHandler::new(cleartext_config(port)).unwrap();
+        let user = hostile_value("u");
+        let wrong = [pw.as_str(), "x"].concat();
+        let ((denied, accepted), log) = capture_logs(|| {
+            (
+                handler.authenticate(&user, &wrong),
+                handler.authenticate(&user, &pw),
+            )
+        });
+        assert!(!denied && accepted);
+        assert!(!log.contains(&pw), "the password is never logged");
+        for (message, field) in [
+            ("Searching for user in LDAP", "username"),
+            ("Searching for user in LDAP", "filter"),
+            ("Found user in LDAP", "username"),
+            ("Found user in LDAP", "dn"),
+            ("Creating LDAP connection for user authentication", "dn"),
+            ("Attempting user authentication", "dn"),
+            ("LDAP authentication successful", "dn"),
+            ("LDAP authentication failed", "dn"),
+            ("Authentication failed username=", "username"),
+        ] {
+            assert_field_escaped_on(&log, message, field);
+            assert_hostile_field_contained(&log, message, field);
+        }
+    }
+
+    // CWE-117: the diagnosticMessage of a refused service Bind stays inside
+    // the one quoted `error` field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_error_field_with_directory_diagnostic_is_quoted() {
+        use crate::log_escape::test_support::{
+            assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        let pw = test_password();
+        let mut script = Script::new(fake_ldap::Mode::None);
+        script.diagnostic = hostile_value("refused");
+        let (port, _counters) = fake_ldap::spawn(script).await;
+        let handler = LdapAuthHandler::new(LdapConfig {
+            bind_dn: Some("cn=svc,dc=example,dc=com".to_string()),
+            bind_password: Some(pw.clone().into()),
+            ..cleartext_config(port)
+        })
+        .unwrap();
+        let (accepted, log) = capture_logs(|| handler.authenticate("alice", &pw));
+        assert!(!accepted);
+        for message in [
+            "LDAP connection failed, trying next server",
+            "Failed to find user",
+        ] {
+            assert_hostile_field_contained(&log, message, "error");
+        }
+        assert!(!log.contains(&pw), "the password is never logged");
+    }
+
+    // CWE-117: as above, on the lines for no match and for several matches.
+    #[test]
+    fn unknown_user_log_quotes_username() {
+        use crate::log_escape::test_support::{
+            assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        let user = hostile_value("u");
+        let (result, log) = capture_logs(|| select_single_entry(Vec::<u32>::new(), &user));
+        assert!(result.is_err());
+        assert_hostile_field_contained(&log, "User not found in LDAP", "username");
+        let (_, log) = capture_logs(|| select_single_entry(vec![1u32, 2], &user));
+        assert_hostile_field_contained(&log, "Multiple users found in LDAP", "username");
     }
 
     // SEC-004 (NIST SP 800-53 SC-8 exception): with allow_cleartext_bind,
