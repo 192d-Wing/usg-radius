@@ -58,7 +58,7 @@ find_attr() {
 response_auth_ok() {
     local r=$1
     local want
-    want=$({ unhex "${r:0:8}$2${r:40}"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')
+    want=$({ unhex "${r:0:8}$2${r:40}"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')  # NOSONAR(S4790): RFC 2865 §3 / RFC 2866 §3 mandate MD5 for the Response Authenticator; interop test only
     [ "${r:8:32}" = "$want" ]
 }
 
@@ -69,7 +69,7 @@ accounting_request() {
     local zeroed
     zeroed=$(printf '04%02x%04x%s%s' "$1" $((20 + ${#2} / 2)) 00000000000000000000000000000000 "$2")
     local auth
-    auth=$({ unhex "$zeroed"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')
+    auth=$({ unhex "$zeroed"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')  # NOSONAR(S4790): RFC 2866 §3 mandates MD5 for the Accounting-Request Request Authenticator; interop test only
     printf '%s%s%s' "${zeroed:0:8}" "$auth" "$2"
 }
 
