@@ -1,7 +1,7 @@
 # Interop test: usg-radius as proxy and as EAP-TLS / EAP-TEAP home server
 # against FreeRADIUS 3.2 and eapol_test (wpa_supplicant 2.12), driven by
-# tests/interop/run.sh: assertions in the nas container (scenarios 1-17 and
-# 19-24) plus host-side checks (forged-CRL log, proxy probes, RadSec hop,
+# tests/interop/run.sh: assertions in the nas container (scenarios 1-17,
+# 19-24 and 31) plus host-side checks (forged-CRL log, proxy probes, RadSec hop,
 # EAP-TLS peer identity and anonymous-NAI decisions, EAP-TEAP identity
 # decisions, the unprivileged usg-home-teapcert); scenario 18, radius-server's
 # PostgreSQL TLS bridge against PostgreSQL 18 (TLS 1.3, ML-KEM-1024); scenarios

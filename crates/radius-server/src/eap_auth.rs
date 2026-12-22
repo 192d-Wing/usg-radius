@@ -1355,20 +1355,39 @@ impl EapAuthHandler {
             }
 
             Err(e) => {
-                // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: the in-handshake
-                // identity binding refused the certificate and rustls
-                // produced a fatal access_denied alert; deliver it before
-                // the EAP-Failure.
-                if let Some(alert) = tls_server.take_identity_reject_alert() {
-                    Self::log_identity_reject(
-                        session_id,
-                        tls_server.identity_reject_reason().unwrap_or("unknown"),
-                        username,
-                    );
-                    return self.reject_with_tls_alert(session_id, tls_server, alert, next_id);
+                let identity_reject = tls_server.identity_reject_reason();
+                if let Some(reason) = identity_reject {
+                    Self::log_identity_reject(session_id, reason, username);
+                } else {
+                    error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
                 }
-                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
-                AuthResult::Reject
+                // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: deliver the fatal alert
+                // rustls queued before the EAP-Failure. Without one (the
+                // peer sent the alert, or the EAP-TLS packet itself was
+                // invalid) reject at once.
+                let Some(alert) = tls_server.take_fatal_alert() else {
+                    return AuthResult::Reject;
+                };
+                tls_server.queue_outgoing_tls(alert, self.max_fragment_size);
+                let Some(frag) = tls_server.next_outgoing_fragment() else {
+                    error!(
+                        session_id,
+                        "continue_eap_tls: TLS alert produced no fragment"
+                    );
+                    return AuthResult::Reject;
+                };
+                // RFC 9190 Figure 6: the peer's next Response, whatever it
+                // holds, gets Access-Reject with EAP-Failure (the
+                // `is_aborted` check above). A larger alert goes out through
+                // the pending-fragment path. No keys exist.
+                let id = next_id();
+                debug!(
+                    session_id,
+                    identifier = id,
+                    alert = alert_log_value(identity_reject.is_some()),
+                    "continue_eap_tls: sent TLS alert before EAP-Failure"
+                );
+                Self::tls_challenge(session_id, frag, id)
             }
         }
     }
@@ -1389,38 +1408,6 @@ impl EapAuthHandler {
                 AuthResult::Reject
             }
         }
-    }
-
-    /// Send the TLS alert of an identity reject as an EAP-TLS Request
-    /// (RFC 9190 Figure 6): the peer's next Response, whatever it holds, gets
-    /// Access-Reject with EAP-Failure (the `is_aborted` check in
-    /// [`Self::continue_eap_tls`]). Larger alerts go out over several
-    /// Requests through the pending-fragment path. Any failure rejects at
-    /// once. No keys exist: the handshake never completed.
-    #[cfg(feature = "tls")]
-    fn reject_with_tls_alert(
-        &self,
-        session_id: &str,
-        tls_server: &mut EapTlsServer,
-        alert: Vec<u8>,
-        next_id: impl FnOnce() -> u8,
-    ) -> AuthResult {
-        tls_server.queue_outgoing_tls(alert, self.max_fragment_size);
-        let Some(frag) = tls_server.next_outgoing_fragment() else {
-            error!(
-                session_id,
-                "continue_eap_tls: TLS alert produced no fragment"
-            );
-            return AuthResult::Reject;
-        };
-        let id = next_id();
-        debug!(
-            session_id,
-            identifier = id,
-            alert = "access_denied",
-            "continue_eap_tls: sent TLS alert before EAP-Failure"
-        );
-        Self::tls_challenge(session_id, frag, id)
     }
 
     /// The one log line of an EAP-TLS identity reject: a static reason code
@@ -1734,6 +1721,17 @@ impl EapAuthHandler {
             }
         };
 
+        // 0) RFC 9930 §3.9.2: the Phase 1 handshake failed and its TLS alert
+        // has been delivered. Whatever the peer answers, unparsed, the
+        // conversation ends in EAP-Failure.
+        if teap_server.is_aborted() && !teap_server.has_pending_fragments() {
+            debug!(
+                session_id,
+                "continue_eap_teap: response after TLS alert; rejecting"
+            );
+            return AuthResult::Reject;
+        }
+
         let teap_packet = match TeapPacket::from_eap_data(&eap_response.data) {
             Ok(p) => p,
             Err(e) => {
@@ -1813,9 +1811,42 @@ impl EapAuthHandler {
 
             Err(e) => {
                 error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
-                AuthResult::Reject
+                // RFC 9930 §3.9.2: deliver the fatal alert rustls queued for
+                // a failed Phase 1 handshake before the EAP-Failure. Identity
+                // decisions are made in Phase 2 and never get here.
+                let Some(alert) = teap_server.take_fatal_alert() else {
+                    return AuthResult::Reject;
+                };
+                teap_server.queue_outgoing_tls(alert, self.max_fragment_size);
+                let Some(frag) = teap_server.next_outgoing_fragment() else {
+                    error!(
+                        session_id,
+                        "continue_eap_teap: TLS alert produced no fragment"
+                    );
+                    return AuthResult::Reject;
+                };
+                let id = next_id();
+                debug!(
+                    session_id,
+                    identifier = id,
+                    alert = alert_log_value(false),
+                    "continue_eap_teap: sent TLS alert before EAP-Failure"
+                );
+                make_challenge(frag, id).unwrap_or(AuthResult::Reject)
             }
         }
+    }
+}
+
+/// The `alert` field of the "sent TLS alert" debug line. rustls does not say
+/// which description it queued for its own errors (in TLS 1.3 the record is
+/// encrypted); the preceding "TLS processing error" line has the error.
+#[cfg(feature = "tls")]
+fn alert_log_value(identity_reject: bool) -> &'static str {
+    if identity_reject {
+        "access_denied"
+    } else {
+        "from_tls_stack"
     }
 }
 
@@ -2386,8 +2417,10 @@ mod eap_tls_mppe_tests {
         })
     }
     const SERVER_NAME: &str = "radius.test";
-    /// The debug line of an identity reject's TLS alert.
+    /// The debug line of a TLS alert sent before the EAP-Failure.
     const ALERT_SENT: &str = "continue_eap_tls: sent TLS alert before EAP-Failure";
+    /// The same line on EAP-TEAP Phase 1.
+    const TEAP_ALERT_SENT: &str = "continue_eap_teap: sent TLS alert before EAP-Failure";
     /// Every line carrying `message` (at least one) logs `username` in the
     /// quoted `?LogEscaped` form.
     fn assert_username_quoted(log: &str, message: &str) {
@@ -2416,14 +2449,19 @@ mod eap_tls_mppe_tests {
     /// Throwaway CA + CA-signed server certificate, written to PEM files the
     /// way `configure_tls` expects them.
     fn gen_pki() -> TestPki {
+        gen_pki_named("USG Test EAP CA")
+    }
+
+    /// [`gen_pki`] with the CA's CN. An untrusted CA needs a name of its
+    /// own: under a trusted CA's name its certificates fail on the signature
+    /// (decrypt_error) instead of the issuer (unknown_ca).
+    fn gen_pki_named(ca_cn: &str) -> TestPki {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "USG Test EAP CA");
+        ca_params.distinguished_name.push(DnType::CommonName, ca_cn);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = Issuer::from_params(&ca_params, &ca_key);
 
@@ -2524,6 +2562,35 @@ mod eap_tls_mppe_tests {
         assert!(err.contains("require_client_cert"), "{err}");
     }
 
+    /// Presents one certificate chain whatever CAs the server names, without
+    /// checking that the key belongs to it.
+    #[derive(Debug)]
+    struct Presents(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::client::ResolvesClientCert for Presents {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    fn presents(
+        chain: Vec<CertificateDer<'static>>,
+        key: &rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Arc<Presents> {
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(key).unwrap();
+        Arc::new(Presents(Arc::new(rustls::sign::CertifiedKey::new(
+            chain, key,
+        ))))
+    }
+
     /// Minimal in-memory EAP-TLS peer (RFC 5216 §2.1.1 flow, server-only
     /// authentication).
     struct Supplicant {
@@ -2535,6 +2602,14 @@ mod eap_tls_mppe_tests {
         /// The TLS alert the server sent, if any. Like wpa_supplicant's
         /// `eap_tls_failure`, the peer answers it with an empty ACK.
         received_alert: Option<rustls::AlertDescription>,
+        /// The last complete TLS message the server sent.
+        last_tls_message: Vec<u8>,
+        /// Largest EAP-TLS fragment this peer sends (RFC 5216 §2.1.5).
+        fragment_size: usize,
+        /// Fragments of the peer's current message not yet sent.
+        out_queue: std::collections::VecDeque<EapTlsPacket>,
+        /// Fragments sent with the M bit, each of which needs a server ACK.
+        fragments_sent: usize,
     }
 
     impl Supplicant {
@@ -2577,6 +2652,17 @@ mod eap_tls_mppe_tests {
             )>,
             versions: &[&'static rustls::SupportedProtocolVersion],
         ) -> Arc<ClientConfig> {
+            let resolver = client_auth.map(|(cert, key)| presents(vec![cert], &key));
+            Self::client_config_with(pki, resolver, versions)
+        }
+
+        /// [`Self::client_config`] with any client certificate resolver, so
+        /// a peer can present a chain, or a certificate it has no key for.
+        fn client_config_with(
+            pki: &TestPki,
+            client_auth: Option<Arc<Presents>>,
+            versions: &[&'static rustls::SupportedProtocolVersion],
+        ) -> Arc<ClientConfig> {
             let mut roots = RootCertStore::empty();
             roots.add(pki.ca_der.clone()).unwrap();
             // X25519 only: keeps the ClientHello within a single EAP-TLS
@@ -2590,7 +2676,7 @@ mod eap_tls_mppe_tests {
                 .unwrap()
                 .with_root_certificates(roots);
             let config = match client_auth {
-                Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
+                Some(resolver) => builder.with_client_cert_resolver(resolver),
                 None => builder.with_no_client_auth(),
             };
             Arc::new(config)
@@ -2605,6 +2691,10 @@ mod eap_tls_mppe_tests {
                 reassembly: Vec::new(),
                 app_data: Vec::new(),
                 received_alert: None,
+                last_tls_message: Vec::new(),
+                fragment_size: usize::MAX,
+                out_queue: Default::default(),
+                fragments_sent: 0,
             }
         }
 
@@ -2623,7 +2713,13 @@ mod eap_tls_mppe_tests {
             if pkt.flags.start() {
                 let client_hello = self.pending_tls();
                 assert!(!client_hello.is_empty());
-                return Self::tls_response(request.identifier, client_hello);
+                return self.send_message(request.identifier, client_hello);
+            }
+
+            // Server ACK of one of our fragments: send the next one.
+            if let Some(next) = self.out_queue.pop_front() {
+                assert!(pkt.tls_data.is_empty(), "server ACKs carry no data");
+                return self.send_fragment(request.identifier, &next);
             }
 
             self.reassembly.extend_from_slice(&pkt.tls_data);
@@ -2631,6 +2727,7 @@ mod eap_tls_mppe_tests {
                 return Self::ack(request.identifier);
             }
             let data = std::mem::take(&mut self.reassembly);
+            self.last_tls_message.clone_from(&data);
             self.conn.read_tls(&mut &data[..]).unwrap();
             match self.conn.process_new_packets() {
                 Ok(_) => {}
@@ -2653,8 +2750,24 @@ mod eap_tls_mppe_tests {
             if out.is_empty() {
                 Self::ack(request.identifier)
             } else {
-                Self::tls_response(request.identifier, out)
+                self.send_message(request.identifier, out)
             }
+        }
+
+        /// Send `data`, in fragments if it exceeds `fragment_size`.
+        fn send_message(&mut self, identifier: u8, data: Vec<u8>) -> EapPacket {
+            if data.len() <= self.fragment_size {
+                return Self::tls_response(identifier, data);
+            }
+            self.out_queue =
+                radius_proto::eap::eap_tls::fragment_tls_message(&data, self.fragment_size).into();
+            let first = self.out_queue.pop_front().expect("message has a fragment");
+            self.send_fragment(identifier, &first)
+        }
+
+        fn send_fragment(&mut self, identifier: u8, fragment: &EapTlsPacket) -> EapPacket {
+            self.fragments_sent += usize::from(fragment.flags.more_fragments());
+            fragment.to_eap_response(identifier)
         }
 
         fn tls_response(identifier: u8, data: Vec<u8>) -> EapPacket {
@@ -3943,21 +4056,447 @@ mod eap_tls_mppe_tests {
         );
     }
 
-    /// With a mandatory client certificate and none presented, rustls ends
-    /// the handshake itself (certificate_required). Only identity rejects
-    /// forward an alert, so this is a direct Reject.
+    // ---- TLS alert on failures rustls detects itself (RFC 5216 §2.1.3,
+    // RFC 9190 §2.1.4, RFC 9930 §3.9.2) ----
+
+    /// A client verifier that accepts what `inner` accepts and then reports
+    /// the certificate as revoked, as the CRL/OCSP verifier does.
+    #[derive(Debug)]
+    struct EverythingRevoked(Arc<dyn rustls::server::danger::ClientCertVerifier>);
+
+    impl rustls::server::danger::ClientCertVerifier for EverythingRevoked {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            self.0.root_hint_subjects()
+        }
+
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            self.0.verify_client_cert(end_entity, intermediates, now)?;
+            Err(rustls::CertificateError::Revoked.into())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    /// The handshake failures rustls detects, beyond identity rejects.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TlsFailure {
+        UntrustedCert,
+        RevokedCert,
+        NoCert,
+        /// CertificateVerify signed with a key that is not the certificate's.
+        BadCertificateVerify,
+    }
+
+    impl TlsFailure {
+        const ALL: [Self; 4] = [
+            Self::UntrustedCert,
+            Self::RevokedCert,
+            Self::NoCert,
+            Self::BadCertificateVerify,
+        ];
+
+        /// RFC 8446 §6.2 / RFC 5246 §7.2.2 description for this failure.
+        fn alert(self) -> AlertDescription {
+            match self {
+                Self::UntrustedCert => AlertDescription::UnknownCA,
+                Self::RevokedCert => AlertDescription::CertificateRevoked,
+                Self::NoCert => AlertDescription::CertificateRequired,
+                Self::BadCertificateVerify => AlertDescription::DecryptError,
+            }
+        }
+
+        /// The configuration of a peer that fails this way. Its certificate
+        /// always names `user`, so the identity binding is never the cause.
+        fn peer_config(
+            self,
+            pki: &TestPki,
+            user: &str,
+            versions: &[&'static rustls::SupportedProtocolVersion],
+        ) -> Arc<ClientConfig> {
+            let issue =
+                |from: &TestPki| client_cert(from, "usg failing device", vec![email_san(user)]);
+            let resolver = match self {
+                Self::UntrustedCert => {
+                    let (cert, key) = issue(&gen_pki_named("USG Rogue CA"));
+                    Some(presents(vec![cert], &key))
+                }
+                Self::RevokedCert => {
+                    let (cert, key) = issue(pki);
+                    Some(presents(vec![cert], &key))
+                }
+                Self::NoCert => None,
+                Self::BadCertificateVerify => {
+                    let (cert, _) = issue(pki);
+                    let (_, other_key) = issue(pki);
+                    Some(presents(vec![cert], &other_key))
+                }
+            };
+            Supplicant::client_config_with(pki, resolver, versions)
+        }
+
+        /// The verifier of the server this failure is tested against.
+        fn verifier(self, pki: &TestPki) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let webpki =
+                radius_proto::eap::eap_tls::build_client_cert_verifier(&pki.ca_path).unwrap();
+            if self == Self::RevokedCert {
+                Arc::new(EverythingRevoked(webpki))
+            } else {
+                webpki
+            }
+        }
+
+        fn tls_handler(self, pki: &TestPki) -> EapAuthHandler {
+            let template = EapTlsConfigTemplate::new(
+                &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+                Some(self.verifier(pki)),
+            )
+            .unwrap();
+            let mut handler = EapAuthHandler::new(Arc::new(SimpleAuthHandler::new()));
+            handler.configure_tls_with_template("", Arc::new(template), true);
+            handler
+        }
+
+        fn teap_handler(self, pki: &TestPki, user: &str) -> EapAuthHandler {
+            let config = radius_proto::eap::eap_tls::build_server_config_with_client_verifier(
+                &TlsCertificateConfig::simple(pki.cert_path.clone(), pki.key_path.clone()),
+                Some(self.verifier(pki)),
+            )
+            .unwrap();
+            let mut inner = SimpleAuthHandler::new();
+            inner.add_user(user, teap_password());
+            let mut handler = EapAuthHandler::new(Arc::new(inner));
+            handler.configure_teap_with_client_auth("", Arc::new(config), true);
+            handler
+        }
+    }
+
+    const BOTH_TLS_VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
+        [&rustls::version::TLS13, &rustls::version::TLS12];
+
+    /// Run an EAP-TLS conversation that must end in `expected` before the
+    /// EAP-Failure: one alert, the peer's ACK, Reject, nothing released.
+    fn assert_eap_tls_alert_then_reject(
+        handler: &EapAuthHandler,
+        peer: &mut Supplicant,
+        user: &str,
+        expected: AlertDescription,
+        case: &str,
+    ) {
+        let (result, log) = capture_logs(|| {
+            let point = drive_to_alert(handler, peer, user);
+            assert_eq!(handler.active_session_count(), 1, "{case}");
+            let ack = Supplicant::ack(point.eap_identifier);
+            answer_alert(handler, &point, user, &ack)
+        });
+        assert_eq!(result, AuthResult::Reject, "{case}");
+        assert_eq!(peer.received_alert, Some(expected), "{case}");
+        assert!(peer.app_data.is_empty(), "no commitment: {case}");
+        let sent = lines_with(&log, ALERT_SENT);
+        assert_eq!(sent.len(), 1, "{case}");
+        assert!(sent[0].contains("from_tls_stack"), "{case}");
+        assert_eq!(lines_with(&log, "TLS processing error").len(), 1, "{case}");
+        assert!(
+            lines_with(&log, "peer identity verification failed").is_empty(),
+            "not an identity reject: {case}"
+        );
+        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+        assert_eq!(handler.active_session_count(), 0, "released: {case}");
+    }
+
+    /// Every failure rustls detects from the client's second flight sends
+    /// its alert before the EAP-Failure, over TLS 1.3 (encrypted) and
+    /// TLS 1.2 (plaintext).
     #[test]
-    fn eap_tls_certless_peer_with_mandatory_verifier_gets_no_forwarded_alert() {
+    fn eap_tls_handshake_failures_send_their_alert_then_reject() {
+        for failure in TlsFailure::ALL {
+            for version in BOTH_TLS_VERSIONS {
+                let pki = gen_pki();
+                let handler = failure.tls_handler(&pki);
+                let user = user_identity("failing");
+                let mut peer =
+                    Supplicant::from_config(failure.peer_config(&pki, &user, &[version]));
+                assert_eap_tls_alert_then_reject(
+                    &handler,
+                    &mut peer,
+                    &user,
+                    failure.alert(),
+                    &format!("{failure:?} {:?}", version.version),
+                );
+            }
+        }
+    }
+
+    /// After an alert rustls chose, as after an identity reject, a valid
+    /// restart or a Nak cannot revive the conversation.
+    #[test]
+    fn eap_tls_restart_after_stack_alert_rejects() {
+        let pki = gen_pki();
+        let failure = TlsFailure::UntrustedCert;
+        let handler = failure.tls_handler(&pki);
+        let user = user_identity("restart");
+        let (cert, key) = client_cert(&pki, "usg good device", vec![email_san(&user)]);
+        let good = Supplicant::client_config(&pki, Some((cert, key)), &[&rustls::version::TLS13]);
+        for nak in [false, true] {
+            let config = failure.peer_config(&pki, &user, &[&rustls::version::TLS13]);
+            let mut peer = Supplicant::from_config(config);
+            let point = drive_to_alert(&handler, &mut peer, &user);
+            let answer = if nak {
+                EapPacket::new(
+                    EapCode::Response,
+                    point.eap_identifier,
+                    Some(EapType::Nak),
+                    vec![EapType::Tls.as_u8()],
+                )
+            } else {
+                let hello = Supplicant::from_config(Arc::clone(&good)).pending_tls();
+                Supplicant::tls_response(point.eap_identifier, hello)
+            };
+            assert_eq!(
+                answer_alert(&handler, &point, &user, &answer),
+                AuthResult::Reject,
+                "nak: {nak}"
+            );
+            assert_eq!(handler.active_session_count(), 0);
+        }
+    }
+
+    /// A ClientHello rustls refuses (only RSA suites offered to a server
+    /// with an ECDSA certificate) is answered with the plaintext alert
+    /// handshake_failure(40), RFC 5246 §7.2, although no server flight was
+    /// ever sent. The octets are written from the RFC, not from rustls.
+    #[test]
+    fn eap_tls_refused_client_hello_sends_plaintext_alert() {
         let pki = gen_pki();
         let handler = client_auth_handler(&pki);
-        let mut peer = Supplicant::new(&pki);
+        let user = user_identity("refusedhello");
+        let mut roots = RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: vec![
+                rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut peer = Supplicant::from_config(Arc::new(config));
+        assert_eap_tls_alert_then_reject(
+            &handler,
+            &mut peer,
+            &user,
+            AlertDescription::HandshakeFailure,
+            "refused ClientHello",
+        );
+        assert_eq!(
+            peer.last_tls_message,
+            [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
+        );
+    }
 
-        let (result, log) =
-            capture_logs(|| run_eap_tls_as(&handler, &mut peer, &user_identity("nocert")));
-        assert_eq!(result, AuthResult::Reject);
-        assert_eq!(peer.received_alert, None);
-        assert!(lines_with(&log, ALERT_SENT).is_empty());
-        assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
+    /// RFC 5216 §2.1.5: the alert follows a client Certificate flight that
+    /// arrived in several fragments.
+    #[test]
+    fn eap_tls_alert_after_fragmented_client_flight() {
+        for version in BOTH_TLS_VERSIONS {
+            let pki = gen_pki();
+            let failure = TlsFailure::UntrustedCert;
+            let handler = failure.tls_handler(&pki);
+            let user = user_identity("fragmented");
+            let mut peer = Supplicant::from_config(failure.peer_config(&pki, &user, &[version]));
+            peer.fragment_size = 200;
+            assert_eap_tls_alert_then_reject(
+                &handler,
+                &mut peer,
+                &user,
+                failure.alert(),
+                "fragmented flight",
+            );
+            assert!(peer.fragments_sent >= 3, "{}", peer.fragments_sent);
+        }
+    }
+
+    /// A chain that makes the client flight larger than the 4096 octets
+    /// rustls takes per read: accepted when it is trusted, answered with the
+    /// alert when it is not.
+    #[test]
+    fn eap_tls_client_flight_over_4096_octets() {
+        for version in BOTH_TLS_VERSIONS {
+            let pki = gen_pki();
+            let rogue = gen_pki_named("USG Rogue CA");
+            let user = user_identity("longchain");
+            let long_chain = |issuer: &TestPki| {
+                let (cert, key) = client_cert(issuer, "usg chain device", vec![email_san(&user)]);
+                let mut chain = vec![cert];
+                chain.extend((0..12).map(|_| client_cert(issuer, "filler", vec![]).0));
+                assert!(chain.iter().map(|c| c.len()).sum::<usize>() > 4096);
+                Supplicant::client_config_with(&pki, Some(presents(chain, &key)), &[version])
+            };
+            let handler = TlsFailure::UntrustedCert.tls_handler(&pki);
+
+            let mut good = Supplicant::from_config(long_chain(&pki));
+            good.fragment_size = 1000;
+            let AuthResult::Accept { msk, .. } = run_eap_tls_as(&handler, &mut good, &user) else {
+                panic!("expected Access-Accept for a trusted long chain");
+            };
+            let peer_msk = if *version == rustls::version::TLS13 {
+                good.msk()
+            } else {
+                good.msk_tls12()
+            };
+            assert!(msk.expect("MSK on Accept") == peer_msk, "the MSKs differ");
+
+            let mut bad = Supplicant::from_config(long_chain(&rogue));
+            bad.fragment_size = 1000;
+            assert_eap_tls_alert_then_reject(
+                &handler,
+                &mut bad,
+                &user,
+                AlertDescription::UnknownCA,
+                "untrusted long chain",
+            );
+        }
+    }
+
+    /// A peer that never answers the alert is bounded by the idle timeout,
+    /// and its late answer does not revive the conversation.
+    #[test]
+    fn eap_tls_unanswered_alert_is_reaped() {
+        let pki = gen_pki();
+        let failure = TlsFailure::UntrustedCert;
+        let handler = failure.tls_handler(&pki);
+        let user = user_identity("silent");
+        let config = failure.peer_config(&pki, &user, &[&rustls::version::TLS13]);
+        let mut peer = Supplicant::from_config(config);
+        let point = drive_to_alert(&handler, &mut peer, &user);
+        assert_eq!(handler.active_session_count(), 1);
+
+        let (idle, _) = handler.session_limits();
+        assert_eq!(
+            handler.reap_idle_at(EapAuthHandler::now_secs() + idle + 2),
+            1
+        );
+        assert_eq!(handler.active_session_count(), 0);
+        let late = Supplicant::ack(point.eap_identifier);
+        assert_eq!(
+            answer_alert(&handler, &point, &user, &late),
+            AuthResult::Reject
+        );
+    }
+
+    /// RFC 9930 §3.9.2: a failed Phase 1 handshake sends the same alerts in
+    /// an EAP-TEAP Request; Phase 2 never starts and no key is released.
+    #[test]
+    fn eap_teap_phase1_failures_send_their_alert_then_reject() {
+        for failure in TlsFailure::ALL {
+            for version in BOTH_TLS_VERSIONS {
+                let case = format!("{failure:?} {:?}", version.version);
+                let pki = gen_pki();
+                let user = user_identity("teapfailing");
+                let handler = failure.teap_handler(&pki, &user);
+                // Fragmented client flights, RFC 9930 §3.3.
+                let mut peer =
+                    TeapPeer::from_config(failure.peer_config(&pki, &user, &[version]), 200);
+                peer.inner_username = Some(user.clone());
+
+                let ((result, _), log) = capture_logs(|| run_teap_as(&handler, &mut peer, &user));
+                assert_eq!(result, AuthResult::Reject, "{case}");
+                assert_eq!(peer.received_alert, Some(failure.alert()), "{case}");
+                assert_eq!(peer.server_result, None, "no Phase 2: {case}");
+                let sent = lines_with(&log, TEAP_ALERT_SENT);
+                assert_eq!(sent.len(), 1, "{case}");
+                assert!(sent[0].contains("from_tls_stack"), "{case}");
+                assert_eq!(
+                    lines_with(&log, "continue_eap_teap: response after TLS alert").len(),
+                    1,
+                    "{case}"
+                );
+                assert!(!log.contains("MSK emitted"), "{case}");
+                assert_eq!(handler.active_session_count(), 0, "released: {case}");
+            }
+        }
+    }
+
+    /// The Phase 1 alert at the smallest fragment size, then an unparsable
+    /// answer: still Reject.
+    #[test]
+    fn eap_teap_phase1_alert_fragments_and_any_answer_rejects() {
+        let pki = gen_pki();
+        let failure = TlsFailure::UntrustedCert;
+        let user = user_identity("teapmtu");
+        let mut handler = failure.teap_handler(&pki, &user);
+        handler.set_max_fragment_size(16);
+        let config = failure.peer_config(&pki, &user, &[&rustls::version::TLS13]);
+        let mut peer = TeapPeer::from_config(config, 4096);
+
+        let mut request = access_request_from_nas(
+            1,
+            &EapPacket::identity_response(1, &user),
+            None,
+            &user,
+            "test-nas",
+            None,
+        );
+        for _ in 0..512 {
+            let AuthResult::Challenge {
+                state, attributes, ..
+            } = handler.authenticate_request(&request, secret())
+            else {
+                panic!("conversation ended before a TLS alert");
+            };
+            let challenge = packet_with(Code::AccessChallenge, request.identifier, attributes);
+            let eap_request = eap_from_radius_packet(&challenge).unwrap().unwrap();
+            let mut eap_response = peer.respond(&eap_request);
+            let done = peer.received_alert.is_some();
+            if done {
+                eap_response.data = Vec::new();
+            }
+            request = access_request_from_nas(
+                request.identifier.wrapping_add(1),
+                &eap_response,
+                Some(&state),
+                &user,
+                "test-nas",
+                None,
+            );
+            if done {
+                break;
+            }
+        }
+        assert_eq!(peer.received_alert, Some(AlertDescription::UnknownCA));
+        assert_eq!(
+            handler.authenticate_request(&request, secret()),
+            AuthResult::Reject
+        );
+        assert_eq!(handler.active_session_count(), 0);
     }
 
     /// A library registration from a raw `ServerConfig` has no verifier to
@@ -4811,6 +5350,8 @@ mod eap_tls_mppe_tests {
         server_result: Option<TeapResult>,
         /// Basic-Password-Auth username the peer sends (`None` = TEAP_USER).
         inner_username: Option<String>,
+        /// The TLS alert the server sent, if any; answered with an empty ACK.
+        received_alert: Option<AlertDescription>,
     }
 
     impl TeapPeer {
@@ -4835,23 +5376,15 @@ mod eap_tls_mppe_tests {
                 rustls::pki_types::PrivateKeyDer<'static>,
             )>,
         ) -> Self {
-            let mut roots = RootCertStore::empty();
-            roots.add(pki.ca_der.clone()).unwrap();
-            let provider = rustls::crypto::CryptoProvider {
-                kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
-                ..rustls::crypto::aws_lc_rs::default_provider()
-            };
-            let builder = ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots);
-            let config = match client_auth {
-                Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
-                None => builder.with_no_client_auth(),
-            };
+            Self::from_config(
+                Supplicant::client_config(pki, client_auth, rustls::DEFAULT_VERSIONS),
+                fragment_size,
+            )
+        }
+
+        fn from_config(config: Arc<ClientConfig>, fragment_size: usize) -> Self {
             let conn =
-                ClientConnection::new(Arc::new(config), ServerName::try_from(SERVER_NAME).unwrap())
-                    .unwrap();
+                ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap();
             TeapPeer {
                 conn,
                 fragment_size,
@@ -4867,6 +5400,7 @@ mod eap_tls_mppe_tests {
                 answer_password_request_with_identity_type: false,
                 server_result: None,
                 inner_username: None,
+                received_alert: None,
             }
         }
 
@@ -5069,7 +5603,14 @@ mod eap_tls_mppe_tests {
             }
             let data = std::mem::take(&mut self.reassembly);
             self.conn.read_tls(&mut &data[..]).unwrap();
-            self.conn.process_new_packets().unwrap();
+            match self.conn.process_new_packets() {
+                Ok(_) => {}
+                Err(rustls::Error::AlertReceived(alert)) => {
+                    self.received_alert = Some(alert);
+                    return Self::ack(request.identifier);
+                }
+                Err(e) => panic!("peer TLS error: {e}"),
+            }
             if !self.conn.is_handshaking() {
                 self.handshake_done = true;
             }

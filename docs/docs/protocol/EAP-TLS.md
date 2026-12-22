@@ -349,7 +349,7 @@ is the only one a resumed session gets.
 - Domains compare case-insensitively, but the User-Name is passed to attribute lookup, policy, accounting and backends exactly as the NAS sent it. If a backend is keyed by User-Name, compare case-insensitively there (for example `lower(username) = lower($1)`).
 - A proxy in front of this server that rewrites or strips the realm makes the match fail.
 - Every CA in `eap.tls.ca_path` can assert any identity. Name constraints do not limit the CN fallback, and a CA constrained only to DNS names can still issue rfc822Name or UPN entries. Put only CAs you trust for every user in the bundle.
-- A resumed TLS 1.3 session is checked again against the original certificate (tested for TLS 1.3 only), but a reject then gets no TLS alert. Revocation is not re-checked on resumption.
+- A resumed TLS 1.3 session is checked again against the original certificate (tested for TLS 1.3 only), but a reject then gets no TLS alert. Revocation and expiry are not re-checked on resumption, and the server sets no age limit: a session can be resumed until it leaves the in-memory cache or the server restarts.
 
 ### Anonymous outer identity (RFC 9190 §2.1.8)
 
@@ -401,6 +401,9 @@ The certificate for this supplicant needs `subjectAltName = email:alice@example.
 
 ### TLS alert on an identity reject
 
+This section covers the identity check. For every other failed handshake see
+[TLS alert on other handshake failures](#tls-alert-on-other-handshake-failures).
+
 *(unreleased)* When the identity check rejects a full handshake, TLS 1.3 or
 TLS 1.2, named or anonymous, the server ends the handshake with a fatal
 `access_denied` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4 and Figure 6):
@@ -438,15 +441,13 @@ Limits:
 - A resumed session is checked only after the handshake, so its reject gets
   Access-Reject + EAP-Failure with no alert. For TLS 1.3 this deviates from the
   RFC 9190 §2.1.4 MUST; rustls calls no verifier on resumption.
-- Alerts for failures rustls detects itself (untrusted, revoked or missing
-  client certificate, bad CertificateVerify) are not forwarded. The peer gets
-  EAP-Failure without an alert, as before.
 - The reject happens on the Certificate message, before CertificateVerify
   proves that the peer holds the private key. A logged identity reject
   therefore does not show that the certificate's holder took part. And a peer
-  or NAS that sends someone's public certificate with a non-matching User-Name can
-  tell from the reply (Access-Challenge with the alert, or Access-Reject)
-  whether the certificate is trusted and unrevoked.
+  that sends someone's public certificate with a non-matching User-Name can
+  tell from the alert description (`access_denied`, or `unknown_ca`,
+  `certificate_revoked`, ...) whether the certificate is trusted and
+  unrevoked. Under TLS 1.2 the alert is in clear, so the NAS sees it too.
 - Library callers that register a ready-made `ServerConfig`
   (`configure_tls_with_server_config`, `configure_tls_with_client_auth`) get
   the post-handshake check only, with no alert.
@@ -458,6 +459,36 @@ Limits:
 - EAP-TEAP sends no alert on its identity rejects. They are Phase 2 decisions
   and end with the protected Result=Failure (RFC 9930 §3.6.6), which looks the
   same as a wrong password.
+
+### TLS alert on other handshake failures
+
+*(unreleased)* When the TLS stack itself refuses a full handshake, the server
+sends the fatal alert rustls queued, in the same exchange as above: the alert
+in an EAP-TLS Request, one Response of any kind, then Access-Reject with
+EAP-Failure.
+
+| Failure | Alert |
+|---------|-------|
+| Certificate from a CA not in `ca_path` | `unknown_ca` (48) |
+| Certificate revoked | `certificate_revoked` (44) |
+| Revocation status undeterminable, `on_error` `fail_closed` | `certificate_unknown` (46) |
+| No certificate although `require_client_cert` is on | `certificate_required` (116) |
+| CertificateVerify signature wrong | `decrypt_error` (51) |
+| No common TLS version, cipher suite or group | `handshake_failure` (40) or `protocol_version` (70) |
+
+- The alert is encrypted when TLS 1.3 keys exist; a refused ClientHello and
+  every TLS 1.2 failure before ChangeCipherSpec get a plaintext record.
+- No alert is sent when the peer sent the fatal alert itself (for example
+  because it does not trust the server certificate), or when the EAP-TLS packet
+  is invalid before TLS sees it. Those get Access-Reject at once.
+- A peer that never answers the alert is dropped by the EAP session's idle
+  timeout.
+- The server logs `continue_eap_tls: TLS processing error` with the cause at
+  error level, and `sent TLS alert before EAP-Failure` with
+  `alert="from_tls_stack"` at debug level (`alert="access_denied"` for an
+  identity reject).
+- EAP-TEAP does the same for a failed Phase 1 handshake (RFC 9930 §3.9.2). TLS
+  errors in Phase 2 send no alert.
 
 ### Reason codes
 

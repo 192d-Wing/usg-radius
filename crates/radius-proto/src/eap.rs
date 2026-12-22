@@ -1695,6 +1695,73 @@ pub mod eap_tls {
         Some(out)
     }
 
+    /// Whether `records` is a sequence of whole TLS records that ends with an
+    /// alert, so that output rustls queued before an error it raised without
+    /// an alert (the peer's own fatal alert, for example) is never forwarded
+    /// as if it were one.
+    ///
+    /// A plaintext or TLS 1.2 alert has record type alert(21) (RFC 5246
+    /// §6.2.1). A protected TLS 1.3 record always has the outer type
+    /// application_data(23), so there the alert is recognised by its length:
+    /// 2 octets of alert, 1 of inner content type and the 16-octet AEAD tag
+    /// of every TLS 1.3 suite (RFC 8446 §5.2). Nothing else this server
+    /// queues has a 2-octet body.
+    #[cfg(feature = "tls")]
+    fn ends_with_alert(mut records: &[u8]) -> bool {
+        const HEADER_LEN: usize = 5;
+        const ALERT: u8 = 21;
+        const APPLICATION_DATA: u8 = 23;
+        const TLS13_ALERT_LEN: usize = 2 + 1 + 16;
+
+        let mut last_is_alert = false;
+        while !records.is_empty() {
+            let Some((&[content_type, _, _, hi, lo], rest)) =
+                records.split_first_chunk::<HEADER_LEN>()
+            else {
+                return false;
+            };
+            let len = usize::from(u16::from_be_bytes([hi, lo]));
+            let Some(rest) = rest.get(len..) else {
+                return false;
+            };
+            last_is_alert = content_type == ALERT
+                || (content_type == APPLICATION_DATA && len == TLS13_ALERT_LEN);
+            records = rest;
+        }
+        last_is_alert
+    }
+
+    #[cfg(all(test, feature = "tls"))]
+    mod alert_record_tests {
+        use super::ends_with_alert;
+
+        fn record(content_type: u8, len: u8) -> Vec<u8> {
+            let mut record = vec![content_type, 3, 3, 0, len];
+            record.resize(5 + usize::from(len), 0);
+            record
+        }
+
+        /// RFC 5246 §6.2.1 record types: only a final alert record counts.
+        #[test]
+        fn only_a_final_whole_alert_record_counts() {
+            let (handshake, plain) = (record(22, 40), record(21, 2));
+            let (tls12_encrypted, tls13_encrypted) = (record(21, 26), record(23, 19));
+            assert!(ends_with_alert(&plain));
+            assert!(ends_with_alert(&tls12_encrypted));
+            assert!(ends_with_alert(&tls13_encrypted));
+            assert!(ends_with_alert(&[&handshake[..], &plain].concat()));
+
+            assert!(!ends_with_alert(&[]));
+            assert!(!ends_with_alert(&handshake));
+            assert!(!ends_with_alert(&record(23, 18)));
+            assert!(!ends_with_alert(&record(23, 20)));
+            assert!(!ends_with_alert(&[&plain[..], &handshake].concat()));
+            for cut in 1..plain.len() {
+                assert!(!ends_with_alert(&plain[..cut]), "cut at {cut}");
+            }
+        }
+    }
+
     /// EAP Type-Code of EAP-TLS (RFC 5216): the exporter context octet
     /// RFC 9190 §2.3 / §2.5 prescribe for TLS 1.3 key and Session-Id derivation.
     pub const EAP_TLS_TYPE_CODE: u8 = 13;
@@ -1735,9 +1802,9 @@ pub mod eap_tls {
         /// The TLS handshake failed: the connection is gone, and nothing
         /// (keys, commitment, Session-Id) can be produced any more.
         aborted: bool,
-        /// The fatal `access_denied` alert rustls queued when the identity
-        /// binding refused the certificate, until the caller takes it.
-        identity_reject_alert: Option<Vec<u8>>,
+        /// The output ending in the fatal alert rustls queued when the
+        /// handshake failed, until the caller takes it.
+        fatal_alert: Option<Vec<u8>>,
     }
 
     #[cfg(feature = "tls")]
@@ -1754,7 +1821,7 @@ pub mod eap_tls {
                 authorized_identity: None,
                 binding_verifier: None,
                 aborted: false,
-                identity_reject_alert: None,
+                fatal_alert: None,
             }
         }
 
@@ -1763,7 +1830,7 @@ pub mod eap_tls {
         /// checks the chain, then [`TlsIdentityBindingVerifier`] applies the
         /// rule, and a mismatch ends the handshake with a fatal
         /// `access_denied` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4), which
-        /// [`Self::take_identity_reject_alert`] returns.
+        /// [`Self::take_fatal_alert`] returns.
         ///
         /// Without a client verifier in `template` this is
         /// [`Self::new`] over [`EapTlsConfigTemplate::base`]: no certificate
@@ -1865,22 +1932,38 @@ pub mod eap_tls {
             // Get or create connection
             let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
 
-            // Feed TLS data to rustls
-            conn.read_tls(&mut std::io::Cursor::new(&tls_data))
-                .map_err(|e| EapError::TlsError(format!("Failed to read TLS: {}", e)))?;
+            // Feed the whole message to rustls, which takes at most 4096
+            // octets per `read_tls` call: a longer client flight (a
+            // certificate chain) needs several.
+            let mut unread = tls_data.as_slice();
+            loop {
+                let read = conn
+                    .read_tls(&mut unread)
+                    .map_err(|e| EapError::TlsError(format!("Failed to read TLS: {}", e)))?;
 
-            // The identity verifier needs the negotiated version (RFC 9190
-            // §2.1.8); the client's Certificate always arrives at least one
-            // round after the ServerHello, so it is known by then.
-            if let Some(verifier) = &self.binding_verifier {
-                verifier.note_version(conn.protocol_version());
-            }
+                // The identity verifier needs the negotiated version (RFC
+                // 9190 §2.1.8); the client's Certificate always arrives at
+                // least one round after the ServerHello, so it is known by
+                // then.
+                if let Some(verifier) = &self.binding_verifier {
+                    verifier.note_version(conn.protocol_version());
+                }
 
-            // Process TLS messages
-            if let Err(e) = conn.process_new_packets() {
-                let alert = drain_tls(conn);
-                self.abort(alert);
-                return Err(EapError::TlsError(format!("TLS processing error: {}", e)));
+                // Process TLS messages
+                if let Err(e) = conn.process_new_packets() {
+                    let alert = drain_tls(conn);
+                    self.abort(alert);
+                    return Err(EapError::TlsError(format!("TLS processing error: {}", e)));
+                }
+                if unread.is_empty() {
+                    break;
+                }
+                if read == 0 {
+                    // rustls reads nothing after a close_notify.
+                    return Err(EapError::TlsError(
+                        "TLS data after the end of the connection".to_string(),
+                    ));
+                }
             }
 
             // Update handshake state
@@ -1903,15 +1986,13 @@ pub mod eap_tls {
         }
 
         /// End the conversation after a TLS error: drop the connection, and
-        /// keep the alert rustls queued only when the identity binding
-        /// caused the error (other handshake failures forward no alert).
-        fn abort(&mut self, alert: Option<Vec<u8>>) {
+        /// keep what rustls queued if it ends in a fatal alert.
+        fn abort(&mut self, queued: Option<Vec<u8>>) {
             self.connection = None;
             self.aborted = true;
             self.commitment_sent = false;
             self.authorized_identity = None;
-            let identity_reject = self.identity_reject_reason().is_some();
-            self.identity_reject_alert = alert.filter(|a| identity_reject && !a.is_empty());
+            self.fatal_alert = queued.filter(|q| ends_with_alert(q));
         }
 
         /// Whether the TLS handshake failed. An aborted conversation has no
@@ -1921,14 +2002,25 @@ pub mod eap_tls {
             self.aborted
         }
 
-        /// The TLS record carrying the fatal `access_denied` alert rustls
-        /// produced when the in-handshake identity binding refused the
-        /// certificate (RFC 5216 §2.1.3, RFC 9190 §2.1.4), at most once.
-        /// TLS 1.3: one encrypted record (outer type application_data);
-        /// TLS 1.2: the plaintext alert record. `None` for every other
-        /// failure.
-        pub fn take_identity_reject_alert(&mut self) -> Option<Vec<u8>> {
-            self.identity_reject_alert.take()
+        /// The TLS record carrying the fatal alert rustls produced when the
+        /// handshake failed (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930
+        /// §3.9.2), at most once: `access_denied` when the in-handshake
+        /// identity binding refused the certificate
+        /// ([`Self::identity_reject_reason`] is then set), otherwise the
+        /// alert rustls chose for the error (`unknown_ca`,
+        /// `certificate_revoked`, `certificate_required`, `decrypt_error`,
+        /// `protocol_version` and so on).
+        ///
+        /// Once handshake keys are in use in TLS 1.3 it is an encrypted
+        /// record (outer type application_data), before that and in TLS 1.2
+        /// a plaintext alert record. Server handshake records queued in the
+        /// same round precede it. `None` when rustls sent no alert: the
+        /// failure was the peer's own fatal alert, or not a TLS error.
+        ///
+        /// The conversation is already aborted ([`Self::is_aborted`]); the
+        /// caller sends this and then rejects, whatever the peer answers.
+        pub fn take_fatal_alert(&mut self) -> Option<Vec<u8>> {
+            self.fatal_alert.take()
         }
 
         /// The static reason code with which the in-handshake identity

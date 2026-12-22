@@ -66,15 +66,23 @@ Follow-ups:
   - A TLS alert on identity rejects of **resumed** sessions (RFC 9190 §2.1.4
     MUST for TLS 1.3; RFC 5216 §2.1.3 SHOULD for TLS 1.2). rustls calls no
     verifier on resumption and cannot send a fatal alert on an established
-    connection, so this needs a rustls API or disabling resumption for
-    EAP-TLS. Re-checking revocation on resumption belongs here too
-  - Forward the alerts rustls itself queues on a failed handshake (unknown
-    CA, `certificate_revoked`, `certificate_required`, bad CertificateVerify)
-    for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190 §2.1.4, RFC 9930 §3.9.2).
-    This would also remove the trusted-versus-untrusted certificate
-    difference a NAS can observe today
-  - Tests of the alert through the proxy and after a client Certificate
-    flight that arrived in several fragments; neither path is tested today
+    connection. Revocation and expiry are not re-checked on resumption
+    either, and rustls sets no age limit, so a revoked certificate can keep
+    resuming until eviction or a restart. **Decision needed.** Options:
+    (a) disable resumption for EAP-TLS: a few lines, closes all of it, costs
+    a full handshake and revocation check per re-authentication and departs
+    from an RFC 9190 §2.1.3 RECOMMENDED; (b) re-run the certificate verifier
+    after a resumed handshake: closes revocation and expiry, still no alert;
+    (c) a session store that re-verifies the stored chain and identity before
+    it offers a session, and otherwise forces a full handshake: closes all
+    of it and keeps resumption, but is new security-sensitive code.
+    Recommended: (a) now, (c) if re-authentication load calls for it
+  - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
+    **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
+    §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a
+    fragmented client flight (interop scenarios 31a–31e)
+  - The alert of a TLS-layer error in EAP-TEAP Phase 2 (RFC 9930 §3.9.2
+    SHOULD); today it ends with EAP-Failure and no alert
   - Optionally, library registrations through a caller-built
     `ServerConfig` (`configure_tls_with_server_config`,
     `configure_tls_with_client_auth`) get no in-handshake check and no alert;
@@ -143,7 +151,7 @@ digest). PostgreSQL records are append-only for the server's role (NIST SP
 800-53 AU-9): the schema comes from versioned SQL files, retention runs in the
 database under a separate role, and the server refuses to start with a role that
 could change or erase records. Interop scenarios
-28c, 29 and 30 (393 checks in all). Limitations are listed under RFC 2866 in
+28c, 29 and 30. Limitations are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
