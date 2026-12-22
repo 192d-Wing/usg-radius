@@ -364,7 +364,7 @@ impl ClientCertVerifier for TlsIdentityBindingVerifier {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::eap::EapError;
     use crate::eap::eap_tls::{EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, TlsFlags};
@@ -378,6 +378,8 @@ mod tests {
     use rustls::{AlertDescription, ClientConfig, ClientConnection, RootCertStore};
 
     const SERVER_NAME: &str = "radius.test";
+    /// A second name of the same server certificate.
+    const OTHER_SERVER_NAME: &str = "radius-2.test";
     const REALM: &str = "usg.test";
 
     /// RFC 5246 §6.2.1: ContentType alert(21).
@@ -395,14 +397,14 @@ mod tests {
     /// type) plus the 16-octet AEAD tag of every TLS 1.3 suite.
     const TLS13_ALERT_CIPHERTEXT_LEN: usize = 2 + 1 + 16;
 
-    struct Pki {
+    pub(in crate::eap) struct Pki {
         ca_der: CertificateDer<'static>,
         issuer: Issuer<'static, KeyPair>,
         server_der: CertificateDer<'static>,
         server_key: Vec<u8>,
     }
 
-    fn pki() -> Pki {
+    pub(in crate::eap) fn pki() -> Pki {
         pki_named("USG verifier test CA")
     }
 
@@ -414,7 +416,8 @@ mod tests {
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca_params, ca_key);
         let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-        let server = CertificateParams::new(vec![SERVER_NAME.to_string()])
+        let names = [SERVER_NAME, OTHER_SERVER_NAME].map(str::to_string);
+        let server = CertificateParams::new(names.to_vec())
             .unwrap()
             .signed_by(&server_key, &issuer)
             .unwrap();
@@ -428,7 +431,7 @@ mod tests {
 
     /// A P-384 client certificate (CN `cn`, SANs `sans`) signed by `pki`'s
     /// CA, and its key.
-    fn client_cert(
+    pub(in crate::eap) fn client_cert(
         pki: &Pki,
         cn: &str,
         sans: Vec<SanType>,
@@ -446,11 +449,11 @@ mod tests {
         )
     }
 
-    fn mailbox(local: &str) -> String {
+    pub(in crate::eap) fn mailbox(local: &str) -> String {
         format!("{local}@{REALM}")
     }
 
-    fn email_san(mailbox: &str) -> SanType {
+    pub(in crate::eap) fn email_san(mailbox: &str) -> SanType {
         SanType::Rfc822Name(mailbox.try_into().unwrap())
     }
 
@@ -460,11 +463,11 @@ mod tests {
         Arc::new(roots)
     }
 
-    fn webpki(pki: &Pki) -> Arc<dyn ClientCertVerifier> {
+    pub(in crate::eap) fn webpki(pki: &Pki) -> Arc<dyn ClientCertVerifier> {
         WebPkiClientVerifier::builder(roots(pki)).build().unwrap()
     }
 
-    fn template(pki: &Pki) -> EapTlsConfigTemplate {
+    pub(in crate::eap) fn template(pki: &Pki) -> EapTlsConfigTemplate {
         EapTlsConfigTemplate::from_single_cert(
             vec![pki.server_der.clone()],
             PrivateKeyDer::Pkcs8(pki.server_key.clone().into()),
@@ -473,8 +476,18 @@ mod tests {
         .unwrap()
     }
 
+    /// [`template`] with another client verifier.
+    fn template_with(pki: &Pki, verifier: Arc<dyn ClientCertVerifier>) -> EapTlsConfigTemplate {
+        EapTlsConfigTemplate::from_single_cert(
+            vec![pki.server_der.clone()],
+            PrivateKeyDer::Pkcs8(pki.server_key.clone().into()),
+            Some(verifier),
+        )
+        .unwrap()
+    }
+
     /// A client limited to `versions` and `suites`, presenting `auth`.
-    fn client_config(
+    pub(in crate::eap) fn client_config(
         pki: &Pki,
         auth: (CertificateDer<'static>, PrivateKeyDer<'static>),
         versions: &[&'static rustls::SupportedProtocolVersion],
@@ -500,13 +513,16 @@ mod tests {
         )
     }
 
-    fn client(config: Arc<ClientConfig>) -> ClientConnection {
+    pub(in crate::eap) fn client(config: Arc<ClientConfig>) -> ClientConnection {
         ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap()
     }
 
     /// Run the handshake byte for byte between `client` and `server`,
     /// returning the server's error if it fails.
-    fn handshake(server: &mut EapTlsServer, client: &mut ClientConnection) -> Result<(), EapError> {
+    pub(in crate::eap) fn handshake(
+        server: &mut EapTlsServer,
+        client: &mut ClientConnection,
+    ) -> Result<(), EapError> {
         server.initialize_connection()?;
         for _ in 0..8 {
             let mut flight = Vec::new();
@@ -524,7 +540,7 @@ mod tests {
         panic!("handshake did not converge");
     }
 
-    fn named(local: &str) -> TlsIdentityRule {
+    pub(in crate::eap) fn named(local: &str) -> TlsIdentityRule {
         TlsIdentityRule::for_outer(&mailbox(local), false)
     }
 
@@ -887,7 +903,7 @@ mod tests {
 
     /// One raw rustls handshake, outside EAP, returning the kind the client
     /// saw. The client reads any NewSessionTicket the server sends.
-    fn raw_handshake(
+    pub(in crate::eap) fn raw_handshake(
         server: &Arc<rustls::ServerConfig>,
         config: &Arc<ClientConfig>,
     ) -> Option<rustls::HandshakeKind> {
@@ -965,6 +981,429 @@ mod tests {
                 assert_eq!(config.send_tls13_tickets, 4, "{case}");
             }
         }
+    }
+
+    // ---- resumption re-checks the certificate (RFC 9190 §5.7) ----
+
+    use crate::eap::tls_sessions::tests::TestClock;
+    use rustls::HandshakeKind;
+    use rustls::client::{ClientSessionMemoryCache, ClientSessionStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BOTH_VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
+        [&rustls::version::TLS13, &rustls::version::TLS12];
+    const HOUR: u64 = 3600;
+
+    /// WebPKI, except for the listed calls of `verify_client_cert` (counted
+    /// from 1), which are inconclusive as a fail-closed revocation check is.
+    #[derive(Debug)]
+    struct Inconclusive {
+        inner: Arc<dyn ClientCertVerifier>,
+        calls: AtomicUsize,
+        failing: &'static [usize],
+    }
+
+    impl ClientCertVerifier for Inconclusive {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            self.inner.root_hint_subjects()
+        }
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            now: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.failing.contains(&call) {
+                let cause = std::io::Error::other("responder unreachable");
+                let other = rustls::OtherError(Arc::new(cause));
+                return Err(CertificateError::Other(other).into());
+            }
+            self.inner
+                .verify_client_cert(end_entity, intermediates, now)
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+    }
+
+    /// A client session store that offers a session whatever the server
+    /// name, and forgets which key exchange group the server chose.
+    #[derive(Debug)]
+    struct EagerStore(ClientSessionMemoryCache);
+
+    impl EagerStore {
+        fn key() -> ServerName<'static> {
+            ServerName::try_from(SERVER_NAME).unwrap()
+        }
+    }
+
+    impl ClientSessionStore for EagerStore {
+        fn set_kx_hint(&self, _: ServerName<'static>, _: rustls::NamedGroup) {}
+        fn kx_hint(&self, _: &ServerName<'_>) -> Option<rustls::NamedGroup> {
+            None
+        }
+        fn set_tls12_session(
+            &self,
+            _: ServerName<'static>,
+            value: rustls::client::Tls12ClientSessionValue,
+        ) {
+            self.0.set_tls12_session(Self::key(), value);
+        }
+        fn tls12_session(
+            &self,
+            _: &ServerName<'_>,
+        ) -> Option<rustls::client::Tls12ClientSessionValue> {
+            self.0.tls12_session(&Self::key())
+        }
+        fn remove_tls12_session(&self, _: &ServerName<'static>) {
+            self.0.remove_tls12_session(&Self::key());
+        }
+        fn insert_tls13_ticket(
+            &self,
+            _: ServerName<'static>,
+            value: rustls::client::Tls13ClientSessionValue,
+        ) {
+            self.0.insert_tls13_ticket(Self::key(), value);
+        }
+        fn take_tls13_ticket(
+            &self,
+            _: &ServerName<'static>,
+        ) -> Option<rustls::client::Tls13ClientSessionValue> {
+            self.0.take_tls13_ticket(&Self::key())
+        }
+    }
+
+    fn eager(mut config: Arc<ClientConfig>) -> Arc<ClientConfig> {
+        let store = Arc::new(EagerStore(ClientSessionMemoryCache::new(8)));
+        Arc::make_mut(&mut config).resumption = rustls::client::Resumption::store(store);
+        config
+    }
+
+    /// A peer for `local` with its own certificate and session store.
+    fn peer_for(
+        pki: &Pki,
+        local: &str,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> Arc<ClientConfig> {
+        let cert = client_cert(pki, "device", vec![email_san(&mailbox(local))]);
+        client_config(pki, cert, &[version], &[])
+    }
+
+    /// Run one EAP-TLS handshake, not yet committed.
+    fn converse(
+        template: &EapTlsConfigTemplate,
+        local: &str,
+        peer: &Arc<ClientConfig>,
+    ) -> (EapTlsServer, ClientConnection) {
+        let mut server = EapTlsServer::with_identity_binding(template, named(local), true).unwrap();
+        let mut client = client(Arc::clone(peer));
+        handshake(&mut server, &mut client).unwrap();
+        assert!(server.is_handshake_complete());
+        let resumed = client.handshake_kind() == Some(HandshakeKind::Resumed);
+        assert_eq!(server.is_resumed(), resumed, "both sides agree");
+        (server, client)
+    }
+
+    /// Run one accepted conversation; whether it was resumed.
+    fn log_in(template: &EapTlsConfigTemplate, local: &str, peer: &Arc<ClientConfig>) -> bool {
+        let (server, _) = converse(template, local, peer);
+        server.commit_resumption();
+        server.is_resumed()
+    }
+
+    /// The age counts from the full handshake: resuming at 3 h and 6 h does
+    /// not carry the session past 8 h.
+    #[test]
+    fn repeated_resumption_does_not_extend_age() {
+        for version in BOTH_VERSIONS {
+            let pki = pki();
+            let clock = TestClock::new();
+            let mut template = template(&pki);
+            template.set_time_provider(clock.clone());
+            let peer = peer_for(&pki, "aging", version);
+            let case = format!("{:?}", version.version);
+
+            assert!(!log_in(&template, "aging", &peer), "{case}");
+            for _ in 0..2 {
+                clock.advance(3 * HOUR);
+                assert!(log_in(&template, "aging", &peer), "{case}");
+            }
+            clock.advance(2 * HOUR + 1);
+            let (server, _) = converse(&template, "aging", &peer);
+            assert!(!server.is_resumed(), "8 h + 1 s: {case}");
+            assert_eq!(server.resumption_refusal(), Some("session_expired"));
+            assert_eq!(server.resumption_refusal(), None, "reported once");
+        }
+    }
+
+    /// A HelloRetryRequest does not look the session up twice, which would
+    /// find it gone.
+    #[test]
+    fn hello_retry_request_resumes_once() {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+        let pki = pki();
+        let template = template(&pki);
+        let provider = rustls::crypto::CryptoProvider {
+            // The server supports the second only.
+            kx_groups: vec![kx_group::MLKEM1024, kx_group::X25519],
+            ..default_provider()
+        };
+        let (cert, key) = client_cert(&pki, "device", vec![email_san(&mailbox("retry"))]);
+        let peer = eager(Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots(&pki))
+                .with_client_auth_cert(vec![cert], key)
+                .unwrap(),
+        ));
+        assert!(!log_in(&template, "retry", &peer));
+
+        let mut server =
+            EapTlsServer::with_identity_binding(&template, named("retry"), true).unwrap();
+        server.initialize_connection().unwrap();
+        let mut client = client(Arc::clone(&peer));
+        let mut kinds = Vec::new();
+        loop {
+            let mut flight = Vec::new();
+            client.write_tls(&mut flight).unwrap();
+            if flight.is_empty() {
+                break;
+            }
+            let len = u32::try_from(flight.len()).unwrap();
+            let packet = EapTlsPacket::new(TlsFlags::new(true, false, false), Some(len), flight);
+            let reply = server.process_client_message(&packet).unwrap();
+            kinds.push(server.get_connection_mut().unwrap().handshake_kind());
+            if let Some(reply) = reply {
+                client.read_tls(&mut &reply[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert_eq!(kinds[0], Some(HandshakeKind::FullWithHelloRetryRequest));
+        assert!(server.is_resumed());
+        assert_eq!(server.resumption_refusal(), None);
+    }
+
+    /// Nothing can be resumed that the caller did not commit, although a TLS
+    /// 1.3 peer already holds a ticket; and a refused handshake commits
+    /// nothing.
+    #[test]
+    fn uncommitted_session_is_not_resumed() {
+        for version in BOTH_VERSIONS {
+            let pki = pki();
+            let template = template(&pki);
+            let peer = peer_for(&pki, "pending", version);
+            for _ in 0..2 {
+                let (server, client) = converse(&template, "pending", &peer);
+                assert!(!server.is_resumed());
+                let tickets = usize::from(server.is_tls13());
+                assert_eq!(client.tls13_tickets_received() as usize, tickets);
+                assert_eq!(template.session_counts(), (0, 0));
+            }
+            let mut server =
+                EapTlsServer::with_identity_binding(&template, named("else"), true).unwrap();
+            handshake(&mut server, &mut client(Arc::clone(&peer))).unwrap_err();
+            server.commit_resumption();
+            assert_eq!(template.session_counts(), (0, 0));
+        }
+    }
+
+    /// The exporter covers the new handshake, so a resumed conversation has
+    /// an MSK of its own; the peer's exporter agrees. One ticket is sent,
+    /// whatever the peer asks for (RFC 9149).
+    #[test]
+    fn resumed_msk_differs_from_original_and_matches_peer() {
+        for version in BOTH_VERSIONS {
+            let pki = pki();
+            let template = template(&pki);
+            let mut peer = peer_for(&pki, "keys", version);
+            Arc::make_mut(&mut peer).send_ticket_request = Some(rustls::client::TicketRequest {
+                new_session_count: 3,
+                resumption_count: 3,
+            });
+            let msks = [false, true].map(|resumed| {
+                let (mut server, client) = converse(&template, "keys", &peer);
+                assert_eq!(server.is_resumed(), resumed);
+                assert_eq!(
+                    client.tls13_tickets_received() as usize,
+                    usize::from(server.is_tls13())
+                );
+                server.extract_keys().unwrap();
+                let (label, context): (&[u8], Option<&[u8]>) = if server.is_tls13() {
+                    (b"EXPORTER_EAP_TLS_Key_Material", Some(&[13]))
+                } else {
+                    (b"client EAP encryption", None)
+                };
+                let mut exported = vec![0u8; 128];
+                client
+                    .export_keying_material(exported.as_mut_slice(), label, context)
+                    .unwrap();
+                let msk = *server.get_msk().unwrap();
+                assert!(msk[..] == exported[..64], "peer and server agree");
+                server.commit_resumption();
+                msk
+            });
+            assert!(msks[0] != msks[1], "fresh keys on resumption");
+        }
+    }
+
+    /// An EAP-TLS session without a client certificate is never stored, and
+    /// gets no ticket (RFC 9427 §3: no ticket that would be ignored).
+    #[test]
+    fn eap_tls_without_client_cert_is_not_stored() {
+        for version in BOTH_VERSIONS {
+            let pki = pki();
+            let optional = WebPkiClientVerifier::builder(roots(&pki))
+                .allow_unauthenticated()
+                .build()
+                .unwrap();
+            let template = template_with(&pki, optional);
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let peer = Arc::new(
+                ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(roots(&pki))
+                    .with_no_client_auth(),
+            );
+            for _ in 0..2 {
+                let mut server =
+                    EapTlsServer::with_identity_binding(&template, named("nobody"), false).unwrap();
+                let mut client = client(Arc::clone(&peer));
+                handshake(&mut server, &mut client).unwrap();
+                server.commit_resumption();
+                assert!(server.is_handshake_complete() && !server.is_resumed());
+                assert_eq!(client.tls13_tickets_received(), 0);
+                assert_eq!(template.session_counts(), (0, 0));
+            }
+        }
+    }
+
+    /// Any verifier error refuses the resumption, not only "revoked" and
+    /// "expired". The full handshake then decides: it succeeds if the
+    /// verifier is conclusive again, and fails if not.
+    #[test]
+    fn inconclusive_recheck_refuses() {
+        for version in BOTH_VERSIONS {
+            for (failing, accepted) in [(&[2usize][..], true), (&[2, 3], false)] {
+                let pki = pki();
+                let verifier = Arc::new(Inconclusive {
+                    inner: webpki(&pki),
+                    calls: AtomicUsize::new(0),
+                    failing,
+                });
+                let template = template_with(&pki, verifier.clone());
+                let peer = peer_for(&pki, "unsure", version);
+                assert!(!log_in(&template, "unsure", &peer));
+
+                let mut server =
+                    EapTlsServer::with_identity_binding(&template, named("unsure"), true).unwrap();
+                let mut client = client(Arc::clone(&peer));
+                let result = handshake(&mut server, &mut client);
+                assert_eq!(result.is_ok(), accepted);
+                assert_eq!(server.is_handshake_complete(), accepted);
+                assert!(!server.is_resumed());
+                assert_eq!(server.take_fatal_alert().is_some(), !accepted);
+                assert_eq!(server.resumption_refusal(), Some("certificate_refused"));
+                assert_eq!(verifier.calls.load(Ordering::SeqCst), 3);
+                assert_eq!(template.session_counts(), (0, 0), "checked out");
+            }
+        }
+    }
+
+    /// A session can pass the re-check and rustls still runs a full handshake
+    /// (here: another server name). That one starts a new age, and the
+    /// checked-out session does not come back.
+    #[test]
+    fn lookup_passed_but_full_handshake_gets_new_origin() {
+        for version in BOTH_VERSIONS {
+            let pki = pki();
+            let clock = TestClock::new();
+            let mut template = template(&pki);
+            template.set_time_provider(clock.clone());
+            let peer = eager(peer_for(&pki, "renamed", version));
+            let connect = |name: &'static str| {
+                let mut server =
+                    EapTlsServer::with_identity_binding(&template, named("renamed"), true).unwrap();
+                let name = ServerName::try_from(name).unwrap();
+                let mut client = ClientConnection::new(Arc::clone(&peer), name).unwrap();
+                handshake(&mut server, &mut client).unwrap();
+                assert_eq!(server.resumption_refusal(), None, "the re-check passed");
+                server.commit_resumption();
+                server.is_resumed()
+            };
+            assert!(!connect(SERVER_NAME));
+            clock.advance(5 * HOUR);
+            assert!(!connect(OTHER_SERVER_NAME));
+            assert_eq!(template.session_counts(), (1, 0), "only the new session");
+            // 9 h after the first handshake, 4 h after the second.
+            clock.advance(4 * HOUR);
+            assert!(connect(OTHER_SERVER_NAME));
+        }
+    }
+
+    /// rustls reports the certificate of a resumed TLS 1.2 session from the
+    /// ClientHello on, when whoever replays the session ID has proved
+    /// nothing. The identity methods report none until the client Finished.
+    #[test]
+    fn cached_certificate_is_not_reported_before_completion() {
+        let pki = pki();
+        let template = template(&pki);
+        let user = mailbox("early");
+        let peer = peer_for(&pki, "early", &rustls::version::TLS12);
+        assert!(!log_in(&template, "early", &peer));
+
+        let mut server =
+            EapTlsServer::with_identity_binding(&template, named("early"), true).unwrap();
+        server.initialize_connection().unwrap();
+        let mut client = client(Arc::clone(&peer));
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let len = u32::try_from(hello.len()).unwrap();
+        let packet = EapTlsPacket::new(TlsFlags::new(true, false, false), Some(len), hello);
+        let reply = server.process_client_message(&packet).unwrap().unwrap();
+
+        let no_certificate = PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate);
+        let conn = server.get_connection_mut().unwrap();
+        assert_eq!(conn.handshake_kind(), Some(HandshakeKind::Resumed));
+        assert!(conn.peer_certificates().is_some(), "the premise");
+        assert!(!server.is_resumed(), "not complete");
+        assert_eq!(server.get_peer_certificates(), None);
+        assert!(!server.verify_peer_identity(&user).unwrap());
+        assert_eq!(server.peer_identity(&user), Ok(no_certificate));
+        assert_eq!(
+            server.bind_peer_identity(&named("early")),
+            Some(Ok(no_certificate))
+        );
+
+        client.read_tls(&mut &reply[..]).unwrap();
+        client.process_new_packets().unwrap();
+        let mut finished = Vec::new();
+        client.write_tls(&mut finished).unwrap();
+        let len = u32::try_from(finished.len()).unwrap();
+        let packet = EapTlsPacket::new(TlsFlags::new(true, false, false), Some(len), finished);
+        assert_eq!(server.process_client_message(&packet).unwrap(), None);
+        assert!(server.is_resumed());
+        assert!(server.get_peer_certificates().is_some());
+        assert!(server.verify_peer_identity(&user).unwrap());
     }
 
     // ---- the alert on the wire ----

@@ -835,6 +835,11 @@
           "description": "Maximum number of live EAP conversations. When it is reached the least recently used one is removed",
           "default": 4096,
           "minimum": 1
+        },
+        "tls_session_resumption": {
+          "type": "boolean",
+          "description": "Let a peer resume a TLS session (EAP-TLS over TLS 1.3 and 1.2, EAP-TEAP over TLS 1.3) after the server has checked the session age, the identity and any client certificate again. false: every authentication is a full handshake, and no session is stored or offered",
+          "default": true
         }
       },
       "patternProperties": { "^_": {} },

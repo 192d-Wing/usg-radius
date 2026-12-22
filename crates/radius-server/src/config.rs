@@ -786,6 +786,37 @@ pub struct EapConfig {
     /// rate limits.
     #[serde(default = "default_eap_max_sessions")]
     pub max_sessions: usize,
+    /// Let peers resume a TLS session (EAP-TLS over TLS 1.3 and 1.2, EAP-TEAP
+    /// Phase 1 over TLS 1.3) after its certificate, identity and age were
+    /// checked again (RFC 9190 §5.7, RFC 9427 §4). Default true. `false`: a
+    /// full handshake every time, and no session is stored or offered.
+    #[serde(default = "default_eap_tls_session_resumption")]
+    pub tls_session_resumption: bool,
+}
+
+/// Name `eap.tls_session_resumption` if it is why `json` was refused.
+/// [`ParseErrorInfo`] carries only a position.
+///
+/// Every other value is skipped in place, so no secret is copied.
+fn eap_resumption_type_error(json: &str) -> Option<ConfigError> {
+    #[derive(Deserialize)]
+    struct Block<T> {
+        #[serde(rename = "eap")]
+        _eap: Switch<T>,
+    }
+    #[derive(Deserialize)]
+    struct Switch<T> {
+        #[serde(rename = "tls_session_resumption")]
+        _value: T,
+    }
+    let present = serde_json::from_str::<Block<serde::de::IgnoredAny>>(json).is_ok();
+    (present && serde_json::from_str::<Block<bool>>(json).is_err()).then(|| {
+        ConfigError::Invalid("eap.tls_session_resumption must be true or false".to_string())
+    })
+}
+
+fn default_eap_tls_session_resumption() -> bool {
+    true
 }
 
 fn default_eap_session_idle_timeout_secs() -> u64 {
@@ -1156,7 +1187,10 @@ impl Config {
     /// `accounting_database.connection.password`. Expansion runs before
     /// `validate()`, so an expanded `CHANGE_ME` value is still refused.
     pub fn from_json(json: &str) -> Result<Self, ConfigError> {
-        let mut config: Config = crate::strict_json::from_str(json)?;
+        let mut config: Config = crate::strict_json::from_str(json).map_err(|e| match e {
+            StrictJsonError::Json(e) => eap_resumption_type_error(json).unwrap_or_else(|| e.into()),
+            unknown => unknown.into(),
+        })?;
 
         // Expand environment variables in secrets
         config.secret = expand_env_vars(config.secret.expose())?.into();

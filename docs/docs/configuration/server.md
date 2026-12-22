@@ -707,6 +707,7 @@ with `auth_backend` `ldap` or `postgres` (see [auth_backend](#auth_backend)).
     "enable_teap": false,
     "session_idle_timeout_secs": 120,
     "max_sessions": 4096,
+    "tls_session_resumption": true,
     "tls": {
       "cert_path": "/etc/radius/eap/server.pem",
       "key_path": "/etc/radius/eap/server.key",
@@ -877,6 +878,34 @@ Conversations are also released as soon as they reach Access-Accept or
 Access-Reject, so this only governs abandoned ones. Set it above the
 supplicant's longest retransmission interval (wpa_supplicant and Windows
 retry within 30 s; eapol_test within 10 s).
+
+### eap.tls_session_resumption
+
+*(unreleased)* Whether a supplicant may resume its TLS session when it
+reauthenticates: EAP-TLS over TLS 1.3 and 1.2, and the EAP-TEAP tunnel over
+TLS 1.3.
+
+- **Type**: Boolean
+- **Default**: `true`
+- **Validation**: any other type is refused
+  (`eap.tls_session_resumption must be true or false`)
+
+A session is resumed only after its client certificate, if it has one, has been
+checked again (chain, expiry, revocation), and for EAP-TLS also its match with
+the User-Name. EAP-TEAP checks the identity in Phase 2, which always runs. A
+session is resumed for at most 8 hours after its full handshake; that limit is
+fixed. EAP-TLS with `require_client_cert = false` never resumes, because there
+is no certificate to check.
+
+When the setting is `false`, every handshake is a full one: the server stores
+no session and sends no session ID or ticket. RFC 9427 §4 lets an operator
+choose this by policy; it costs more CPU and round trips per reauthentication.
+The server logs the effective value at startup, and `--validate` prints it. See
+[Session resumption](../protocol/EAP-TLS.md#session-resumption).
+
+An unknown key directly in the `eap` block, such as a misspelled
+`tls_session_resumption`, is ignored with a warning at startup and in
+`--validate`. Resumption then stays at its default, on.
 
 ### eap.max_sessions
 

@@ -309,9 +309,19 @@ fn with_eap(config: &Config, inner: Arc<dyn AuthHandler>) -> Arc<dyn AuthHandler
     }
 }
 
+/// `eap.tls_session_resumption` as startup and `--validate` report it.
+fn on_off(eap_cfg: &radius_server::config::EapConfig) -> &'static str {
+    if eap_cfg.tls_session_resumption {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 /// Startup lines for the enabled EAP methods (paths and switches only).
 #[cfg(feature = "tls")]
 fn log_eap_methods(eap_cfg: &radius_server::config::EapConfig) {
+    info!("EAP TLS session resumption: {}", on_off(eap_cfg));
     if eap_cfg.enable_teap {
         let teap_tls = eap_cfg.teap_tls.as_ref().unwrap_or(&eap_cfg.tls);
         info!(
@@ -460,6 +470,9 @@ async fn main() {
         println!("  Strict RFC compliance: {}", config.strict_rfc_compliance);
         if let Some(ref path) = config.audit_log_path {
             println!("  Audit log: {}", path);
+        }
+        if let Some(eap) = &config.eap {
+            println!("  EAP TLS session resumption: {}", on_off(eap));
         }
         println!();
 

@@ -549,16 +549,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client's shared secret) moves from SHA-256 to SHA-384 (CNSA 2.0) and is
   compared without an early exit. It now also covers Accounting-Request
   (see *Added*).
-- **TLS session resumption is off for EAP-TLS and EAP-TEAP (CWE-299,
-  CWE-298).** The TLS library re-checks no certificate when a session is
-  resumed, and set no age limit. A device whose certificate had been revoked
-  or had expired could keep authenticating until its session left the
-  in-memory cache or the server restarted, and an identity reject on a
-  resumed session sent no TLS alert (an RFC 9190 §2.1.4 MUST). The server now
-  stores no session, issues and accepts no session ID or ticket and sends no
-  NewSessionTicket, over TLS 1.3 and TLS 1.2. Every authentication checks the
-  chain, expiry and identity, and revocation when `revocation` is configured
-  (as current as the cached CRL or OCSP data). See *Changed* for the cost.
+- **A TLS session is re-checked before EAP-TLS or EAP-TEAP resumes it
+  (CWE-299, CWE-298).** The TLS library re-checks no certificate when a
+  session is resumed, and set no age limit. A device whose certificate had
+  been revoked or had expired could keep authenticating until its session left
+  the in-memory cache or the server restarted, and an identity reject on a
+  resumed session sent no TLS alert (an RFC 9190 §2.1.4 MUST). EAP-TLS and
+  EAP-TEAP also shared one session cache when `eap.teap_tls` was absent
+  (RFC 9427 §4 forbids resuming across them). Now the stored chain, expiry,
+  revocation (when `revocation` is configured, as current as the cached CRL or
+  OCSP data) and, for EAP-TLS, the User-Name match are checked first. If any
+  check fails, the handshake is a full one, and a certificate that is no
+  longer acceptable is rejected there with its TLS alert. A
+  session lasts at most 8 hours from its full handshake, however often it is
+  resumed, and is stored only when the Access-Accept is sent.
 - **EAP-TLS identity rejects send a TLS alert before EAP-Failure (RFC 5216
   §2.1.3, RFC 9190 §2.1.4).** When the certificate did not match the
   User-Name (SAN/CN mismatch, a malformed SAN or UPN) or an anonymous NAI was
@@ -661,6 +665,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`eap.tls_session_resumption`** (default `true`): whether supplicants may
+  resume a TLS session when they reauthenticate with EAP-TLS or EAP-TEAP,
+  after the re-check described under *Security*. `false` gives a full
+  handshake every time. Startup logs the value and `--validate` prints it.
 - **Accounting records the NAS and the event time (RFC 2866 §5.2, §5.13).**
   `nas_id` is the NAS-IP-Address (`ip:…`), NAS-IPv6-Address (`ipv6:…`) or
   NAS-Identifier (`id:…`, or `idhex:…` for other octets) of the request, and
@@ -1077,17 +1085,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Every EAP-TLS and EAP-TEAP re-authentication is a full handshake.** No
-  configuration or supplicant change is needed: a supplicant that offers an
-  old session gets a full handshake. Expect more server CPU per
-  re-authentication and, with `revocation` set, a revocation check each time, which can be a network
-  request. Sites with many re-authentications and OCSP should check that the
-  responder can take the load. RFC 9190 §2.1.3 recommends resumption but
-  allows this. RFC 9427 §4 says EAP servers MUST support it for all TLS-based
-  methods, and RFC 9930 §3.5 says so for EAP-TEAP, so this is a documented
-  deviation; RFC 9427 §4 lets a server forbid it by policy. Library: `EapTlsServer::new`
-  ignores the session store, ticketer and ticket counts of the
-  `ServerConfig` it is given.
+- **EAP TLS session resumption has limits.** No configuration or supplicant
+  change is needed. A full handshake now happens at least every 8 hours, after
+  a failed login, and always for EAP-TEAP over TLS 1.2. With `revocation` set,
+  a resumption costs a revocation check, which can be a network request. The
+  server sends one TLS 1.3 ticket instead of two.
+- **Unknown keys in the `eap` block log a warning** at startup and in
+  `--validate`. They are still ignored.
+- **Library API.** Resumption needs an `EapTlsConfigTemplate`
+  (`EapAuthHandler::configure_tls_with_template`, and the new
+  `configure_teap_with_template`); a raw `ServerConfig` no longer resumes.
+  `AuthHandler` has the method `accept_decided`, with a default that does
+  nothing: a handler that wraps another one must forward it, or no session is
+  ever stored. `EapConfig` has the field `tls_session_resumption`.
 - **Proxy realm rules refused at load (breaking).** A configuration with one
   of these no longer starts; `--validate` reports it:
   - a `suffix` pattern with fewer than two labels, such as `edu` or `.edu`
@@ -1740,10 +1750,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
-- Interop scenarios 35a–35d (`nas` suite; 516 checks in all): `eapol_test`
-  reauthenticates and usg-radius runs a full handshake, for EAP-TLS over TLS
-  1.3 and 1.2 and for EAP-TEAP. FreeRADIUS, with its session cache on, is the
-  control that resumes.
+- Interop scenarios 35a–35e (`nas` suite; 527 checks in all): `eapol_test`
+  reauthenticates. It resumes its EAP-TLS session with usg-radius over TLS 1.3
+  and 1.2, with matching keys, and gets a full handshake with
+  `eap.tls_session_resumption = false`. EAP-TEAP runs a full handshake,
+  because `eapol_test` offers no TEAP session. FreeRADIUS is the control.
 - Interop scenarios 31a–31e (`nas` suite; 467 checks in all): the alert of a
   handshake the TLS stack refuses reaches wpa_supplicant before the
   EAP-Failure, for EAP-TLS over TLS 1.3 and 1.2, after a fragmented client

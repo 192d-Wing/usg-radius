@@ -332,8 +332,9 @@ verifier, when the client's Certificate message arrives (see
 [TLS alert on an identity reject](#tls-alert-on-an-identity-reject)). After
 the handshake it runs again from `continue_eap_tls` in
 [eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs), as defence in
-depth. Both run on every conversation, because sessions are never resumed (see
-[No session resumption](#no-session-resumption)).
+depth. A resumed handshake carries no certificate; the server then applies the
+rule to the stored one before it agrees to resume, and again afterwards (see
+[Session resumption](#session-resumption)).
 
 ### Matching rules (named identities)
 
@@ -351,33 +352,54 @@ depth. Both run on every conversation, because sessions are never resumed (see
 - A proxy in front of this server that rewrites or strips the realm makes the match fail.
 - Every CA in `eap.tls.ca_path` can assert any identity. Name constraints do not limit the CN fallback, and a CA constrained only to DNS names can still issue rfc822Name or UPN entries. Put only CAs you trust for every user in the bundle.
 
-### No session resumption
+### Session resumption
 
-*(unreleased)* Every EAP-TLS and EAP-TEAP conversation is a full TLS handshake.
-The server keeps no session, issues and accepts no session ID or ticket, and
-sends no NewSessionTicket, over TLS 1.3 and TLS 1.2. A supplicant that offers an
-old session gets a full handshake, not an error, so supplicants need no change.
+*(unreleased)* A supplicant that reauthenticates can resume its TLS session and
+skip the certificate exchange, for EAP-TLS over TLS 1.3 and TLS 1.2, and for
+the EAP-TEAP tunnel over TLS 1.3. rustls itself re-checks nothing on a
+resumption, so the server checks the stored session first:
 
-- **Why.** rustls calls no certificate verifier on a resumed session and sets no
-  age limit. A device whose certificate had been revoked or had expired could
-  keep authenticating until the server restarted, and an identity reject could
-  carry no TLS alert (RFC 9190 §2.1.4). Now the chain, validity and identity
-  are checked every time, and so is revocation when `revocation` is configured.
-  That check is as current as the cached CRL or OCSP data (`cache_ttl_secs`),
-  and a fail-open policy still accepts a certificate of unknown status.
-- **Cost.** Each re-authentication takes a full handshake and a revocation
-  check, so more server CPU. With OCSP or CRL fetching on, the check can add a
-  network request. For EAP-TEAP the inner authentication always ran.
-- **Standards.** RFC 9190 §2.1.3 recommends that the server accept resumption
-  and says it MAY require a full handshake instead. Two other texts say MUST,
-  and this server deviates from them: RFC 9427 §4 says EAP servers MUST support
-  resumption for all TLS-based EAP methods, and RFC 9930 §3.5 says the same for
-  EAP-TEAP. RFC 9427 §4 also lets a server forbid it for policy reasons, but
-  recommends enabling it. A TEAP peer that offers a session gets a full
-  handshake and Phase 2, as RFC 9930 §3.5 describes for a declined offer.
-- **Library callers.** `EapTlsServer::new` ignores the session store, ticketer
-  and ticket counts of the `ServerConfig` it is given, so a custom configuration
-  cannot turn resumption back on. There is no configuration key.
+| Check | EAP-TLS | EAP-TEAP |
+|-------|---------|----------|
+| At most 8 hours since the original full handshake; resuming does not renew it | ✅ | ✅ |
+| Stored client certificate chain: trust, validity dates, revocation when `revocation` is configured | ✅ | ✅ when there is one; without one, only where no client certificate is required |
+| Certificate matches the User-Name of the new conversation | ✅ before resuming, and again after the handshake | In Phase 2, against the inner identity |
+
+If a check fails, or cannot be made, the server does not resume. It runs a full
+handshake, and a certificate that is no longer acceptable is rejected there with
+its TLS alert. Policy and attributes are evaluated on every authentication.
+
+- **When a session is stored.** Only when the Access-Accept is sent. A login
+  that fails or is abandoned, or that policy or a failed attribute lookup
+  rejects, leaves nothing to resume (RFC 9427 §3). A session is taken out of
+  the store while it is in use, so an attempt that fails also ends it.
+- **Where.** In memory, in each server process: another replica, or a restarted
+  one, runs a full handshake. Each method has its own store of at most 4096
+  sessions, and 4 per certificate (for EAP-TEAP without a certificate, per inner
+  identity). EAP-TLS sessions never resume as EAP-TEAP or the reverse
+  (RFC 9427 §4). There are no stateless tickets and no 0-RTT.
+  An expired session cannot be used, but it is wiped from memory only when a
+  later EAP packet arrives (checked at most once a minute).
+- **EAP-TEAP Phase 2 always runs**, so a changed or removed password takes
+  effect at once. RFC 9427 §4 and §5.1 allow this over TLS 1.3. Over TLS 1.2
+  RFC 9930 §3.5 says that a resumed session bypasses Phase 2, so the server
+  does not resume there and runs a full handshake.
+- **Revocation** is as current as the cached CRL or OCSP data
+  (`cache_ttl_secs`), and a fail-open policy accepts an unknown status, both as
+  on a full handshake. A failed re-check is followed by a full handshake, so
+  the whole revocation check can run twice, each time with a timeout per
+  certificate and per CRL or OCSP source. OCSP answers that do not echo the
+  nonce are not cached, so with such a responder every resumption asks again.
+- **TLS 1.2** sessions without Extended Master Secret (RFC 7627) are not stored.
+  Resumption over TLS 1.2 has no forward secrecy: whoever steals a stored
+  session from the server's memory and has recorded its logins can derive their
+  keys. Use TLS 1.3 where the supplicants allow it.
+- **Turning it off.** `eap.tls_session_resumption = false` makes every
+  handshake a full one for both methods
+  ([server.md](../configuration/server.md#eaptls_session_resumption)).
+- **Library callers.** Resumption needs an `EapTlsConfigTemplate`. A raw
+  `ServerConfig` never resumes, whatever its own settings, because rustls does
+  not give access to its client verifier.
 
 ### Anonymous outer identity (RFC 9190 §2.1.8)
 
