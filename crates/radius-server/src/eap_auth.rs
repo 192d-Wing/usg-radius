@@ -104,10 +104,19 @@ const ACCEPT_DECISION_SECS: u64 = 60;
 #[cfg(feature = "tls")]
 const MAX_UNDECIDED_ACCEPTS: usize = 1024;
 
-/// TLS sessions of accepted conversations by session ID, with the Unix time
-/// they were added.
+/// TLS sessions of accepted conversations by session ID.
 #[cfg(feature = "tls")]
-type UndecidedAccepts = HashMap<String, (u64, AcceptedSession)>;
+type UndecidedAccepts = HashMap<String, UndecidedAccept>;
+
+#[cfg(feature = "tls")]
+struct UndecidedAccept {
+    /// Unix time it was added.
+    added: u64,
+    /// Request Authenticator of the request this handler accepted. The server
+    /// reports CHAP and PAP Accepts too, and those may carry any State.
+    authenticator: [u8; 16],
+    session: AcceptedSession,
+}
 
 /// Most desired types of an EAP-Nak written to the log; the peer chooses how
 /// many it sends, up to the size of the EAP packet.
@@ -349,16 +358,16 @@ impl EapAuthHandler {
 
     #[cfg(feature = "tls")]
     fn drop_overdue(undecided: &mut UndecidedAccepts, now_secs: u64) {
-        undecided.retain(|_, (added, _)| now_secs.abs_diff(*added) <= ACCEPT_DECISION_SECS);
+        undecided.retain(|_, a| now_secs.abs_diff(a.added) <= ACCEPT_DECISION_SECS);
     }
 
-    /// Keep the TLS session of the conversation `session_id`, which is about
-    /// to be accepted, until [`AuthHandler::accept_decided`]: the server may
+    /// Keep the TLS session of the conversation `session_id`, which `request`
+    /// is about to complete with an Accept, until [`AuthHandler::accept_decided`]: the server may
     /// still reject it (policy, attribute lookup), and RFC 9427 §3 forbids
     /// resuming a session that ended in EAP-Failure. A conversation that is
     /// gone has none.
     #[cfg(feature = "tls")]
-    fn hold_accepted_session(&self, session_id: &str) {
+    fn hold_accepted_session(&self, session_id: &str, request: &Packet) {
         let of_eap_tls = self
             .tls_sessions
             .read()
@@ -374,7 +383,12 @@ impl EapAuthHandler {
         let now_secs = Self::now_secs();
         Self::drop_overdue(&mut undecided, now_secs);
         if undecided.len() < MAX_UNDECIDED_ACCEPTS {
-            undecided.insert(session_id.to_owned(), (now_secs, session));
+            let accept = UndecidedAccept {
+                added: now_secs,
+                authenticator: request.authenticator,
+                session,
+            };
+            undecided.insert(session_id.to_owned(), accept);
         }
     }
 
@@ -383,7 +397,7 @@ impl EapAuthHandler {
     #[cfg(feature = "tls")]
     fn log_resumption_refusal(session_id: &str, reason: Option<&'static str>) {
         if let Some(reason) = reason {
-            debug!(session_id, reason, "EAP session not resumed");
+            debug!(session_id, reason, "EAP session not resumed or not stored");
         }
     }
 
@@ -454,10 +468,6 @@ impl EapAuthHandler {
             let mut manager = self.session_manager.write().unwrap();
             manager.get_session_mut(session_id);
         } else {
-            #[cfg(feature = "tls")]
-            if matches!(result, AuthResult::Accept { .. }) {
-                self.hold_accepted_session(session_id);
-            }
             self.end_session(session_id);
         }
         result
@@ -2243,18 +2253,24 @@ impl AuthHandler for EapAuthHandler {
         self.inner_handler.try_accept_attributes(username)
     }
 
-    /// Store the TLS session of the conversation `request` belongs to, so
+    /// Store the TLS session of the conversation that `request` completed, so
     /// that a later one can resume it, only when its Access-Accept is sent.
+    /// Any other request with the same State changes nothing.
     fn accept_decided(&self, request: &Packet, accepted: bool) {
         #[cfg(feature = "tls")]
         {
             let state = request
                 .find_attribute(AttributeType::State as u8)
                 .map(|attr| attr.value.as_slice());
-            let session = Self::session_id_for_state(state)
-                .and_then(|id| self.undecided_accepts.lock().ok()?.remove(&id));
-            if accepted && let Some((_, session)) = session {
-                session.commit();
+            let decided = Self::session_id_for_state(state).and_then(|id| {
+                let mut undecided = self.undecided_accepts.lock().ok()?;
+                if undecided.get(&id)?.authenticator != request.authenticator {
+                    return None;
+                }
+                undecided.remove(&id)
+            });
+            if accepted && let Some(accept) = decided {
+                accept.session.commit();
             }
         }
         self.inner_handler.accept_decided(request, accepted);
@@ -2468,6 +2484,10 @@ impl EapAuthHandler {
         #[cfg(not(feature = "tls"))]
         let result = AuthResult::Reject;
 
+        #[cfg(feature = "tls")]
+        if matches!(result, AuthResult::Accept { .. }) {
+            self.hold_accepted_session(&session_id, request);
+        }
         // Release the conversation's state on Accept / Reject.
         self.finish(&session_id, result)
     }
@@ -4753,7 +4773,7 @@ mod eap_tls_mppe_tests {
     const FULL: rustls::HandshakeKind = rustls::HandshakeKind::Full;
     const RESUMED: rustls::HandshakeKind = rustls::HandshakeKind::Resumed;
     /// The debug line of a session that was offered and refused.
-    const NOT_RESUMED: &str = "EAP session not resumed";
+    const NOT_RESUMED: &str = "EAP session not resumed or not stored";
 
     /// Run EAP-TLS and require Access-Accept after a `kind` handshake, with
     /// the peer's MSK and (TLS 1.3) the RFC 9190 §2.5 commitment. Returns the
@@ -5559,6 +5579,61 @@ mod eap_tls_mppe_tests {
         }
         handler.reap_idle_at(EapAuthHandler::now_secs() + ACCEPT_DECISION_SECS + 5);
         assert_eq!(waiting(), 0);
+    }
+
+    /// The server reports CHAP and PAP Accepts through the same call. One that
+    /// carries the State of an accepted EAP conversation neither stores nor
+    /// drops that conversation's session (RFC 9427 §3).
+    #[test]
+    fn decision_on_another_request_leaves_the_session_waiting() {
+        let pki = gen_pki();
+        let user = user_identity("undecided");
+        let config = peer_config(&pki, &user, &rustls::version::TLS13);
+        let handler = eap_tls_handler(&client_auth_template(&pki));
+        let waiting = || handler.undecided_accepts.lock().unwrap().len();
+        // Returns the request the handler accepted, not reported to it yet.
+        let log_in = |expected| {
+            let mut peer = Supplicant::from_config(Arc::clone(&config));
+            let (mut eap, mut state) = (EapPacket::identity_response(1, &user), None);
+            for id in 1..64 {
+                let state_ref = state.as_deref();
+                let request = access_request_from_nas(id, &eap, state_ref, &user, "test-nas", None);
+                match handler.authenticate_request(&request, secret()) {
+                    AuthResult::Challenge {
+                        state: s,
+                        attributes,
+                        ..
+                    } => {
+                        let challenge = packet_with(Code::AccessChallenge, id, attributes);
+                        eap = peer.respond(&eap_from_radius_packet(&challenge).unwrap().unwrap());
+                        state = Some(s);
+                    }
+                    AuthResult::Accept { .. } => {
+                        assert_eq!(peer.conn.handshake_kind(), Some(expected));
+                        return request;
+                    }
+                    _ => panic!("rejected"),
+                }
+            }
+            panic!("the conversation did not converge");
+        };
+
+        let request = log_in(FULL);
+        let state = request.find_attribute(AttributeType::State as u8).unwrap();
+        let mut other = Packet::new(
+            Code::AccessRequest,
+            request.identifier,
+            generate_request_authenticator(),
+        );
+        other.add_attribute(state.clone());
+        for accepted in [true, false] {
+            handler.accept_decided(&other, accepted);
+            assert_eq!(waiting(), 1, "accepted: {accepted}");
+        }
+        // The entry owns the session, so the other request stored nothing.
+        handler.accept_decided(&request, true);
+        assert_eq!(waiting(), 0);
+        log_in(RESUMED);
     }
 
     // ---- resumption through the server's request path (RFC 9427 §3) ----

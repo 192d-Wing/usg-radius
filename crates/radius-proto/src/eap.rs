@@ -1788,8 +1788,9 @@ pub mod eap_tls {
             std::sync::Arc::make_mut(&mut self.base).time_provider = time;
         }
 
-        /// The configuration with the configured verifier alone: used as is
-        /// by EAP-TEAP, and by EAP-TLS when there is no client verifier.
+        /// The configuration with the configured verifier alone: the starting
+        /// point of every EAP-TEAP conversation, and used as is by EAP-TLS
+        /// when there is no client verifier.
         pub fn base(&self) -> &std::sync::Arc<rustls::ServerConfig> {
             &self.base
         }
@@ -2643,8 +2644,9 @@ pub mod eap_tls {
         /// with [`Self::bind_anonymous_peer`] instead.
         ///
         /// Returns `Ok(NoMatch(NoPeerCertificate))` when the peer presented
-        /// no certificate or the handshake is not complete. Only `Ok(Matched(_))` may lead to an accept;
-        /// callers reject on every other outcome, including `Err`.
+        /// no certificate or the handshake is not complete. Only
+        /// `Ok(Matched(_))` may lead to an accept; callers reject on every
+        /// other outcome, including `Err`.
         pub fn peer_identity(&self, identity: &str) -> Result<PeerIdentity, PeerIdentityError> {
             let Some(certs) = self.verified_peer_certificates() else {
                 return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));

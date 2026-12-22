@@ -559,7 +559,8 @@ pub trait AuthHandler: Send + Sync {
     /// Access-Accept is about to be sent, and false when it is withheld after
     /// all (authorization policy, failed attribute lookup, an attribute that
     /// cannot be encoded). Called exactly once per such request, and for no
-    /// other result.
+    /// other result. It is also called for a CHAP or PAP login, whose request may
+    /// carry the State of an EAP conversation it is not part of.
     ///
     /// The EAP handler stores a TLS session for resumption here, because RFC
     /// 9427 §3 forbids resuming one that ended in EAP-Failure. **A handler that
