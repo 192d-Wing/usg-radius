@@ -79,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   costs one derivation against a fixed dummy verifier, so the response time
   does not reveal which usernames exist. Pinned by known-answer vectors from
   an independent Python producer, cross-checked with OpenSSL.
+- **PostgreSQL PBKDF2-HMAC-SHA-512 verification runs in aws-lc-rs (RFC 8018
+  §5.2; NIST SP 800-132).** Stored `$pbkdf2-sha512$` verifiers, and the
+  dummy derivation that equalises timing, used to be derived by the
+  RustCrypto `pbkdf2` crate. They are now derived and compared in constant
+  time by `aws_lc_rs::pbkdf2::verify`, the same AWS-LC library as the TLS
+  stack, so password hashing and TLS share one crypto module. This build of
+  aws-lc-rs does not enable `fips`, so it is not the FIPS 140-3 validated
+  module; a `fips` build is on the ROADMAP. The accepted format and limits
+  are unchanged and every existing verifier still verifies. Two malformed
+  verifiers are now refused rather than treated as a wrong password: a
+  repeated `i` or `l` parameter (the last value used to win), and a missing
+  `l` with a derived key other than 32 octets (which could never match).
+  Both are still an Access-Reject at the same cost as before. Pinned by the
+  existing known-answer vectors, new empty-password and default-parameter
+  vectors, and published PBKDF2-HMAC-SHA-512 vectors (the RFC 6070 inputs,
+  as in CPython `test_hashlib`).
 - **Published placeholder credentials are refused (CWE-798).** A
   configuration in which any of these starts with `CHANGE_ME` fails
   `--validate` and startup: the top-level `secret`, `clients[].secret`,
@@ -719,6 +735,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`aws-lc-rs` is a direct dependency of `radius-server`; `pbkdf2` and
+  `hmac` 0.12 are gone.** PostgreSQL password verification needs aws-lc-rs
+  in every build, so a `--no-default-features` (non-`tls`) build now
+  compiles AWS-LC too and needs its C toolchain (a C compiler and CMake;
+  NASM on some targets). Default, `tls` and container builds already did,
+  and their feature set is unchanged. The tree still has a single
+  `aws-lc-sys` and no `ring`.
 - **`auth_backend` must be explicit when an `ldap` or `postgres` block is
   present (breaking for existing `ldap`/`postgres` configs).** A file with
   either block and no `auth_backend` used to load and authenticate against

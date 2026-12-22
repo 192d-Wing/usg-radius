@@ -1443,53 +1443,94 @@ mod tests {
         assert!(pbkdf2_concurrency() >= 1);
     }
 
+    /// Rounds for the wall-clock timing tests below. Each case's minimum
+    /// over this many rounds is its cost: the minimum discards rounds in
+    /// which the scheduler preempted the thread, and more rounds make it
+    /// likelier that every case gets at least one quiet round.
+    const TIMING_ROUNDS: usize = 9;
+
+    /// The minimum wall-clock time of each case over [`TIMING_ROUNDS`]
+    /// rounds. Within each round every case runs once, back to back, so
+    /// all cases sample the same host load; a busy period inflates a whole
+    /// round instead of skewing one case's minimum against another's (the
+    /// cause of the RFC-002 / SEC-002 flake, where each case's runs were
+    /// measured in a separate block). Durations only, never inputs, so no
+    /// assertion message can carry a password or a verifier.
+    fn interleaved_min(cases: &[&dyn Fn()]) -> Vec<Duration> {
+        let mut best = vec![Duration::MAX; cases.len()];
+        for _ in 0..TIMING_ROUNDS {
+            for (case, slot) in cases.iter().zip(best.iter_mut()) {
+                let started = Instant::now();
+                case();
+                *slot = (*slot).min(started.elapsed());
+            }
+        }
+        best
+    }
+
+    /// "Costs one derivation, not two" as a bound on `took / one`, where
+    /// `one` is the interleaved minimum of a single derivation. The lower
+    /// bound 1/3 (a refusal that skipped the decoy costs well under 1/10,
+    /// the control below) and the upper bound 19/10 (a refusal that also
+    /// ran its own derivation costs 2.0) sit far from the true ratio, 1.0.
+    /// 1.9 rather than a looser figure so that two derivations still fail
+    /// even when the baseline's minimum is itself up to 5% inflated.
+    fn assert_one_derivation(what: &str, took: Duration, one: Duration) {
+        assert!(
+            took * 3 >= one,
+            "{what} took {took:?}: less than one derivation ({one:?})"
+        );
+        assert!(
+            took * 10 < one * 19,
+            "{what} took {took:?}: more than one derivation ({one:?})"
+        );
+    }
+
     /// QA, CRYPTO-004 (CWE-208): a verifier refused by policy, a malformed
     /// PHC string and an out-of-range iteration count each still cost about
     /// one PBKDF2 derivation through `verify_pbkdf2_sha512_equalized`, so
-    /// the Reject is not measurably faster than a wrong password. The
-    /// control shows the plain refusal is far cheaper (the assertion has
-    /// power). Coarse ratios only, to stay stable on a loaded CI host.
+    /// the Reject is not measurably faster than a wrong password, nor twice
+    /// as slow. The control shows the plain refusal is far cheaper (the
+    /// lower bound has power). Interleaved minima, see `interleaved_min`.
     #[test]
     fn qa_refused_verifiers_cost_one_derivation() {
         let pw = kat_password(KAT_ASCII_PASSWORD);
-        let timed = |f: &dyn Fn()| {
-            let started = Instant::now();
-            f();
-            started.elapsed()
-        };
-        let derivation = (0..2)
-            .map(|_| {
-                timed(&|| {
-                    assert!(matches!(
-                        verify_pbkdf2_sha512(&pw, DUMMY_PBKDF2_PHC),
-                        Ok(false)
-                    ));
-                })
-            })
-            .min()
-            .unwrap();
-        let plain_refusal = timed(&|| {
-            assert!(verify_pbkdf2_sha512(&pw, POLICY_BELOW_FLOOR_PHC).is_err());
-        });
-        assert!(
-            plain_refusal * 10 < derivation,
-            "control: a policy refusal alone must be much cheaper than a derivation \
-             ({plain_refusal:?} vs {derivation:?})"
-        );
         let over_ceiling = KAT_ASCII_PHC.replace("i=210000", "i=10000001");
-        for bad in [
-            POLICY_BELOW_FLOOR_PHC,
-            POLICY_SHORT_SALT_PHC,
-            over_ceiling.as_str(),
-            "$",
-        ] {
-            let took = timed(&|| {
-                assert!(verify_pbkdf2_sha512_equalized(&pw, bad).is_err(), "{bad:?}");
-            });
-            assert!(
-                took * 3 >= derivation,
-                "{bad:?} took {took:?}, a derivation takes {derivation:?}"
-            );
+        let bad = [
+            ("below floor", POLICY_BELOW_FLOOR_PHC),
+            ("short salt", POLICY_SHORT_SALT_PHC),
+            ("over ceiling", over_ceiling.as_str()),
+            ("malformed", "$"),
+        ];
+        let derivation = || {
+            assert!(matches!(
+                verify_pbkdf2_sha512(&pw, DUMMY_PBKDF2_PHC),
+                Ok(false)
+            ));
+        };
+        let plain_refusal = || {
+            assert!(verify_pbkdf2_sha512(&pw, POLICY_BELOW_FLOOR_PHC).is_err());
+        };
+        let equalized: Vec<_> = bad
+            .iter()
+            .map(|&(what, phc)| {
+                let pw = &pw;
+                move || {
+                    assert!(verify_pbkdf2_sha512_equalized(pw, phc).is_err(), "{what}");
+                }
+            })
+            .collect();
+        let mut cases: Vec<&dyn Fn()> = vec![&derivation, &plain_refusal];
+        cases.extend(equalized.iter().map(|f| f as &dyn Fn()));
+        let took = interleaved_min(&cases);
+        let (one, plain) = (took[0], took[1]);
+        assert!(
+            plain * 10 < one,
+            "control: a policy refusal alone must be much cheaper than a derivation \
+             ({plain:?} vs {one:?})"
+        );
+        for ((what, _), t) in bad.iter().zip(&took[2..]) {
+            assert_one_derivation(what, *t, one);
         }
         // A correct verifier is unaffected by the equalization wrapper.
         assert!(matches!(
@@ -1961,22 +2002,6 @@ mod tests {
             KAT_ASCII_PHC.replace("l=64", "l=64,l=64"),
             KAT_ASCII_PHC.replace("i=210000,l=64", "l=64,i=210000,i=210000"),
         ];
-        let timed = |f: &dyn Fn()| {
-            let started = Instant::now();
-            f();
-            started.elapsed()
-        };
-        let derivation = (0..2)
-            .map(|_| {
-                timed(&|| {
-                    assert!(matches!(
-                        verify_pbkdf2_sha512(&pw, DUMMY_PBKDF2_PHC),
-                        Ok(false)
-                    ));
-                })
-            })
-            .min()
-            .unwrap();
         for (row, phc) in rows.iter().enumerate() {
             let e = match verify_pbkdf2_sha512(&pw, phc) {
                 Err(e) => e,
@@ -1986,16 +2011,31 @@ mod tests {
                 assert!(!shown.contains(key_b64), "row {row}: key in error");
                 assert!(!shown.contains(&pw), "row {row}: password in error");
             }
-            let took = timed(&|| {
-                assert!(
-                    verify_pbkdf2_sha512_equalized(&pw, phc).is_err(),
-                    "row {row}"
-                );
-            });
-            assert!(
-                took * 3 >= derivation,
-                "row {row} took {took:?}, a derivation takes {derivation:?}"
-            );
+        }
+        let derivation = || {
+            assert!(matches!(
+                verify_pbkdf2_sha512(&pw, DUMMY_PBKDF2_PHC),
+                Ok(false)
+            ));
+        };
+        let equalized: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(row, phc)| {
+                let pw = &pw;
+                move || {
+                    assert!(
+                        verify_pbkdf2_sha512_equalized(pw, phc).is_err(),
+                        "row {row}"
+                    );
+                }
+            })
+            .collect();
+        let mut cases: Vec<&dyn Fn()> = vec![&derivation];
+        cases.extend(equalized.iter().map(|f| f as &dyn Fn()));
+        let took = interleaved_min(&cases);
+        for (row, t) in took[1..].iter().enumerate() {
+            assert_one_derivation(&format!("row {row}"), *t, took[0]);
         }
     }
 
@@ -2005,48 +2045,32 @@ mod tests {
     /// same as a wrong password on a real verifier: not less (the
     /// account-existence oracle) and not two (a refused verifier costs only
     /// the decoy, never its own derivation plus the decoy).
-    /// Minimum of three runs each; coarse bounds for a loaded CI host.
+    /// Interleaved minima and bounds, see `interleaved_min` and
+    /// `assert_one_derivation`.
     #[test]
     fn qa_unknown_user_and_refused_cost_one_aws_lc_derivation() {
         let pw = kat_password(KAT_ASCII_PASSWORD);
         let mut wrong = KAT_ASCII_PASSWORD.to_vec();
         wrong[0] ^= 0x01;
         let wrong = kat_password(&wrong);
-        let min_of_3 = |f: &dyn Fn()| {
-            (0..3)
-                .map(|_| {
-                    let started = Instant::now();
-                    f();
-                    started.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let wrong_password = min_of_3(&|| {
+        let wrong_password = || {
             assert!(matches!(
                 verify_pbkdf2_sha512_equalized(&wrong, KAT_ASCII_PHC),
                 Ok(false)
             ));
-        });
-        let unknown_user = min_of_3(&|| {
+        };
+        let unknown_user = || {
             assert!(matches!(
                 verify_pbkdf2_sha512_equalized(&pw, DUMMY_PBKDF2_PHC),
                 Ok(false)
             ));
-        });
-        let refused = min_of_3(&|| {
+        };
+        let refused = || {
             assert!(verify_pbkdf2_sha512_equalized(&pw, POLICY_SHORT_KEY_PHC).is_err());
-        });
-        for (what, took) in [("unknown user", unknown_user), ("refused", refused)] {
-            assert!(
-                took * 2 >= wrong_password,
-                "{what} took {took:?}, a wrong password {wrong_password:?}"
-            );
-            assert!(
-                took * 10 <= wrong_password * 17,
-                "{what} took {took:?}: more than one derivation ({wrong_password:?})"
-            );
-        }
+        };
+        let took = interleaved_min(&[&wrong_password, &unknown_user, &refused]);
+        assert_one_derivation("unknown user", took[1], took[0]);
+        assert_one_derivation("refused", took[2], took[0]);
     }
 
     /// RFC 2865 §5: a string attribute carries at most 253 octets. 253 is
