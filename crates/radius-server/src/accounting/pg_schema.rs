@@ -20,8 +20,12 @@ pub(crate) const MIGRATION_TABLES: &str =
 pub(crate) const MIGRATION_APPEND_ONLY: &str =
     include_str!("../../migrations/accounting/0002_append_only.sql");
 
+/// Migration 3: NAS identity and event time.
+pub(crate) const MIGRATION_NAS_IDENTITY: &str =
+    include_str!("../../migrations/accounting/0003_nas_identity.sql");
+
 /// Lowest `radius_accounting_settings.schema_version` this server accepts.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// The applied schema version; read only when [`RoleFacts::can_read_version`].
 pub(crate) const SQL_SCHEMA_VERSION: &str = "SELECT schema_version FROM radius_accounting_settings";
@@ -152,10 +156,13 @@ SELECT
            WHERE t.tgrelid = o.sessions AND t.tgname = 'radius_sessions_append_only'
              AND t.tgfoid = o.guard_fn AND t.tgenabled = 'A' AND t.tgtype = 23
              AND t.tgqual IS NULL AND t.tgattr::text = '')     AS guard_always,
+  -- Running 0002 again brings back a guard function that lets nas_id change.
+  strpos(pg.prosrc, 'NEW.nas_id IS DISTINCT FROM OLD.nas_id') > 0
+                                                               AS guard_nas_id,
   EXISTS (SELECT 1 FROM pg_index i
            WHERE i.indrelid = o.sessions AND i.indexrelid = o.active_index
-             AND i.indisunique AND i.indisvalid AND i.indnatts = 2
-             AND i.indnkeyatts = 2
+             AND i.indisunique AND i.indisvalid AND i.indnatts = 3
+             AND i.indnkeyatts = 3 AND i.indnullsnotdistinct
              -- Columns by number (an expression is 0) and both spellings of
              -- the predicate: the role can SET quote_all_identifiers.
              AND EXISTS (SELECT 1 FROM pg_attribute a
@@ -163,6 +170,9 @@ SELECT
                             AND a.attname = 'nas_ip')
              AND EXISTS (SELECT 1 FROM pg_attribute a
                           WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[1]
+                            AND a.attname = 'nas_id')
+             AND EXISTS (SELECT 1 FROM pg_attribute a
+                          WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[2]
                             AND a.attname = 'session_id')
              AND pg_get_expr(i.indpred, i.indrelid) IN ('is_active', '"is_active"'))
                                                                AS active_index,
@@ -202,8 +212,8 @@ SELECT
   -- The columns the ingest statements write (accounting/postgres.rs).
   (has_table_privilege(o.sessions, 'SELECT')
      AND (SELECT bool_and(COALESCE(has_column_privilege(o.sessions, a.attnum, 'INSERT'), false))
-            FROM unnest('{session_id, username, nas_ip, framed_ip, start_time, last_update,
-                          is_active}'::text[]) AS n(name)
+            FROM unnest('{session_id, username, nas_ip, nas_id, framed_ip, start_time,
+                          last_update, is_active}'::text[]) AS n(name)
             LEFT JOIN pg_attribute a ON a.attrelid = o.sessions AND a.attname = n.name)
      AND (SELECT bool_and(COALESCE(has_column_privilege(o.sessions, a.attnum, 'UPDATE'), false))
             FROM unnest('{username, framed_ip, start_time, last_update, is_active, stop_time,
@@ -214,7 +224,7 @@ SELECT
   ((SELECT bool_and(COALESCE(has_column_privilege(o.events, a.attnum, 'INSERT'), false))
       FROM unnest('{timestamp, event_type, session_id, username, nas_ip, framed_ip,
                     session_time, input_octets, output_octets, input_packets, output_packets,
-                    terminate_cause}'::text[]) AS n(name)
+                    terminate_cause, nas_id, event_time, acct_delay_time}'::text[]) AS n(name)
       LEFT JOIN pg_attribute a ON a.attrelid = o.events AND a.attname = n.name)
      AND has_sequence_privilege(pg_get_serial_sequence(o.events::text, 'id'), 'USAGE'))
                                                                AS events_ingest,
@@ -271,6 +281,10 @@ const SHAPE: &[Check] = &[
     (
         "guard_always",
         "trigger radius_sessions_append_only is missing, altered or not ENABLE ALWAYS",
+    ),
+    (
+        "guard_nas_id",
+        "function radius_sessions_append_only() is not the one of 0003_nas_identity.sql",
     ),
     (
         "active_index",
@@ -464,8 +478,9 @@ pub enum StoreCheckError {
     /// The migrations were not (all) applied. Never opt-outable.
     #[error(
         "accounting schema not ready: {}; apply \
-         crates/radius-server/migrations/accounting/0002_append_only.sql as the owner role \
-         (0001_accounting_tables.sql first on an empty database), then grants.sql; if the \
+         crates/radius-server/migrations/accounting/0002_append_only.sql and \
+         0003_nas_identity.sql as the owner role (0001_accounting_tables.sql first on an \
+         empty database), then grants.sql; if the \
          server itself created the tables, use upgrade_single_role.sql instead \
          (docs/docs/backends/POSTGRES_INTEGRATION.md, Upgrading from a single role)",
         .0.join(", ")
@@ -477,7 +492,7 @@ pub enum StoreCheckError {
         "radius_sessions or radius_accounting_events carries an object the migrations did not \
          create: {}; review it, then drop it as the owner role or a superuser \
          (crates/radius-server/migrations/accounting/0002_append_only.sql names each one when \
-         run again; allow_privileged_role does not apply)",
+         run again, then run 0003_nas_identity.sql; allow_privileged_role does not apply)",
         .0.join("; ")
     )]
     Unexpected(Vec<&'static str>),
@@ -552,6 +567,7 @@ pub(crate) fn render_upgrade_for_test(
         let text = match line.strip_prefix("\\ir ") {
             Some("0001_accounting_tables.sql") => MIGRATION_TABLES,
             Some("0002_append_only.sql") => MIGRATION_APPEND_ONLY,
+            Some("0003_nas_identity.sql") => MIGRATION_NAS_IDENTITY,
             Some("grants.sql") => GRANTS,
             Some(other) => panic!("unknown file {other}"),
             None if line.starts_with('\\') => continue,
@@ -805,7 +821,11 @@ mod tests {
     /// meta-command or variable, no transaction control.
     #[test]
     fn migrations_are_plain_sql() {
-        for sql in [MIGRATION_TABLES, MIGRATION_APPEND_ONLY] {
+        for sql in [
+            MIGRATION_TABLES,
+            MIGRATION_APPEND_ONLY,
+            MIGRATION_NAS_IDENTITY,
+        ] {
             for line in sql.lines() {
                 assert!(!line.trim_start().starts_with('\\'), "{line}");
             }
@@ -819,8 +839,6 @@ mod tests {
     #[test]
     fn append_only_migration_holds_the_guards() {
         let sql = normalized(MIGRATION_APPEND_ONLY);
-        let version = format!("VALUES (true, {SCHEMA_VERSION})");
-        let keep = format!("GREATEST(s.schema_version, {SCHEMA_VERSION})");
         for text in [
             "BEFORE INSERT OR UPDATE ON radius_sessions FOR EACH ROW",
             "ENABLE ALWAYS TRIGGER radius_sessions_append_only",
@@ -830,11 +848,42 @@ mod tests {
             "ALTER FUNCTION radius_accounting_purge() SET search_path = pg_catalog, %I, pg_temp",
             "REVOKE ALL ON FUNCTION radius_accounting_purge() FROM PUBLIC",
             "ON radius_sessions (nas_ip, session_id) WHERE is_active",
-            version.as_str(),
-            keep.as_str(),
+            "VALUES (true, 2)",
+            "GREATEST(s.schema_version, 2)",
         ] {
             assert!(sql.contains(text), "{text}");
         }
+    }
+
+    #[test]
+    fn nas_identity_migration_keeps_the_guard() {
+        let sql = normalized(MIGRATION_NAS_IDENTITY);
+        let version = format!("GREATEST(schema_version, {SCHEMA_VERSION})");
+        for text in [
+            "OR NEW.nas_id IS DISTINCT FROM OLD.nas_id",
+            "ON radius_sessions (nas_ip, nas_id, session_id) NULLS NOT DISTINCT WHERE is_active",
+            version.as_str(),
+        ] {
+            assert!(sql.contains(text), "{text}");
+        }
+        // The guard function is the one of 0002 but for nas_id.
+        let guard = |sql: &str| {
+            let sql = normalized(sql);
+            let from = sql
+                .find("CREATE OR REPLACE FUNCTION radius_sessions_append_only()")
+                .unwrap();
+            let body = &sql[from..];
+            body[..body.find("END $$;").unwrap()].to_string()
+        };
+        assert_eq!(
+            guard(MIGRATION_NAS_IDENTITY)
+                .replace(" OR NEW.nas_id IS DISTINCT FROM OLD.nas_id", "")
+                .replace(
+                    "session_id, nas_ip and nas_id cannot",
+                    "session_id and nas_ip cannot"
+                ),
+            guard(MIGRATION_APPEND_ONLY)
+        );
     }
 
     /// The whole grant list, so any added privilege fails this test.
@@ -854,8 +903,8 @@ mod tests {
                 to(schema, WRITER_VAR),
                 to("SELECT ON TABLE radius_sessions", WRITER_VAR),
                 to(
-                    "INSERT (session_id, username, nas_ip, framed_ip, start_time, last_update, \
-                     is_active) ON TABLE radius_sessions",
+                    "INSERT (session_id, username, nas_ip, nas_id, framed_ip, start_time, \
+                     last_update, is_active) ON TABLE radius_sessions",
                     WRITER_VAR
                 ),
                 to(
@@ -867,7 +916,8 @@ mod tests {
                 to(
                     "INSERT (timestamp, event_type, session_id, username, nas_ip, framed_ip, \
                      session_time, input_octets, output_octets, input_packets, output_packets, \
-                     terminate_cause) ON TABLE radius_accounting_events",
+                     terminate_cause, nas_id, event_time, acct_delay_time) \
+                     ON TABLE radius_accounting_events",
                     WRITER_VAR
                 ),
                 to(
@@ -936,6 +986,7 @@ mod tests {
             "FROM ONLY :\"old_schema\".radius_accounting_events;",
             "EXCEPT ALL",
             "\\ir 0002_append_only.sql",
+            "\\ir 0003_nas_identity.sql",
             "\\ir grants.sql SET LOCAL search_path = pg_catalog, pg_temp;",
             "ALTER SCHEMA :\"old_schema\" OWNER TO CURRENT_USER;",
             "another role still has access to the old schema'; END IF; END $$; COMMIT;",

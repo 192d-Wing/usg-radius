@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+mod nas_identity;
 mod regressions;
 mod upgrade;
 
@@ -154,6 +155,7 @@ impl Store {
         let store = Store::empty().await;
         store.migrate_as_owner(MIGRATION_TABLES).await;
         store.migrate_as_owner(MIGRATION_APPEND_ONLY).await;
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
         store.grant().await;
         store
     }
@@ -344,6 +346,7 @@ async fn shipped_grants_make_an_append_only_writer() {
         // Applying the files again (an upgrade) changes nothing.
         store.migrate_as_owner(MIGRATION_TABLES).await;
         store.migrate_as_owner(MIGRATION_APPEND_ONLY).await;
+        store.migrate_as_owner(MIGRATION_NAS_IDENTITY).await;
         store.grant().await;
         assert!(role_violations(&handler).await.is_empty());
     })

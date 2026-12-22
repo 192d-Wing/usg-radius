@@ -12,6 +12,7 @@
 //! "memory"`) the live view is the only, non-durable, record.
 
 use super::attrs::AcctFields;
+use super::origin::EventTime;
 use super::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
 use crate::ldap_auth::LogEscaped;
 use radius_proto::{AccountingError, Packet};
@@ -19,7 +20,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 type AcctFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + 'a>>;
@@ -56,10 +57,21 @@ impl DurableAccounting {
     fn compose<'a>(
         &'a self,
         event: &'static str,
+        (nas_ip, packet): (IpAddr, &Packet),
         store: Option<AcctFuture<'a>>,
         live: AcctFuture<'a>,
     ) -> AcctFuture<'a> {
+        let time = EventTime::now(packet);
         Box::pin(async move {
+            if time.is_unknown() {
+                warn!(
+                    event,
+                    client_ip = ?nas_ip,
+                    acct_delay_time = ?time.delay,
+                    "Acct-Delay-Time is over 7 days or malformed: the event is recorded with \
+                     its arrival time, and Accounting-On or -Off closes no session"
+                );
+            }
             if let Some(store) = store
                 && let Some(refused) = store_outcome(store.await)
             {
@@ -124,7 +136,7 @@ impl AccountingHandler for DurableAccounting {
             .as_ref()
             .map(|s| s.handle_start(session_id, username, nas_ip, packet));
         let live = self.live.handle_start(session_id, username, nas_ip, packet);
-        self.compose("start", store, live)
+        self.compose("start", (nas_ip, packet), store, live)
     }
 
     fn handle_stop(
@@ -142,7 +154,7 @@ impl AccountingHandler for DurableAccounting {
             .as_ref()
             .map(|s| s.handle_stop(session_id, username, nas_ip, packet));
         let live = self.live.handle_stop(session_id, username, nas_ip, packet);
-        self.compose("stop", store, live)
+        self.compose("stop", (nas_ip, packet), store, live)
     }
 
     fn handle_interim_update(
@@ -162,7 +174,7 @@ impl AccountingHandler for DurableAccounting {
         let live = self
             .live
             .handle_interim_update(session_id, username, nas_ip, packet);
-        self.compose("interim_update", store, live)
+        self.compose("interim_update", (nas_ip, packet), store, live)
     }
 
     fn handle_accounting_on(&self, nas_ip: IpAddr, packet: &Packet) -> AcctFuture<'_> {
@@ -174,7 +186,7 @@ impl AccountingHandler for DurableAccounting {
             .as_ref()
             .map(|s| s.handle_accounting_on(nas_ip, packet));
         let live = self.live.handle_accounting_on(nas_ip, packet);
-        self.compose("accounting_on", store, live)
+        self.compose("accounting_on", (nas_ip, packet), store, live)
     }
 
     fn handle_accounting_off(&self, nas_ip: IpAddr, packet: &Packet) -> AcctFuture<'_> {
@@ -186,7 +198,7 @@ impl AccountingHandler for DurableAccounting {
             .as_ref()
             .map(|s| s.handle_accounting_off(nas_ip, packet));
         let live = self.live.handle_accounting_off(nas_ip, packet);
-        self.compose("accounting_off", store, live)
+        self.compose("accounting_off", (nas_ip, packet), store, live)
     }
 
     fn get_active_sessions(&self) -> Pin<Box<dyn Future<Output = Vec<Session>> + Send + '_>> {

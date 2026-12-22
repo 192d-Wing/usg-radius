@@ -19,7 +19,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
-- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; event times ignore Acct-Delay-Time; the NAS is identified by source address and PostgreSQL sessions by Acct-Session-Id alone; Accounting-On closes no sessions; exports remain library API
+- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
@@ -143,7 +143,7 @@ digest). PostgreSQL records are append-only for the server's role (NIST SP
 800-53 AU-9): the schema comes from versioned SQL files, retention runs in the
 database under a separate role, and the server refuses to start with a role that
 could change or erase records. Interop scenarios
-28c, 29 and 30 (393 checks in all). Limitations are listed under RFC 2866 in
+28c, 29 and 30 (409 checks in all). Limitations are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
@@ -222,26 +222,23 @@ Interop scenarios 3a–3b. Follow-ups:
 
 **Accounting follow-ups** (accepted gaps of part 2):
 
-- [ ] Accounting-On closes the NAS's stale sessions, as Accounting-Off does
-  (RFC 2866 §5.1; a NAS that reboots without Accounting-Off leaves its
-  sessions active)
-- [ ] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
-  when present (falling back to the source address). Active sessions are keyed
-  by source address and Acct-Session-Id today, so NASes behind one proxy still
-  share a key, and a session whose source address changes is never closed. Add
-  an owner procedure that closes stale active rows
+- [x] Accounting-On closes the NAS's stale sessions, as Accounting-Off does
+  (RFC 2866 §5.1), but not those that started after it
+- [x] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
+  when present, within the authenticated source address (SQL migration 3)
+- [ ] An owner procedure that closes stale active rows: a session whose source
+  address changes, or whose NAS never sends Accounting-On, stays active
 - [ ] Repeat the PostgreSQL role check after startup (periodically or per
   connection): a privilege granted later is noticed only at the next restart
 - [ ] Compare the columns, NOT NULL and row security of the accounting tables
   with the shipped schema at startup: a change made by hand can make PostgreSQL
   refuse a record on every resend
-- [ ] Key the live session view (`/api/v1/sessions`) by NAS and Acct-Session-Id;
-  it uses Acct-Session-Id alone, so it shows one of two sessions with the same id
-- [ ] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
-  store only the event of a Start that belongs to an already stopped session
-  (today it adds a second session row, so usage can be counted twice)
-  (RFC 2866 §5.2); optionally refuse an Event-Timestamp (RFC 2869 §5.3)
-  outside a window to bound replay after the cache TTL
+- [x] Key the live session view (`/api/v1/sessions`) by NAS and Acct-Session-Id
+- [x] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
+  store only the event of a delayed Start that belongs to an already stopped
+  session (RFC 2866 §5.2)
+- [ ] Optionally refuse an Event-Timestamp (RFC 2869 §5.3) outside a window, to
+  bound replay after the cache TTL
 - [ ] Record Calling-Station-Id and Called-Station-Id in both stores (an
   additive JSON Lines key; a new SQL migration for PostgreSQL)
 - [ ] Owner check on the accounting file's parent directory (refuse a
@@ -252,7 +249,7 @@ Interop scenarios 3a–3b. Follow-ups:
 - [ ] Accounting exports: neutralize spreadsheet formulas in the CSV exports
   (CWE-1236); expose exports through the management API
 - [x] Run the `#[ignore]`d PostgreSQL live tests in CI (job `PostgreSQL Live
-  Tests`, PostgreSQL 18, 54 tests; it fails unless all of them ran)
+  Tests`, PostgreSQL 18, 62 tests; it fails unless all of them ran)
 - [x] Ship the accounting SQL files in the container image
   (`/usr/share/usg-radius/migrations/accounting/`) and the release tarball
   (`migrations/accounting/`)

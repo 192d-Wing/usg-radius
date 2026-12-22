@@ -29,8 +29,9 @@ use tokio::time::Duration;
 
 /// How long a test waits for a reply that must not come.
 const SILENCE: Duration = Duration::from_secs(1);
-/// How long a test waits for a reply that must come.
-const ANSWER: Duration = Duration::from_secs(5);
+/// How long a test waits for a reply that must come. Only an upper bound: a
+/// busy CI disk can hold up the file store's `sync_data` for seconds.
+const ANSWER: Duration = Duration::from_secs(30);
 
 /// Runtime-built shared secret, so no credential literal appears in source.
 fn runtime_secret(tag: &str) -> String {

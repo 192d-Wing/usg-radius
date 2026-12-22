@@ -1692,9 +1692,10 @@ impl RadiusServer {
         // duplicate check above. A replayed Accounting-Response never records
         // the event a second time.
         // TODO(gap): a retransmission with an updated Acct-Delay-Time (RFC
-        // 2866 §5.2: new Identifier and authenticator) is a new request and
-        // is recorded again. A byte-identical copy of an answered request
-        // from another source port of the same IP (UDP from several
+        // 2866 §4.1: new Identifier and authenticator) is a new request and
+        // its event is recorded again, though a delayed Start adds no second
+        // session once its session is closed. A byte-identical copy of an
+        // answered request from another source port of the same IP (UDP from several
         // sockets) matches the entry but not its address, so it is dropped
         // without a reply (`Admission::InProgress`) until the TTL expires or
         // the entry is evicted, and only then recorded again. Over RadSec

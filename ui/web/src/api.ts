@@ -77,6 +77,7 @@ export interface Session {
   session_id?: string;
   username?: string;
   nas_ip?: string;
+  nas_id?: string | null;
   framed_ip?: string;
   start_time?: number;
   last_update?: number;

@@ -382,6 +382,7 @@ $$;
 SET LOCAL ROLE :"owner_role";
 SET LOCAL search_path = :"acct_schema";
 \ir 0002_append_only.sql
+\ir 0003_nas_identity.sql
 RESET ROLE;
 \ir grants.sql
 SET LOCAL search_path = pg_catalog, pg_temp;

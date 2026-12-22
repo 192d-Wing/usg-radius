@@ -46,7 +46,7 @@ live() {
     total=$((total + passed))
 }
 
-live 46 accounting::pg_schema::live_tests:: -p radius-server --lib
+live 54 accounting::pg_schema::live_tests:: -p radius-server --lib
 live 6 accounting::postgres::tests:: -p radius-server --lib
 live 2 test_postgres_connection_ --test postgres_tests
 

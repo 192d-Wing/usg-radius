@@ -10,6 +10,7 @@
 //! mode 0600, a parent directory other users cannot write to).
 
 use super::attrs::AcctFields;
+use super::origin::{EventTime, NasKey};
 use super::{AccountingHandler, AccountingResult};
 use radius_proto::{AccountingError, Packet};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ pub enum AccountingEvent {
 /// Accounting record written to file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountingRecord {
-    /// Timestamp (Unix epoch seconds)
+    /// Arrival at the server (Unix epoch seconds)
     pub timestamp: u64,
     /// Event type
     pub event: AccountingEvent,
@@ -68,13 +69,30 @@ pub struct AccountingRecord {
     /// Termination cause (for Stop events)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminate_cause: Option<u32>,
+    /// The NAS named in the packet, see [`super::Session::nas_id`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nas_id: Option<String>,
+    /// When the event happened: `timestamp` minus `acct_delay_time` (Unix
+    /// epoch seconds). Equal to `timestamp` when the delay is over 7 days or
+    /// malformed; absent in records written before this key existed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<u64>,
+    /// Acct-Delay-Time as sent, in seconds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acct_delay_time: Option<u32>,
 }
 
 impl AccountingRecord {
-    /// A record for `event` stamped now, with the fields of `fields`.
-    fn new(event: AccountingEvent, nas_ip: IpAddr, fields: &AcctFields) -> Self {
-        AccountingRecord {
-            timestamp: unix_now(),
+    /// Parse `packet` strictly into a record for `event`, stamped now.
+    fn new(
+        event: AccountingEvent,
+        nas_ip: IpAddr,
+        packet: &Packet,
+    ) -> Result<Self, AccountingError> {
+        let fields = AcctFields::from_packet(packet)?;
+        let time = EventTime::now(packet);
+        Ok(AccountingRecord {
+            timestamp: time.arrival,
             event,
             session_id: None,
             username: None,
@@ -86,7 +104,10 @@ impl AccountingRecord {
             input_packets: fields.input_packets,
             output_packets: fields.output_packets,
             terminate_cause: fields.terminate_cause,
-        }
+            nas_id: NasKey::from_packet(nas_ip, packet).claimed(),
+            event_time: Some(time.event()),
+            acct_delay_time: time.delay,
+        })
     }
 
     fn with_session(mut self, session_id: String, username: String) -> Self {
@@ -94,13 +115,6 @@ impl AccountingRecord {
         self.username = Some(username);
         self
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// The open file and whether the last write may have left a torn line.
@@ -219,10 +233,8 @@ impl FileAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let parsed = AcctFields::from_packet(packet).map(|fields| {
-            AccountingRecord::new(event, nas_ip, &fields)
-                .with_session(session_id.to_string(), username.to_string())
-        });
+        let parsed = AccountingRecord::new(event, nas_ip, packet)
+            .map(|record| record.with_session(session_id.to_string(), username.to_string()));
         Box::pin(async move { self.store(parsed?).await })
     }
 
@@ -233,8 +245,7 @@ impl FileAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let parsed =
-            AcctFields::from_packet(packet).map(|f| AccountingRecord::new(event, nas_ip, &f));
+        let parsed = AccountingRecord::new(event, nas_ip, packet);
         Box::pin(async move { self.store(parsed?).await })
     }
 }
@@ -562,6 +573,44 @@ mod tests {
         assert!(content.contains("\"framed_ip\":\"192.0.2.10\""));
     }
 
+    /// The new keys are additions: `timestamp` stays the arrival, and a line
+    /// of an earlier version still parses.
+    #[tokio::test]
+    async fn record_has_nas_identity_and_event_time() {
+        let dir = private_dir();
+        let path = dir.path().join("acct.jsonl");
+        let handler = FileAccountingHandler::new(path.clone()).await.unwrap();
+        let mut packet = create_test_packet();
+        for (kind, value) in [
+            (AttributeType::NasIpAddress, vec![10, 0, 0, 1]),
+            (AttributeType::AcctDelayTime, vec![0, 0, 0, 30]),
+        ] {
+            packet.add_attribute(Attribute::new(kind as u8, value).unwrap());
+        }
+        handler.handle_accounting_on(nas(), &packet).await.unwrap();
+        handler
+            .handle_accounting_on(nas(), &create_test_packet())
+            .await
+            .unwrap();
+        let records: Vec<AccountingRecord> = lines(&path)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records[0].nas_ip, nas());
+        assert_eq!(records[0].nas_id.as_deref(), Some("ip:10.0.0.1"));
+        assert_eq!(records[0].acct_delay_time, Some(30));
+        assert_eq!(records[0].event_time, Some(records[0].timestamp - 30));
+        assert_eq!(
+            (&records[1].nas_id, records[1].acct_delay_time),
+            (&None, None)
+        );
+        assert_eq!(records[1].event_time, Some(records[1].timestamp));
+
+        let old = r#"{"timestamp":1,"event":"accounting_on","nas_ip":"192.0.2.1"}"#;
+        let old: AccountingRecord = serde_json::from_str(old).unwrap();
+        assert_eq!((old.nas_id, old.event_time), (None, None));
+    }
+
     #[tokio::test]
     async fn creates_file_mode_0600() {
         let dir = private_dir();
@@ -737,7 +786,8 @@ mod tests {
     fn encode_line_escapes_line_separators() {
         let username = "a\nb\rc\u{85}d\u{2028}e\u{2029}f\u{7f}g\"},{\"event\":\"stop";
         let session_id = "s\n{\"event\":\"forged\"}";
-        let record = AccountingRecord::new(AccountingEvent::Start, nas(), &AcctFields::default())
+        let record = AccountingRecord::new(AccountingEvent::Start, nas(), &create_test_packet())
+            .unwrap()
             .with_session(session_id.to_string(), username.to_string());
         let line = encode_line(&record).unwrap();
 
@@ -884,7 +934,8 @@ mod tests {
         let mut hostile: String = (0u32..0x20).filter_map(char::from_u32).collect();
         hostile.extend((0x7fu32..=0x9f).filter_map(char::from_u32));
         hostile.push_str("\u{2028}\u{2029}\"}\n{\"event\":\"forged\"}");
-        let record = AccountingRecord::new(AccountingEvent::Stop, nas(), &AcctFields::default())
+        let record = AccountingRecord::new(AccountingEvent::Stop, nas(), &create_test_packet())
+            .unwrap()
             .with_session(hostile.clone(), hostile.clone());
         let line = encode_line(&record).unwrap();
         let body = line.strip_suffix('\n').unwrap();
