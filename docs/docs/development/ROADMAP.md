@@ -191,9 +191,20 @@ Interop scenarios 3a–3b. Follow-ups:
 - [ ] Backend chaining with an explicit `on_not_found: next` (for example
   break-glass local users in front of a directory), never falling through on
   a backend error
-- [ ] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` so stored-password
-  verification runs inside the FIPS 140-3 validated module, keeping the PHC
-  policy check and the known-answer vectors
+- [x] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` (unreleased): stored
+  verifiers and the timing decoy are derived and compared by
+  `aws_lc_rs::pbkdf2::verify`, the same library as the TLS stack, with the PHC
+  policy check and the known-answer vectors kept and published vectors added.
+  This is not a FIPS 140-3 validated build; see the next item
+- [ ] A FIPS build: aws-lc-rs `fips` (`aws-lc-fips-sys`, the FIPS 140-3
+  validated AWS-LC module) together with `usg-fips-tls`'s `fips` feature, so
+  that PBKDF2 and TLS run in the validated module, with the service indicator
+  checked for both. aws-lc-rs documents PBKDF2 as approved only for a
+  password of at least 14 octets (with a salt of at least 16 octets and at least 1000 iterations,
+  which the policy already enforces), so shorter PAP passwords would run as a
+  non-approved service: check the indicator per derivation, or require
+  14-octet passwords for an approved-mode claim. Every build today uses
+  `aws-lc-sys`, which is not the validated module
 - [ ] Make the timing-equalization dummy verifier follow the deployment's
   iteration count (today it is pinned at 210000, the documented provisioning
   count)
@@ -282,7 +293,7 @@ Interop scenarios 3a–3b. Follow-ups:
 #### Enterprise Features (v0.6.0)
 
 - ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; built by the binary through `auth_backend` since the unreleased backend wiring)
-- ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256 in the library; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
+- ✅ Password hashing (Bcrypt and Argon2id in the library; PBKDF2 PHC verifiers (SHA-1, SHA-256 or SHA-512) in v0.13.0, restricted to PBKDF2-HMAC-SHA-512 and derived by aws-lc-rs since the unreleased changes; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
 - ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
 - ✅ Group membership queries and RADIUS attribute mapping
