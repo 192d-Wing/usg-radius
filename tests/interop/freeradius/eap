@@ -22,8 +22,12 @@ eap {
         include_length = yes
         check_crl = no
 
+        # On only as the control of scenario 32: a server that does resume, so
+        # the peer-side checks are known to see a resumed handshake.
         cache {
-            enable = no
+            enable = yes
+            lifetime = 1
+            max_entries = 255
         }
         verify {
         }

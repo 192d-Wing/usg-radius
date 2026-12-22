@@ -898,8 +898,8 @@ mod tests {
             while client.wants_write() {
                 client.write_tls(&mut up).unwrap();
             }
-            while !up.is_empty() && server.read_tls(&mut &up[..]).unwrap() < up.len() {
-                panic!("flight larger than one read");
+            if !up.is_empty() {
+                assert_eq!(server.read_tls(&mut &up[..]).unwrap(), up.len());
             }
             server.process_new_packets().unwrap();
             while server.wants_write() {

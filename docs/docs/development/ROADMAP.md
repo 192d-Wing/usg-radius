@@ -59,25 +59,18 @@ Follow-ups:
   treating any non-matching username in a realm as anonymous; today only
   `@realm` and `anonymous@realm` are recognised
 - ~~A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
-  binding rejects a peer~~ — **done** for full handshakes *(unreleased)*: a
+  binding rejects a peer~~ — **done** *(unreleased)*: a
   per-session rustls verifier ends the handshake with a fatal `access_denied`
   alert (TLS 1.3 and 1.2), then EAP-Failure. EAP-TEAP sends none by design
-  (Result=Failure, RFC 9930 §3.6.6). Remaining:
-  - A TLS alert on identity rejects of **resumed** sessions (RFC 9190 §2.1.4
-    MUST for TLS 1.3; RFC 5216 §2.1.3 SHOULD for TLS 1.2). rustls calls no
-    verifier on resumption and cannot send a fatal alert on an established
-    connection. Revocation and expiry are not re-checked on resumption
-    either, and rustls sets no age limit. Each resumption stores new tickets,
-    so a revoked certificate can keep resuming until a restart. EAP-TEAP
-    shares the cache when `eap.teap_tls` is absent (RFC 9190 §5.11). **Decision needed.** Options:
-    (a) disable resumption for EAP-TLS: a few lines, closes all of it, costs
-    a full handshake and revocation check per re-authentication and departs
-    from an RFC 9190 §2.1.3 RECOMMENDED; (b) re-run the certificate verifier
-    after a resumed handshake: closes revocation and expiry, still no alert;
-    (c) a session store that re-verifies the stored chain and identity before
-    it offers a session, and otherwise forces a full handshake: closes all
-    of it and keeps resumption, but is new security-sensitive code.
-    Recommended: (a) now, (c) if re-authentication load calls for it
+  (Result=Failure, RFC 9930 §3.6.6). With it:
+  - ~~A TLS alert, and revocation and expiry checks, on **resumed** sessions~~ —
+    **done** *(unreleased)* by disabling TLS session resumption for EAP-TLS and
+    EAP-TEAP: every authentication is a full handshake. This departs from the
+    RFC 9190 §2.1.3 RECOMMENDED and the RFC 9930 §3.5 MUST. If
+    re-authentication load calls for resumption, it needs a session store that
+    re-verifies the stored chain, revocation status and identity before it
+    offers a session, keeps EAP-TLS and EAP-TEAP sessions apart (RFC 9427 §4),
+    and for EAP-TEAP skips Phase 2 (RFC 9930 §3.5)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
     **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a
@@ -122,7 +115,6 @@ Interop scenarios 24a–24e. Follow-ups:
   reveal why an attempt failed
 - Refusing, or logging, anonymous EAP-TEAP with a client certificate over
   TLS 1.2, where the certificate in clear names the hidden identity
-- A test of Phase 1 certificate re-binding on a resumed TEAP TLS session
 
 Also closed (unreleased): **authentication backends wired into the binary
 (part 1)**. `auth_backend` (`users` | `ldap` | `postgres`) selects exactly one

@@ -167,9 +167,9 @@ image build (default 2).
 
 ## What is checked
 
-251 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31
+286 assertions inside the `nas` container across scenarios 1–17, 19–24, 31 and 32
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31), plus 41
+19–23; 38 in scenario 24; 44 in scenario 31; 35 in scenario 32), plus 41
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
@@ -185,7 +185,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 66: 24 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered` and `outage`) and 42 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 451 in all.
+startup of over-privileged roles and the not-stored metric: 486 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -196,7 +196,8 @@ scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
 of the above. With the append-only checks 29r–29ae: 393/0 on 2026-12-22 on
 the tree merged with the log-escaping and secret-wiping changes. With the
 alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
-and 16): 451/0 on 2026-12-22.
+and 16): 451/0 on 2026-12-22. With the reauthentication scenarios 32a–32d:
+486/0 on 2026-12-22.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -713,10 +714,10 @@ revoked certificates of scenarios 5 and 7, are counted separately (§31).
 
 Not exercised here (unit and end-to-end tests only): dNSName SANs, the
 ambiguous-mailbox and realm-less anonymous cases, UPN on the anonymous path,
-the option switched off, TLS 1.2 named identities and session resumption.
+the option switched off, and TLS 1.2 named identities.
 The same applies to the TLS alert on a TLS 1.2 named reject, the alert
-fragmented at a small MTU, the replies to the alert other than an ACK, and
-resumed sessions, which get no alert. An identity reject through the proxy,
+fragmented at a small MTU, and the replies to the alert other than an ACK.
+Reauthentication is covered by scenario 32. An identity reject through the proxy,
 and one after a client Certificate flight sent in several fragments, are not
 tested at all. The peer's missing commitment ACK shows that it never received
 the commitment message. That no key is exported is shown by the end-to-end
@@ -789,8 +790,8 @@ required certificate missing after the handshake, malformed certificates,
 realm-less and invalid anonymous outer identities, realm case, the option
 switched off, a named outer identity with a different inner identity, and
 the policy and audit records (`eap_teap_*` tests in `eap_auth.rs`). TLS 1.2
-with a Phase 1 certificate and an anonymous outer identity, and TEAP
-resumption, are not tested at all.
+with a Phase 1 certificate and an anonymous outer identity is not tested at
+all. TEAP reauthentication is covered by scenario 32d.
 
 ### 31 — TLS alerts of failed handshakes (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930 §3.9.2)
 
@@ -820,6 +821,34 @@ fatal alert without a name arrived; the unit test
 Host side: usg-home logged exactly four `access_denied` alerts (20, 23a–23c)
 and five of rustls's own (5, 7, 31a–31c) and none on EAP-TEAP; usg-home-teapcert
 logged exactly two (31d, 31e).
+
+### 32 — Reauthentication without session resumption (RFC 9190 §2.1.3, RFC 9930 §3.5)
+
+`eapol_test -r 1` authenticates and then reauthenticates in the same process.
+usg-radius must run a full handshake both times. wpa_supplicant keeps an
+EAP-TLS session and offers it on the second round if the server made it
+resumable.
+
+| Scenario | Path | Expected second handshake |
+|----------|------|---------------------------|
+| 32a (control) | nas → usg-proxy → FreeRADIUS, EAP-TLS, TLS 1.3 | Resumed; FreeRADIUS sent a NewSessionTicket |
+| 32b | nas → usg-home, EAP-TLS, TLS 1.3 | Full |
+| 32c | nas → usg-home, EAP-TLS, TLS 1.2, session tickets on at the peer | Full |
+| 32d | nas → usg-home, EAP-TEAP, TLS 1.3 | Full |
+
+The checks (35 assertions) read OpenSSL's `Handshake finished - resumed=` line,
+the peer's second verification of the server certificate and its log of a
+NewSessionTicket. Every scenario also requires exit 0 and
+`MPPE keys OK: 2  mismatch: 0`, that is, matching keys both times. 32a exists to
+show that these patterns do tell a resumed handshake from a full one; the
+FreeRADIUS session cache is on for it.
+
+Limits: with no ticket the peer has nothing to offer, so 32b–32d show that no
+session is handed out, not that an offered one is refused. wpa_supplicant never
+offers an EAP-TEAP session at all. The unit tests
+`eap_tls_offered_session_gets_full_handshake` and
+`eap_teap_offered_session_gets_full_handshake` cover the refusal. A certificate
+revoked between the two rounds is covered by unit tests only.
 
 ### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
 
