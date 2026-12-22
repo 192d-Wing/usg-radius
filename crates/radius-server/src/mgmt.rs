@@ -78,14 +78,27 @@ pub struct MgmtSecurity {
 /// swapping. On any read/parse/validation error the currently-loaded policy is
 /// kept and an error returned — a bad edit can never disable authorization or
 /// fail open. Safe to call from a signal handler task (e.g. SIGHUP).
+///
+/// With `identity_available` false (see [`crate::config::MgmtConfig::identity_available`])
+/// a policy that would grant more without an identity is refused too
+/// ([`AccessPolicy::validate_without_identity`]).
 #[cfg(feature = "observability")]
-pub fn reload_access_policy(cell: &SharedAccessPolicy, path: &str) -> Result<(), String> {
+pub fn reload_access_policy(
+    cell: &SharedAccessPolicy,
+    path: &str,
+    identity_available: bool,
+) -> Result<(), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let parsed: AccessPolicy =
         serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
     parsed
         .validate()
         .map_err(|e| format!("validate {path}: {e}"))?;
+    if !identity_available {
+        parsed
+            .validate_without_identity()
+            .map_err(|e| format!("refused {path}: {e}"))?;
+    }
     *cell
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(parsed);
@@ -774,9 +787,9 @@ fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'s
         .then_some(
             "the management access policy has identity:* conditions, but the X-Auth-Request-* \
              headers are ignored: the listener does not verify client certificates and \
-             mgmt.trust_forwarded_identity is false (the default). Statements that require a \
-             user or group, Deny statements included, never apply, and negative conditions \
-             (StringNotEquals, StringNotLike) on identity:* keys always hold. Set \
+             mgmt.trust_forwarded_identity is false (the default). Allow statements that \
+             require a user or group never apply, and Deny statements with a negative \
+             identity:* condition (StringNotEquals, StringNotLike) apply to every caller. Set \
              mgmt.tls.client_ca_path (needs a build with the `tls` feature), or set \
              mgmt.trust_forwarded_identity to true if something in front of the listener \
              authenticates every caller",
@@ -813,6 +826,23 @@ pub async fn start_mgmt_server(
         return Err(crate::config::MGMT_TLS_NEEDS_FEATURE.into());
     }
 
+    let mtls = config
+        .mgmt
+        .as_ref()
+        .and_then(|m| m.tls.as_ref())
+        .is_some_and(|t| t.client_ca_path.is_some());
+    // The binary refuses this before it gets here; an embedder may not have.
+    if let Some(policy) = &security.access_policy
+        && !mtls
+        && !security.trust_forwarded_identity
+    {
+        policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .validate_without_identity()
+            .map_err(|e| format!("management access policy refused: {e}"))?;
+    }
+
     if security.access_policy.is_none() {
         tracing::warn!(
             "management API is UNAUTHENTICATED (no mgmt.access_policy_file): anyone who can \
@@ -827,7 +857,6 @@ pub async fn start_mgmt_server(
     #[cfg(not(feature = "tls"))]
     let tls: Option<crate::config::MgmtTlsConfig> = None;
 
-    let mtls = tls.as_ref().is_some_and(|t| t.client_ca_path.is_some());
     if let Some(warning) = forwarded_identity_warning(&security, mtls) {
         tracing::warn!("{warning}");
     }
@@ -1333,7 +1362,7 @@ mod tests {
         )
         .unwrap();
         let path = f.path().to_str().unwrap().to_string();
-        reload_access_policy(&cell, &path).expect("valid reload");
+        reload_access_policy(&cell, &path, false).expect("valid reload");
         assert!(
             cell.read()
                 .unwrap()
@@ -1350,7 +1379,7 @@ mod tests {
         )
         .unwrap();
         let bad_path = bad.path().to_str().unwrap().to_string();
-        assert!(reload_access_policy(&cell, &bad_path).is_err());
+        assert!(reload_access_policy(&cell, &bad_path, true).is_err());
         assert!(
             cell.read()
                 .unwrap()
@@ -1358,6 +1387,57 @@ mod tests {
                 .allowed,
             "invalid reload must keep the previous policy"
         );
+
+        // A policy that needs an identity to stay closed is refused when no
+        // request can carry one, and the previous policy is kept.
+        let mut open = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            open,
+            r#"{{"statements":[{{"effect":"Allow","action":["radius:PutPolicy"],"resource":["*"],"condition":[{{"operator":"StringNotEquals","key":"identity:Group","values":["contractors"]}}]}}]}}"#
+        )
+        .unwrap();
+        let open_path = open.path().to_str().unwrap().to_string();
+        let can_put = || {
+            cell.read()
+                .unwrap()
+                .evaluate("radius:PutPolicy", "x", &ctx)
+                .allowed
+        };
+        let err = reload_access_policy(&cell, &open_path, false).unwrap_err();
+        assert!(err.contains("identity:*"), "{err}");
+        assert!(!can_put(), "a refused reload must keep the previous policy");
+        reload_access_policy(&cell, &open_path, true).expect("identity available");
+        assert!(can_put());
+    }
+
+    /// An embedder that skipped the check gets an error, not a listener.
+    #[tokio::test]
+    async fn policy_that_opens_up_without_identity_is_never_served() {
+        let policy: AccessPolicy = serde_json::from_str(
+            r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{"operator":"StringEquals","key":"identity:User","values":["mallory"]}]}]}"#,
+        )
+        .unwrap();
+        let state = mgmt_state_with_accounting(None);
+        let start = start_mgmt_server(
+            Arc::new(Config::example()),
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity {
+                access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                ..Default::default()
+            },
+            None,
+            state.coa_registry,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        // A listener that did start would never return.
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), start)
+            .await
+            .expect("refused, not served")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("block nothing"), "{err}");
     }
 
     fn mgmt_state_with_accounting(

@@ -441,3 +441,51 @@ fn mgmt_forwarded_identity_warning_is_logged_at_startup() {
         assert!(!log.contains(other), "{trust:?}:\n{log}");
     }
 }
+
+/// The binary exits 1 and names the statement when the policy would grant more
+/// without an identity, for an omitted and an explicit `false`.
+#[cfg(feature = "observability")]
+#[test]
+fn mgmt_policy_that_opens_up_without_identity_stops_the_start() {
+    let deny = serde_json::json!({
+        "sid": "NoContractors", "effect": "Deny", "action": ["*"], "resource": ["*"],
+        "condition": [
+            {"operator": "StringEquals", "key": "identity:Group", "values": ["contractors"]}
+        ],
+    });
+    for trust in [None, Some(false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("access-policy.json");
+        std::fs::write(
+            &policy,
+            serde_json::json!({"statements": [deny]}).to_string(),
+        )
+        .unwrap();
+        let mut mgmt = serde_json::json!({"access_policy_file": policy});
+        if let Some(trust) = trust {
+            mgmt["trust_forwarded_identity"] = trust.into();
+        }
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "secret": runtime_secret("refuse"), "transport": "udp-insecure",
+                "listen_address": "127.0.0.1", "mgmt": mgmt,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+            .arg(&config)
+            .env("RUST_LOG", "info")
+            .env("HEALTH_PORT", "0")
+            .env("METRICS_PORT", "0")
+            .env("MGMT_PORT", "0")
+            .output()
+            .expect("run usg-radius");
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{trust:?}:\n{log}");
+        assert!(log.contains("NoContractors"), "{trust:?}:\n{log}");
+        assert!(!log.contains("Starting management API on"), "{log}");
+    }
+}

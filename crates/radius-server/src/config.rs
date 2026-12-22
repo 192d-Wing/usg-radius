@@ -689,6 +689,18 @@ pub struct MgmtConfig {
     pub trust_forwarded_identity: bool,
 }
 
+impl MgmtConfig {
+    /// Can a request carry an identity the access policy may use: a verified
+    /// client certificate, or `X-Auth-Request-*` headers trusted without one?
+    pub fn identity_available(&self) -> bool {
+        self.trust_forwarded_identity
+            || self
+                .tls
+                .as_ref()
+                .is_some_and(|t| t.client_ca_path.is_some())
+    }
+}
+
 /// Why a build that serves the management API without the `tls` feature
 /// refuses `mgmt.tls`: ignoring it would serve plain HTTP.
 #[cfg(all(feature = "observability", not(feature = "tls")))]
@@ -3209,6 +3221,20 @@ mod tests {
         assert!(!trusts(r#"{"trust_forwarded_identity": false}"#));
         assert!(trusts(r#"{"trust_forwarded_identity": true}"#));
         assert!(!MgmtConfig::default().trust_forwarded_identity);
+
+        let available = |mgmt: &str| {
+            serde_json::from_str::<MgmtConfig>(mgmt)
+                .unwrap()
+                .identity_available()
+        };
+        assert!(!available("{}"));
+        assert!(!available(
+            r#"{"tls": {"cert_path": "c", "key_path": "k"}}"#
+        ));
+        assert!(available(
+            r#"{"tls": {"cert_path": "c", "key_path": "k", "client_ca_path": "ca"}}"#
+        ));
+        assert!(available(r#"{"trust_forwarded_identity": true}"#));
     }
 
     #[test]

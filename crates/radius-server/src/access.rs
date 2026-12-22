@@ -197,6 +197,59 @@ impl AccessPolicy {
             .any(|c| c.key.starts_with("identity:"))
     }
 
+    /// Refuse a policy that grants more when no request carries a client
+    /// certificate or a forwarded identity (no `tls:*` and no `identity:*` key)
+    /// than its author wrote (CWE-636; NIST SP 800-53 SI-17):
+    ///
+    /// * a `Deny` with a positive `identity:*` condition never applies, so it
+    ///   blocks nothing;
+    /// * an `Allow` with a negative `identity:*` condition ("everyone but this
+    ///   group") applies to every caller, unless a positive condition on an
+    ///   absent key keeps it from applying at all.
+    ///
+    /// Statements that only become stricter are accepted. The error names the
+    /// statement by `sid`, or by position when it has none.
+    pub fn validate_without_identity(&self) -> Result<(), String> {
+        for (i, s) in self.statements.iter().enumerate() {
+            let on_identity = |c: &&ConditionEntry| c.key.starts_with("identity:");
+            let effect = match s.effect {
+                Effect::Deny
+                    if s.condition
+                        .iter()
+                        .filter(on_identity)
+                        .any(|c| !c.is_negative()) =>
+                {
+                    "Deny would block nothing"
+                }
+                Effect::Allow
+                    if s.condition
+                        .iter()
+                        .filter(on_identity)
+                        .any(|c| c.is_negative())
+                        && !s.condition.iter().any(|c| {
+                            !c.is_negative()
+                                && (c.key.starts_with("identity:") || c.key.starts_with("tls:"))
+                        }) =>
+                {
+                    "Allow would apply to every caller"
+                }
+                _ => continue,
+            };
+            let who = match &s.sid {
+                Some(sid) => format!("'{sid}'"),
+                None => format!("number {}", i + 1),
+            };
+            return Err(format!(
+                "statement {who} has a condition on identity:*, but X-Auth-Request-* headers \
+                 are ignored (no mgmt.tls.client_ca_path, and mgmt.trust_forwarded_identity is \
+                 false), so its {effect}: set mgmt.tls.client_ca_path, or set \
+                 mgmt.trust_forwarded_identity to true only if something in front of the \
+                 listener authenticates every caller, or change the statement"
+            ));
+        }
+        Ok(())
+    }
+
     /// Evaluate `(action, resource)` against the context with IAM semantics:
     /// explicit Deny wins, else any Allow grants, else default Deny.
     pub fn evaluate(&self, action: &str, resource: &str, ctx: &AccessContext) -> AccessDecision {
@@ -551,5 +604,94 @@ mod tests {
             statements: vec![allow("noaction", &[], &["*"], vec![])],
         };
         assert!(empty_action.validate().is_err());
+    }
+
+    /// A policy is refused exactly when the absent identity makes it grant
+    /// more; the claim behind each refusal is checked with `evaluate`.
+    #[test]
+    fn policies_that_open_up_without_identity_are_refused() {
+        use ConditionOp::*;
+        let any = |effect, cond| Statement {
+            effect,
+            ..allow("s", &["*"], &["*"], cond)
+        };
+        let policy = |statements| AccessPolicy {
+            version: None,
+            statements,
+        };
+        let allowed = |p: &AccessPolicy, ctx: &AccessContext| p.evaluate("a", "r", ctx).allowed;
+        let anonymous = AccessContext::new();
+        let mut contractor = AccessContext::new();
+        contractor.set_multi("identity:Group", ["contractors".to_string()]);
+
+        for op in [StringEquals, StringLike] {
+            let c = || cond(op, "identity:Group", &["contractors"]);
+            let p = policy(vec![
+                any(Effect::Allow, vec![]),
+                any(Effect::Deny, vec![c()]),
+            ]);
+            assert!(!allowed(&p, &contractor) && allowed(&p, &anonymous));
+            let err = p.validate_without_identity().unwrap_err();
+            assert!(
+                err.contains("'s'") && err.contains("block nothing"),
+                "{err}"
+            );
+
+            let p = policy(vec![any(Effect::Allow, vec![c()])]);
+            assert!(!allowed(&p, &anonymous));
+            assert_eq!(p.validate_without_identity(), Ok(()));
+        }
+        for op in [StringNotEquals, StringNotLike] {
+            let c = || cond(op, "identity:Group", &["contractors"]);
+            let mut p = policy(vec![any(Effect::Allow, vec![c()])]);
+            assert!(!allowed(&p, &contractor) && allowed(&p, &anonymous));
+            p.statements[0].sid = None;
+            let err = p.validate_without_identity().unwrap_err();
+            assert!(
+                err.contains("number 1") && err.contains("every caller"),
+                "{err}"
+            );
+
+            // Never applies: a positive condition on another absent key.
+            for key in ["identity:User", "tls:ClientCN"] {
+                let p = policy(vec![any(
+                    Effect::Allow,
+                    vec![c(), cond(StringEquals, key, &["x"])],
+                )]);
+                assert!(!allowed(&p, &anonymous));
+                assert_eq!(p.validate_without_identity(), Ok(()));
+            }
+            // A positive condition on the request does not close it.
+            let p = policy(vec![any(
+                Effect::Allow,
+                vec![c(), cond(StringEquals, "request:Method", &["GET"])],
+            )]);
+            assert!(p.validate_without_identity().is_err());
+
+            let p = policy(vec![
+                any(Effect::Allow, vec![]),
+                any(Effect::Deny, vec![c()]),
+            ]);
+            assert!(!allowed(&p, &anonymous));
+            assert_eq!(p.validate_without_identity(), Ok(()));
+        }
+        // No identity condition: nothing to refuse.
+        let p = policy(vec![
+            any(Effect::Allow, vec![]),
+            any(
+                Effect::Deny,
+                vec![cond(NotIpAddress, "request:SourceIp", &["10.0.0.0/8"])],
+            ),
+        ]);
+        assert_eq!(p.validate_without_identity(), Ok(()));
+    }
+
+    #[test]
+    fn example_policy_is_accepted_without_identity() {
+        let p: AccessPolicy = serde_json::from_str(include_str!(
+            "../../../examples/configs/access-policy.example.json"
+        ))
+        .unwrap();
+        assert_eq!(p.validate_without_identity(), Ok(()));
     }
 }

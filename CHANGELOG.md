@@ -1021,11 +1021,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `identity:Email` or `identity:Group` conditions, `mgmt.tls.client_ca_path`
   is not set, and the config does not set `trust_forwarded_identity`. The
   policy then sees no user, email or group: a request that only a group
-  statement allows gets 403. **Some policies become more permissive**: a
-  `Deny` that names a user or group stops blocking, and an `Allow` with
-  `StringNotEquals` or `StringNotLike` on such a key applies to everyone (a
-  `Deny` with one of them blocks everyone). The server logs a warning at
-  startup in this case, but starts. **Before upgrading**, either set
+  statement allows gets 403, and a `Deny` with `StringNotEquals` or
+  `StringNotLike` on such a key blocks everyone. The server logs a warning at
+  startup in this case. **It refuses to start if the policy would grant more
+  without an identity**: a `Deny` that names a user or group would block
+  nothing, and an `Allow` with `StringNotEquals` or `StringNotLike` would
+  apply to everyone. The error names the statement. This also applies to a
+  config that already sets `trust_forwarded_identity: false`, and a `SIGHUP`
+  reload of such a policy is refused and keeps the current one.
+  **Before upgrading**, either set
   `mgmt.tls` with `client_ca_path` and give the UI's BFF a client certificate
   (recommended; the published UI image cannot present one, so build the BFF
   with `--features mtls`, set `RADIUS_API_CLIENT_CERT`,
@@ -1034,7 +1038,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   front of the listener such as a service mesh authenticates every caller,
   set `"trust_forwarded_identity": true`. Deployments with `client_ca_path`
   need no change. For users of the `radius-server` crate, `Config::validate`
-  no longer logs the spoofing warning; `start_mgmt_server` does.
+  no longer logs the spoofing warning; `start_mgmt_server` does, and returns
+  an error for a refused policy. `reload_access_policy` has a new
+  `identity_available` parameter.
 - **The server no longer creates the PostgreSQL accounting schema
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:

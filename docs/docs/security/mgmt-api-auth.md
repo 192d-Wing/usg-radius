@@ -60,25 +60,31 @@ Add an `mgmt` block to `config.json`:
 
 ### Access policy without client certificates
 
-With an access policy and no `client_ca_path`, the server logs a warning when the
-management listener starts *(unreleased)*, in either of these cases:
+With an access policy and no `client_ca_path`, what happens at startup depends on the
+policy *(unreleased)*:
 
-| `trust_forwarded_identity` | Policy | Meaning of the warning |
+| `trust_forwarded_identity` | Policy | At startup |
 |---|---|---|
-| `true` | any | The headers can be set by any caller that reaches the listener |
-| `false` or left out | has an `identity:*` condition | The headers are ignored, so the policy sees no user, email or group |
+| `true` | any | Warning: any caller that reaches the listener can set the headers |
+| `false` or left out | would grant **more** without an identity | **The server refuses to start** and names the statement |
+| `false` or left out | has other `identity:*` conditions | Warning: the headers are ignored, so the policy sees no user, email or group |
+| `false` or left out | has no `identity:*` condition | Starts, no warning |
 
-In the second case:
+Without an identity, a positive condition (`StringEquals`, `StringLike`) on `identity:*`
+never matches and a negative one (`StringNotEquals`, `StringNotLike`) always holds:
 
-* A statement that **requires** a user, email or group (`StringEquals`, `StringLike`)
-  never applies. An `Allow` then grants nothing, so the request gets `403` unless
-  another statement allows it. A **`Deny` blocks nothing**.
-* A **negative** condition (`StringNotEquals`, `StringNotLike`) always holds, so an
-  `Allow` for "everyone but this group" applies to every caller, and a `Deny` for
-  "everyone but this group" blocks every caller.
+| Statement | Effect without an identity | |
+|---|---|---|
+| `Deny` for a user or group | blocks nothing | refused |
+| `Allow` for "everyone but this group" | applies to every caller | refused, unless it also requires an `identity:*` or `tls:*` value and so never applies |
+| `Allow` for a user or group | grants nothing: `403` unless another statement allows it | warning |
+| `Deny` for "everyone but this group" | blocks every caller | warning |
 
-Check such policies before you rely on them. The warning is not repeated when
-`SIGHUP` loads a new policy.
+To fix a refused policy, set `client_ca_path`, set `trust_forwarded_identity` to `true` if
+something in front of the listener authenticates every caller, or change the statement.
+`SIGHUP` applies the same refusal: the server keeps the current policy and logs an error.
+The warnings are logged only at startup. `usg-radius --validate` does not read the access
+policy file, so it does not report any of this.
 
 A configured-but-unreadable/invalid access policy file is **fatal at startup** (the
 server refuses to run rather than enforce a partially-parsed policy).
