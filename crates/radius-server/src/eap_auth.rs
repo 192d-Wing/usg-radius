@@ -15,6 +15,8 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, error, warn};
+#[cfg(feature = "tls")]
+use zeroize::Zeroizing;
 
 use crate::server::{AuthHandler, AuthResult};
 
@@ -1486,7 +1488,7 @@ impl EapAuthHandler {
     /// completes. It extracts the MSK/EMSK (RFC 5216 §2.3 / RFC 9190 §2.3),
     /// wraps an EAP-Success whose Identifier echoes the peer's last
     /// EAP-Response (RFC 3748 §4.2), and attaches the EAP-Key-Name Session-Id
-    /// (RFC 9190 §2.5 / RFC 4072 §3.2, TLS 1.3 only). The returned MSK is
+    /// (RFC 9190 §2.3 / RFC 4072 §3.2, TLS 1.3 only). The returned MSK is
     /// encrypted into MS-MPPE-Recv/Send-Key by the Access-Accept builder.
     #[cfg(feature = "tls")]
     fn finish_eap_tls_success(
@@ -1519,7 +1521,7 @@ impl EapAuthHandler {
                 return AuthResult::Reject;
             }
         };
-        let Some(msk) = tls_server.get_msk().map(|k| k.to_vec()) else {
+        let Some(msk) = tls_server.get_msk().map(|k| Zeroizing::new(k.to_vec())) else {
             error!(
                 session_id,
                 "finish_eap_tls_success: MSK missing after extract_keys"
@@ -1636,7 +1638,7 @@ impl EapAuthHandler {
         &self,
         username: &str,
         session_id: &str,
-        msk: Vec<u8>,
+        msk: Zeroizing<Vec<u8>>,
         authorized_identity: Option<String>,
         last_eap_identifier: u8,
     ) -> AuthResult {
@@ -2661,24 +2663,24 @@ mod eap_tls_mppe_tests {
         /// The peer's own MSK over TLS 1.2 (RFC 5216 §2.3:
         /// PRF(master_secret, "client EAP encryption", client.random ||
         /// server.random), no exporter context).
-        fn msk_tls12(&self) -> Vec<u8> {
+        fn msk_tls12(&self) -> Zeroizing<Vec<u8>> {
             assert_eq!(
                 self.conn.protocol_version(),
                 Some(rustls::ProtocolVersion::TLSv1_2)
             );
-            self.export_with(b"client EAP encryption", None, 128)[..64].to_vec()
+            Zeroizing::new(self.export_with(b"client EAP encryption", None, 128)[..64].to_vec())
         }
 
         /// The peer's own MSK (RFC 9190 §2.3; the handshake is TLS 1.3).
-        fn msk(&self) -> Vec<u8> {
+        fn msk(&self) -> Zeroizing<Vec<u8>> {
             assert_eq!(
                 self.conn.protocol_version(),
                 Some(rustls::ProtocolVersion::TLSv1_3)
             );
-            self.export(b"EXPORTER_EAP_TLS_Key_Material", 128)[..64].to_vec()
+            Zeroizing::new(self.export(b"EXPORTER_EAP_TLS_Key_Material", 128)[..64].to_vec())
         }
 
-        /// The peer's own EAP Session-Id (RFC 9190 §2.5).
+        /// The peer's own EAP Session-Id (RFC 9190 §2.3).
         fn session_id(&self) -> Vec<u8> {
             let mut id = vec![EAP_TLS_TYPE_CODE];
             id.extend(self.export(b"EXPORTER_EAP_TLS_Method-Id", 64));
@@ -2851,7 +2853,7 @@ mod eap_tls_mppe_tests {
                 }
             }
         };
-        assert_eq!(msk, peer.msk());
+        assert!(msk == peer.msk(), "the MSKs differ");
 
         // A second Nak in the same conversation is rejected.
         let request = identity_request();
@@ -2941,9 +2943,8 @@ mod eap_tls_mppe_tests {
 
         let msk = msk.expect("EAP-TLS Accept must carry the MSK");
         assert_eq!(msk.len(), 64);
-        assert_eq!(
-            msk,
-            peer.msk(),
+        assert!(
+            msk == peer.msk(),
             "server MSK must match the peer's exporter output"
         );
 
@@ -3045,7 +3046,7 @@ mod eap_tls_mppe_tests {
                     request = answer_challenge(&mut peer, &challenge);
                 }
                 AuthResult::Accept { msk, .. } => {
-                    assert_eq!(msk.expect("missing MSK"), peer.msk());
+                    assert!(msk.expect("missing MSK") == peer.msk(), "the MSKs differ");
                     return;
                 }
                 other @ (AuthResult::Reject | AuthResult::Discard) => {
@@ -3118,9 +3119,8 @@ mod eap_tls_mppe_tests {
 
         // Success still carries the correct, peer-matching key material.
         let msk = msk.expect("EAP-TLS Accept must carry the MSK");
-        assert_eq!(
-            msk,
-            peer.msk(),
+        assert!(
+            msk == peer.msk(),
             "server MSK must match the peer after commitment"
         );
         let accept = packet_with(Code::AccessAccept, 0, attributes);
@@ -3244,7 +3244,7 @@ mod eap_tls_mppe_tests {
 
         match run_eap_tls_as(&handler, &mut peer, &user) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
             }
             other => panic!("expected Access-Accept, got {other:?}"),
         }
@@ -3294,7 +3294,7 @@ mod eap_tls_mppe_tests {
 
         match run_eap_tls_as(&handler, &mut peer, &user) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
             }
             other => panic!("expected Access-Accept, got {other:?}"),
         }
@@ -3336,7 +3336,7 @@ mod eap_tls_mppe_tests {
 
         match run_eap_tls_as(&handler, &mut peer, &user) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
             }
             other => panic!("expected Access-Accept, got {other:?}"),
         }
@@ -3392,7 +3392,7 @@ mod eap_tls_mppe_tests {
 
         match run_eap_tls_as(&handler, &mut peer, &user_identity("anyone")) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
             }
             _ => panic!("expected Access-Accept"),
         }
@@ -3454,7 +3454,10 @@ mod eap_tls_mppe_tests {
 
         match run_eap_tls_as(&handler, &mut peer, &user) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk_tls12());
+                assert!(
+                    msk.expect("MSK on Accept") == peer.msk_tls12(),
+                    "the MSKs differ"
+                );
             }
             _ => panic!("expected Access-Accept"),
         }
@@ -3524,7 +3527,10 @@ mod eap_tls_mppe_tests {
         let mut first = Supplicant::from_config(Arc::clone(&config));
         match run_eap_tls_as(&handler, &mut first, &user_a) {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), first.msk());
+                assert!(
+                    msk.expect("MSK on Accept") == first.msk(),
+                    "the MSKs differ"
+                );
             }
             _ => panic!("expected Access-Accept"),
         }
@@ -3565,7 +3571,10 @@ mod eap_tls_mppe_tests {
         );
         match result {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), third.msk());
+                assert!(
+                    msk.expect("MSK on Accept") == third.msk(),
+                    "the MSKs differ"
+                );
             }
             _ => panic!("expected Access-Accept"),
         }
@@ -4034,7 +4043,7 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                 assert_eq!(authorized_identity.as_deref(), Some(peer_id.as_str()));
             }
             _ => panic!("expected Access-Accept"),
@@ -4060,7 +4069,7 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                 assert_eq!(
                     authorized_identity.as_deref(),
                     Some(user_identity("upnuser").as_str())
@@ -4183,7 +4192,7 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                 assert!(authorized_identity.is_none());
             }
             _ => panic!("expected Access-Accept"),
@@ -4236,7 +4245,10 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), third.msk());
+                assert!(
+                    msk.expect("MSK on Accept") == third.msk(),
+                    "the MSKs differ"
+                );
                 assert_eq!(authorized_identity.as_deref(), Some(peer_id.as_str()));
             }
             _ => panic!("expected Access-Accept"),
@@ -4564,7 +4576,7 @@ mod eap_tls_mppe_tests {
         let (result, log) = capture_logs(|| run_eap_tls_as(&handler, &mut peer, "host1.usg.test"));
         match result {
             AuthResult::Accept { msk, .. } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
             }
             _ => panic!("expected Access-Accept"),
         }
@@ -4700,12 +4712,12 @@ mod eap_tls_mppe_tests {
             .unwrap()
             .expect("Access-Accept must carry MS-MPPE keys");
         let msk = peer.msk();
-        assert_eq!(keys.recv_key, msk[..32], "Recv-Key = MSK[0..32]");
-        assert_eq!(keys.send_key, msk[32..64], "Send-Key = MSK[32..64]");
+        assert!(keys.recv_key[..] == msk[..32], "Recv-Key = MSK[0..32]");
+        assert!(keys.send_key[..] == msk[32..64], "Send-Key = MSK[32..64]");
 
         // Wrong secret must not recover the keys.
         if let Ok(Some(bogus)) = MppeKeys::from_packet(&accept, b"wrong", &request.authenticator) {
-            assert_ne!(bogus, keys);
+            assert!(bogus != keys, "decrypted under a wrong secret");
         }
     }
 
@@ -4884,7 +4896,7 @@ mod eap_tls_mppe_tests {
             CryptoBinding::new(hash, &seed, &[0u8; 32])
         }
 
-        fn msk(&self) -> Vec<u8> {
+        fn msk(&self) -> Zeroizing<Vec<u8>> {
             self.crypto_binding().derive_msk()
         }
 
@@ -5326,7 +5338,7 @@ mod eap_tls_mppe_tests {
             } => (attributes, msk),
             other => panic!("expected Accept, got {other:?}"),
         };
-        assert_eq!(msk.expect("MSK"), peer.msk(), "RFC 9930 §6.4 MSK agrees");
+        assert!(msk.expect("MSK") == peer.msk(), "RFC 9930 §6.4 MSK agrees");
         // RFC 3748 §4.2: EAP-Success echoes the peer's last Response.
         assert_eq!(eap_success_identifier(&attributes), last_id);
         assert!(peer.peer_result_sent, "peer acknowledged the Result TLV");
@@ -5361,7 +5373,7 @@ mod eap_tls_mppe_tests {
             } => (attributes, msk),
             other => panic!("expected Accept, got {other:?}"),
         };
-        assert_eq!(msk.expect("MSK"), peer.msk());
+        assert!(msk.expect("MSK") == peer.msk(), "the MSKs differ");
         assert_eq!(eap_success_identifier(&attributes), last_id);
         assert!(
             peer.acks_received >= 2 + 15,
@@ -5963,7 +5975,7 @@ mod eap_tls_mppe_tests {
         mut request: Packet,
         state: &[u8],
         client: IpAddr,
-    ) -> Vec<u8> {
+    ) -> Zeroizing<Vec<u8>> {
         loop {
             assert!(request.identifier < 64, "EAP-TLS did not converge");
             match handler.authenticate_request_from(&request, secret(), client) {
@@ -6094,7 +6106,7 @@ mod eap_tls_mppe_tests {
             &state,
             nas,
         );
-        assert_eq!(msk, peer.msk());
+        assert!(msk == peer.msk(), "the MSKs differ");
     }
 
     /// RFC 3748 §4.1: a Response whose Identifier is not the outstanding
@@ -6144,9 +6156,9 @@ mod eap_tls_mppe_tests {
         let mut c = packet_with(Code::AccessChallenge, 3, attributes);
         c.add_attribute(Attribute::new(AttributeType::State as u8, state.clone()).unwrap());
         let next = answer_challenge(&mut peer, &c);
-        assert_eq!(
-            finish_tls(&handler, &mut peer, next, &state, nas),
-            peer.msk()
+        assert!(
+            finish_tls(&handler, &mut peer, next, &state, nas) == peer.msk(),
+            "the MSKs differ"
         );
     }
 
@@ -6236,9 +6248,9 @@ mod eap_tls_mppe_tests {
         assert_eq!(handler.active_session_count(), 1);
 
         let request = access_request(20, &client_hello, Some(&state));
-        assert_eq!(
-            finish_tls(&handler, &mut peer, request, &state, nas),
-            peer.msk()
+        assert!(
+            finish_tls(&handler, &mut peer, request, &state, nas) == peer.msk(),
+            "the MSKs differ"
         );
     }
 
@@ -6358,7 +6370,10 @@ mod eap_tls_mppe_tests {
         let keys = MppeKeys::from_packet(&replayed, secret(), authenticator)
             .unwrap()
             .expect("MS-MPPE keys");
-        assert_eq!(keys.recv_key, peer.msk()[..32]);
+        assert!(
+            keys.recv_key[..] == peer.msk()[..32],
+            "Recv-Key = MSK[0..32]"
+        );
     }
 
     /// The final Access-Reject is replayed like any reply; an EAP-Response
@@ -6510,7 +6525,7 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                 assert!(authorized_identity.is_none());
             }
             _ => panic!("expected Access-Accept"),
@@ -6746,7 +6761,7 @@ mod eap_tls_mppe_tests {
                     authorized_identity,
                     ..
                 } => {
-                    assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                    assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                     assert_eq!(authorized_identity.as_deref(), Some(user.as_str()));
                 }
                 _ => panic!("expected Access-Accept"),
@@ -7095,7 +7110,7 @@ mod eap_tls_mppe_tests {
                 authorized_identity,
                 ..
             } => {
-                assert_eq!(msk.expect("MSK on Accept"), peer.msk());
+                assert!(msk.expect("MSK on Accept") == peer.msk(), "the MSKs differ");
                 authorized_identity
             }
             _ => panic!("expected Access-Accept"),
@@ -7604,8 +7619,8 @@ mod eap_tls_mppe_tests {
             .unwrap()
             .expect("Access-Accept must carry MS-MPPE keys");
         let msk = peer.msk();
-        assert_eq!(keys.recv_key, msk[..32], "Recv-Key = MSK[0..32]");
-        assert_eq!(keys.send_key, msk[32..64], "Send-Key = MSK[32..64]");
+        assert!(keys.recv_key[..] == msk[..32], "Recv-Key = MSK[0..32]");
+        assert!(keys.send_key[..] == msk[32..64], "Send-Key = MSK[32..64]");
         assert_eq!(
             audit_usernames(&records, "auth_success"),
             vec![user.clone()]

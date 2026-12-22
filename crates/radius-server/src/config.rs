@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use thiserror::Error;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -109,29 +111,58 @@ fn is_env_var_name(name: &str) -> bool {
 ///
 /// Returns `EnvVarNotFound(NAME)` if a referenced variable is unset; `NAME`
 /// is text from the configuration file, never from the environment.
-pub(crate) fn expand_env_vars(s: &str) -> Result<String, ConfigError> {
-    let mut out = String::with_capacity(s.len());
+///
+/// Every value read and the result are wiped on drop. The pieces are
+/// collected first and the result allocated once, because a `String` that
+/// grows frees its old buffer, partial secret included, unwiped. The process
+/// environment itself keeps the values.
+pub(crate) fn expand_env_vars(s: &str) -> Result<Zeroizing<String>, ConfigError> {
+    enum Piece<'a> {
+        Text(&'a str),
+        Value(Zeroizing<String>),
+    }
+    impl Piece<'_> {
+        fn as_str(&self) -> &str {
+            match self {
+                Piece::Text(text) => text,
+                Piece::Value(value) => value,
+            }
+        }
+    }
+
+    let mut pieces = Vec::new();
     let mut rest = s;
     while let Some(start) = rest.find("${") {
         let (before, from_marker) = rest.split_at(start);
-        out.push_str(before);
+        pieces.push(Piece::Text(before));
         let inner = from_marker.get(2..).unwrap_or_default();
         match inner.find('}') {
             Some(end) if is_env_var_name(inner.get(..end).unwrap_or_default()) => {
                 let name = inner.get(..end).unwrap_or_default();
-                let value =
-                    env::var(name).map_err(|_| ConfigError::EnvVarNotFound(name.to_string()))?;
-                out.push_str(&value);
+                let value = env::var(name).map(Zeroizing::new).map_err(|e| {
+                    // A value that is not UTF-8 comes back inside the error.
+                    if let env::VarError::NotUnicode(raw) = e {
+                        drop(Zeroizing::new(raw.into_encoded_bytes()));
+                    }
+                    ConfigError::EnvVarNotFound(name.to_string())
+                })?;
+                pieces.push(Piece::Value(value));
                 rest = inner.get(end + 1..).unwrap_or_default();
             }
             _ => {
                 // Not a reference: keep the `${` and continue after it.
-                out.push_str("${");
+                pieces.push(Piece::Text("${"));
                 rest = inner;
             }
         }
     }
-    out.push_str(rest);
+    pieces.push(Piece::Text(rest));
+
+    let len = pieces.iter().map(|p| p.as_str().len()).sum();
+    let mut out = Zeroizing::new(String::with_capacity(len));
+    for piece in &pieces {
+        out.push_str(piece.as_str());
+    }
     Ok(out)
 }
 
@@ -141,7 +172,10 @@ pub(crate) fn expand_env_vars(s: &str) -> Result<String, ConfigError> {
 /// `key`) and, for an unset variable, its name: text from the configuration
 /// file, never a value. A secret or password is never left empty by
 /// expansion.
-fn expand_secret_key(value: &str, key: impl Fn() -> String) -> Result<String, ConfigError> {
+fn expand_secret_key(
+    value: &str,
+    key: impl Fn() -> String,
+) -> Result<Zeroizing<String>, ConfigError> {
     let expanded = expand_env_vars(value).map_err(|e| match e {
         ConfigError::EnvVarNotFound(name) => {
             ConfigError::Invalid(format!("{}: environment variable {name} is not set", key()))
@@ -157,11 +191,66 @@ fn expand_secret_key(value: &str, key: impl Fn() -> String) -> Result<String, Co
     Ok(expanded)
 }
 
+/// A configured shared secret or user password.
+///
+/// Held in [`Zeroizing`] so it is wiped when the configuration is dropped.
+/// `Debug` never prints it, and there is no `Display` or `Deref`: the value
+/// is read only through [`SecretString::expose`], so an unwiped copy is
+/// visible in review. Serialisation is transparent (a JSON string), so the
+/// configuration syntax and `Config::to_file` are those of a plain string.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(Zeroizing<String>);
+
+// The only field is `Zeroizing`, so dropping the struct wipes all of it.
+impl ZeroizeOnDrop for SecretString {}
+
+impl SecretString {
+    /// The secret itself. Do not log it, and keep any copy in [`Zeroizing`].
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether the secret is the empty string.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The secret as octets. Moves the buffer, so no copy is left behind.
+    pub(crate) fn into_bytes(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(&mut *self.0).into_bytes())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+impl From<Zeroizing<String>> for SecretString {
+    fn from(value: Zeroizing<String>) -> Self {
+        SecretString(value)
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        SecretString(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        SecretString(Zeroizing::new(value.to_owned()))
+    }
+}
+
 /// User configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub username: String,
-    pub password: String,
+    pub password: SecretString,
     #[serde(default)]
     pub attributes: HashMap<String, String>,
 }
@@ -172,7 +261,7 @@ pub struct Client {
     /// Client IP address or network (supports CIDR notation)
     pub address: String,
     /// Shared secret for this client
-    pub secret: String,
+    pub secret: SecretString,
     /// Optional client name/description
     #[serde(default)]
     pub name: Option<String>,
@@ -216,7 +305,7 @@ impl Client {
 
     /// Get the shared secret for this client
     pub fn get_secret(&self) -> &[u8] {
-        self.secret.as_bytes()
+        self.secret.expose().as_bytes()
     }
 }
 
@@ -297,7 +386,7 @@ pub struct Config {
 
     /// Default shared secret (used if client doesn't specify one)
     #[serde(default = "default_secret")]
-    pub secret: String,
+    pub secret: SecretString,
 
     /// List of authorized clients
     #[serde(default)]
@@ -946,8 +1035,8 @@ fn default_radsec_port() -> u16 {
     2083 // RadSec (RADIUS over TLS), IANA-assigned
 }
 
-fn default_secret() -> String {
-    "testing123".to_string()
+fn default_secret() -> SecretString {
+    "testing123".into()
 }
 
 fn default_strict_rfc_compliance() -> bool {
@@ -1009,26 +1098,32 @@ impl Config {
     /// `accounting_database.connection.password`. Expansion runs before
     /// `validate()`, so an expanded `CHANGE_ME` value is still refused.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let contents = fs::read_to_string(path)?;
+        // The file may hold literal secrets: read it into one wiped buffer,
+        // sized from the file length (and wiped if it is not UTF-8, too).
+        let mut contents = Zeroizing::new(String::new());
+        fs::File::open(path)?.read_to_string(&mut contents)?;
         let mut config: Config = serde_json::from_str(&contents)?;
 
         // Expand environment variables in secrets
-        config.secret = expand_env_vars(&config.secret)?;
+        config.secret = expand_env_vars(config.secret.expose())?.into();
         for client in &mut config.clients {
-            client.secret = expand_env_vars(&client.secret)?;
+            client.secret = expand_env_vars(client.secret.expose())?.into();
         }
         // SEC-008: user passwords and proxy hop secrets (RFC 2865 §3) are
         // expanded too, so `${VAR}` there is never kept as literal text.
         for (index, user) in config.users.iter_mut().enumerate() {
-            user.password =
-                expand_secret_key(&user.password, || format!("users[{index}].password"))?;
+            user.password = expand_secret_key(user.password.expose(), || {
+                format!("users[{index}].password")
+            })?
+            .into();
         }
         if let Some(proxy) = &mut config.proxy {
             for (p, pool) in proxy.pools.iter_mut().enumerate() {
                 for (s, server) in pool.servers.iter_mut().enumerate() {
-                    server.secret = expand_secret_key(&server.secret, || {
+                    server.secret = expand_secret_key(server.secret.expose(), || {
                         format!("proxy.pools[{p}].servers[{s}].secret")
-                    })?;
+                    })?
+                    .into();
                 }
             }
         }
@@ -1050,8 +1145,7 @@ impl Config {
     /// (`create_new`): an existing file, valid or not, is never truncated.
     /// Fails with `ErrorKind::AlreadyExists` in that case.
     pub fn to_new_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
-        use std::io::Write;
-        let contents = serde_json::to_string_pretty(self)?;
+        let contents = self.to_json()?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         // SEC-011: the operator fills real secrets into this file in place,
@@ -1062,15 +1156,35 @@ impl Config {
             options.mode(0o600);
         }
         let mut file = options.open(path)?;
-        file.write_all(contents.as_bytes())?;
+        file.write_all(&contents)?;
         Ok(())
     }
 
     /// Save configuration to a JSON file
     pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
-        let contents = serde_json::to_string_pretty(self)?;
-        fs::write(path, contents)?;
+        fs::write(path, self.to_json()?)?;
         Ok(())
+    }
+
+    /// The configuration as pretty-printed JSON, secrets included, in one
+    /// wiped buffer. Serialised twice, the first time only to count, so that
+    /// the buffer never grows and frees an unwiped copy.
+    fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+        struct Count(usize);
+        impl Write for Count {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer_pretty(&mut count, self)?;
+        let mut json = Zeroizing::new(Vec::with_capacity(count.0));
+        serde_json::to_writer_pretty(&mut *json, self)?;
+        Ok(json)
     }
 
     /// Get socket address for binding
@@ -1120,7 +1234,7 @@ impl Config {
     pub fn get_secret_for_client(&self, source_ip: IpAddr) -> &[u8] {
         self.find_client(source_ip)
             .map(|client| client.get_secret())
-            .unwrap_or_else(|| self.secret.as_bytes())
+            .unwrap_or_else(|| self.secret.expose().as_bytes())
     }
 
     /// Validate configuration
@@ -1350,16 +1464,16 @@ impl Config {
                  starting the server"
             )))
         };
-        if self.secret.starts_with(PLACEHOLDER_PREFIX) {
+        if self.secret.expose().starts_with(PLACEHOLDER_PREFIX) {
             return placeholder("secret".to_string());
         }
         for client in &self.clients {
-            if client.secret.starts_with(PLACEHOLDER_PREFIX) {
+            if client.secret.expose().starts_with(PLACEHOLDER_PREFIX) {
                 return placeholder(format!("the secret of client {}", client.address));
             }
         }
         for (index, user) in self.users.iter().enumerate() {
-            if user.password.starts_with(PLACEHOLDER_PREFIX) {
+            if user.password.expose().starts_with(PLACEHOLDER_PREFIX) {
                 return placeholder(format!("users[{index}].password"));
             }
         }
@@ -1371,7 +1485,7 @@ impl Config {
         if let Some(proxy) = &self.proxy {
             for (p, pool) in proxy.pools.iter().enumerate() {
                 for (s, server) in pool.servers.iter().enumerate() {
-                    if server.secret.starts_with(PLACEHOLDER_PREFIX) {
+                    if server.secret.expose().starts_with(PLACEHOLDER_PREFIX) {
                         return placeholder(format!(
                             "proxy.pools[{p}].servers[{s}].secret (home server {})",
                             server.address
@@ -1633,32 +1747,32 @@ impl Config {
             listen_address: "::".to_string(),
             listen_port: 1812,
             accounting_port: AccountingPort::default(),
-            secret: format!("{PLACEHOLDER_PREFIX}_shared_secret"),
+            secret: format!("{PLACEHOLDER_PREFIX}_shared_secret").into(),
             clients: vec![
                 Client {
                     address: "192.168.1.0/24".to_string(),
-                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_1"),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_1").into(),
                     name: Some("Internal Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "10.0.0.1".to_string(),
-                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_2"),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_2").into(),
                     name: Some("VPN Gateway".to_string()),
                     enabled: true,
                     nas_identifier: Some("vpn-gateway.example.com".to_string()),
                 },
                 Client {
                     address: "2001:db8::/32".to_string(),
-                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_3"),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_3").into(),
                     name: Some("IPv6 Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "::1".to_string(),
-                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_4"),
+                    secret: format!("{PLACEHOLDER_PREFIX}_client_secret_4").into(),
                     name: Some("IPv6 Localhost".to_string()),
                     enabled: true,
                     nas_identifier: None,
@@ -1667,12 +1781,12 @@ impl Config {
             users: vec![
                 User {
                     username: "admin".to_string(),
-                    password: format!("{PLACEHOLDER_PREFIX}_admin_password"),
+                    password: format!("{PLACEHOLDER_PREFIX}_admin_password").into(),
                     attributes: HashMap::new(),
                 },
                 User {
                     username: "user1".to_string(),
-                    password: format!("{PLACEHOLDER_PREFIX}_user1_password"),
+                    password: format!("{PLACEHOLDER_PREFIX}_user1_password").into(),
                     attributes: HashMap::new(),
                 },
             ],
@@ -1748,6 +1862,326 @@ fn validate_postgres_password_hash(
 mod tests {
     use super::*;
 
+    /// Where [`config_with_random_secrets`] holds each value, in order.
+    const SECRET_KEYS: [&str; 7] = [
+        "/secret",
+        "/clients/0/secret",
+        "/users/0/password",
+        "/proxy/pools/0/servers/0/secret",
+        "/ldap/bind_password",
+        "/postgres/connection/password",
+        "/accounting_database/connection/password",
+    ];
+
+    /// A configuration with a distinct random value in every secret-bearing
+    /// key, and those values.
+    fn config_with_random_secrets() -> (Config, Vec<String>) {
+        use crate::proxy::{HomeServerConfig, HomeServerPoolConfig, ProxyConfig};
+        let secrets: Vec<String> = (0..7)
+            .map(|_| hex::encode(rand::random::<[u8; 16]>()))
+            .collect();
+        let config = Config {
+            secret: secrets[0].as_str().into(),
+            clients: vec![Client {
+                address: "192.0.2.1".to_string(),
+                secret: secrets[1].as_str().into(),
+                name: None,
+                enabled: true,
+                nas_identifier: None,
+            }],
+            users: vec![User {
+                username: "u".to_string(),
+                password: secrets[2].as_str().into(),
+                attributes: HashMap::new(),
+            }],
+            proxy: Some(ProxyConfig {
+                pools: vec![HomeServerPoolConfig {
+                    name: "p".to_string(),
+                    strategy: Default::default(),
+                    servers: vec![HomeServerConfig::udp("192.0.2.9:1812", secrets[3].as_str())],
+                }],
+                ..Default::default()
+            }),
+            ldap: Some(crate::ldap_auth::LdapConfig {
+                bind_password: Some(secrets[4].as_str().into()),
+                ..Default::default()
+            }),
+            postgres: Some(crate::postgres_auth::PostgresConfig {
+                connection: cleartext_pg(&secrets[5]),
+                ..Default::default()
+            }),
+            accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
+                connection: cleartext_pg(&secrets[6]),
+                max_connections: 1,
+                acquire_timeout_secs: 1,
+            }),
+            ..Config::default()
+        };
+        (config, secrets)
+    }
+
+    /// No secret of any key appears in the `Debug` form of the
+    /// configuration or of a type that holds one.
+    #[test]
+    fn debug_redacts_every_configured_secret() {
+        let (config, secrets) = config_with_random_secrets();
+        let server = &config.proxy.as_ref().unwrap().pools[0].servers[0];
+        for shown in [
+            format!("{config:?}"),
+            format!("{config:#?}"),
+            format!("{:?}", config.clients[0]),
+            format!("{:?}", config.users[0]),
+            format!("{server:?}"),
+            format!("{:?}", config.secret),
+        ] {
+            assert!(
+                !secrets.iter().any(|s| shown.contains(s.as_str())),
+                "Debug printed a secret"
+            );
+            assert!(shown.contains("<redacted>"), "Debug hides the field");
+        }
+    }
+
+    /// Every secret is still a plain JSON string under the same key, and
+    /// `to_file` / `to_new_file` write what serde_json's pretty printer does.
+    #[test]
+    fn secrets_serialize_as_plain_strings() {
+        let (config, secrets) = config_with_random_secrets();
+        let value = serde_json::to_value(&config).unwrap();
+        for (key, secret) in SECRET_KEYS.iter().zip(&secrets) {
+            let written = value.pointer(key).and_then(|v| v.as_str());
+            assert!(written == Some(secret.as_str()), "{key} is not the string");
+        }
+        let back: Config = serde_json::from_value(value.clone()).unwrap();
+        assert!(
+            serde_json::to_value(&back).unwrap() == value,
+            "a round trip changes the configuration"
+        );
+
+        let expected = serde_json::to_string_pretty(&config).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        config.to_file(dir.path().join("a.json")).unwrap();
+        config.to_new_file(dir.path().join("b.json")).unwrap();
+        for name in ["a.json", "b.json"] {
+            let written = fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(written == expected, "{name} differs from the JSON form");
+        }
+    }
+
+    /// Compile-time: every type that holds a configured secret, and every
+    /// runtime copy the server keeps of one, wipes on drop.
+    #[test]
+    fn configured_secrets_zeroize_on_drop() {
+        fn assert_zod<T: ZeroizeOnDrop>() {}
+        fn zod<T: ZeroizeOnDrop>(_: &T) {}
+        assert_zod::<SecretString>();
+        assert_zod::<crate::ldap_auth::BindPassword>();
+        assert_zod::<crate::pg_transport::DbPassword>();
+        assert_zod::<crate::pg_transport::LegacyDbUrl>();
+
+        let (config, secrets) = config_with_random_secrets();
+        zod(&expand_env_vars(&secrets[0]).unwrap());
+        zod(&config.secret.clone().into_bytes());
+        assert!(
+            config.secret.clone().into_bytes().as_slice() == secrets[0].as_bytes(),
+            "into_bytes changed the secret"
+        );
+        let server = config.proxy.as_ref().unwrap().pools[0].servers[0].clone();
+        zod(&crate::proxy::home_server::HomeServer::new(server)
+            .unwrap()
+            .secret);
+        let runtime = crate::server::ServerConfig::from_config(
+            Config {
+                secret: secrets[0].as_str().into(),
+                ..Config::default()
+            },
+            std::sync::Arc::new(crate::server::SimpleAuthHandler::new()),
+        )
+        .unwrap();
+        zod(&runtime.secret);
+    }
+
+    /// Several references and literals in one value expand in place, in
+    /// order; a value that is not UTF-8 counts as unset, as before.
+    #[test]
+    fn expansion_joins_references_and_literals() {
+        let pid = std::process::id();
+        let (a, b) = (format!("USG_ZOD_A_{pid}"), format!("USG_ZOD_B_{pid}"));
+        let value_a = hex::encode(rand::random::<[u8; 40]>());
+        let value_b = hex::encode(rand::random::<[u8; 3]>());
+        // SAFETY: variable names unique to this test and process.
+        unsafe {
+            env::set_var(&a, &value_a);
+            env::set_var(&b, &value_b);
+        }
+        let expanded = expand_env_vars(&format!("x${{{a}}}-${{{b}}}${{{a}}}$${{1}}${{")).unwrap();
+        assert!(
+            *expanded == format!("x{value_a}-{value_b}{value_a}$${{1}}${{"),
+            "expansion differs"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: as above.
+            unsafe { env::set_var(&b, std::ffi::OsStr::from_bytes(&[0xFF, 0xFE])) };
+            assert!(matches!(
+                expand_env_vars(&format!("${{{b}}}")),
+                Err(ConfigError::EnvVarNotFound(name)) if name == b
+            ));
+        }
+        // SAFETY: as above.
+        unsafe {
+            env::remove_var(&a);
+            env::remove_var(&b);
+        }
+    }
+
+    /// Loads files that between them have every secret key (one per
+    /// authentication backend, as `validate` wants), with `value` at
+    /// every one of `keys` and a random literal at the others. Returns what
+    /// was read at each of `keys`.
+    fn load_with_secrets(
+        keys: &[&'static str],
+        value: &str,
+    ) -> Result<Vec<(&'static str, String)>, ConfigError> {
+        let shared = config_with_random_secrets().0;
+        let literal = hex::encode(rand::random::<[u8; 16]>());
+        let mut users = shared.clone();
+        (users.ldap, users.postgres, users.accounting_database) = (None, None, None);
+        let ldap = with_backend(AuthBackend::Ldap, Some(lab_ldap(&literal)), None);
+        let postgres = Config {
+            accounting_backend: AccountingBackend::Postgres,
+            accounting_database: shared.accounting_database.clone(),
+            ..with_backend(
+                AuthBackend::Postgres,
+                None,
+                Some(pbkdf2_pg(cleartext_pg(&literal))),
+            )
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        let mut read = Vec::new();
+        for config in [users, ldap, postgres] {
+            let mut json = serde_json::to_value(&config).unwrap();
+            for &key in keys {
+                if let Some(secret) = json.pointer_mut(key).filter(|v| v.is_string()) {
+                    *secret = value.into();
+                }
+            }
+            fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            let loaded = Config::from_file(&path)?;
+            loaded.to_file(&path).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            for &key in keys {
+                if let Some(secret) = json.pointer(key).and_then(|v| v.as_str()) {
+                    read.push((key, secret.to_string()));
+                }
+            }
+        }
+        for &key in keys {
+            assert!(read.iter().any(|(k, _)| *k == key), "{key} not covered");
+        }
+        Ok(read)
+    }
+
+    /// A secret with characters that JSON escapes, or that are not ASCII, or
+    /// that only look like a reference, is loaded and saved unchanged at every
+    /// key.
+    #[test]
+    fn unusual_secrets_survive_a_load_at_every_key() {
+        let random = hex::encode(rand::random::<[u8; 16]>());
+        for shape in [
+            "\"\\/\u{8}\u{c}\n\r\t\0",
+            "\u{e9}\u{4e2d}\u{1f511}",
+            "${",
+            "${}",
+            "${1A}",
+            "${A B}",
+            "${UNCLOSED",
+            "$PLAIN $$ }",
+            " ",
+        ] {
+            let secret = format!("{shape}{random}{shape}");
+            for (key, read) in load_with_secrets(&SECRET_KEYS, &secret).unwrap() {
+                assert!(read == secret, "{key} changed on load or save");
+            }
+        }
+    }
+
+    /// `${VAR}` in every secret key, with two variables and text between them;
+    /// then with one variable unset, and with one that is not UTF-8. Both are
+    /// refused, naming the variable only.
+    #[test]
+    fn references_expand_or_fail_closed_at_every_key() {
+        let pid = std::process::id();
+        let (a, b) = (format!("USG_QA_ZA_{pid}"), format!("USG_QA_ZB_{pid}"));
+        let value_a = hex::encode(rand::random::<[u8; 16]>());
+        let value_b = hex::encode(rand::random::<[u8; 16]>());
+        let reference = format!("<${{{a}}}|${{{b}}}>");
+        // SAFETY: variable names unique to this test and process.
+        unsafe {
+            env::set_var(&a, &value_a);
+            env::set_var(&b, &value_b);
+        }
+        for (key, read) in load_with_secrets(&SECRET_KEYS, &reference).unwrap() {
+            assert!(
+                read == format!("<{value_a}|{value_b}>"),
+                "{key} was not expanded"
+            );
+        }
+
+        // One key at a time, so that no key hides behind the first refusal.
+        let refused = |case: &str| {
+            for key in SECRET_KEYS {
+                let Err(error) = load_with_secrets(&[key], &reference) else {
+                    panic!("{case}: {key} was accepted");
+                };
+                let shown = format!("{error} {error:?}");
+                assert!(shown.contains(&b), "{case}: {key}: variable not named");
+                assert!(
+                    !shown.contains(&value_a) && !shown.contains(&value_b),
+                    "{case}: {key}: a value is shown"
+                );
+            }
+        };
+        // SAFETY: as above.
+        unsafe { env::remove_var(&b) };
+        refused("unset variable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = [value_b.as_bytes(), &[0xFF]].concat();
+            // SAFETY: as above.
+            unsafe { env::set_var(&b, std::ffi::OsStr::from_bytes(&raw)) };
+            refused("variable that is not UTF-8");
+        }
+        // SAFETY: as above.
+        unsafe {
+            env::remove_var(&a);
+            env::remove_var(&b);
+        }
+    }
+
+    /// A file that is not UTF-8 is still an I/O error, without its contents.
+    #[test]
+    fn config_file_that_is_not_utf8_is_an_io_error() {
+        let secret = hex::encode(rand::random::<[u8; 16]>());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        let raw = [b"{\"secret\": \"", secret.as_bytes(), b"\xff\"}"].concat();
+        fs::write(&path, raw).unwrap();
+        let error = Config::from_file(&path).expect_err("not UTF-8");
+        assert!(
+            matches!(&error, ConfigError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData)
+        );
+        assert!(
+            !format!("{error} {error:?}").contains(&secret),
+            "contents shown"
+        );
+    }
+
     /// CRYPTO-009: a mistyped secret never reaches the error text.
     #[test]
     fn parse_error_does_not_quote_the_secret_value() {
@@ -1805,7 +2239,7 @@ mod tests {
         let mut config = Config::default();
         assert!(config.validate().is_ok());
 
-        config.secret = "".to_string();
+        config.secret = "".into();
         assert!(config.validate().is_err());
     }
 
@@ -2019,7 +2453,7 @@ mod tests {
         match config.validate() {
             Err(ConfigError::Invalid(msg)) => {
                 assert!(msg.contains("placeholder"), "{msg}");
-                assert!(!msg.contains(&config.secret), "{msg}");
+                assert!(!msg.contains(config.secret.expose()), "{msg}");
             }
             other => panic!("the placeholder secret must be refused, got {other:?}"),
         }
@@ -2028,9 +2462,9 @@ mod tests {
         // UDP needs no certificates, so the base is otherwise startable).
         let mut config = config;
         let secret = random_test_secret();
-        config.secret = secret.clone();
+        config.secret = secret.clone().into();
         for client in &mut config.clients {
-            client.secret = secret.clone();
+            client.secret = secret.clone().into();
         }
         config.validate().unwrap();
         assert_eq!(config.transport, Transport::UdpInsecure);
@@ -2049,16 +2483,16 @@ mod tests {
         let placeholder = [PLACEHOLDER_PREFIX, "_", &std::process::id().to_string()].concat();
         let real = random_test_secret();
         let base = || Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             ..Config::default()
         };
 
         let mut top = base();
-        top.secret = placeholder.clone();
+        top.secret = placeholder.clone().into();
         let mut client = base();
         client.clients = vec![Client {
             address: "10.0.0.0/8".to_string(),
-            secret: placeholder.clone(),
+            secret: placeholder.clone().into(),
             name: None,
             enabled: true,
             nas_identifier: None,
@@ -2066,7 +2500,7 @@ mod tests {
         let mut user = base();
         user.users = vec![User {
             username: "u".to_string(),
-            password: placeholder.clone(),
+            password: placeholder.clone().into(),
             attributes: HashMap::new(),
         }];
         for (config, key) in [
@@ -2085,7 +2519,7 @@ mod tests {
         }
         // Only the prefix is refused, not the text anywhere in a value.
         let mut config = base();
-        config.secret = ["x", PLACEHOLDER_PREFIX].concat();
+        config.secret = ["x", PLACEHOLDER_PREFIX].concat().into();
         config.validate().unwrap();
     }
 
@@ -2100,7 +2534,7 @@ mod tests {
         let placeholder = [PLACEHOLDER_PREFIX, "-", &std::process::id().to_string()].concat();
         let real = random_test_secret();
         let base = || Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             ..Config::default()
         };
         let proxy_with = |secret: &str| ProxyConfig {
@@ -2150,7 +2584,7 @@ mod tests {
             ),
         ];
         for (mut config, key) in cases {
-            config.secret = real.clone();
+            config.secret = real.clone().into();
             match config.validate() {
                 Err(ConfigError::Invalid(msg)) => {
                     assert!(msg.contains(key), "{msg}");
@@ -2168,14 +2602,14 @@ mod tests {
         ok.accounting_database = Some(acct_with(&real));
         ok.validate_no_placeholder_credentials().unwrap();
         let mut ok = with_backend(AuthBackend::Ldap, Some(lab_ldap(&real)), None);
-        ok.secret = real.clone();
+        ok.secret = real.clone().into();
         ok.validate_no_placeholder_credentials().unwrap();
         let mut ok = with_backend(
             AuthBackend::Postgres,
             None,
             Some(pbkdf2_pg(cleartext_pg(&real))),
         );
-        ok.secret = real.clone();
+        ok.secret = real.clone().into();
         ok.validate_no_placeholder_credentials().unwrap();
     }
 
@@ -2195,16 +2629,16 @@ mod tests {
         let real = random_test_secret();
         let dir = tempfile::tempdir().unwrap();
         let user_cfg = || Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             users: vec![User {
                 username: "u".to_string(),
-                password: reference.clone(),
+                password: reference.clone().into(),
                 attributes: HashMap::new(),
             }],
             ..Config::default()
         };
         let proxy_cfg = || Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             proxy: Some(ProxyConfig {
                 enabled: false,
                 pools: vec![HomeServerPoolConfig {
@@ -2235,13 +2669,13 @@ mod tests {
             unsafe { env::remove_var(&var) };
             loaded
         };
-        let got = |c: &Config| c.users.first().map(|u| u.password.clone());
+        let got = |c: &Config| c.users.first().map(|u| u.password.expose().to_owned());
         let got_home = |c: &Config| {
             c.proxy
                 .as_ref()
                 .and_then(|p| p.pools.first())
                 .and_then(|p| p.servers.get(1))
-                .map(|s| s.secret.clone())
+                .map(|s| s.secret.expose().to_owned())
         };
         type Getter<'a> = &'a dyn Fn(&Config) -> Option<String>;
         let cases: [(&str, &dyn Fn() -> Config, Getter, &str); 2] = [
@@ -2303,8 +2737,15 @@ mod tests {
 
         // A literal value without a reference is unchanged, and a literal
         // empty user password is not turned into an expansion error.
-        assert_eq!(expand_secret_key(&real, || "k".to_string()).unwrap(), real);
-        assert_eq!(expand_secret_key("", || "k".to_string()).unwrap(), "");
+        assert!(
+            *expand_secret_key(&real, || "k".to_string()).unwrap() == real,
+            "a literal value is kept"
+        );
+        assert!(
+            expand_secret_key("", || "k".to_string())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3060,7 +3501,7 @@ mod tests {
     fn test_client_parse_network_single_ip() {
         let client = Client {
             address: "192.168.1.1".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3075,7 +3516,7 @@ mod tests {
     fn test_client_parse_network_cidr() {
         let client = Client {
             address: "192.168.1.0/24".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3091,7 +3532,7 @@ mod tests {
     fn test_client_matches() {
         let client = Client {
             address: "10.0.0.0/8".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3106,7 +3547,7 @@ mod tests {
     fn test_client_invalid_address() {
         let client = Client {
             address: "invalid".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3121,14 +3562,14 @@ mod tests {
             clients: vec![
                 Client {
                     address: "192.168.1.0/24".to_string(),
-                    secret: "secret1".to_string(),
+                    secret: "secret1".into(),
                     name: Some("Network 1".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "10.0.0.1".to_string(),
-                    secret: "secret2".to_string(),
+                    secret: "secret2".into(),
                     name: Some("Single IP".to_string()),
                     enabled: true,
                     nas_identifier: None,
@@ -3140,12 +3581,18 @@ mod tests {
         // Should find matching client
         let client = config.find_client("192.168.1.50".parse().unwrap());
         assert!(client.is_some());
-        assert_eq!(client.unwrap().secret, "secret1");
+        assert!(
+            client.unwrap().secret.expose() == "secret1",
+            "a different secret"
+        );
 
         // Should find exact IP match
         let client = config.find_client("10.0.0.1".parse().unwrap());
         assert!(client.is_some());
-        assert_eq!(client.unwrap().secret, "secret2");
+        assert!(
+            client.unwrap().secret.expose() == "secret2",
+            "a different secret"
+        );
 
         // Should not find non-matching IP
         let client = config.find_client("172.16.0.1".parse().unwrap());
@@ -3160,7 +3607,7 @@ mod tests {
         let config = Config {
             clients: vec![Client {
                 address: "10.0.0.0/8".to_string(),
-                secret: "secret".to_string(),
+                secret: "secret".into(),
                 name: Some("v4 net".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -3183,7 +3630,7 @@ mod tests {
         let config = Config {
             clients: vec![Client {
                 address: "192.168.1.0/24".to_string(),
-                secret: "secret1".to_string(),
+                secret: "secret1".into(),
                 name: Some("Network 1".to_string()),
                 enabled: false, // Disabled
                 nas_identifier: None,
@@ -3199,10 +3646,10 @@ mod tests {
     #[test]
     fn test_config_get_secret_for_client() {
         let config = Config {
-            secret: "default_secret".to_string(),
+            secret: "default_secret".into(),
             clients: vec![Client {
                 address: "192.168.1.0/24".to_string(),
-                secret: "client_secret".to_string(),
+                secret: "client_secret".into(),
                 name: Some("Network 1".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -3224,7 +3671,7 @@ mod tests {
         let config = Config {
             clients: vec![Client {
                 address: "invalid_ip".to_string(),
-                secret: "secret".to_string(),
+                secret: "secret".into(),
                 name: Some("Test".to_string()),
                 enabled: true,
                 nas_identifier: None,
@@ -3240,7 +3687,7 @@ mod tests {
     fn test_client_parse_network_ipv6_single() {
         let client = Client {
             address: "::1".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3255,7 +3702,7 @@ mod tests {
     fn test_client_parse_network_ipv6_cidr() {
         let client = Client {
             address: "2001:db8::/32".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3271,7 +3718,7 @@ mod tests {
     fn test_client_matches_ipv6() {
         let client = Client {
             address: "fe80::/10".to_string(),
-            secret: "secret".to_string(),
+            secret: "secret".into(),
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
@@ -3288,14 +3735,14 @@ mod tests {
             clients: vec![
                 Client {
                     address: "2001:db8::/32".to_string(),
-                    secret: "secret1".to_string(),
+                    secret: "secret1".into(),
                     name: Some("IPv6 Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
                 },
                 Client {
                     address: "::1".to_string(),
-                    secret: "secret2".to_string(),
+                    secret: "secret2".into(),
                     name: Some("IPv6 Localhost".to_string()),
                     enabled: true,
                     nas_identifier: None,
@@ -3307,12 +3754,18 @@ mod tests {
         // Should find matching IPv6 client
         let client = config.find_client("2001:db8::50".parse().unwrap());
         assert!(client.is_some());
-        assert_eq!(client.unwrap().secret, "secret1");
+        assert!(
+            client.unwrap().secret.expose() == "secret1",
+            "a different secret"
+        );
 
         // Should find exact IPv6 match
         let client = config.find_client("::1".parse().unwrap());
         assert!(client.is_some());
-        assert_eq!(client.unwrap().secret, "secret2");
+        assert!(
+            client.unwrap().secret.expose() == "secret2",
+            "a different secret"
+        );
 
         // Should not find non-matching IPv6
         let client = config.find_client("2001:db9::1".parse().unwrap());
@@ -3342,13 +3795,13 @@ mod tests {
         }
 
         let result = expand_env_vars("${TEST_SECRET}").unwrap();
-        assert_eq!(result, "my_secret_value");
+        assert_eq!(result.as_str(), "my_secret_value");
 
         let result = expand_env_vars("prefix_${TEST_SECRET}_suffix").unwrap();
-        assert_eq!(result, "prefix_my_secret_value_suffix");
+        assert_eq!(result.as_str(), "prefix_my_secret_value_suffix");
 
         let result = expand_env_vars("port=${TEST_PORT}").unwrap();
-        assert_eq!(result, "port=1234");
+        assert_eq!(result.as_str(), "port=1234");
 
         // SAFETY: Cleaning up test-specific environment variables
         unsafe {
@@ -3370,10 +3823,10 @@ mod tests {
     #[test]
     fn test_expand_env_vars_no_expansion() {
         let result = expand_env_vars("plain_text").unwrap();
-        assert_eq!(result, "plain_text");
+        assert_eq!(result.as_str(), "plain_text");
 
         let result = expand_env_vars("no_vars_here").unwrap();
-        assert_eq!(result, "no_vars_here");
+        assert_eq!(result.as_str(), "no_vars_here");
     }
 
     /// Runtime-built password so no credential literal appears in source.
@@ -3499,9 +3952,15 @@ mod tests {
         }
         let loaded = loaded.unwrap();
         let pg = loaded.postgres.as_ref().unwrap();
-        assert_eq!(pg.connection.password.expose(), auth_pw);
+        assert!(
+            pg.connection.password.expose() == auth_pw,
+            "a different secret"
+        );
         let acct = loaded.accounting_database.as_ref().unwrap();
-        assert_eq!(acct.connection.password.expose(), acct_pw);
+        assert!(
+            acct.connection.password.expose() == acct_pw,
+            "a different secret"
+        );
         assert!(!format!("{loaded:?}").contains(&auth_pw));
 
         // An unset variable fails the load.
@@ -3617,7 +4076,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { env::remove_var(&var) };
         match r {
-            Ok(()) => assert_eq!(pw.expose(), value),
+            Ok(()) => assert!(pw.expose() == value, "a different secret"),
             Err(e) => panic!("password from the environment re-expanded: {e}"),
         }
     }
@@ -3639,7 +4098,7 @@ mod tests {
         ] {
             let mut pw = crate::pg_transport::DbPassword::from(literal.clone());
             pw.expand_env().unwrap();
-            assert_eq!(pw.expose(), literal);
+            assert!(pw.expose() == literal, "a different secret");
         }
         // An identifier reference that is unset: only the name is reported.
         let before = format!("QA1PRE{pid}");
@@ -3681,11 +4140,11 @@ mod tests {
             env::remove_var(&grow);
             env::remove_var(&other);
         }
-        assert_eq!(r1.unwrap(), format!("${{{selfref}}}"));
-        assert_eq!(r2.unwrap(), format!("a${{{grow}}}-a${{{grow}}}"));
-        assert_eq!(r3.unwrap(), "pv$1${}xv$1${}xs");
+        assert_eq!(*r1.unwrap(), format!("${{{selfref}}}"));
+        assert_eq!(*r2.unwrap(), format!("a${{{grow}}}-a${{{grow}}}"));
+        assert_eq!(r3.unwrap().as_str(), "pv$1${}xv$1${}xs");
         // `$NAME` without braces was never a reference.
-        assert_eq!(expand_env_vars("$HOME").unwrap(), "$HOME");
+        assert_eq!(expand_env_vars("$HOME").unwrap().as_str(), "$HOME");
         // Identifier rules.
         assert!(is_env_var_name("_A1"));
         assert!(is_env_var_name("a"));
@@ -3761,18 +4220,18 @@ mod tests {
     #[test]
     fn example_is_refused_until_placeholders_are_replaced() {
         let example = Config::example();
-        assert!(example.secret.starts_with(PLACEHOLDER_PREFIX));
+        assert!(example.secret.expose().starts_with(PLACEHOLDER_PREFIX));
         assert!(
             example
                 .clients
                 .iter()
-                .all(|c| c.secret.starts_with(PLACEHOLDER_PREFIX))
+                .all(|c| c.secret.expose().starts_with(PLACEHOLDER_PREFIX))
         );
         assert!(
             example
                 .users
                 .iter()
-                .all(|u| u.password.starts_with(PLACEHOLDER_PREFIX))
+                .all(|u| u.password.expose().starts_with(PLACEHOLDER_PREFIX))
         );
         match example.validate() {
             Err(ConfigError::Invalid(msg)) => assert!(msg.contains("placeholder"), "{msg}"),
@@ -3780,12 +4239,12 @@ mod tests {
         }
 
         let mut edited = Config::example();
-        edited.secret = random_test_secret();
+        edited.secret = random_test_secret().into();
         for client in &mut edited.clients {
-            client.secret = random_test_secret();
+            client.secret = random_test_secret().into();
         }
         for user in &mut edited.users {
-            user.password = random_test_secret();
+            user.password = random_test_secret().into();
         }
         edited.validate().unwrap();
 
@@ -3883,7 +4342,7 @@ mod tests {
         let pw = backend_sentinel("users");
         let user = User {
             username: "alice".to_string(),
-            password: pw.clone(),
+            password: pw.clone().into(),
             attributes: HashMap::new(),
         };
         for config in [
@@ -4058,7 +4517,10 @@ mod tests {
         unsafe { env::remove_var(&var) };
         let loaded = loaded.unwrap();
         let ldap = loaded.ldap.as_ref().unwrap();
-        assert_eq!(ldap.bind_password.as_ref().unwrap().expose(), pw);
+        assert!(
+            ldap.bind_password.as_ref().unwrap().expose() == pw,
+            "a different secret"
+        );
         assert!(!format!("{loaded:?}").contains(&pw));
     }
 
@@ -4093,7 +4555,7 @@ mod tests {
         let pg = || Some(pbkdf2_pg(cleartext_pg(&pw)));
         let user = User {
             username: "alice".to_string(),
-            password: pw.clone(),
+            password: pw.clone().into(),
             attributes: HashMap::new(),
         };
         let mut bad_hash = pbkdf2_pg(cleartext_pg(&pw));
@@ -4263,24 +4725,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for target in ["secret", "client"] {
             let mut config = Config {
-                secret: real.clone(),
+                secret: real.clone().into(),
                 ..Config::default()
             };
             let reference = format!("${{{var}}}");
             if target == "secret" {
-                config.secret = reference;
+                config.secret = reference.into();
             } else {
                 config.clients = vec![
                     Client {
                         address: "192.0.2.0/24".to_string(),
-                        secret: real.clone(),
+                        secret: real.clone().into(),
                         name: None,
                         enabled: true,
                         nas_identifier: None,
                     },
                     Client {
                         address: "198.51.100.0/24".to_string(),
-                        secret: reference,
+                        secret: reference.into(),
                         name: None,
                         enabled: false,
                         nas_identifier: None,
@@ -4387,11 +4849,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let user = |username: &str, password: String| User {
             username: username.to_string(),
-            password,
+            password: password.into(),
             attributes: HashMap::new(),
         };
         let users_cfg = |third: String| Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             users: vec![
                 user("u0", real.clone()),
                 user("u1", real.clone()),
@@ -4400,7 +4862,7 @@ mod tests {
             ..Config::default()
         };
         let pools_cfg = |second_pool_secret: String| Config {
-            secret: real.clone(),
+            secret: real.clone().into(),
             proxy: Some(ProxyConfig {
                 enabled: false,
                 pools: vec![
@@ -4510,7 +4972,10 @@ mod tests {
                 &[(&var_a, None)],
             )
             .unwrap_or_else(|e| panic!("literal password refused: {e}"));
-            assert_eq!(loaded.users[2].password, literal);
+            assert!(
+                loaded.users[2].password.expose() == literal,
+                "literal password kept"
+            );
             let loaded = qa_load_with_env(
                 &dir,
                 "p-literal",
@@ -4518,9 +4983,12 @@ mod tests {
                 &[(&var_a, None)],
             )
             .unwrap_or_else(|e| panic!("literal home secret refused: {e}"));
-            assert_eq!(
-                loaded.proxy.as_ref().unwrap().pools[1].servers[1].secret,
-                literal
+            assert!(
+                loaded.proxy.as_ref().unwrap().pools[1].servers[1]
+                    .secret
+                    .expose()
+                    == literal,
+                "literal home secret kept"
             );
         }
     }
@@ -4542,7 +5010,7 @@ mod tests {
             (
                 "ldap",
                 Config {
-                    secret: real.clone(),
+                    secret: real.clone().into(),
                     ..with_backend(AuthBackend::Ldap, Some(lab_ldap(&reference)), None)
                 },
                 "ldap.bind_password",
@@ -4550,7 +5018,7 @@ mod tests {
             (
                 "pg",
                 Config {
-                    secret: real.clone(),
+                    secret: real.clone().into(),
                     ..with_backend(
                         AuthBackend::Postgres,
                         None,
@@ -4562,7 +5030,7 @@ mod tests {
             (
                 "acct",
                 Config {
-                    secret: real.clone(),
+                    secret: real.clone().into(),
                     accounting_backend: AccountingBackend::Postgres,
                     accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                         connection: cleartext_pg(&reference),
@@ -4742,7 +5210,7 @@ mod tests {
 
     fn acct_config(backend: AccountingBackend, log_path: Option<&str>, database: bool) -> Config {
         Config {
-            secret: random_test_secret(),
+            secret: random_test_secret().into(),
             accounting_backend: backend,
             accounting_log_path: log_path.map(str::to_string),
             accounting_database: database.then(|| crate::pg_transport::AccountingDatabaseConfig {
@@ -4945,7 +5413,7 @@ mod tests {
         for config in &cases {
             let msg = acct_refusal(config);
             assert!(!msg.contains(&sentinel));
-            assert!(!msg.contains(&config.secret));
+            assert!(!msg.contains(config.secret.expose()));
         }
     }
 
@@ -4958,12 +5426,12 @@ mod tests {
         assert_eq!(config.accounting_log_path.as_deref(), Some(ACCT_FILE));
         assert!(config.accounting_retention_days.is_none());
         let real = random_test_secret();
-        config.secret = real.clone();
+        config.secret = real.clone().into();
         for client in &mut config.clients {
-            client.secret = real.clone();
+            client.secret = real.clone().into();
         }
         for user in &mut config.users {
-            user.password = real.clone();
+            user.password = real.clone().into();
         }
         if cfg!(unix) {
             assert!(config.validate().is_ok());

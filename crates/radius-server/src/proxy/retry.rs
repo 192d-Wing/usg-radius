@@ -436,7 +436,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             proxy_state: [0x50; 16],
-            client_secret: CLIENT_SECRET.to_vec(),
+            client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
         }
     }

@@ -144,7 +144,7 @@ async fn test_successful_authentication() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0; // Let OS assign port
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     // Create authentication handler
     let mut handler = SimpleAuthHandler::new();
@@ -186,7 +186,7 @@ async fn spawn_server_with_policy(policy: PolicyConfig) -> SocketAddr {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
@@ -281,7 +281,7 @@ async fn test_failed_authentication_wrong_password() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "correctpass");
@@ -316,7 +316,7 @@ async fn test_failed_authentication_unknown_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("realuser", "password");
@@ -351,7 +351,7 @@ async fn test_multiple_sequential_authentications() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("user1", "pass1");
@@ -423,7 +423,10 @@ fn test_env_var_expansion() {
     let config = Config::from_file(temp_file.path()).expect("Failed to load config with env var");
 
     // Verify env var was expanded
-    assert_eq!(config.secret, "env_secret_value");
+    assert!(
+        config.secret.expose() == "env_secret_value",
+        "a different secret"
+    );
 
     // Clean up
     // SAFETY: Cleaning up test-specific environment variable
@@ -461,7 +464,7 @@ async fn test_rate_limiting() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     // Set very low rate limits for testing
     config.rate_limit_per_client_rps = Some(2);
@@ -726,7 +729,7 @@ async fn test_ipv6_support() {
     let mut config = test_config();
     config.listen_address = "::1".to_string(); // IPv6 loopback
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -781,7 +784,7 @@ async fn test_duplicate_request_detection() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
     config.request_cache_ttl = Some(10); // 10 second TTL
 
     let mut handler = SimpleAuthHandler::new();
@@ -861,7 +864,7 @@ async fn test_chap_successful_authentication() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     // Create authentication handler
     let mut handler = SimpleAuthHandler::new();
@@ -897,7 +900,7 @@ async fn test_chap_failed_authentication_wrong_password() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("chapuser", "correctpass");
@@ -932,7 +935,7 @@ async fn test_chap_failed_authentication_unknown_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("realuser", "password");
@@ -968,7 +971,7 @@ async fn test_chap_and_pap_interleaved() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("user1", "pass1");
@@ -1015,7 +1018,7 @@ async fn test_chap_different_identifiers() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("chapuser", "chappass");
@@ -1120,7 +1123,7 @@ async fn test_access_challenge() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
@@ -1206,7 +1209,7 @@ async fn test_access_challenge_wrong_pin() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
@@ -1595,7 +1598,7 @@ async fn test_message_authenticator_valid() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -1682,7 +1685,7 @@ async fn test_message_authenticator_invalid() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -1748,7 +1751,7 @@ async fn test_message_authenticator_optional() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -1785,7 +1788,7 @@ async fn test_accounting_session_timeout() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("testuser", "testpass");
@@ -1857,7 +1860,7 @@ async fn test_accounting_concurrent_session_limit() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("testuser", "testpass");
@@ -1962,7 +1965,7 @@ async fn test_accounting_query_by_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("user1", "pass1");
@@ -2036,7 +2039,7 @@ async fn test_file_accounting_handler() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("fileuser", "testpass");
@@ -2234,7 +2237,7 @@ async fn test_proxy_state_echoed_on_access_accept() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "pspass");
@@ -2265,7 +2268,7 @@ async fn test_proxy_state_echoed_on_access_reject() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "rightpass");
@@ -2297,7 +2300,7 @@ async fn test_proxy_state_echoed_on_access_challenge() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = ChallengeAuthHandler::new();
     handler.add_user("challengeuser", "password");
@@ -2374,7 +2377,7 @@ async fn test_proxy_state_order_preserved_with_many_values() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".to_string();
+    config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "pspass");

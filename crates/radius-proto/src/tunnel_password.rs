@@ -28,6 +28,7 @@ use crate::attributes::{Attribute, AttributeType};
 use crate::mppe::{BLOCK, SALT_LENGTH, generate_salts, md5_chain, md5_next};
 use crate::packet::PacketError;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Size of the Tag octet that prefixes the Salt.
 pub const TAG_LENGTH: usize = 1;
@@ -99,7 +100,7 @@ pub fn encrypt(
 
     // P = Data-Length || Password || zero padding to a multiple of 16.
     let padded = (DATA_LENGTH_FIELD + password.len()).div_ceil(BLOCK) * BLOCK;
-    let mut plaintext = Vec::with_capacity(padded);
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(padded));
     plaintext.push(password.len() as u8);
     plaintext.extend_from_slice(password);
     plaintext.resize(padded, 0);
@@ -120,12 +121,13 @@ pub fn encrypt(
 }
 
 /// Decrypt a Tunnel-Password value produced by [`encrypt`] (or by any
-/// RFC 2868 conformant server), returning `(tag, password)`.
+/// RFC 2868 conformant server), returning `(tag, password)`
+/// with the password in [`Zeroizing`] storage.
 pub fn decrypt(
     value: &[u8],
     secret: &[u8],
     request_authenticator: &[u8; 16],
-) -> Result<(u8, Vec<u8>), TunnelPasswordError> {
+) -> Result<(u8, Zeroizing<Vec<u8>>), TunnelPasswordError> {
     const HEADER: usize = TAG_LENGTH + SALT_LENGTH;
     let cipher_len = value.len().saturating_sub(HEADER);
     if value.len() < HEADER + BLOCK || !cipher_len.is_multiple_of(BLOCK) {
@@ -141,7 +143,7 @@ pub fn decrypt(
     }
     let cipher = &value[HEADER..];
 
-    let mut plaintext = Vec::with_capacity(cipher_len);
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(cipher_len));
     let mut b = md5_chain(secret, request_authenticator, salt);
     for (i, block) in cipher.as_chunks::<BLOCK>().0.iter().enumerate() {
         if i > 0 {
@@ -160,7 +162,7 @@ pub fn decrypt(
     }
     Ok((
         tag,
-        plaintext[DATA_LENGTH_FIELD..DATA_LENGTH_FIELD + declared].to_vec(),
+        Zeroizing::new(plaintext[DATA_LENGTH_FIELD..DATA_LENGTH_FIELD + declared].to_vec()),
     ))
 }
 
@@ -169,8 +171,8 @@ pub fn decrypt(
 pub struct TunnelPassword {
     /// Tunnel group tag, `0x00` when unused (RFC 2868 §3.1).
     pub tag: u8,
-    /// The password in the clear.
-    pub password: Vec<u8>,
+    /// The password in the clear, wiped on drop.
+    pub password: Zeroizing<Vec<u8>>,
 }
 
 impl std::fmt::Debug for TunnelPassword {
@@ -250,9 +252,10 @@ mod tests {
         let enc = encrypt(0x01, b"tunnel-pass", SECRET, &REQ_AUTH, [0x80, 0x01]).unwrap();
         assert_eq!(hex::encode(&enc), "01800139d07123647f4915bf46c318b2ba15f3");
         assert_eq!(enc.len(), TAG_LENGTH + SALT_LENGTH + BLOCK);
-        assert_eq!(
-            decrypt(&enc, SECRET, &REQ_AUTH).unwrap(),
-            (0x01, b"tunnel-pass".to_vec())
+        assert!(
+            decrypt(&enc, SECRET, &REQ_AUTH).unwrap()
+                == (0x01, Zeroizing::new(b"tunnel-pass".to_vec())),
+            "round trip changed the password"
         );
     }
 
@@ -265,16 +268,20 @@ mod tests {
             "008002374a3c3de81e9ab53ae9f9b0fcfe3c0b0834a1b8c2a2285d5f040aad2e4e767b2cd40470cbf70045ecd046d10ee534a3"
         );
         assert_eq!(enc.len(), TAG_LENGTH + SALT_LENGTH + 3 * BLOCK);
-        assert_eq!(decrypt(&enc, SECRET, &REQ_AUTH).unwrap(), (0x00, password));
+        assert!(
+            decrypt(&enc, SECRET, &REQ_AUTH).unwrap() == (0x00, Zeroizing::new(password)),
+            "round trip changed the password"
+        );
     }
 
     #[test]
     fn kat_max_tag_15_octets_fills_one_block_exactly() {
         let enc = encrypt(MAX_TAG, b"fifteen-octets!", SECRET, &REQ_AUTH, [0xff, 0xff]).unwrap();
         assert_eq!(hex::encode(&enc), "1fffff4d40a057594c52ee41a00e75403d282f");
-        assert_eq!(
-            decrypt(&enc, SECRET, &REQ_AUTH).unwrap(),
-            (MAX_TAG, b"fifteen-octets!".to_vec())
+        assert!(
+            decrypt(&enc, SECRET, &REQ_AUTH).unwrap()
+                == (MAX_TAG, Zeroizing::new(b"fifteen-octets!".to_vec())),
+            "round trip changed the password"
         );
     }
 
@@ -282,7 +289,10 @@ mod tests {
     fn kat_empty_password() {
         let enc = encrypt(0x05, b"", SECRET, &REQ_AUTH, [0x80, 0x00]).unwrap();
         assert_eq!(hex::encode(&enc), "0580008e87df01071d1f314ccffdc084c59e6e");
-        assert_eq!(decrypt(&enc, SECRET, &REQ_AUTH).unwrap(), (0x05, vec![]));
+        assert!(
+            decrypt(&enc, SECRET, &REQ_AUTH).unwrap() == (0x05, Zeroizing::new(vec![])),
+            "round trip changed the password"
+        );
     }
 
     #[test]
@@ -306,9 +316,8 @@ mod tests {
                 TAG_LENGTH + SALT_LENGTH + (1 + len).div_ceil(BLOCK) * BLOCK
             );
             assert!(enc.len() <= Attribute::MAX_VALUE_LENGTH);
-            assert_eq!(
-                decrypt(&enc, SECRET, &REQ_AUTH).unwrap(),
-                (0x03, password),
+            assert!(
+                decrypt(&enc, SECRET, &REQ_AUTH).unwrap() == (0x03, Zeroizing::new(password)),
                 "len {len}"
             );
         }
@@ -364,10 +373,10 @@ mod tests {
         // Either an error (garbage length octet) or a different password —
         // never the plaintext.
         if let Ok((_, p)) = decrypt(&enc, b"wrong", &REQ_AUTH) {
-            assert_ne!(p, password);
+            assert!(p.as_slice() != password, "decrypted under the wrong pair");
         }
         if let Ok((_, p)) = decrypt(&enc, SECRET, &[0xFF; 16]) {
-            assert_ne!(p, password);
+            assert!(p.as_slice() != password, "decrypted under the wrong pair");
         }
     }
 
@@ -375,7 +384,7 @@ mod tests {
     fn attribute_round_trip_through_a_packet() {
         let tp = TunnelPassword {
             tag: 0x02,
-            password: b"s3cret-l2tp".to_vec(),
+            password: b"s3cret-l2tp".to_vec().into(),
         };
         let attr = tp.to_attribute(SECRET, &REQ_AUTH).unwrap();
         assert_eq!(attr.attr_type, AttributeType::TunnelPassword as u8);
@@ -389,9 +398,9 @@ mod tests {
         let received = p
             .find_attribute(AttributeType::TunnelPassword as u8)
             .unwrap();
-        assert_eq!(
-            TunnelPassword::from_attribute(received, SECRET, &REQ_AUTH).unwrap(),
-            tp
+        assert!(
+            TunnelPassword::from_attribute(received, SECRET, &REQ_AUTH).unwrap() == tp,
+            "round trip changed the password"
         );
     }
 
@@ -399,7 +408,7 @@ mod tests {
     fn deterministic_attribute_matches_kat() {
         let tp = TunnelPassword {
             tag: 0x01,
-            password: b"tunnel-pass".to_vec(),
+            password: b"tunnel-pass".to_vec().into(),
         };
         let attr = tp
             .to_attribute_with_salt(SECRET, &REQ_AUTH, [0x80, 0x01])
@@ -420,10 +429,27 @@ mod tests {
     }
 
     #[test]
+    fn decrypted_password_zeroizes_on_drop() {
+        fn zod<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let secret: [u8; 16] = rand::random();
+        let authenticator: [u8; 16] = rand::random();
+        let password: [u8; 20] = rand::random();
+        let salt = generate_salts(1)[0];
+        let value = encrypt(1, &password, &secret, &authenticator, salt).unwrap();
+        zod(&decrypt(&value, &secret, &authenticator).unwrap().1);
+        let attribute = Attribute::new(AttributeType::TunnelPassword as u8, value).unwrap();
+        zod(
+            &TunnelPassword::from_attribute(&attribute, &secret, &authenticator)
+                .unwrap()
+                .password,
+        );
+    }
+
+    #[test]
     fn debug_does_not_leak_password() {
         let tp = TunnelPassword {
             tag: 1,
-            password: b"hunter2".to_vec(),
+            password: b"hunter2".to_vec().into(),
         };
         let s = format!("{tp:?}");
         assert!(!s.contains("hunter2"));

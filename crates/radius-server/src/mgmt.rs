@@ -796,7 +796,7 @@ fn build_mgmt_server_config(
     } else {
         builder.with_no_client_auth()
     };
-    Ok(config.with_single_cert(certs, key)?)
+    Ok(config.with_single_cert(certs, key.clone_key())?)
 }
 
 /// Parse the leaf client certificate into a [`CertIdentity`] (CN, OU, SANs, and a
@@ -884,6 +884,94 @@ mod tests {
                 fingerprint_sha256: "ab".into(),
             })),
             peer: SocketAddr::new(ip.parse().unwrap(), 5555),
+        }
+    }
+
+    /// The listener builds from a PEM certificate and key with and without
+    /// client authentication, and refuses a key that is not the
+    /// certificate's.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn mgmt_server_config_builds_and_checks_the_key() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let paths = crate::test_pki::gen_chain().write_to_tempdir();
+        let mut tls = crate::config::MgmtTlsConfig {
+            cert_path: paths.server_cert.clone(),
+            key_path: paths.server_key.clone(),
+            client_ca_path: Some(paths.ca.clone()),
+        };
+        assert!(build_mgmt_server_config(&tls).is_ok());
+        tls.client_ca_path = None;
+        assert!(build_mgmt_server_config(&tls).is_ok());
+        tls.key_path = paths.client_key.clone();
+        assert!(build_mgmt_server_config(&tls).is_err());
+    }
+
+    /// The management listener accepts a real key in PKCS#8, SEC1 and PKCS#1,
+    /// and builds nothing from a file without a usable key or a readable CA.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn mgmt_server_config_key_encodings_and_unusable_files() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let paths = crate::test_pki::gen_chain().write_to_tempdir();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut tls = crate::config::MgmtTlsConfig {
+            cert_path: file("cert.pem"),
+            key_path: file("key.pem"),
+            client_ca_path: Some(paths.ca.clone()),
+        };
+        for (encoding, cert, key) in crate::test_pki::identities_in_every_key_encoding() {
+            std::fs::write(&tls.cert_path, cert).unwrap();
+            std::fs::write(&tls.key_path, key).unwrap();
+            assert!(
+                build_mgmt_server_config(&tls).is_ok(),
+                "refused a key in {encoding}"
+            );
+        }
+
+        tls.cert_path = paths.server_cert.clone();
+        for (name, contents) in crate::test_pki::unusable_key_files() {
+            std::fs::write(&tls.key_path, &contents).unwrap();
+            // As the key, as the certificate and as the client CA; no error
+            // quotes the file.
+            let as_cert = crate::config::MgmtTlsConfig {
+                cert_path: tls.key_path.clone(),
+                key_path: paths.server_key.clone(),
+                client_ca_path: Some(paths.ca.clone()),
+            };
+            let as_ca = crate::config::MgmtTlsConfig {
+                cert_path: paths.server_cert.clone(),
+                key_path: paths.server_key.clone(),
+                client_ca_path: Some(tls.key_path.clone()),
+            };
+            for (role, config) in [("key", &tls), ("certificate", &as_cert), ("CA", &as_ca)] {
+                if name == "certificate only" && role != "key" {
+                    continue;
+                }
+                let Err(error) = build_mgmt_server_config(config) else {
+                    panic!("accepted as the {role}: {name}");
+                };
+                assert!(
+                    !crate::test_pki::quotes_file(
+                        &crate::test_pki::printed(error.as_ref()),
+                        &contents
+                    ),
+                    "the error quotes the {role} file: {name}"
+                );
+            }
+        }
+        tls.key_path = file("absent.pem");
+        assert!(build_mgmt_server_config(&tls).is_err(), "no key file");
+
+        // Client authentication is never dropped because its CA is unusable.
+        tls.key_path = paths.server_key.clone();
+        for ca in [file("absent-ca.pem"), paths.server_key.clone()] {
+            tls.client_ca_path = Some(ca);
+            assert!(
+                build_mgmt_server_config(&tls).is_err(),
+                "unusable client CA"
+            );
         }
     }
 

@@ -45,7 +45,7 @@ fn base_config(secret: &str) -> Config {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0),
-        secret: secret.to_string(),
+        secret: secret.into(),
         clients: vec![],
         ..Default::default()
     }
@@ -128,7 +128,7 @@ async fn users_backend_accepts_and_rejects_pap() {
     let mut config = base_config(&secret);
     config.users = vec![User {
         username: "alice".to_string(),
-        password: password.clone(),
+        password: password.clone().into(),
         attributes: Default::default(),
     }];
     assert_eq!(config.auth_backend, AuthBackend::Users);

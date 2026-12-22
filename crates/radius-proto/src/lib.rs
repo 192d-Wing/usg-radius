@@ -47,6 +47,8 @@ pub mod kat;
 pub mod message_auth;
 pub mod mppe;
 pub mod packet;
+#[cfg(feature = "tls")]
+pub mod pem;
 #[cfg(feature = "revocation")]
 pub mod revocation;
 pub mod tunnel_password;

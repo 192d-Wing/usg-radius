@@ -37,6 +37,7 @@
 use crate::attributes::{Attribute, VendorSpecific};
 use crate::packet::{Packet, PacketError};
 use thiserror::Error;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Microsoft's IANA Private Enterprise Number.
 pub const MICROSOFT_VENDOR_ID: u32 = 311;
@@ -90,26 +91,27 @@ pub enum MppeError {
 }
 
 /// b(1) = MD5(Secret || Request-Authenticator || Salt) — the first keystream
-/// block of the RFC 2548 §2.4.2 chain.
+/// block of the RFC 2548 §2.4.2 chain. The MD5 input (which holds the secret)
+/// and the returned keystream block are wiped on drop.
 pub(crate) fn md5_chain(
     secret: &[u8],
     request_authenticator: &[u8; 16],
     salt: [u8; 2],
-) -> [u8; 16] {
-    let mut data = Vec::with_capacity(secret.len() + 16 + SALT_LENGTH);
+) -> Zeroizing<[u8; 16]> {
+    let mut data = Zeroizing::new(Vec::with_capacity(secret.len() + 16 + SALT_LENGTH));
     data.extend_from_slice(secret);
     data.extend_from_slice(request_authenticator);
     data.extend_from_slice(&salt);
-    md5::compute(&data).0
+    Zeroizing::new(md5::compute(data.as_slice()).0)
 }
 
 /// b(i) = MD5(Secret || c(i-1)) — every subsequent keystream block is chained
 /// off the previous *ciphertext* block, for encryption and decryption alike.
-pub(crate) fn md5_next(secret: &[u8], prev_cipher: &[u8]) -> [u8; 16] {
-    let mut data = Vec::with_capacity(secret.len() + BLOCK);
+pub(crate) fn md5_next(secret: &[u8], prev_cipher: &[u8]) -> Zeroizing<[u8; 16]> {
+    let mut data = Zeroizing::new(Vec::with_capacity(secret.len() + prev_cipher.len()));
     data.extend_from_slice(secret);
     data.extend_from_slice(prev_cipher);
-    md5::compute(&data).0
+    Zeroizing::new(md5::compute(data.as_slice()).0)
 }
 
 /// Encrypt `key` into an MS-MPPE `String` field (`Salt || ciphertext`).
@@ -130,12 +132,13 @@ pub fn encrypt_key(
     }
 
     // P = Key-Length || Key || zero padding to a multiple of 16.
-    let mut plaintext = Vec::with_capacity((KEY_LENGTH_FIELD + key.len()).div_ceil(BLOCK) * BLOCK);
+    let padded = (KEY_LENGTH_FIELD + key.len()).div_ceil(BLOCK) * BLOCK;
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(padded));
     plaintext.push(key.len() as u8);
     plaintext.extend_from_slice(key);
-    plaintext.resize(plaintext.len().div_ceil(BLOCK) * BLOCK, 0);
+    plaintext.resize(padded, 0);
 
-    let mut out = Vec::with_capacity(SALT_LENGTH + plaintext.len());
+    let mut out = Vec::with_capacity(SALT_LENGTH + padded);
     out.extend_from_slice(&salt);
 
     let mut b = md5_chain(secret, request_authenticator, salt);
@@ -152,12 +155,13 @@ pub fn encrypt_key(
 }
 
 /// Decrypt an MS-MPPE `String` field produced by [`encrypt_key`] (or by any
-/// RFC 2548 conformant server), returning the key.
+/// RFC 2548 conformant server), returning the key
+/// in [`Zeroizing`] storage.
 pub fn decrypt_key(
     encrypted: &[u8],
     secret: &[u8],
     request_authenticator: &[u8; 16],
-) -> Result<Vec<u8>, MppeError> {
+) -> Result<Zeroizing<Vec<u8>>, MppeError> {
     let cipher_len = encrypted.len().saturating_sub(SALT_LENGTH);
     if encrypted.len() < SALT_LENGTH + BLOCK || !cipher_len.is_multiple_of(BLOCK) {
         return Err(MppeError::InvalidLength(encrypted.len()));
@@ -168,7 +172,7 @@ pub fn decrypt_key(
     }
     let cipher = &encrypted[SALT_LENGTH..];
 
-    let mut plaintext = Vec::with_capacity(cipher_len);
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(cipher_len));
     let mut b = md5_chain(secret, request_authenticator, salt);
     for (i, block) in cipher.as_chunks::<BLOCK>().0.iter().enumerate() {
         if i > 0 {
@@ -185,7 +189,9 @@ pub fn decrypt_key(
             available,
         });
     }
-    Ok(plaintext[KEY_LENGTH_FIELD..KEY_LENGTH_FIELD + declared].to_vec())
+    Ok(Zeroizing::new(
+        plaintext[KEY_LENGTH_FIELD..KEY_LENGTH_FIELD + declared].to_vec(),
+    ))
 }
 
 /// Encrypt `key` and wrap it as a Microsoft Vendor-Specific attribute of the
@@ -212,14 +218,17 @@ pub fn generate_salts(count: usize) -> Vec<[u8; 2]> {
         .collect()
 }
 
-/// The pair of MPPE keys carried on an Access-Accept.
+/// The pair of MPPE keys carried on an Access-Accept. Wiped on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MppeKeys {
     /// MS-MPPE-Send-Key (vendor type 16): NAS → peer direction.
-    pub send_key: Vec<u8>,
+    pub send_key: Zeroizing<Vec<u8>>,
     /// MS-MPPE-Recv-Key (vendor type 17): peer → NAS direction.
-    pub recv_key: Vec<u8>,
+    pub recv_key: Zeroizing<Vec<u8>>,
 }
+
+// Every field is `Zeroizing`, so dropping the struct wipes all of it.
+impl ZeroizeOnDrop for MppeKeys {}
 
 impl std::fmt::Debug for MppeKeys {
     /// Never print key material.
@@ -239,8 +248,8 @@ impl MppeKeys {
             return Err(MppeError::MskTooShort(msk.len()));
         }
         Ok(MppeKeys {
-            recv_key: msk[..MPPE_KEY_LENGTH].to_vec(),
-            send_key: msk[MPPE_KEY_LENGTH..MIN_MSK_LENGTH].to_vec(),
+            recv_key: Zeroizing::new(msk[..MPPE_KEY_LENGTH].to_vec()),
+            send_key: Zeroizing::new(msk[MPPE_KEY_LENGTH..MIN_MSK_LENGTH].to_vec()),
         })
     }
 
@@ -338,7 +347,10 @@ mod tests {
             "800112a5064e0e1f233fc72eba60beb71bfce4ede0d50ba52bc0a32f0da3fa38cd7b156dc665e0e02367d63cd5e8aebca0bc"
         );
         assert_eq!(enc.len(), SALT_LENGTH + 3 * BLOCK);
-        assert_eq!(decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap(), key);
+        assert!(
+            decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap().as_slice() == key,
+            "round trip changed the key"
+        );
     }
 
     #[test]
@@ -346,7 +358,10 @@ mod tests {
         let key = hex::decode("0123456789abcdef").unwrap();
         let enc = encrypt_key(&key, SECRET, &REQ_AUTH, [0x80, 0x02]).unwrap();
         assert_eq!(hex::encode(&enc), "80021f4a1d7b8b92377fdde0f3bbf0f33204");
-        assert_eq!(decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap(), key);
+        assert!(
+            decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap().as_slice() == key,
+            "round trip changed the key"
+        );
     }
 
     #[test]
@@ -354,7 +369,10 @@ mod tests {
         let key = b"fifteen-octets!";
         let enc = encrypt_key(key, SECRET, &REQ_AUTH, [0xff, 0xff]).unwrap();
         assert_eq!(hex::encode(&enc), "ffff4d40a057594c52ee41a00e75403d282f");
-        assert_eq!(decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap(), key);
+        assert!(
+            decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap().as_slice() == key,
+            "round trip changed the key"
+        );
     }
 
     #[test]
@@ -382,9 +400,8 @@ mod tests {
             let enc = encrypt_key(&key, SECRET, &REQ_AUTH, [0x80, 0x00]).unwrap();
             assert_eq!(enc.len(), SALT_LENGTH + (1 + len).div_ceil(BLOCK) * BLOCK);
             assert!(enc.len() <= VendorSpecific::MAX_VALUE_LENGTH);
-            assert_eq!(
-                decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap(),
-                key,
+            assert!(
+                decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap().as_slice() == key,
                 "len {len}"
             );
         }
@@ -426,10 +443,10 @@ mod tests {
         // Either an error (garbage length octet) or a different key — never
         // the plaintext.
         if let Ok(k) = decrypt_key(&enc, b"wrong", &REQ_AUTH) {
-            assert_ne!(k, key);
+            assert!(k.as_slice() != key, "decrypted under the wrong pair");
         }
         if let Ok(k) = decrypt_key(&enc, SECRET, &[0xFF; 16]) {
-            assert_ne!(k, key);
+            assert!(k.as_slice() != key, "decrypted under the wrong pair");
         }
     }
 
@@ -450,8 +467,8 @@ mod tests {
     fn msk_split_follows_rfc_5216() {
         let msk: Vec<u8> = (0..64).collect();
         let keys = MppeKeys::from_msk(&msk).unwrap();
-        assert_eq!(keys.recv_key, msk[..32]);
-        assert_eq!(keys.send_key, msk[32..64]);
+        assert!(keys.recv_key[..] == msk[..32], "Recv-Key split");
+        assert!(keys.send_key[..] == msk[32..64], "Send-Key split");
         assert!(matches!(
             MppeKeys::from_msk(&msk[..63]),
             Err(MppeError::MskTooShort(63))
@@ -527,6 +544,21 @@ mod tests {
                 .unwrap(),
         );
         assert!(MppeKeys::from_packet(&p, SECRET, &REQ_AUTH).is_err());
+    }
+
+    #[test]
+    fn keys_and_keystream_zeroize_on_drop() {
+        fn zod<T: ZeroizeOnDrop>(_: &T) {}
+        fn assert_zod<T: ZeroizeOnDrop>() {}
+        assert_zod::<MppeKeys>();
+        let secret: [u8; 16] = rand::random();
+        let authenticator: [u8; 16] = rand::random();
+        let key: [u8; 32] = rand::random();
+        let salt = generate_salts(1)[0];
+        let encrypted = encrypt_key(&key, &secret, &authenticator, salt).unwrap();
+        zod(&decrypt_key(&encrypted, &secret, &authenticator).unwrap());
+        zod(&md5_chain(&secret, &authenticator, salt));
+        zod(&md5_next(&secret, &authenticator));
     }
 
     #[test]
