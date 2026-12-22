@@ -1,0 +1,287 @@
+//! SEC-009: the `usg-radius` binary never replaces an existing
+//! configuration file. A file that fails to load or validate is reported,
+//! left byte-identical, and the process exits 1. A missing file gets an
+//! example whose secrets are CHANGE_ME placeholders, the process exits
+//! non-zero, and the written file is refused on the next load.
+
+use radius_server::config::{Config, ConfigError, PLACEHOLDER_PREFIX};
+use std::process::{Command, Output};
+
+fn run(path: &std::path::Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .arg(path)
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run usg-radius")
+}
+
+/// A runtime-built value so no credential literal appears in source.
+fn runtime_secret(tag: &str) -> String {
+    format!("startup-{tag}-{}", std::process::id())
+}
+
+#[test]
+fn invalid_existing_config_is_left_untouched_and_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let unset_var = format!("USG_RADIUS_SEC009_UNSET_{}", std::process::id());
+    let cases = [
+        ("parse", "{ this is not json".to_string()),
+        (
+            "placeholder",
+            serde_json::json!({"secret": format!("{PLACEHOLDER_PREFIX}_{}", runtime_secret("p"))})
+                .to_string(),
+        ),
+        (
+            "unset-var",
+            serde_json::json!({
+                "secret": runtime_secret("s"),
+                "users": [{"username": "u", "password": format!("${{{unset_var}}}")}],
+            })
+            .to_string(),
+        ),
+    ];
+    for (name, contents) in cases {
+        let path = dir.path().join(format!("{name}.json"));
+        std::fs::write(&path, &contents).unwrap();
+        let out = run(&path);
+        assert_eq!(out.status.code(), Some(1), "{name}: exit status");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            contents,
+            "{name}: the existing file was modified"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("could not load"), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn missing_config_gets_a_placeholder_example_and_exits_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let out = run(&path);
+    assert!(!out.status.success(), "a generated example must not exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CHANGE_ME"), "{stderr}");
+    assert!(path.exists(), "the example was not written");
+    match Config::from_file(&path) {
+        Err(ConfigError::Invalid(msg)) => assert!(msg.contains("placeholder"), "{msg}"),
+        Err(e) => panic!("expected a placeholder refusal, got {e}"),
+        Ok(_) => panic!("the generated example loaded"),
+    }
+    // A second run finds the file, refuses it and leaves it as written.
+    let written = std::fs::read(&path).unwrap();
+    let out = run(&path);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+}
+
+// ---------------------------------------------------------------------------
+// QA, final run (SEC-009 boundaries).
+// ---------------------------------------------------------------------------
+
+fn run_args(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .args(args)
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run usg-radius")
+}
+
+/// The generated-example path exits exactly 1 (not merely non-zero), and
+/// `--validate` on a missing file reports it and writes nothing.
+#[test]
+fn qa_missing_file_exit_code_is_1_and_validate_never_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("generated.json");
+    let out = run(&path);
+    assert_eq!(out.status.code(), Some(1), "example path exit status");
+    assert!(path.exists());
+
+    let missing = dir.path().join("validate-missing.json");
+    let out = run_args(&[missing.as_os_str(), std::ffi::OsStr::new("--validate")]);
+    assert_eq!(out.status.code(), Some(1), "--validate on a missing file");
+    assert!(!missing.exists(), "--validate must not generate an example");
+}
+
+/// More existing-but-invalid files, each left byte-identical with exit 1:
+/// a zero-length file, an empty `${VAR}` expansion in a user password, an
+/// unset `${VAR}` in a proxy home-server secret, and a CHANGE_ME home-server
+/// secret. None of the error output carries a value from the file.
+#[test]
+fn qa_more_invalid_existing_files_are_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let empty_var = format!("USG_RADIUS_QAF_EMPTY_{pid}");
+    let unset_var = format!("USG_RADIUS_QAF_UNSET_{pid}");
+    let secret = runtime_secret("qaf");
+    let placeholder = format!("{PLACEHOLDER_PREFIX}_{}", runtime_secret("home"));
+    let proxy = |home_secret: String| {
+        serde_json::json!({
+            "secret": secret,
+            "proxy": {"enabled": false, "pools": [{"name": "p", "servers": [
+                {"address": "192.0.2.10:1812", "secret": home_secret}
+            ]}]},
+        })
+        .to_string()
+    };
+    let cases = [
+        ("zero-length", String::new(), None),
+        (
+            "empty-var",
+            serde_json::json!({
+                "secret": secret,
+                "users": [{"username": "u", "password": format!("${{{empty_var}}}")}],
+            })
+            .to_string(),
+            Some("users[0].password"),
+        ),
+        (
+            "unset-home",
+            proxy(format!("${{{unset_var}}}")),
+            Some("proxy.pools[0].servers[0].secret"),
+        ),
+        (
+            "placeholder-home",
+            proxy(placeholder.clone()),
+            Some("proxy.pools[0].servers[0].secret"),
+        ),
+    ];
+    for (name, contents, key) in cases {
+        let path = dir.path().join(format!("{name}.json"));
+        std::fs::write(&path, &contents).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+            .arg(&path)
+            .env("RUST_LOG", "info")
+            .env(&empty_var, "")
+            .env_remove(&unset_var)
+            .output()
+            .expect("run usg-radius");
+        assert_eq!(out.status.code(), Some(1), "{name}: exit status");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            contents,
+            "{name}: the existing file was modified"
+        );
+        let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+        let all = String::from_utf8_lossy(&all);
+        if let Some(key) = key {
+            assert!(all.contains(key), "{name}: {all}");
+        }
+        assert!(!all.contains(&secret), "{name}: output echoes the secret");
+        assert!(
+            !all.contains(&placeholder),
+            "{name}: output echoes the value"
+        );
+    }
+}
+
+/// An existing file the process cannot read (permission denied, not
+/// NotFound) is not replaced: exit 1, contents and mode unchanged.
+#[cfg(unix)]
+#[test]
+fn qa_unreadable_existing_file_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unreadable.json");
+    let contents = serde_json::json!({"secret": runtime_secret("unreadable")}).to_string();
+    std::fs::write(&path, &contents).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        // Running as root: permission bits do not apply; nothing to prove.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        return;
+    }
+    let out = run(&path);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(mode, 0o000, "the file's mode was changed");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+}
+
+/// `create_new` does not follow a dangling symlink: a config path that is a
+/// symlink to a missing target gets no example written through it (so a
+/// planted link cannot direct the write elsewhere), and the process exits 1.
+/// A path whose parent directory is missing also exits 1 and creates nothing.
+#[cfg(unix)]
+#[test]
+fn qa_dangling_symlink_and_missing_parent_create_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("elsewhere.json");
+    let link = dir.path().join("config.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = run(&link);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !target.exists(),
+        "the example was written through the symlink"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the symlink was replaced"
+    );
+
+    let nested = dir.path().join("no-such-dir").join("config.json");
+    let out = run(&nested);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!dir.path().join("no-such-dir").exists());
+}
+
+/// CRYPTO-009: a mistyped secret in an existing file is reported by
+/// category and position only. Neither the startup log/stderr nor the
+/// `--validate` stderr quotes the value.
+#[test]
+fn parse_error_output_does_not_quote_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let digits = format!("{}{}", 123_456, std::process::id());
+    let word = runtime_secret("parse");
+    let cases = [
+        (
+            "integer",
+            format!("{{\"secret\": {digits}}}"),
+            digits.clone(),
+        ),
+        (
+            "string",
+            format!("{{\"secret\": \"x\", \"auth_backend\": \"{word}\"}}"),
+            word.clone(),
+        ),
+    ];
+    for (name, contents, value) in cases {
+        let path = dir.path().join(format!("{name}.json"));
+        std::fs::write(&path, &contents).unwrap();
+        for validate in [false, true] {
+            let mut args = vec![path.as_os_str()];
+            if validate {
+                args.push(std::ffi::OsStr::new("--validate"));
+            }
+            let out = run_args(&args);
+            assert_eq!(out.status.code(), Some(1), "{name}/{validate}");
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!all.contains(&value), "{name}/{validate}: {all}");
+            assert!(all.contains("line 1, column"), "{name}/{validate}: {all}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+/// SEC-011: the generated example is created owner-only (0600).
+#[cfg(unix)]
+#[test]
+fn generated_example_is_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let out = run(&path);
+    assert_eq!(out.status.code(), Some(1));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

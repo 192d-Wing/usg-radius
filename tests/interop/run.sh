@@ -4,10 +4,13 @@
 # EAP-TEAP home with client certificates), runs the checks in the `nas`
 # container (eapol_test + radclient), starts the two PostgreSQL 18 servers and
 # runs the PostgreSQL TLS bridge checks in the `pg-probe` container (scenario
-# 18), and tears everything down.
+# 18), then the authentication backend scenarios (25-28: usg-radius with
+# auth_backend ldap against OpenLDAP and auth_backend postgres against
+# PostgreSQL 18, both over the CNSA TLS profile), and tears everything down.
 #
 #   tests/interop/run.sh            # build, run, tear down; exit 0 iff all checks pass
 #   INTEROP_SUITE=pg tests/interop/run.sh   # only the PostgreSQL TLS scenario (no FreeRADIUS/eapol_test)
+#   INTEROP_SUITE=backends tests/interop/run.sh   # only the authentication backend scenarios (25-28)
 #   KEEP=1 tests/interop/run.sh     # leave the servers running afterwards
 #   LOGS=1 tests/interop/run.sh     # always print the servers' logs
 #   DOCKER="limactl shell myvm docker" tests/interop/run.sh   # explicit docker CLI
@@ -49,14 +52,17 @@ if [[ -z "${DOCKER:-}" ]]; then
     fi
 fi
 
-# all: the RADIUS/EAP scenarios and the PostgreSQL TLS scenario; pg: the latter only.
+# all: the RADIUS/EAP scenarios, the PostgreSQL TLS scenario and the
+# authentication backend scenarios; pg: the PostgreSQL TLS scenario only;
+# backends: the authentication backend scenarios only.
 INTEROP_SUITE=${INTEROP_SUITE:-all}
 case $INTEROP_SUITE in
-    all | pg) ;;
-    *) echo "run.sh: INTEROP_SUITE must be 'all' or 'pg' (got '$INTEROP_SUITE')" >&2; exit 2 ;;
+    all | pg | backends) ;;
+    *) echo "run.sh: INTEROP_SUITE must be 'all', 'pg' or 'backends' (got '$INTEROP_SUITE')" >&2; exit 2 ;;
 esac
 suite_has_radius() { [[ $INTEROP_SUITE == all ]]; }
 suite_has_pg() { [[ $INTEROP_SUITE == all || $INTEROP_SUITE == pg ]]; }
+suite_has_backends() { [[ $INTEROP_SUITE == all || $INTEROP_SUITE == backends ]]; }
 
 INTEROP_PROJECT=${INTEROP_PROJECT:-usg-radius-interop-$(printf '%08x' "$(printf %s "$PWD" | cksum | cut -d' ' -f1)")-$$}
 RUN_DIR=$PWD/.runs/$INTEROP_PROJECT
@@ -64,12 +70,16 @@ RUN_DIR=$PWD/.runs/$INTEROP_PROJECT
 # environment, which `limactl shell` does not forward into the VM. Files the VM
 # reads are written once and never rewritten: Lima's virtiofs mount can serve
 # the old size of a file rewritten a moment earlier, which truncates it.
-# The PostgreSQL role passwords (scenario 18) are made here, per run, so none
-# is written in the repository; the env file is all that carries them, to the
-# postgres containers (init.sh) and the pg-probe container.
-pg_password() { openssl rand -hex 18; }
-PG_SUPERUSER_PASSWORD=$(pg_password) PG_RADIUS_PASSWORD=$(pg_password) PG_ACCT_PASSWORD=$(pg_password)
-PG_CLEAR_PASSWORD=$(pg_password) PG_MD5_PASSWORD=$(pg_password)
+# The PostgreSQL role passwords (scenario 18) and the backend scenarios'
+# passwords (25-28: the LDAP service account, the LDAP and PostgreSQL users)
+# are made here, per run, so none is written in the repository; the env file
+# is all that carries them, to the postgres and ldap containers (init.sh,
+# entrypoint.sh), the pg-probe and nas containers and the usg-radius
+# services whose configs reference them as ${VAR}.
+gen_password() { openssl rand -hex 18; }
+PG_SUPERUSER_PASSWORD=$(gen_password) PG_RADIUS_PASSWORD=$(gen_password) PG_ACCT_PASSWORD=$(gen_password)
+PG_CLEAR_PASSWORD=$(gen_password) PG_MD5_PASSWORD=$(gen_password) PG_USER_PASSWORD=$(gen_password)
+LDAP_BIND_PASSWORD=$(gen_password) LDAP_USER_PASSWORD=$(gen_password)
 write_env() { # write_env <file>
     ENV_FILE=$1
     mkdir -p "$(dirname "$ENV_FILE")"
@@ -79,6 +89,8 @@ write_env() { # write_env <file>
             "$INTEROP_PROJECT" "$RUN_DIR/certs" "${NET_DIR:-.}" "${INTEROP_NET:-10.77.0}"
         printf 'PG_SUPERUSER_PASSWORD=%s\nPG_RADIUS_PASSWORD=%s\nPG_ACCT_PASSWORD=%s\nPG_CLEAR_PASSWORD=%s\nPG_MD5_PASSWORD=%s\n' \
             "$PG_SUPERUSER_PASSWORD" "$PG_RADIUS_PASSWORD" "$PG_ACCT_PASSWORD" "$PG_CLEAR_PASSWORD" "$PG_MD5_PASSWORD"
+        printf 'PG_USER_PASSWORD=%s\nLDAP_BIND_PASSWORD=%s\nLDAP_USER_PASSWORD=%s\n' \
+            "$PG_USER_PASSWORD" "$LDAP_BIND_PASSWORD" "$LDAP_USER_PASSWORD"
     ) > "$ENV_FILE"
 }
 write_env "$RUN_DIR/build.env"
@@ -89,6 +101,10 @@ echo "run.sh: compose project $INTEROP_PROJECT, suite $INTEROP_SUITE, run direct
 SERVICES=()
 suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl usg-home-teapcert)
 suite_has_pg && SERVICES+=(postgres postgres-classic)
+if suite_has_backends; then
+    suite_has_pg || SERVICES+=(postgres postgres-classic)
+    SERVICES+=(ldap ldap-classic usg-home-ldap usg-home-pg)
+fi
 
 ./gen-certs.sh "$RUN_DIR/certs"
 
@@ -124,8 +140,11 @@ echo "== building images"
 if suite_has_radius; then
     compose --profile test build
 else
-    # pg-probe and usg-proxy share the usg-radius image; postgres-classic uses postgres's.
-    compose build postgres usg-proxy
+    # pg-probe, usg-proxy and the usg-home-* services share the usg-radius
+    # image; postgres-classic uses postgres's, ldap-classic ldap's.
+    BUILD=(postgres usg-proxy)
+    if suite_has_backends; then BUILD+=(ldap nas); fi
+    compose --profile test build "${BUILD[@]}"
 fi
 echo "== starting ${SERVICES[*]}"
 # The servers' configs hold the addresses, so they are rendered for the /24
@@ -463,5 +482,134 @@ pg_check "postgres-classic found no usable key share in the bridge's ClientHello
     grep -q 'could not accept SSL connection: no suitable key share' <<<"$classic_log"
 }
 
+# Scenarios 25-28: usg-radius's authentication backends end to end. Small
+# helpers, each with one job; repeated literals are named once.
+PAT_TLS13_AES256='tls_proto=TLSv1.3 tls_cipher=TLS_AES_256_GCM_SHA384'
+PAT_PG_TLS13_AES256='SSL enabled (protocol=TLSv1.3, cipher=TLS_AES_256_GCM_SHA384'
+PAT_KEY_SHARE='no suitable key share'
+MSG_BACKEND_NOT_STARTED='Authentication backend could not be started'
+LDAP_USER_DN='uid=ldapuser,ou=people,dc=interop,dc=test'
+LDAP_SERVICE_DN='cn=radius-svc,ou=services,dc=interop,dc=test'
+
+backend_check() { # <description> <command...>: PASS, or FAIL and exit 1
+    local desc=$1; shift
+    if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; else echo "FAIL  $desc" >&2; exit 1; fi
+}
+service_log() { # <service>: its log without colour codes
+    compose logs --no-color "$1" 2>/dev/null | strip_ansi || true
+}
+has_line() { # <fixed string> <text>
+    grep -qF -- "$1" <<<"$2"
+}
+lacks_secret() { # <variable name> <text>: the variable's value (non-empty) is not in the text
+    local value=${!1}
+    # The value reaches grep through a pattern file, not its argv.
+    [[ -n $value ]] && ! grep -qF -f <(printf '%s\n' "$value") <<<"$2"
+}
+ldap_lines_from() { # <client ip> <slapd log>: the stats lines of connections accepted from that ip
+    awk -v ip="$1" '
+        { c = ""; if (match($0, /conn=[0-9]+ /)) c = substr($0, RSTART + 5, RLENGTH - 6) }
+        c != "" && index($0, "ACCEPT from IP=" ip ":") { from[c] = 1 }
+        c != "" && (c in from) { print }
+    ' <<<"$2"
+}
+pg_lines_from() { # <client ip> <postgres log>: the lines of the backends that served that ip
+    # The default log_line_prefix ("%m [%p] ") carries the backend pid.
+    awk -v ip="$1" '
+        { p = ""; if (match($0, /\[[0-9]+\]/)) p = substr($0, RSTART + 1, RLENGTH - 2) }
+        p != "" && index($0, "connection received: host=" ip " ") { from[p] = 1 }
+        p != "" && (p in from) { print }
+    ' <<<"$2"
+}
+pg_authorized_tls13() { # <postgres lines>: radius was authorized inside TLS 1.3 / AES-256-GCM
+    local authorized
+    authorized=$(grep -F "connection authorized: user=radius database=radius" <<<"$1") || return 1
+    has_line "$PAT_PG_TLS13_AES256" "$authorized"
+}
+every_accept_tls13() { # <slapd lines>: each accepted connection established TLS 1.3 / AES-256-GCM
+    local accepts tls
+    accepts=$(grep -c 'ACCEPT from IP=' <<<"$1") || return 1
+    tls=$(grep -c "TLS established .*$PAT_TLS13_AES256" <<<"$1") || return 1
+    [[ $accepts -gt 0 && $accepts -eq $tls ]]
+}
+
+ldap_log_checks() { # 25d/25f/25g, server side
+    echo "== checking the directory's and usg-home-ldap's logs (scenario 25)"
+    local lines home_log
+    lines=$(ldap_lines_from "$INTEROP_NET.33" "$(service_log ldap)")
+    home_log=$(service_log usg-home-ldap)
+    backend_check "slapd: every connection from usg-home-ldap negotiated TLS 1.3 / TLS_AES_256_GCM_SHA384 (25f)" \
+        every_accept_tls13 "$lines"
+    backend_check "slapd: usg-home-ldap's service account bound (simple bind inside TLS)" \
+        has_line "BIND dn=\"$LDAP_SERVICE_DN\" mech=SIMPLE" "$lines"
+    backend_check "slapd: the user bound as itself from usg-home-ldap (25f)" \
+        has_line "BIND dn=\"$LDAP_USER_DN\" mech=SIMPLE" "$lines"
+    backend_check "slapd: User-Name * reached the directory escaped as \\2A (RFC 4515 3, 25d)" \
+        has_line 'filter="(uid=\2A)"' "$lines"
+    backend_check "usg-home-ldap's log holds no LDAP service-account password (25g)" \
+        lacks_secret LDAP_BIND_PASSWORD "$home_log"
+    backend_check "usg-home-ldap's log holds no LDAP user password (25g)" \
+        lacks_secret LDAP_USER_PASSWORD "$home_log"
+}
+
+pg_backend_log_checks() { # 26e/26f, server side
+    echo "== checking PostgreSQL's and usg-home-pg's logs (scenario 26)"
+    local lines home_log
+    lines=$(pg_lines_from "$INTEROP_NET.34" "$(service_log postgres)")
+    home_log=$(service_log usg-home-pg)
+    backend_check "postgres authorized radius from usg-home-pg over TLS 1.3 / TLS_AES_256_GCM_SHA384 (26e)" \
+        pg_authorized_tls13 "$lines"
+    backend_check "usg-home-pg's log holds no database password (26f)" \
+        lacks_secret PG_RADIUS_PASSWORD "$home_log"
+    backend_check "usg-home-pg's log holds no user password (26f)" \
+        lacks_secret PG_USER_PASSWORD "$home_log"
+    # The value of pgbadattr's off-list row (tests/interop/postgres/init.sh).
+    # shellcheck disable=SC2034  # read through lacks_secret's indirection
+    local badattr_value=usg-interop-offlist-26h
+    backend_check "usg-home-pg logged the Reject for the unusable attribute row (26h)" \
+        has_line "Access-Reject sent: authorization attributes unavailable" "$home_log"
+    backend_check "usg-home-pg named the refused attribute type, not its value (26h)" \
+        has_line "attribute type 26 may not be set by a backend" "$home_log"
+    backend_check "usg-home-pg's log holds no value of the refused row (26h)" \
+        lacks_secret badattr_value "$home_log"
+    backend_check "usg-home-pg refused the verifier below the iteration floor (26i)" \
+        has_line "fewer than 210000 PBKDF2 iterations" "$home_log"
+}
+
+startup_refusal_check() { # <service> <secret variable>: run once; must exit non-zero, cleanly
+    local service=$1 secret=$2 out rc
+    if out=$(compose run --rm --no-deps "$service" 2>&1); then rc=0; else rc=$?; fi
+    out=$(strip_ansi <<<"$out")
+    printf '%s\n' "$out" | grep -F "$MSG_BACKEND_NOT_STARTED" | sed 's/^/    /' || true
+    backend_check "$service exited non-zero at startup (rc=$rc)" test "$rc" -ne 0
+    backend_check "$service named the backend failure ($MSG_BACKEND_NOT_STARTED)" \
+        has_line "$MSG_BACKEND_NOT_STARTED" "$out"
+    backend_check "$service's output holds no password" lacks_secret "$secret" "$out"
+}
+
+classic_refusal_checks() { # 27a/27b: a peer without ML-KEM-1024 stops the start
+    echo "== starting servers without ML-KEM-1024 against classical peers (scenario 27)"
+    compose up -d --wait --wait-timeout 180 ldap-classic postgres-classic
+    startup_refusal_check usg-ldap-classic LDAP_BIND_PASSWORD
+    backend_check "ldap-classic closed usg-ldap-classic's connection in the TLS handshake (27a)" \
+        has_line "closed (TLS negotiation failure)" "$(ldap_lines_from "$INTEROP_NET.35" "$(service_log ldap-classic)")"
+    backend_check "ldap-classic logged $PAT_KEY_SHARE (27a)" has_line "$PAT_KEY_SHARE" "$(service_log ldap-classic)"
+    startup_refusal_check usg-pg-classic PG_RADIUS_PASSWORD
+    backend_check "postgres-classic found no usable key share from usg-pg-classic (27b)" \
+        has_line "$PAT_KEY_SHARE" "$(pg_lines_from "$INTEROP_NET.36" "$(service_log postgres-classic)")"
+}
+
+backend_checks() {
+    echo "== running backend checks (scenarios 25, 26) in the nas container"
+    compose run --rm --no-deps --entrypoint /usr/local/bin/backend-tests.sh nas up
+    ldap_log_checks
+    pg_backend_log_checks
+    classic_refusal_checks
+    echo "== stopping ldap and postgres (scenario 28)"
+    compose stop --timeout 5 ldap postgres
+    compose run --rm --no-deps --entrypoint /usr/local/bin/backend-tests.sh nas outage
+}
+
 if suite_has_radius; then radius_checks; fi
 if suite_has_pg; then pg_checks; fi
+if suite_has_backends; then backend_checks; fi

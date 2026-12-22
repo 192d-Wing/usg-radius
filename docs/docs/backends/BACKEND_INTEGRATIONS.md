@@ -2,6 +2,26 @@
 
 USG RADIUS supports multiple authentication backends, allowing you to choose the best option for your infrastructure.
 
+## Selecting the Backend (`auth_backend`)
+
+The top-level key `auth_backend` selects **exactly one** credential backend *(unreleased)*:
+
+| `auth_backend` | Block | Serves |
+|----------------|-------|--------|
+| `"users"` (default) | `users` list | PAP, CHAP, EAP-TLS, EAP-TEAP Basic-Password-Auth |
+| `"ldap"` | `ldap` | PAP only. CHAP gets Access-Reject; any `eap` block is refused at load |
+| `"postgres"` | `postgres` | PAP only. CHAP gets Access-Reject; any `eap` block is refused at load |
+
+Rules, all enforced when the configuration loads (`usg-radius --validate` and at startup); each refusal names the key to change, never a value:
+
+- **No chaining, fail closed.** Exactly one backend answers. A backend error (directory or database unreachable, query error, refused verifier) is an Access-Reject and never falls through to `users` or another backend.
+- **Explicit selection.** An `ldap` or `postgres` block requires the matching `auth_backend`; a block that is present but not selected is refused, so a file that carried an ignored block before this change no longer loads silently. A non-empty `users` list beside `ldap` or `postgres` is refused.
+- **EAP with LDAP is refused.** With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP, and EAP-TLS does not query the directory, so LDAP authorization would be silently absent. "LDAP authorization for EAP-TLS identities" on the [ROADMAP](../development/ROADMAP.md) would lift this refusal.
+- **EAP-TEAP is refused with LDAP and PostgreSQL.** Basic-Password-Auth checks a stored cleartext password, which a bind-only directory or a table of PBKDF2 verifiers cannot supply. A verify-based Basic-Password-Auth is on the ROADMAP.
+- **EAP with PostgreSQL is refused.** EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted. "Check EAP-TLS certificate identities against the PostgreSQL users table" on the ROADMAP would lift this refusal. EAP-TLS and EAP-TEAP therefore need `auth_backend = "users"`.
+- **Connect or fail.** The server connects to the directory (TLS handshake and service Bind) or the database at startup and exits 1 if it cannot; Kubernetes retries with backoff.
+
+
 ## Available Backends
 
 1. **[File-Based](#file-based-authentication)** - Simple JSON configuration
@@ -93,11 +113,12 @@ Authenticate against LDAP or Active Directory servers. Best for:
 
 ```json
 {
+  "auth_backend": "ldap",
   "ldap": {
     "url": "ldaps://ldap.example.com:636",
     "base_dn": "dc=example,dc=com",
     "bind_dn": "cn=radius-service,ou=service-accounts,dc=example,dc=com",
-    "bind_password": "REPLACE-ME-not-a-real-password",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
     "search_filter": "(uid={username})",
     "attributes": ["dn", "cn", "uid", "memberOf"],
     "timeout": 10,
@@ -111,11 +132,12 @@ Authenticate against LDAP or Active Directory servers. Best for:
 
 ```json
 {
+  "auth_backend": "ldap",
   "ldap": {
     "url": "ldaps://dc1.corp.example.com:636",
     "base_dn": "dc=corp,dc=example,dc=com",
     "bind_dn": "CN=RADIUS Service,OU=Service Accounts,DC=corp,DC=example,DC=com",
-    "bind_password": "REPLACE-ME-not-a-real-password",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
     "search_filter": "(sAMAccountName={username})",
     "attributes": ["dn", "cn", "sAMAccountName", "memberOf"],
     "timeout": 15,
@@ -125,7 +147,7 @@ Authenticate against LDAP or Active Directory servers. Best for:
 }
 ```
 
-`bind_password` is not expanded from `${VAR}` placeholders (only the RADIUS shared secrets and the PostgreSQL `password` fields are). Replace the placeholder above by supplying the real password from a mounted secret when you build `LdapConfig`; see [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
+`${LDAP_BIND_PASSWORD}` is expanded from the environment when the configuration loads *(unreleased)*; supply it from a Kubernetes Secret. See [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
 
 ### Features
 
@@ -135,6 +157,8 @@ Authenticate against LDAP or Active Directory servers. Best for:
 ✅ Password policy enforcement
 ✅ Integration with AD/LDAP infrastructure
 ✅ Secure LDAPS support
+
+⚠️ PAP only: CHAP gets Access-Reject, and EAP (EAP-TLS or EAP-TEAP) cannot be combined with `auth_backend = "ldap"`
 
 ### Use Cases
 
@@ -168,6 +192,7 @@ Store user credentials in a PostgreSQL database. Best for:
 
 ```json
 {
+  "auth_backend": "postgres",
   "postgres": {
     "connection": {
       "host": "db.example.mil",
@@ -180,13 +205,13 @@ Store user credentials in a PostgreSQL database. Best for:
     "max_connections": 10,
     "timeout": 10,
     "query": "SELECT username, password_hash FROM users WHERE username = $1 AND enabled = true",
-    "password_hash": "bcrypt",
+    "password_hash": "pbkdf2",
     "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   }
 }
 ```
 
-The `usg-radius` binary validates this block but does not yet build a PostgreSQL handler from it; applications that embed the library construct `PostgresAuthHandler::new(config)`. Every connection uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and ML-KEM-1024, verified against `ca_path` only with a host-name check, so the database server must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with SCRAM-SHA-256 passwords; MD5 and cleartext password authentication are refused. The URL form (`url`) is no longer accepted, and cleartext needs an explicit `allow_cleartext: true`. `${DB_PASSWORD}` is expanded from the environment. See [POSTGRES_INTEGRATION.md](POSTGRES_INTEGRATION.md) for the server requirements, migration from the URL form and Kubernetes guidance.
+Stored passwords must be PBKDF2-HMAC-SHA-512 PHC verifiers (`$pbkdf2-sha512$i=210000,l=64$…`); bcrypt, argon2 and plain text are refused. Attribute rows are encoded by data type from an allow-list, and a bad row is an Access-Reject. Every connection uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and ML-KEM-1024, verified against `ca_path` only with a host-name check, so the database server must be PostgreSQL 18 or later built with OpenSSL 3.5 or later, with SCRAM-SHA-256 passwords; MD5 and cleartext password authentication are refused. The URL form (`url`) is no longer accepted, and cleartext needs an explicit `allow_cleartext: true`. `${DB_PASSWORD}` is expanded from the environment. See [POSTGRES_INTEGRATION.md](POSTGRES_INTEGRATION.md) for the server requirements, migration from the URL form and Kubernetes guidance.
 
 ### Features
 
@@ -195,7 +220,8 @@ The `usg-radius` binary validates this block but does not yet build a PostgreSQL
 ✅ Dynamic user provisioning
 ✅ Per-user RADIUS attributes
 ✅ Connection pooling
-✅ Bcrypt password hashing
+✅ PBKDF2-HMAC-SHA-512 stored passwords (210000 iterations)
+⚠️ PAP only (CHAP gets Access-Reject, any `eap` block refused)
 ✅ Audit logging support
 ✅ TLS 1.3 / ML-KEM-1024 transport, CA-only trust, fail closed (unreleased)
 
@@ -266,18 +292,18 @@ Do you need custom schemas or attributes?
 
 ## Combining Multiple Backends
 
-USG RADIUS currently supports one backend at a time. To use multiple backends:
+USG RADIUS supports one backend per server (`auth_backend`); a second backend block is refused at load. To use multiple backends:
 
 ### Option 1: Multiple Server Instances
 
 Run separate USG RADIUS instances for different backends:
 
 ```bash
-# LDAP instance for corporate users
-usg-radius --config ldap-config.json --port 1812
+# LDAP instance for corporate users (its own Deployment and VIP)
+usg-radius /etc/radius/ldap-config.json
 
-# PostgreSQL instance for contractors
-usg-radius --config postgres-config.json --port 1813
+# PostgreSQL instance for contractors (another Deployment and VIP)
+usg-radius /etc/radius/postgres-config.json
 ```
 
 ### Option 2: Proxy/Load Balancer
@@ -286,7 +312,7 @@ Use a RADIUS proxy to route requests to different backends based on criteria.
 
 ### Future: Native Multi-Backend Support
 
-Future versions may support multiple authentication backends in a single instance with fallback chains.
+Chaining (for example break-glass local users in front of a directory, falling through only on "user not found", never on a backend error) is on the [ROADMAP](../development/ROADMAP.md).
 
 ---
 
@@ -296,16 +322,16 @@ Future versions may support multiple authentication backends in a single instanc
 
 1. Ensure users exist in LDAP with same usernames
 2. Test LDAP authentication with a few users
-3. Update configuration to use LDAP backend
-4. Remove `users` section from config
+3. Add the `ldap` block and set `"auth_backend": "ldap"`
+4. Remove the `users` list (it is refused beside `ldap`) and any `eap` block
 5. Restart server
 
 ### File-Based → PostgreSQL
 
 1. Set up PostgreSQL database (see [POSTGRES_INTEGRATION.md](POSTGRES_INTEGRATION.md))
-2. Hash existing passwords with bcrypt
+2. Hash existing passwords as PBKDF2-HMAC-SHA-512 PHC verifiers at 210000 iterations (see [Password Hashing](POSTGRES_INTEGRATION.md#password-hashing))
 3. Import users into database
-4. Update configuration to use PostgreSQL backend
+4. Add the `postgres` block with `"password_hash": "pbkdf2"` and set `"auth_backend": "postgres"`
 5. Remove `users` section from config
 6. Test authentication
 7. Restart server
@@ -357,7 +383,7 @@ Consider if you need to migrate or can keep LDAP. If migrating:
 
 | Security Feature | File-Based | LDAP/AD | PostgreSQL |
 |-----------------|------------|---------|------------|
-| **Password Hashing** | ❌ Plain | ✅ LDAP | ✅ bcrypt |
+| **Password Hashing** | ❌ Plain | ✅ LDAP | ✅ PBKDF2-HMAC-SHA-512 |
 | **Encrypted Transport** | N/A | ✅ LDAPS / StartTLS (TLS 1.3, ML-KEM-1024) | ✅ TLS 1.3, ML-KEM-1024 (PostgreSQL ≥ 18) |
 | **Account Lockout** | ❌ | ✅ | ✅ (custom) |
 | **Password Expiry** | ❌ | ✅ | ✅ (custom) |
@@ -368,34 +394,16 @@ Consider if you need to migrate or can keep LDAP. If migrating:
 
 ## Example Configurations
 
-### Hybrid: File + LDAP Fallback (Not Currently Supported)
-
-Future feature - example of desired functionality:
+### One Backend per Server
 
 ```json
 {
-  "auth_backends": [
-    {
-      "type": "ldap",
-      "priority": 1,
-      "config": { ... }
-    },
-    {
-      "type": "file",
-      "priority": 2,
-      "users": [ ... ]
-    }
-  ]
+  "auth_backend": "ldap",
+  "ldap": { "...": "..." }
 }
 ```
 
-### Current Best Practice: Primary Backend Only
-
-```json
-{
-  "ldap": { ... }  // Use ONE backend
-}
-```
+Fallback chains between backends are not supported; see [Combining Multiple Backends](#combining-multiple-backends).
 
 ---
 
@@ -445,7 +453,7 @@ Planned backends for future releases:
 - **MySQL/MariaDB**: Similar to PostgreSQL
 - **Redis**: High-performance caching backend
 - **REST API**: Authenticate via HTTP API
-- **Multi-Backend**: Chain multiple backends with fallback
+- **Multi-Backend**: Chain backends with an explicit "not found" fallthrough (never on errors)
 - **Custom Plugins**: Write custom authentication handlers
 
 Vote on or request backends: https://github.com/192d-Cyberspace-Control-Squadron/usg-radius/issues

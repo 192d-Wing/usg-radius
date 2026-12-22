@@ -35,7 +35,7 @@ RADIUS uses MD5, which has known weaknesses:
 
 - ✅ MD5 use is acceptable for password encryption (XOR with hash)
 - ✅ Request/Response Authenticator use is acceptable
-- ⚠️ Not suitable for password hashing (use bcrypt/argon2)
+- ⚠️ Not suitable for password hashing; the PostgreSQL backend stores PBKDF2-HMAC-SHA-512 verifiers
 
 ### Password Encryption
 
@@ -640,9 +640,21 @@ See [Management API Authentication](mgmt-api-auth.md) for the policy schema, con
 - ❌ EAP-TTLS and PEAP are not planned; use EAP-TLS or EAP-TEAP.
 - ✅ **MS-MPPE-Send-Key / MS-MPPE-Recv-Key** (RFC 2548 §2.4) are attached to the EAP Access-Accept, salt-encrypted under the client secret, so the NAS receives the PMK for the 802.11i 4-way handshake (since v0.11.0). The proxy re-encrypts them (and Tunnel-Password) for the NAS and re-keys User-Password / Message-Authenticator for the home server.
 
+## Authentication Backend Selection
+
+*(unreleased)* `auth_backend` (`users` | `ldap` | `postgres`) selects exactly one credential backend:
+
+- ✅ **Fail closed, no chaining**: a backend error is an Access-Reject and never falls through to `users` or another store (interop 28a/28b: directory or database stopped → Access-Reject).
+- ✅ **No silent authority change**: an `ldap` or `postgres` block that is not selected, a `users` list beside a directory backend, and any `eap` block with LDAP or PostgreSQL are refused at load. With an `eap` block the server never consults LDAP and EAP-TLS does not query the directory; with PostgreSQL the certificate alone would decide access, so a disabled database user would still get in. Accepting either combination would let an operator believe the store authorizes users when it does not.
+- ✅ **Connect or fail** at startup; errors never carry a password.
+- ✅ **Authorization attributes fail closed**: backend attributes are encoded by data type from an allow-list (no Vendor-Specific, so no MS-MPPE key, no Tunnel-Password, no protocol-control types); a bad row, a failed lookup or an LDAP cache miss is an Access-Reject, never an Accept without the attributes.
+- ✅ **Published placeholders refused**: a shared secret, user password or backend password starting with `CHANGE_ME` fails the load, so the `deploy/base` Secret cannot run with its public defaults.
+- ✅ **EAP with PostgreSQL is refused** (user decision): EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted.
+- ⚠️ **PAP needs the cleartext password at the server**: with LDAP or PostgreSQL every request is PAP, whose User-Password is protected on UDP only by MD5 and the shared secret. Use RadSec for PAP with a directory or database backend; on UDP keep client entries narrow (/32, /128) and secrets strong.
+
 ## LDAP Backend
 
-The LDAP/Active Directory handler (`LdapAuthHandler`, a library API; the `radius-server` binary does not build one from the `ldap` config block) searches for the user with the operator's `search_filter`, then binds as the entry it found with the user's password:
+The LDAP/Active Directory handler (`LdapAuthHandler`, selected with `auth_backend = "ldap"` *(unreleased in the binary)*; PAP only) searches for the user with the operator's `search_filter`, then binds as the entry it found with the user's password:
 
 - ✅ **Filter injection (CWE-90)**: User-Name is escaped per RFC 4515 §3 (`*` `(` `)` `\` NUL become `\2a` `\28` `\29` `\5c` `\00`) before it replaces `{username}`, so it can only ever be an assertion value, never a wildcard or a new filter branch (unreleased).
 - ✅ **No unauthenticated bind**: an empty User-Name or password is rejected before any LDAP traffic; RFC 4513 §5.1.2 lets a server answer a bind with a name and an empty password as success (unreleased).
@@ -652,18 +664,18 @@ The LDAP/Active Directory handler (`LdapAuthHandler`, a library API; the `radius
 - ✅ **Cleartext refused by default**: a simple Bind over `ldap://` without StartTLS fails construction unless `allow_cleartext_bind = true` (RFC 4513 §5.1.3, §6.3.3). With the opt-in, a warning is logged at construction and on every cleartext Bind. A server list that mixes TLS and cleartext endpoints is always rejected, so breaking the TLS connection cannot force failover to a cleartext Bind (unreleased).
 - ✅ **Credential handling**: `bind_password` is held in `Zeroizing` memory and prints as `<redacted>` in `Debug`, including inside the server `Config`; no error or log line carries a password. User-Name, DNs and directory error text are escaped in log fields, so CR/LF cannot forge lines (unreleased).
 - ✅ **Attribute cache**: filled only after the user's Bind succeeds, capped by `attribute_cache_max_entries` and expired after `attribute_cache_ttl_secs` (unreleased).
-- ⚠️ These properties are shown by unit tests and an in-process fake directory only; no test runs against a real directory server.
+- ✅ Shown by unit tests, an in-process fake directory, and interop scenarios 25, 27a and 28a against OpenLDAP 2.6 / OpenSSL 3.5 over `ldaps://` (TLS 1.3 / `TLS_AES_256_GCM_SHA384` logged by slapd, `*` reaching the directory as `\2A`, a classical-only directory stopping the start, no password in the server log) *(unreleased)*. StartTLS and Active Directory are not exercised against a real server.
 - ⚠️ **Active Directory (SChannel) is not supported over `ldaps://` or StartTLS**: it cannot negotiate TLS 1.3 with ML-KEM-1024, and there is no compatibility mode. A TLS-terminating proxy in front of the domain controllers leaves the proxy-to-DC hop outside the CNSA 2.0 profile.
 - ⚠️ Residual risks: the directory certificate is not checked for revocation; the negotiated TLS parameters are not checked after the handshake (ldap3 owns the stream; the offered-only parameter set is the control); directory certificates are classical (RSA/ECDSA).
 - ⚠️ `allow_cleartext_bind` accepts any host, not only loopback; user Binds open a connection and TLS handshake each, outside `max_connections`.
-- ⚠️ The attribute cache is keyed by the raw User-Name and read on any Accept for that name, and the authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see).
-- ⚠️ serde and ldap3 buffers holding the bind password are not zeroized; `Config::to_file` writes `bind_password` in plaintext, and `${VAR}` placeholders in it are not expanded. Supply it from a mounted secret.
+- ⚠️ The authenticated name is not canonicalized (a case-variant User-Name authenticates and is what policy and audit see). For library embedders only, the attribute cache is keyed by the raw User-Name and read on any Accept for that name; the binary refuses EAP with LDAP, so it cannot reach that case.
+- ⚠️ serde and ldap3 buffers holding the bind password are not zeroized, and neither are the environment value and intermediate string of `${VAR}` expansion (`TODO(gap)` in `BindPassword::expand_env`); `Config::to_file` writes `bind_password` in plaintext. Supply it as `${LDAP_BIND_PASSWORD}` from a Kubernetes Secret *(unreleased)*.
 
-See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) for the full list.
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--partial) for the full list.
 
 ## PostgreSQL Backend
 
-The PostgreSQL authentication handler (`PostgresAuthHandler`) and accounting store (`PostgresAccountingHandler`) are library API; the `radius-server` binary validates the `postgres` and `accounting_database` blocks but builds neither. Every connection they open goes through an in-process TLS bridge, because sqlx cannot be given a TLS configuration (unreleased):
+The PostgreSQL authentication handler (`PostgresAuthHandler`) is selected with `auth_backend = "postgres"` *(unreleased in the binary)*; the accounting store (`PostgresAccountingHandler`) is still library API (the binary validates `accounting_database` but does not read it). Every connection they open goes through an in-process TLS bridge, because sqlx cannot be given a TLS configuration (unreleased):
 
 - ✅ **Transport**: radius-server sends the PostgreSQL `SSLRequest` and runs the TLS handshake itself with the RadSec/LDAP profile through `usg-fips-tls` (rustls + aws-lc-rs): TLS 1.3, `TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only, resumption and 0-RTT off, ALPN `postgresql`. The negotiated parameters are re-checked with `enforce_fips_parameters` before any PostgreSQL byte is relayed. sqlx is compiled without TLS and reaches the bridge over a private Unix socket.
 - ✅ **Server authentication**: the certificate must chain to the `ca_path` bundle (required; no OS or public roots) and match `host` in a subjectAltName (RFC 9525).
@@ -675,9 +687,13 @@ The PostgreSQL authentication handler (`PostgresAuthHandler`) and accounting sto
 - ✅ Shown by unit tests against an in-process mock server and by interop scenario 18 against PostgreSQL 18 / OpenSSL 3.5 (TLS 1.3, `TLS_AES_256_GCM_SHA384` and ML-KEM-1024 confirmed by both ends; wrong CA, host-name mismatch, a classical-groups server and `md5` / `password` pg_hba methods refused).
 - ⚠️ Residual risks: no SCRAM channel binding (sqlx sends `n,,`); the database certificate is not checked for revocation; sqlx's copy of the password and the SCRAM-derived keys are not zeroized; the PostgreSQL protocol crosses the in-process socket in plaintext; `PGOPTIONS` from the environment is still read; server certificates are classical (use ECDSA P-384 or RSA ≥ 3072).
 - ⚠️ PostgreSQL 18 or later built with OpenSSL 3.5 or later is required; there is no compatibility mode.
+- ✅ **Stored passwords** *(unreleased)*: only PBKDF2-HMAC-SHA-512 PHC verifiers (`password_hash = "pbkdf2"`; 210000 ≤ i ≤ 10000000, salt ≥ 16 octets, key ≥ 32 octets), checked before any derivation; constant-time comparison; concurrent derivations bounded by the CPU count with a 5 s wait before Access-Reject; an unknown user or a refused verifier costs one dummy derivation. Known-answer vectors from an independent Python producer; interop 26a/26i against PostgreSQL 18.
+- ⚠️ Timing equalization assumes verifiers stored at exactly 210000 iterations; at higher counts an observer holding a NAS secret can tell existing accounts from missing ones by response time.
+- ⚠️ PBKDF2 runs in RustCrypto `pbkdf2` / `sha2`, outside the FIPS 140-3 validated aws-lc-rs module (CNSA 2.0 algorithm, non-validated implementation).
+- ⚠️ The role logs in with SCRAM-SHA-256 (SHA-256, below the CNSA 2.0 hash floor) inside the TLS 1.3 / ML-KEM-1024 bridge; its classification under the project's compliance policy is an open question.
 - ⚠️ `allow_cleartext` has no TLS, no server authentication and no MD5/cleartext refusal, and is not limited to loopback hosts. Lab use only.
 
-See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--complete) ("PostgreSQL transport and credential handling", "PostgreSQL limitations").
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--partial) ("PostgreSQL transport and credential handling", "PostgreSQL limitations").
 
 ## Future Enhancements
 
@@ -687,8 +703,8 @@ Remaining security work:
 2. **EAP**: EAP-TEAP inner methods with real IMSK; certificate-only EAP-TEAP and machine-certificate + user-password chaining (Identity-Type Machine, several Peer-Ids); Chargeable-User-Identity (RFC 4372) for anonymous NAIs; escaping the remaining `username` log fields in the EAP handler and the server's authentication lines
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
-5. **LDAP**: build the handler from the `ldap` config block in the binary, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
-6. **PostgreSQL**: build the handlers from the config blocks in the binary, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
+5. **LDAP**: authorization (group or entry lookup) for EAP-TLS identities, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
+6. **PostgreSQL**: accounting persistence in the binary, checking EAP-TLS certificate identities against the `users` table, PBKDF2 inside the FIPS module (`aws_lc_rs::pbkdf2`), check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
 
 ## Security Checklist
 
@@ -697,6 +713,8 @@ Before deploying to production:
 - [ ] RadSec transport enabled (`transport: "radsec"`) with a NAS client CA; `udp-insecure` only where unavoidable
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
 - [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
+- [ ] `auth_backend` set explicitly; `usg-radius --validate` shows the intended backend and no unexpected warning; no `CHANGE_ME` value left
+- [ ] PostgreSQL users provisioned as `$pbkdf2-sha512$i=210000,l=64$…` verifiers with 16-octet random salts
 - [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
 - [ ] EAP-TLS with `eap.tls.require_client_cert: true`, `ca_path` holding only CAs trusted for every user, and client certificates whose SAN (or, without a SAN, CN) equals the User-Name the NAS sends
 - [ ] Backends keyed by User-Name compare it case-insensitively

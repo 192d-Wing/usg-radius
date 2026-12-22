@@ -46,6 +46,35 @@ spec:
         fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # The PostgreSQL TLS bridge (postgres.connection.socket_dir) refuses a
+        # directory that group or others can write to, and a bare emptyDir is 0777
+        # without the sticky bit. This creates /run/usg-radius/pg as UID 999, mode
+        # 0700, in the in-memory `run` volume; unused by the users and ldap backends.
+        # Same image as the server (busybox mkdir from the Alpine runtime), so the
+        # overlay's kustomize `images:` entry retags both.
+        - name: pg-socket-dir
+          image: usg-radius-server:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/mkdir", "-p", "-m", "0700", "/run/usg-radius/pg"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 10m
+              memory: 16Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: run
+              mountPath: /run/usg-radius
       containers:
         - name: usg-radius-server
           # Override the registry/tag in the overlay (kustomize images:).
@@ -99,6 +128,9 @@ spec:
               cpu: "1"
               memory: 256Mi
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -109,6 +141,14 @@ spec:
               readOnly: true
             - name: logs
               mountPath: /var/log/radius
+            # postgres.connection.socket_dir = /run/usg-radius/pg (made by pg-socket-dir).
+            - name: run
+              mountPath: /run/usg-radius
+            # CA bundle(s) for ldap.ca_path / postgres.connection.ca_path. Not nested
+            # under /etc/radius: that is a read-only Secret mount.
+            - name: backend-ca
+              mountPath: /etc/radius-backend-ca
+              readOnly: true
       volumes:
         - name: config
           secret:
@@ -118,4 +158,15 @@ spec:
                 path: config.json
         - name: logs
           emptyDir: {}
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # Optional: create it (e.g. `kubectl -n radius create secret generic
+        # radius-backend-ca --from-file=ldap-ca.pem --from-file=pg-ca.pem`) when
+        # auth_backend is ldap or postgres. The base starts without it.
+        - name: backend-ca
+          secret:
+            secretName: radius-backend-ca
+            optional: true
       terminationGracePeriodSeconds: 30

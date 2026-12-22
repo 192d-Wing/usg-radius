@@ -274,6 +274,16 @@ pub enum ServerError {
     Accounting(#[from] AccountingError),
 }
 
+/// The authorization attributes of an accepted user could not be read (a
+/// backend query failed, or returned a value that is not a valid RADIUS
+/// attribute). The server sends an Access-Reject instead of the Accept:
+/// sending the Accept without them could grant the NAS's default policy
+/// instead of the configured one. The message is static; the handler logs
+/// the cause.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("authorization attributes unavailable")]
+pub struct AttributeLookupError;
+
 /// Authentication result for multi-round authentication
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthResult {
@@ -503,6 +513,19 @@ pub trait AuthHandler: Send + Sync {
     /// Get additional attributes to include in Access-Accept response
     fn get_accept_attributes(&self, _username: &str) -> Vec<Attribute> {
         vec![]
+    }
+
+    /// The Access-Accept attributes for `username`, or an error when they
+    /// cannot be determined. The server calls this, not
+    /// [`Self::get_accept_attributes`], and on `Err` sends an Access-Reject
+    /// instead of the Access-Accept (fail closed, NIST SP 800-53 AC-3). The default wraps
+    /// [`Self::get_accept_attributes`], which cannot fail; a handler whose
+    /// lookup can fail (a database query) overrides this.
+    fn try_accept_attributes(
+        &self,
+        username: &str,
+    ) -> Result<Vec<Attribute>, AttributeLookupError> {
+        Ok(self.get_accept_attributes(username))
     }
 
     /// Get additional attributes to include in Access-Reject response
@@ -1980,6 +2003,31 @@ impl RadiusServer {
                     None => None,
                 };
 
+                // Authorization attributes from the backend, keyed by the
+                // authorized identity. A failed lookup is an Access-Reject,
+                // like any other backend failure (RFC 2865 §4.2: Access-Accept
+                // only when every condition is met; §4.3 otherwise). Under
+                // EAP it carries EAP-Failure (RFC 3579 §2.6.3) and no MS-MPPE
+                // keys. It is audited as a failure, never a success, and is
+                // cached for retransmissions like any other reply.
+                let backend_attrs = match config.auth_handler.try_accept_attributes(auth_user) {
+                    Ok(attrs) => attrs,
+                    Err(e) => {
+                        error!(
+                            username = %LogEscaped(auth_user),
+                            error = %e,
+                            "Access-Reject sent: authorization attributes unavailable"
+                        );
+                        config
+                            .audit_logger
+                            .log(failure_entry(
+                                "access-reject sent: authorization attributes unavailable",
+                            ))
+                            .await;
+                        return Self::build_access_reject(request, config, &username, secret);
+                    }
+                };
+
                 if let Some(peer_id) = authorized_identity.as_deref() {
                     info!(
                         username = %username,
@@ -2016,8 +2064,8 @@ impl RadiusServer {
                 let mut response = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
 
                 // Add attributes from auth handler, keyed by the authorized
-                // identity.
-                for attr in config.auth_handler.get_accept_attributes(auth_user) {
+                // identity (looked up above).
+                for attr in backend_attrs {
                     response.add_attribute(attr);
                 }
 
@@ -2256,59 +2304,68 @@ impl RadiusServer {
                     )
                     .await;
 
-                // Create Access-Reject response
-                let mut response = Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
-
-                // RFC 3579 §2.6.3: an Access-Reject that ends an EAP conversation
-                // carries an EAP-Failure EAP-Message (Identifier = the peer's last
-                // EAP-Response), so the supplicant terminates the method cleanly
-                // instead of retrying or waiting for a timeout. The method may
-                // fail deep inside the TLS handshake (bad chain, revoked
-                // certificate), where the handler only returns `Reject`, so the
-                // EAP-Failure is attached here for every EAP reject. RFC 3579
-                // §2.6.2: an Access-Request encapsulating an EAP-Request (role
-                // reversal) is rejected with an EAP-Response/Nak offering no
-                // method instead.
-                if let Some((code, eap_id)) = request
-                    .find_attribute(AttributeType::EapMessage as u8)
-                    .and_then(|a| Some((*a.value.first()?, *a.value.get(1)?)))
-                {
-                    let eap = if code == radius_proto::eap::EapCode::Request as u8 {
-                        radius_proto::eap::EapPacket::new(
-                            radius_proto::eap::EapCode::Response,
-                            eap_id,
-                            Some(radius_proto::eap::EapType::Nak),
-                            vec![0],
-                        )
-                    } else {
-                        radius_proto::eap::EapPacket::failure(eap_id)
-                    };
-                    if let Ok(a) = Attribute::new(AttributeType::EapMessage as u8, eap.to_bytes()) {
-                        response.add_attribute(a);
-                    }
-                }
-
-                // Add attributes from auth handler
-                for attr in config.auth_handler.get_reject_attributes(&username) {
-                    response.add_attribute(attr);
-                }
-
-                copy_proxy_state(request, &mut response);
-
-                // RFC 3579 §3.2: add Message-Authenticator if response carries
-                // EAP-Message. Must happen BEFORE Response-Authenticator so the
-                // latter covers the final MA bytes.
-                add_message_authenticator_if_eap(&mut response, &request.authenticator, secret)
-                    .map_err(|_| ServerError::AuthFailed)?;
-
-                // Calculate and set Response Authenticator using client-specific secret
-                let response_auth =
-                    calculate_response_authenticator(&response, &request.authenticator, secret);
-                response.authenticator = response_auth;
-
-                Ok(response)
+                Self::build_access_reject(request, config, &username, secret)
             }
         }
+    }
+
+    /// The Access-Reject for `request`, signed with `secret` (RFC 2865 §4.3).
+    ///
+    /// RFC 3579 §2.6.3: an Access-Reject that ends an EAP conversation
+    /// carries an EAP-Failure EAP-Message (Identifier = the peer's last
+    /// EAP-Response), so the supplicant terminates the method cleanly instead
+    /// of retrying or waiting for a timeout. The method may fail deep inside
+    /// the TLS handshake (bad chain, revoked certificate), where the handler
+    /// only returns `Reject`, so the EAP-Failure is attached here for every
+    /// EAP reject. RFC 3579 §2.6.2: an Access-Request encapsulating an
+    /// EAP-Request (role reversal) is rejected with an EAP-Response/Nak
+    /// offering no method instead.
+    fn build_access_reject(
+        request: &Packet,
+        config: &ServerConfig,
+        username: &str,
+        secret: &[u8],
+    ) -> Result<Packet, ServerError> {
+        let mut response = Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
+
+        if let Some((code, eap_id)) = request
+            .find_attribute(AttributeType::EapMessage as u8)
+            .and_then(|a| Some((*a.value.first()?, *a.value.get(1)?)))
+        {
+            let eap = if code == radius_proto::eap::EapCode::Request as u8 {
+                radius_proto::eap::EapPacket::new(
+                    radius_proto::eap::EapCode::Response,
+                    eap_id,
+                    Some(radius_proto::eap::EapType::Nak),
+                    vec![0],
+                )
+            } else {
+                radius_proto::eap::EapPacket::failure(eap_id)
+            };
+            if let Ok(a) = Attribute::new(AttributeType::EapMessage as u8, eap.to_bytes()) {
+                response.add_attribute(a);
+            }
+        }
+
+        // Add attributes from auth handler
+        for attr in config.auth_handler.get_reject_attributes(username) {
+            response.add_attribute(attr);
+        }
+
+        copy_proxy_state(request, &mut response);
+
+        // RFC 3579 §3.2: add Message-Authenticator if response carries
+        // EAP-Message. Must happen BEFORE Response-Authenticator so the
+        // latter covers the final MA bytes.
+        add_message_authenticator_if_eap(&mut response, &request.authenticator, secret)
+            .map_err(|_| ServerError::AuthFailed)?;
+
+        // Calculate and set Response Authenticator using client-specific secret
+        let response_auth =
+            calculate_response_authenticator(&response, &request.authenticator, secret);
+        response.authenticator = response_auth;
+
+        Ok(response)
     }
 
     /// Handle Accounting-Request packet (RFC 2866)
@@ -4524,6 +4581,9 @@ mod tests {
         inner_user_name: bool,
         /// MSK the Accept carries (none by default).
         msk: Option<Vec<u8>>,
+        /// When set, `try_accept_attributes` fails (a backend whose
+        /// authorization lookup is down).
+        attributes_unavailable: bool,
     }
 
     impl PeerIdHandler {
@@ -4533,7 +4593,13 @@ mod tests {
                 looked_up: std::sync::Mutex::new(Vec::new()),
                 inner_user_name: false,
                 msk: None,
+                attributes_unavailable: false,
             }
+        }
+
+        fn with_attributes_unavailable(mut self) -> Self {
+            self.attributes_unavailable = true;
+            self
         }
 
         fn with_msk(mut self, msk: Vec<u8>) -> Self {
@@ -4583,6 +4649,17 @@ mod tests {
                 .into_iter()
                 .chain([Attribute::string(AttributeType::UserName as u8, "backend-value").unwrap()])
                 .collect()
+        }
+
+        fn try_accept_attributes(
+            &self,
+            username: &str,
+        ) -> Result<Vec<Attribute>, AttributeLookupError> {
+            if self.attributes_unavailable {
+                self.looked_up.lock().unwrap().push(username.to_string());
+                return Err(AttributeLookupError);
+            }
+            Ok(self.get_accept_attributes(username))
         }
     }
 
@@ -4932,6 +5009,224 @@ mod tests {
         assert_eq!(reply.code, Code::AccessAccept);
         assert_eq!(audit_usernames(&records, "auth_success").len(), 1);
         assert!(audit_usernames(&records, "auth_failure").is_empty());
+    }
+
+    /// NIST SP 800-53 AC-3 / RFC 2865 §4.2-4.3: when the backend cannot
+    /// supply the authorization attributes, the reply is an Access-Reject
+    /// (with or without key material). Under EAP it carries EAP-Failure
+    /// (RFC 3579 §2.6.3) and a Message-Authenticator, and no MS-MPPE keys.
+    /// The lookup was keyed by the authorized identity, the audit trail
+    /// shows a failure and never a success, and a retransmission gets the
+    /// cached Reject without a second lookup (RFC 5080 §2.2.2).
+    #[tokio::test]
+    async fn reject_when_attributes_unavailable() {
+        for msk in [None, Some(vec![0x5A; 64])] {
+            let mut handler =
+                PeerIdHandler::new(Some(anon_peer_id())).with_attributes_unavailable();
+            if let Some(msk) = msk {
+                handler = handler.with_msk(msk);
+            }
+            let handler = Arc::new(handler);
+            let audit = tempfile::NamedTempFile::new().unwrap();
+            let audit_path = audit.path().to_str().unwrap().to_string();
+            let config = Config {
+                strict_rfc_compliance: false,
+                audit_log_path: Some(audit_path.clone()),
+                ..Config::default()
+            };
+            let cfg = Arc::new(ServerConfig::from_config(config, handler.clone()).unwrap());
+            let secret = random_secret();
+            let data = signed_access_request_bytes(
+                vec![
+                    Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap(),
+                    eap_identity_attr(),
+                ],
+                &secret,
+            );
+            let source = "10.0.0.1:1812".parse().unwrap();
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                let reply =
+                    RadiusServer::process_request(&data, source, &secret, PortRole::Auth, &cfg)
+                        .await
+                        .expect("a normal reply")
+                        .expect("a reply is sent");
+                replies.push(reply);
+            }
+            assert_eq!(replies[0], replies[1], "the retransmission is replayed");
+            let reply = Packet::decode(&replies[0]).unwrap();
+            assert_eq!(reply.code, Code::AccessReject);
+            let eap: Vec<_> = reply
+                .attributes
+                .iter()
+                .filter(|a| a.attr_type == AttributeType::EapMessage as u8)
+                .map(|a| a.value.clone())
+                .collect();
+            assert_eq!(
+                eap,
+                vec![radius_proto::eap::EapPacket::failure(1).to_bytes()]
+            );
+            assert!(
+                reply
+                    .find_attribute(AttributeType::MessageAuthenticator as u8)
+                    .is_some()
+            );
+            assert!(
+                reply
+                    .find_attribute(AttributeType::VendorSpecific as u8)
+                    .is_none(),
+                "no MS-MPPE keys in a Reject"
+            );
+            assert!(filter_ids(&reply).is_empty());
+            assert_eq!(*handler.looked_up.lock().unwrap(), vec![anon_peer_id()]);
+            let records: Vec<serde_json::Value> = std::fs::read_to_string(&audit_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_no_success_audited(
+                &records,
+                "access-reject sent: authorization attributes unavailable",
+            );
+        }
+
+        // Control: the same handler with the lookup working is accepted.
+        let handler = Arc::new(PeerIdHandler::new(Some(anon_peer_id())));
+        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
+        let reply = Packet::decode(&outcome.expect("a reply").expect("a reply is sent")).unwrap();
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(filter_ids(&reply), vec![format!("f-{}", anon_peer_id())]);
+        assert_eq!(audit_usernames(&records, "auth_success").len(), 1);
+    }
+
+    /// QA, RFC 2865 §3 / RFC 3579 §3.2 / RFC 2865 §5.33 / RFC 3748 §4.2:
+    /// the Access-Reject sent when the attribute lookup fails is a
+    /// well-formed reply. Its Response Authenticator verifies under the
+    /// client secret, its Message-Authenticator (under EAP) verifies, it
+    /// echoes the request's Proxy-State unchanged, and the EAP-Failure
+    /// echoes the Identifier of the peer's EAP-Response (not a constant).
+    /// Without an EAP-Message (PAP-style request) the Reject carries no
+    /// EAP-Message at all.
+    #[tokio::test]
+    async fn qa_attribute_failure_reject_is_signed_and_echoes_request() {
+        const EAP_ID: u8 = 0x2a;
+        let proxy_state = b"qa-hop-state".to_vec();
+        for with_eap in [true, false] {
+            let handler = Arc::new(
+                PeerIdHandler::new(Some(anon_peer_id()))
+                    .with_attributes_unavailable()
+                    .with_msk(vec![0x5A; 64]),
+            );
+            let config = Config {
+                strict_rfc_compliance: false,
+                ..Config::default()
+            };
+            let cfg = Arc::new(ServerConfig::from_config(config, handler).unwrap());
+            let secret = random_secret();
+            let mut attrs = vec![
+                Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap(),
+                Attribute::new(AttributeType::ProxyState as u8, proxy_state.clone()).unwrap(),
+            ];
+            if with_eap {
+                attrs.push(
+                    Attribute::new(
+                        AttributeType::EapMessage as u8,
+                        vec![2, EAP_ID, 0, 6, 1, b'a'],
+                    )
+                    .unwrap(),
+                );
+            } else {
+                // access_request_bytes signs with an all-zero authenticator.
+                let pw = random_secret_hex();
+                attrs.push(
+                    Attribute::new(
+                        AttributeType::UserPassword as u8,
+                        radius_proto::auth::encrypt_user_password(&pw, &secret, &[0u8; 16]),
+                    )
+                    .unwrap(),
+                );
+            }
+            let data = signed_access_request_bytes(attrs, &secret);
+            let request = Packet::decode(&data).unwrap();
+            let bytes = RadiusServer::process_request(
+                &data,
+                "10.0.0.1:1812".parse().unwrap(),
+                &secret,
+                PortRole::Auth,
+                &cfg,
+            )
+            .await
+            .expect("a normal reply")
+            .expect("a reply is sent");
+            let reply = Packet::decode(&bytes).unwrap();
+            assert_eq!(reply.code, Code::AccessReject);
+            assert_eq!(reply.identifier, request.identifier);
+            assert!(
+                radius_proto::auth::verify_response_authenticator(
+                    &reply,
+                    &request.authenticator,
+                    &secret
+                ),
+                "the Reject's Response Authenticator must verify"
+            );
+            let echoed: Vec<_> = reply
+                .attributes
+                .iter()
+                .filter(|a| a.attr_type == AttributeType::ProxyState as u8)
+                .map(|a| a.value.clone())
+                .collect();
+            assert_eq!(echoed, vec![proxy_state.clone()], "Proxy-State echoed");
+            assert!(
+                reply
+                    .find_attribute(AttributeType::VendorSpecific as u8)
+                    .is_none(),
+                "no MS-MPPE keys"
+            );
+            let eap: Vec<_> = reply
+                .attributes
+                .iter()
+                .filter(|a| a.attr_type == AttributeType::EapMessage as u8)
+                .map(|a| a.value.clone())
+                .collect();
+            if with_eap {
+                assert_eq!(
+                    eap,
+                    vec![radius_proto::eap::EapPacket::failure(EAP_ID).to_bytes()]
+                );
+                assert!(
+                    reply_message_authenticator_valid(&reply, &request.authenticator, &secret),
+                    "the Reject's Message-Authenticator must verify"
+                );
+            } else {
+                assert!(eap.is_empty(), "no EAP-Message without EAP");
+                if reply
+                    .find_attribute(AttributeType::MessageAuthenticator as u8)
+                    .is_some()
+                {
+                    assert!(reply_message_authenticator_valid(
+                        &reply,
+                        &request.authenticator,
+                        &secret
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The trait default of `try_accept_attributes` is the infallible
+    /// `get_accept_attributes`, so existing handlers are unchanged.
+    #[test]
+    fn try_accept_attributes_default_wraps_get_accept_attributes() {
+        let mut handler = SimpleAuthHandler::new();
+        handler.add_user("u", random_secret_hex());
+        assert_eq!(
+            handler.try_accept_attributes("u"),
+            Ok(handler.get_accept_attributes("u"))
+        );
+        assert_eq!(
+            AttributeLookupError.to_string(),
+            "authorization attributes unavailable"
+        );
     }
 
     /// Exactly one AuthFailure with `detail`, and no AuthSuccess.

@@ -49,31 +49,55 @@ CREATE INDEX IF NOT EXISTS idx_user_attributes_username ON user_attributes(usern
 CREATE INDEX IF NOT EXISTS idx_auth_attempts_username ON auth_attempts(username);
 CREATE INDEX IF NOT EXISTS idx_auth_attempts_timestamp ON auth_attempts(timestamp);
 
--- Example: Insert a test user with bcrypt password hash
--- Password: "password123"
--- You can generate bcrypt hashes using:
--- - Python: import bcrypt; print(bcrypt.hashpw(b'password123', bcrypt.gensalt()).decode())
--- - Node.js: bcrypt.hash('password123', 10)
--- - Online tools (not recommended for production)
+-- Stored passwords: the server (postgres.password_hash = "pbkdf2") accepts only
+-- PHC strings for PBKDF2-HMAC-SHA-512:
+--
+--   $pbkdf2-sha512$i=<iterations>,l=64$<salt>$<hash>
+--
+-- with 210000 <= iterations <= 10000000, a salt of at least 16 octets and a
+-- derived key of at least 32 octets (64 recommended). Salt and hash are
+-- standard base64 without '=' padding; the salt is decoded before use. bcrypt
+-- ($2b$...), argon2, pbkdf2-sha256 and plaintext values are refused at verify
+-- time (Access-Reject). Generate a hash with the Python standard library:
+--
+--   python3 -I -c "import hashlib,os,base64,getpass
+--   b=lambda x: base64.b64encode(x).decode().rstrip('=')
+--   s=os.urandom(16); k=hashlib.pbkdf2_hmac('sha512',getpass.getpass().encode(),s,210000,64)
+--   print('\$pbkdf2-sha512\$i=210000,l=64\$'+b(s)+'\$'+b(k))"
+--
+-- tests/vectors/pbkdf2_sha512_phc_vectors.py has known-answer vectors.
 
+-- Example test user. Password: "password123". It is inserted DISABLED so a
+-- copy of this file cannot authenticate a published password; enable it only
+-- in a lab (UPDATE users SET enabled = true WHERE username = 'testuser').
 INSERT INTO users (username, password_hash, enabled) VALUES
-    ('testuser', '$2b$12$LQv3c1yqBWVHxkd0LHAkCOYz6TtxMQJqhN8/LewY5GyYqJxm1O3yG', true)
+    ('testuser', '$pbkdf2-sha512$i=210000,l=64$tc9qtyv6hEb2OAjhrLsYPA$BE4IGNFjIqcv4j6clASN+XinhPP/tV+4/vaLmyGjTes0jy3FwzWfQMA/GQC81u8GwIzUCtjjw2fq3T0z2JxK/w', false)
 ON CONFLICT (username) DO NOTHING;
 
--- Example: Add RADIUS attributes for a user
--- Common RADIUS attribute types:
---   1  = User-Name
---   6  = Service-Type
---   7  = Framed-Protocol
---   8  = Framed-IP-Address
---   11 = Filter-Id
---   25 = Class
---   27 = Session-Timeout
---   28 = Idle-Timeout
+-- Example: RADIUS reply attributes for a user. attribute_value is text that
+-- the server encodes by the attribute's data type; only these types are
+-- accepted (anything else, an empty or unparseable value, or two different
+-- values for a single-valued type is an Access-Reject):
+--   integer (strict decimal, in the RFC range) 6 Service-Type, 7 Framed-Protocol, 10 Framed-Routing,
+--            12 Framed-MTU, 13 Framed-Compression, 27 Session-Timeout,
+--            28 Idle-Timeout, 29 Termination-Action (0/1), 85 Acct-Interim-Interval
+--   IPv4 (dotted quad)       8 Framed-IP-Address, 9 Framed-IP-Netmask
+--   text                     11 Filter-Id, 18 Reply-Message, 22 Framed-Route,
+--                            25 Class, 88 Framed-Pool
+--   tagged (tag 1 added by the server; do not include it)
+--                            64 Tunnel-Type, 65 Tunnel-Medium-Type,
+--                            81 Tunnel-Private-Group-ID
+-- User-Name, State, EAP-Message, Message-Authenticator, Vendor-Specific and
+-- every other type are refused.
 
 INSERT INTO user_attributes (username, attribute_type, attribute_value) VALUES
-    ('testuser', 6, '2'),  -- Service-Type: Framed
-    ('testuser', 27, '3600')  -- Session-Timeout: 1 hour
+    ('testuser', 6,  '2'),           -- Service-Type = Framed          (integer)
+    ('testuser', 8,  '10.1.1.100'),  -- Framed-IP-Address              (dotted quad)
+    ('testuser', 11, 'wifi-users'),  -- Filter-Id                      (text)
+    ('testuser', 27, '3600'),        -- Session-Timeout = 1 hour       (integer)
+    ('testuser', 64, '13'),          -- Tunnel-Type = VLAN             (tag 1 added)
+    ('testuser', 65, '6'),           -- Tunnel-Medium-Type = IEEE-802  (tag 1 added)
+    ('testuser', 81, '100')          -- Tunnel-Private-Group-ID = VLAN 100 (tag 1 added)
 ON CONFLICT (username, attribute_type, attribute_value) DO NOTHING;
 
 -- Function to update the updated_at timestamp automatically

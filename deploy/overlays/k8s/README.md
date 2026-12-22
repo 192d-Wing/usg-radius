@@ -25,9 +25,12 @@ Edit [kustomization.yaml](kustomization.yaml):
 - `CiliumLoadBalancerIPPool` blocks — your routed IPv4 + IPv6 VIPs.
 - `CiliumBGPClusterConfig` — local ASN and upstream router peer addresses/ASN.
 
-Also replace the placeholder secret/password in
+Also replace the `CHANGE_ME` shared secret in
 `../../base/radius-config.secret.yaml` (use a SealedSecret / external secrets
-operator in production), and prefer LDAP/PostgreSQL auth over local `users`.
+operator in production): the server refuses to start while any secret or user
+password starts with `CHANGE_ME`. The base ships no users; set `auth_backend`
+to `ldap` or `postgres` (preferred over local `users`) and switch the
+transport to RadSec for production. See `../../README.md` step 3.
 
 ## Deploy & verify
 

@@ -1,0 +1,31 @@
+# Interop directory content, rendered by entrypoint.sh: @BIND_HASH@ and
+# @USER_HASH@ are {SSHA512} hashes of the per-run passwords run.sh generates
+# (LDAP_BIND_PASSWORD, LDAP_USER_PASSWORD).
+dn: dc=interop,dc=test
+objectClass: top
+objectClass: dcObject
+objectClass: organization
+o: usg-radius interop
+dc: interop
+
+dn: ou=services,dc=interop,dc=test
+objectClass: organizationalUnit
+ou: services
+
+dn: ou=people,dc=interop,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: cn=radius-svc,ou=services,dc=interop,dc=test
+objectClass: person
+cn: radius-svc
+sn: radius-svc
+userPassword: @BIND_HASH@
+
+dn: uid=ldapuser,ou=people,dc=interop,dc=test
+objectClass: inetOrgPerson
+uid: ldapuser
+cn: ldapuser
+sn: ldapuser
+businessCategory: cn=wifi,ou=groups,dc=interop,dc=test
+userPassword: @USER_HASH@

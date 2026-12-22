@@ -22,6 +22,7 @@ usg_radius /path/to/custom-config.json
   "listen_port": 1812,
   "accounting_port": 1813,
   "secret": "testing123",
+  "auth_backend": "users",
   "clients": [],
   "users": [],
   "verbose": false,
@@ -565,6 +566,33 @@ the previous one.
     `radius_requests_dropped_total` and
     `radius_radsec_connections_closed_total` after the upgrade.
 
+### auth_backend
+
+*(unreleased)* Selects the one credential backend.
+
+- **Type**: `"users"` | `"ldap"` | `"postgres"`
+- **Default**: `"users"` (the in-memory `users` list)
+
+| Value | Needs | Serves |
+|-------|-------|--------|
+| `"users"` | `users` list (may be empty: every request is then rejected) | PAP, CHAP, EAP-TLS, EAP-TEAP |
+| `"ldap"` | `ldap` block ([LDAP Integration](../backends/LDAP_INTEGRATION.md)) | PAP only; no `eap` block |
+| `"postgres"` | `postgres` block ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) | PAP only; no `eap` block |
+
+There is no chaining: a backend error is an Access-Reject, never a fallback to another store. CHAP against `ldap` or `postgres` gets Access-Reject (no cleartext password). At startup the server connects to the directory or database and exits 1 if it cannot.
+
+**Refused at load** (message names the key, never a value):
+
+| Configuration | Why |
+|---------------|-----|
+| `auth_backend` `ldap` / `postgres` without that block | Nothing to connect to |
+| An `ldap` or `postgres` block not selected (including a `postgres` block with the default `users`) | The operator would believe the block is used |
+| A non-empty `users` list with `ldap` or `postgres` | Only one store authenticates |
+| Both `ldap` and `postgres` blocks | Only one store authenticates |
+| Any `eap` block with `ldap` | With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP (EAP-TLS does not query the directory), so LDAP authorization would be silently absent |
+| Any `eap` block with `postgres` | EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted (EAP-TEAP Basic-Password-Auth would also need a stored cleartext password) |
+| `postgres.password_hash` other than `"pbkdf2"` | Only PBKDF2-HMAC-SHA-512 verifiers are accepted |
+
 ## EAP Settings
 
 The optional `eap` object enables EAP-TLS (RFC 5216) and/or EAP-TEAP
@@ -576,7 +604,8 @@ complete block for EAP-TLS, and `examples/configs/eap-teap.json` an EAP-TEAP
 tunnel whose client certificate is bound to the inner identity.
 At least one of `enable_tls` and `enable_teap` must be set, or the
 server refuses to start. The in-memory `users` list is the credential
-store for TEAP's inner Basic-Password-Auth.
+store for TEAP's inner Basic-Password-Auth, and any `eap` block is refused
+with `auth_backend` `ldap` or `postgres` (see [auth_backend](#auth_backend)).
 
 ```json
 {
@@ -947,7 +976,7 @@ Error: proxy: pool 'home' home server 'home-radsec': RadSec home servers require
 ```
 
 !!! note
-    Production systems should integrate with external authentication backends (LDAP, AD, database) rather than storing users in config.
+    For PAP, production systems should select `auth_backend: "ldap"` or `"postgres"` rather than storing passwords in the `users` list. See [auth_backend](#auth_backend).
 
 ## Configuration Validation
 
@@ -1062,9 +1091,14 @@ Environment variable expansion is supported in the fields below using `${VAR_NAM
 
 - `secret` (default shared secret)
 - `clients[].secret` (per-client secrets)
+- `users[].password` *(unreleased)*
+- `proxy.pools[].servers[].secret` (proxy home-server secrets) *(unreleased)*
+- `ldap.bind_password` (LDAP service account) *(unreleased)*
 - `postgres.connection.password` and `accounting_database.connection.password` (PostgreSQL role passwords; see [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) *(unreleased)*
 
-`users[].password` and `ldap.bind_password` are **not** expanded.
+Every secret-bearing key now expands; an unset variable, or one that expands to an empty value, stops the load with an error naming the key, never a value. Before this change `users[].password` and `proxy.pools[].servers[].secret` were taken literally, so a `${VAR}` written there (as in the example configurations `small-business.json`, `eap-teap.json` and `docker.json`) was used as the literal password or secret.
+
+**Placeholders refused** *(unreleased)*: after expansion, a value that starts with `CHANGE_ME` in `secret`, `clients[].secret`, `users[].password`, `proxy.pools[].servers[].secret` (disabled pools included), `ldap.bind_password`, `postgres.connection.password` or `accounting_database.connection.password` fails the load with `<key> is still a CHANGE_ME placeholder: …`. The shipped `deploy/base` Secret uses such placeholders, so it does not start until they are replaced.
 
 **Rules** *(unreleased)*:
 
@@ -1209,6 +1243,9 @@ sudo lsof -i :1812 -i :1813
 **Problem**: `Error: Could not load config file`
 
 **Solution**: Check file path and permissions
+
+
+The server prints the load or validation error and exits 1; it never modifies an existing config file. Only when the file does not exist does it write an example (with every secret and password a `CHANGE_ME` placeholder) and exit 1, so edit it before starting again. `usg-radius --validate <file>` reports the same errors without starting.
 
 ```bash
 ls -l config.json

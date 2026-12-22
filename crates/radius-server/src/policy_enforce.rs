@@ -154,7 +154,7 @@ pub fn request_context(request: &Packet, username: &str) -> RequestContext {
 /// Tag octet for tunnel attributes. We only ever return a single tunnel group, so
 /// a fixed tag of 1 groups Tunnel-Type / Tunnel-Medium-Type / Tunnel-Private-Group-ID
 /// together (RFC 2868 §3.1); a tag of 0 would mean "untagged".
-const TUNNEL_TAG: u8 = 1;
+pub(crate) const TUNNEL_TAG: u8 = 1;
 
 /// Map an authorization profile's returned attribute (name + value) to a RADIUS
 /// [`Attribute`]. Returns `None` for names this server doesn't know how to encode
@@ -212,7 +212,7 @@ pub fn reply_attribute(ra: &ReplyAttribute) -> Option<Attribute> {
 }
 
 /// Encode an RFC 2868 tagged integer: `[tag, value_hi, value_mid, value_lo]`.
-fn tagged_integer(ty: u8, n: u32) -> Option<Attribute> {
+pub(crate) fn tagged_integer(ty: u8, n: u32) -> Option<Attribute> {
     Attribute::new(
         ty,
         vec![TUNNEL_TAG, (n >> 16) as u8, (n >> 8) as u8, n as u8],

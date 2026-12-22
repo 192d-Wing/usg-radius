@@ -1,7 +1,9 @@
 -- PostgreSQL database schema example for RADIUS server
 --
 -- This schema provides:
--- 1. User authentication with bcrypt password hashing
+-- 1. User authentication with PBKDF2-HMAC-SHA-512 PHC hashes
+--    ($pbkdf2-sha512$i=<210000..10000000>,l=64$<salt>$<hash>; see
+--    examples/postgres-schema.sql for the full policy and a generator)
 -- 2. RADIUS attribute storage per user
 -- 3. Optimized indexes for fast lookups
 --
@@ -47,21 +49,25 @@ CREATE TABLE IF NOT EXISTS user_attributes (
 -- SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1
 CREATE INDEX idx_user_attributes_username ON user_attributes(username, attribute_type);
 
--- Example: Insert a test user with bcrypt-hashed password
--- Password is "password123" hashed with bcrypt cost 12
+-- Example: a test user whose password is "password123", stored as a PHC
+-- pbkdf2-sha512 string (the only format the server accepts; bcrypt, argon2
+-- and plaintext are refused). Inserted DISABLED so a copy of this file cannot
+-- authenticate a published password; enable it only in a lab.
 INSERT INTO users (username, password_hash, enabled)
 VALUES (
     'testuser',
-    '$2b$12$LQv3c1yqBWVHxkd0LHAkCOYz6TtxMQJqhN8/LewY5GyMK8S7MhPYO',
-    true
+    '$pbkdf2-sha512$i=210000,l=64$tc9qtyv6hEb2OAjhrLsYPA$BE4IGNFjIqcv4j6clASN+XinhPP/tV+4/vaLmyGjTes0jy3FwzWfQMA/GQC81u8GwIzUCtjjw2fq3T0z2JxK/w',
+    false
 ) ON CONFLICT (username) DO NOTHING;
 
--- Example: Insert RADIUS attributes for the test user
+-- Example: RADIUS reply attributes for the test user. attribute_value is text
+-- the server encodes by data type; only allow-listed types are accepted (see
+-- examples/postgres-schema.sql). A bad row is an Access-Reject.
 INSERT INTO user_attributes (username, attribute_type, attribute_value)
 VALUES
-    ('testuser', 25, '192.168.1.100'),  -- Class attribute (example)
-    ('testuser', 11, '1h'),              -- Session-Timeout (example)
-    ('testuser', 27, '300')              -- Session-Timeout in seconds (example)
+    ('testuser', 25, 'testuser-class'), -- Class                      (text)
+    ('testuser', 11, 'wifi-users'),     -- Filter-Id                  (text)
+    ('testuser', 27, '300')             -- Session-Timeout, seconds   (integer)
 ON CONFLICT DO NOTHING;
 
 -- Function to automatically update updated_at timestamp
@@ -99,9 +105,9 @@ CREATE TRIGGER update_users_updated_at
 
 -- Maintenance queries
 
--- Update user password (using bcrypt hash)
+-- Update user password (PHC pbkdf2-sha512 string)
 -- UPDATE users
--- SET password_hash = '$2b$12$NEW_HASH_HERE'
+-- SET password_hash = '$pbkdf2-sha512$i=210000,l=64$<salt>$<hash>'
 -- WHERE username = 'testuser';
 
 -- Disable a user without deleting their data

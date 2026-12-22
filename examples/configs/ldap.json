@@ -4,6 +4,7 @@
   "accounting_port": 1813,
   "secret": "${RADIUS_SECRET}",
   "strict_rfc_compliance": true,
+  "auth_backend": "ldap",
 
   "log_level": "info",
   "audit_log_path": "/var/log/radius/audit.log",
@@ -27,8 +28,7 @@
     "url": "ldaps://ldap.example.com:636",
     "base_dn": "dc=example,dc=com",
     "bind_dn": "cn=radius-service,ou=service-accounts,dc=example,dc=com",
-    "_bind_password_note": "Not expanded: ${VAR} placeholders work only in RADIUS secrets. Supply the real password from a mounted secret when building LdapConfig; see docs/docs/backends/LDAP_INTEGRATION.md.",
-    "bind_password": "REPLACE-ME-not-a-real-password",
+    "bind_password": "${LDAP_BIND_PASSWORD}",
     "search_filter": "(uid={username})",
     "attributes": ["dn", "cn", "uid", "memberOf"],
     "timeout": 10,
