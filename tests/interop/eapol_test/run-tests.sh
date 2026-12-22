@@ -18,6 +18,7 @@ TLS13_NEGOTIATED='Using TLS version TLSv1.3'
 ANON_IDENTITY_SENT='EAP: using anonymous identity'
 ANON_IDENTITY_CHECK="wpa_supplicant sent its anonymous identity"
 SAN_USER='sanuser@usg.test'
+PAT_ACCT_RESPONSE='Received Accounting-Response'
 mkdir -p "$LOGDIR"
 
 failures=0
@@ -322,12 +323,19 @@ LOG=$LOGDIR/status-server-home-auth.log;  ss "$USG_HOME:1812" "$NAS_USGHOME_SECR
 check "Status-Server to usg-home 1812: Access-Accept (RFC 5997 4.2)" grep -q 'Received Access-Accept' "$LOG"
 check "Status-Server to usg-home 1812: the reply carries a Message-Authenticator radclient verified (RFC 5997 5, RFC 2869 5.14)" reply_has_ma "$LOG"
 LOG=$LOGDIR/status-server-home-acct.log;  ss "$USG_HOME:1813" "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
-check "Status-Server to usg-home 1813: Accounting-Response (RFC 5997 4.2)" grep -q 'Received Accounting-Response' "$LOG"
+check "Status-Server to usg-home 1813: Accounting-Response (RFC 5997 4.2)" grep -q "$PAT_ACCT_RESPONSE" "$LOG"
 check "Status-Server to usg-home 1813: the reply carries a Message-Authenticator radclient verified (RFC 5997 5, RFC 2869 5.14)" reply_has_ma "$LOG"
 LOG=$LOGDIR/acct-start-home-1813.log
 printf 'Acct-Status-Type = Start\nAcct-Session-Id = "interop-acct-0001"\nUser-Name = "teapuser@usg.test"\nNAS-Identifier = "interop-nas"\n' |
     radclient -x -t 3 -r 1 "$USG_HOME:1813" acct "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
-check "Accounting-Request Start to usg-home 1813: Accounting-Response (RFC 2866)" grep -q 'Received Accounting-Response' "$LOG"
+check "Accounting-Request Start to usg-home 1813: Accounting-Response (RFC 2866)" grep -q "$PAT_ACCT_RESPONSE" "$LOG"
+# usg-home keeps the default accounting_backend "memory": the in-memory live
+# view has no session interop-acct-never-started, which must not suppress
+# the Accounting-Response for a Stop (RFC 2866 2: the record was received).
+LOG=$LOGDIR/acct-stop-unknown-home-1813.log
+printf 'Acct-Status-Type = Stop\nAcct-Session-Id = "interop-acct-never-started"\nUser-Name = "teapuser@usg.test"\nAcct-Session-Time = 5\nNAS-Identifier = "interop-nas"\n' |
+    radclient -x -t 3 -r 1 "$USG_HOME:1813" acct "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
+check "Accounting-Request Stop for a session never started (memory backend): Accounting-Response (RFC 2866 2)" grep -q "$PAT_ACCT_RESPONSE" "$LOG"
 LOG=$LOGDIR/status-server-wrong-secret.log; ss "$USG_HOME:1812" "not-the-secret" >"$LOG" 2>&1
 check "Status-Server with the wrong secret: silently discarded (RFC 5997 4.1)" grep -q 'No reply' "$LOG"
 LOG=$LOGDIR/access-request-on-1813.log

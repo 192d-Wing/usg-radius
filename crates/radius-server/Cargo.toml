@@ -50,6 +50,11 @@ axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 
+# `O_NOFOLLOW` / `O_NONBLOCK` for the accounting file store's open (constants
+# only, no `unsafe`). Already in the lock as a transitive dependency.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 hex.workspace = true
 tempfile.workspace = true

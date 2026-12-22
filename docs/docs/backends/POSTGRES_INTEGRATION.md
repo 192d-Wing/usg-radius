@@ -9,6 +9,7 @@ This guide covers integrating USG RADIUS with PostgreSQL for database-backed use
 - [Quick Start](#quick-start)
 - [Database Setup](#database-setup)
 - [Configuration](#configuration)
+- [Accounting Store](#accounting-store)
 - [PostgreSQL Server Requirements](#postgresql-server-requirements)
 - [Transport Security](#transport-security)
 - [Bridge Socket Directory and Kubernetes](#bridge-socket-directory-and-kubernetes)
@@ -50,7 +51,7 @@ What the PostgreSQL backend serves:
 | CHAP | Access-Reject: the database holds verifiers, not the cleartext password CHAP needs (RFC 2865 §5.3) |
 | Any `eap` block (EAP-TLS, EAP-TEAP) | **Refused at load.** EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted: PostgreSQL would not be consulted to authorize the certificate identity. Use `auth_backend = "users"` for EAP. "Check EAP-TLS certificate identities against the PostgreSQL users table" on the [ROADMAP](../development/ROADMAP.md) would lift this |
 
-The `accounting_database` block is validated at load but **not read** by the binary: accounting stays in memory until accounting persistence (part 2 of this work) ships; see the [ROADMAP](../development/ROADMAP.md). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)` and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
+Set `"accounting_backend": "postgres"` next to an `accounting_database` block and the binary records accounting in PostgreSQL *(unreleased)*; see [Accounting Store](#accounting-store). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)` and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
 
 TLS to PostgreSQL needs a build with the `tls` cargo feature (a default feature) on a Unix platform. Other builds refuse every configuration that does not set `allow_cleartext`.
 
@@ -242,7 +243,7 @@ The `url` key is no longer accepted; see [Migrating from the URL Form](#migratin
 | `max_connections` | integer | `10` | Maximum connections in pool. At least 1. |
 | `acquire_timeout_secs` | integer | `30` | Seconds to wait for a pooled connection. At least 1. |
 
-The `accounting_database_url` key is no longer accepted. The binary validates `accounting_database` but does not read it (accounting stays in memory); embedders pass it to `PostgresAccountingHandler::connect`.
+The `accounting_database_url` key is no longer accepted. The binary reads `accounting_database` only with `accounting_backend = "postgres"`, and refuses the block with any other backend; embedders pass it to `PostgresAccountingHandler::connect`. See [Accounting Store](#accounting-store).
 
 ### Default Query
 
@@ -288,6 +289,57 @@ The attributes query must:
 - Return columns: `attribute_type` (integer), `attribute_value` (text)
 
 Each row is encoded by the attribute's data type; see [RADIUS Attributes](#radius-attributes) for the allowed types and value rules. A row the server cannot encode, or a failing query, makes the server send **Access-Reject** instead of the Access-Accept, audited as `auth_failure` "access-reject sent: authorization attributes unavailable". The log names the attribute type, never the value.
+
+---
+
+## Accounting Store
+
+*(unreleased)* `"accounting_backend": "postgres"` makes the binary record every Accounting-Request in PostgreSQL through the same TLS bridge as the authentication backend (TLS 1.3, `TLS_AES_256_GCM_SHA384`, ML-KEM-1024, `ca_path` only).
+
+```json
+{
+  "accounting_backend": "postgres",
+  "accounting_database": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radius",
+      "username": "radius_acct",
+      "password": "${DB_ACCT_PASSWORD}",
+      "ca_path": "/etc/radius-backend-ca/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
+    },
+    "max_connections": 10,
+    "acquire_timeout_secs": 30
+  },
+  "accounting_retention_days": 365
+}
+```
+
+**Startup.** The server connects and runs `migrate()`, which creates `radius_sessions` and `radius_accounting_events` if they are missing. `migrate()` runs in one transaction behind `pg_advisory_xact_lock`, so replicas starting together wait for each other instead of failing. If the connection or the migration fails, the server logs `Accounting backend could not be started: accounting_backend postgres: …` (no password) and exits 1. The startup log and `usg-radius --validate` print `Accounting backend: postgres (host …, port …, database …, TLS 1.3 / ML-KEM-1024)`.
+
+**One transaction per event.** Each Accounting-Request writes its session row (upsert on Start, update on Interim-Update and Stop, close-all on Accounting-Off) and its `radius_accounting_events` row in one transaction. The transaction starts with `SET LOCAL synchronous_commit TO on`, so a role, database or server default of `off` cannot make PostgreSQL acknowledge a commit that a crash would lose, and `SET LOCAL statement_timeout = '5s'`, so a held lock or a stalled primary fails the record instead of hanging. Only after `COMMIT` returns is the Accounting-Response sent (RFC 2866 §2). If any step fails, the transaction rolls back, **no** response is sent, `accounting record not stored; no Accounting-Response (RFC 2866 §2)` is logged and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. A byte-identical retransmission of an answered request is answered from the request cache and not stored again.
+
+**Data notes.**
+
+- `nas_ip` is the packet's source address and `framed_ip` the Framed-IP-Address, both stored as `INET` (bound as `$n::inet`, read with `host(…)`).
+- Sessions are keyed by Acct-Session-Id alone, and the NAS by source address: put each NAS in its own client entry, and do not send accounting for several NASes through one proxy address if you rely on `radius_sessions` (`radius_accounting_events` always keeps the per-event source address).
+- PostgreSQL text cannot hold a NUL character. A NUL in User-Name or Acct-Session-Id is stored as the six characters `\u0000`, so the record is still stored and answered. The mapping is lossy: a value that literally contains `\u0000` stores the same text. The file store keeps both forms apart.
+- Event times are arrival times; Acct-Delay-Time is not subtracted.
+- Delivery is at-least-once: a COMMIT that landed but was reported as failed (for example cancelled by the statement timeout) gets no response, and the NAS's retransmission adds a second event row.
+
+**Retention.** `accounting_retention_days` (at least 1, `postgres` only) deletes stopped sessions and events older than that many days, at startup and then every hour, on every replica (the DELETEs are idempotent). A failed run is logged (`accounting retention failed; retrying in 1 h`) and the task keeps running. Without the key nothing is deleted.
+
+**Roles and least privilege.** The configured role must own the accounting schema, because `migrate()` runs DDL at every startup and retention runs DELETE. The same credentials that ingest accounting can therefore delete it (NIST SP 800-53 AU-9); the server has no setting that separates the two. What you can do today:
+
+- use a dedicated role (`radius_acct`) and schema for accounting, separate from the authentication role;
+- run retention from a separate role (for example `pg_cron` or a scheduled job running the two DELETEs above) and leave `accounting_retention_days` unset in the server, so the server never deletes anything itself;
+- keep PostgreSQL-side auditing (`pgaudit`) or replicate the accounting tables to a replica the server cannot write, if the records must survive a compromised server.
+
+An ingest role limited to `INSERT` and `UPDATE`, with migration by a separate role, is on the [ROADMAP](../development/ROADMAP.md); it is not supported or tested today.
+
+**Durability and replicas.** With several replicas, PostgreSQL is the shared store; the file store is per pod. Prefer RadSec between NAS and server: over RadSec a record that could not be stored also closes the connection, so the NAS resends it on a new one (RFC 6613 §2.6.1).
+
+**Interop.** Scenarios 28c, 29 and 30 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md) check the rows, the refused-insert path and the outage path against PostgreSQL 18.
 
 ---
 
@@ -360,7 +412,7 @@ Anything else is a configuration error naming `socket_dir`. The private director
 3. Alternatively, mount the emptyDir at `/tmp` and have the same-uid initContainer create a 0700 subdirectory under it. Do not point `socket_dir` at the mount root.
 4. Keep `readOnlyRootFilesystem: true`.
 
-`deploy/base/radius-deployment.yaml` implements this pattern: a memory `emptyDir` named `run` at `/run/usg-radius`, and a non-root initContainer `pg-socket-dir` (UID/GID 999, read-only root filesystem, all capabilities dropped) that runs `mkdir -p -m 0700 /run/usg-radius/pg`. Set `postgres.connection.socket_dir` to `/run/usg-radius/pg`. The database CA bundle goes in the optional Secret `radius-backend-ca`, mounted read-only at `/etc/radius-backend-ca` (for example `"ca_path": "/etc/radius-backend-ca/pg-ca.pem"`); see [Deployment](../deployment/DEPLOYMENT.md#ldap-or-postgresql-backend).
+`deploy/base/radius-deployment.yaml` implements this pattern: a memory `emptyDir` named `run` at `/run/usg-radius`, and a non-root initContainer `private-dirs` (UID/GID 999, read-only root filesystem, all capabilities dropped; named `pg-socket-dir` before the accounting persistence change) that runs `mkdir -p -m 0700 /run/usg-radius/pg /var/log/radius/accounting`. Set `postgres.connection.socket_dir`, and `accounting_database.connection.socket_dir` if PostgreSQL accounting is used, to `/run/usg-radius/pg`; each pool creates its own random 0700 subdirectory there, so the two pools share it safely. The database CA bundle goes in the optional Secret `radius-backend-ca`, mounted read-only at `/etc/radius-backend-ca` (for example `"ca_path": "/etc/radius-backend-ca/pg-ca.pem"`); see [Deployment](../deployment/DEPLOYMENT.md#ldap-or-postgresql-backend).
 
 ---
 
@@ -608,7 +660,7 @@ GRANT SELECT ON user_attributes TO radius;
 GRANT INSERT ON auth_attempts TO radius;
 ```
 
-Use a separate role for the accounting store (`radius_acct` in the examples).
+Use a separate role for the accounting store (`radius_acct` in the examples). That role must own its schema, because `migrate()` creates the tables and retention deletes rows; see [Accounting Store](#accounting-store) for the retention role.
 
 ### 3. Keep TLS On
 

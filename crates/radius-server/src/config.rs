@@ -327,15 +327,28 @@ pub struct Config {
     #[serde(default)]
     pub audit_log_path: Option<String>,
 
-    /// Accounting log file path (JSON Lines format, optional)
-    /// When specified, enables file-based accounting with one JSON record per line.
-    /// Example: "/var/log/radius/accounting.jsonl"
+    /// The one durable accounting store (RFC 2866 §2): `"memory"` (the
+    /// per-pod live view only, not durable; default), `"file"` (the JSON
+    /// Lines file at `accounting_log_path`) or `"postgres"` (the
+    /// `accounting_database` block). An Accounting-Response is sent only
+    /// after the selected store has recorded the event. A store key that is
+    /// set but not selected is refused at load.
+    #[serde(default)]
+    pub accounting_backend: AccountingBackend,
+
+    /// Accounting log file (`accounting_backend = "file"` only): an absolute
+    /// path whose parent directory exists and is not writable by group or
+    /// others without the sticky bit (0700 recommended). The file is created
+    /// 0600, one JSON record per line, and is refused if it is a symlink, not
+    /// a regular file, hard-linked, or has group/other permission bits.
+    /// Example: "/var/log/radius/accounting/accounting.jsonl"
     #[serde(default)]
     pub accounting_log_path: Option<String>,
 
-    /// PostgreSQL database for accounting storage (optional): a `connection`
-    /// block (TLS with `ca_path`, or the `allow_cleartext` lab opt-in) plus
-    /// pool bounds. Validated at load; `${VAR}` is expanded in its password.
+    /// PostgreSQL database for accounting storage (`accounting_backend =
+    /// "postgres"` only): a `connection` block (TLS with `ca_path`, or the
+    /// `allow_cleartext` lab opt-in) plus pool bounds. Validated at load;
+    /// `${VAR}` is expanded in its password.
     #[serde(default)]
     pub accounting_database: Option<crate::pg_transport::AccountingDatabaseConfig>,
 
@@ -344,10 +357,11 @@ pub struct Config {
     #[serde(default, skip_serializing)]
     pub accounting_database_url: Option<crate::pg_transport::LegacyDbUrl>,
 
-    /// Accounting data retention period in days (optional)
-    /// When specified, accounting records older than this will be deleted.
-    /// Applies to both file-based and database accounting.
-    /// Example: 90 (keep 90 days of history)
+    /// Accounting retention in days (`accounting_backend = "postgres"` only,
+    /// at least 1). Completed sessions and events older than this are
+    /// deleted at startup and then hourly. Refused with `file` and `memory`:
+    /// rotate an accounting file with an external tool (logrotate with
+    /// `copytruncate`). Example: 90
     #[serde(default)]
     pub accounting_retention_days: Option<u32>,
 
@@ -478,6 +492,36 @@ impl AuthBackend {
 }
 
 impl std::fmt::Display for AuthBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Durable accounting store selector (`accounting_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountingBackend {
+    /// No durable store: the per-pod in-memory live view only.
+    #[default]
+    Memory,
+    /// The JSON Lines file at `accounting_log_path`.
+    File,
+    /// The `accounting_database` block (PostgreSQL through the TLS bridge).
+    Postgres,
+}
+
+impl AccountingBackend {
+    /// The configuration value (`"memory"`, `"file"`, `"postgres"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountingBackend::Memory => "memory",
+            AccountingBackend::File => "file",
+            AccountingBackend::Postgres => "postgres",
+        }
+    }
+}
+
+impl std::fmt::Display for AccountingBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -923,6 +967,7 @@ impl Default for Config {
             verbose: false,
             log_level: None,
             audit_log_path: None,
+            accounting_backend: AccountingBackend::Memory,
             accounting_log_path: None,
             accounting_database: None,
             accounting_database_url: None,
@@ -1251,6 +1296,7 @@ impl Config {
                 .map_err(|e| ConfigError::Invalid(e.to_string()))?;
         }
         self.validate_auth_backend()?;
+        self.validate_accounting_backend()?;
 
         // Proxy: pools, realms and every home server (address, secret,
         // transport, RadSec tls block) are checked here so a bad home server
@@ -1415,6 +1461,101 @@ impl Config {
         Ok(())
     }
 
+    /// `accounting_backend` and the accounting keys (RFC 2866 §2; NIST
+    /// SP 800-53 CM-6/CM-7, AU-11): exactly one durable store is selected,
+    /// and a store key that is set but not used is refused, so an operator
+    /// cannot believe records persist when they do not. Messages name keys,
+    /// never values.
+    fn validate_accounting_backend(&self) -> Result<(), ConfigError> {
+        self.validate_accounting_blocks()?;
+        self.validate_accounting_retention()?;
+        self.validate_accounting_log_path()
+    }
+
+    /// The selected store has its key, and no other store key is present.
+    fn validate_accounting_blocks(&self) -> Result<(), ConfigError> {
+        let selected = self.accounting_backend;
+        if selected == AccountingBackend::File && self.accounting_log_path.is_none() {
+            return Err(ConfigError::Invalid(
+                "accounting_backend is \"file\" but accounting_log_path is not set: set \
+                 accounting_log_path to an absolute file path or set accounting_backend = \
+                 \"memory\""
+                    .to_string(),
+            ));
+        }
+        if selected == AccountingBackend::Postgres && self.accounting_database.is_none() {
+            return Err(ConfigError::Invalid(
+                "accounting_backend is \"postgres\" but no accounting_database block is \
+                 configured: add the accounting_database block or set accounting_backend = \
+                 \"memory\""
+                    .to_string(),
+            ));
+        }
+        if selected != AccountingBackend::File && self.accounting_log_path.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "accounting_log_path is set but accounting_backend is \"{selected}\": set \
+                 accounting_backend = \"file\" or remove accounting_log_path"
+            )));
+        }
+        if selected != AccountingBackend::Postgres && self.accounting_database.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "an accounting_database block is set but accounting_backend is \"{selected}\": \
+                 set accounting_backend = \"postgres\" or remove the accounting_database block"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Retention (NIST SP 800-53 AU-11) is enforced only by the PostgreSQL
+    /// store's retention task; an accounting file is rotated externally.
+    fn validate_accounting_retention(&self) -> Result<(), ConfigError> {
+        let Some(days) = self.accounting_retention_days else {
+            return Ok(());
+        };
+        let selected = self.accounting_backend;
+        if selected != AccountingBackend::Postgres {
+            return Err(ConfigError::Invalid(format!(
+                "accounting_retention_days is enforced only with accounting_backend = \
+                 \"postgres\" (accounting_backend is \"{selected}\"): rotate an accounting \
+                 file with an external tool (for example logrotate with copytruncate) and \
+                 remove accounting_retention_days"
+            )));
+        }
+        if days == 0 {
+            return Err(ConfigError::Invalid(
+                "accounting_retention_days must be at least 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `accounting_log_path` names a file by an absolute path, distinct from
+    /// the audit log. The filesystem checks (parent mode, symlinks, file
+    /// type and mode) run when the store opens the file at startup.
+    fn validate_accounting_log_path(&self) -> Result<(), ConfigError> {
+        let Some(path) = &self.accounting_log_path else {
+            return Ok(());
+        };
+        let p = std::path::Path::new(path);
+        if !p.is_absolute() || p.file_name().is_none() {
+            return Err(ConfigError::Invalid(
+                "accounting_log_path must be an absolute path to a file".to_string(),
+            ));
+        }
+        if self.audit_log_path.as_deref() == Some(path.as_str()) {
+            return Err(ConfigError::Invalid(
+                "accounting_log_path must differ from audit_log_path".to_string(),
+            ));
+        }
+        #[cfg(not(unix))]
+        if self.accounting_backend == AccountingBackend::File {
+            return Err(ConfigError::Invalid(
+                "accounting_backend = \"file\" needs a Unix platform (O_NOFOLLOW)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// EAP methods the selected backend cannot serve are refused here
     /// rather than failing every conversation at run time.
     fn validate_backend_eap(&self) -> Result<(), ConfigError> {
@@ -1539,13 +1680,16 @@ impl Config {
             verbose: false,
             log_level: Some("info".to_string()),
             audit_log_path: Some("/var/log/radius/audit.log".to_string()),
-            accounting_log_path: Some("/var/log/radius/accounting.jsonl".to_string()),
-            // Not set: an `accounting_database` block needs a reachable server,
-            // a CA bundle and `${VAR}` password expansion, so a generated
-            // example would no longer load as-is. See config.example.json.
+            // File accounting: the parent directory is the operator's 0700
+            // directory (the deploy's initContainer makes it). PostgreSQL
+            // needs a reachable server, a CA bundle and `${VAR}` password
+            // expansion, so a generated example would no longer load as-is;
+            // see config.example.json. Retention applies to PostgreSQL only.
+            accounting_backend: AccountingBackend::File,
+            accounting_log_path: Some("/var/log/radius/accounting/accounting.jsonl".to_string()),
             accounting_database: None,
             accounting_database_url: None,
-            accounting_retention_days: Some(90),
+            accounting_retention_days: None,
             strict_rfc_compliance: true,
             request_cache_ttl: Some(60),
             request_cache_max_entries: Some(10000),
@@ -3284,6 +3428,7 @@ mod tests {
         let ok = Config {
             auth_backend: AuthBackend::Postgres,
             postgres: Some(pbkdf2_pg(cleartext_pg(&pw))),
+            accounting_backend: AccountingBackend::Postgres,
             accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                 connection: cleartext_pg(&pw),
                 max_connections: 10,
@@ -3329,6 +3474,7 @@ mod tests {
         let config = Config {
             auth_backend: AuthBackend::Postgres,
             postgres: Some(pbkdf2_pg(cleartext_pg(&format!("${{{auth_var}}}")))),
+            accounting_backend: AccountingBackend::Postgres,
             accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                 connection: cleartext_pg(&format!("${{{acct_var}}}")),
                 max_connections: 10,
@@ -4417,6 +4563,7 @@ mod tests {
                 "acct",
                 Config {
                     secret: real.clone(),
+                    accounting_backend: AccountingBackend::Postgres,
                     accounting_database: Some(crate::pg_transport::AccountingDatabaseConfig {
                         connection: cleartext_pg(&reference),
                         max_connections: 10,
@@ -4589,5 +4736,264 @@ mod tests {
             bare.to_string(),
             "a value has the wrong type or is not allowed for its key"
         );
+    }
+
+    // --- accounting_backend (RFC 2866 §2; plan §3.2) ---
+
+    fn acct_config(backend: AccountingBackend, log_path: Option<&str>, database: bool) -> Config {
+        Config {
+            secret: random_test_secret(),
+            accounting_backend: backend,
+            accounting_log_path: log_path.map(str::to_string),
+            accounting_database: database.then(|| crate::pg_transport::AccountingDatabaseConfig {
+                connection: cleartext_pg(&pg_sentinel()),
+                max_connections: 4,
+                acquire_timeout_secs: 3,
+            }),
+            ..Config::default()
+        }
+    }
+
+    fn acct_refusal(config: &Config) -> String {
+        match config.validate() {
+            Err(ConfigError::Invalid(msg)) => msg,
+            Err(_) => panic!("expected Invalid, got another error"),
+            Ok(()) => panic!("expected a refusal"),
+        }
+    }
+
+    const ACCT_FILE: &str = "/var/log/radius/accounting/accounting.jsonl";
+
+    #[test]
+    fn accounting_backend_defaults_to_memory() {
+        assert_eq!(
+            Config::default().accounting_backend,
+            AccountingBackend::Memory
+        );
+        let parsed: Config = serde_json::from_str(r#"{"secret":"s"}"#).unwrap();
+        assert_eq!(parsed.accounting_backend, AccountingBackend::Memory);
+    }
+
+    #[test]
+    fn accounting_backend_parses_each_value() {
+        for (value, want) in [
+            ("memory", AccountingBackend::Memory),
+            ("file", AccountingBackend::File),
+            ("postgres", AccountingBackend::Postgres),
+        ] {
+            let json = format!(r#"{{"secret":"s","accounting_backend":"{value}"}}"#);
+            let parsed: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.accounting_backend, want);
+            assert_eq!(want.as_str(), value);
+            assert_eq!(want.to_string(), value);
+            assert_eq!(serde_json::to_value(want).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn accounting_backend_unknown_value_is_refused() {
+        for value in ["sql", "File", "ldap", ""] {
+            let json = format!(r#"{{"secret":"s","accounting_backend":"{value}"}}"#);
+            assert!(serde_json::from_str::<Config>(&json).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn accounting_file_without_log_path_is_refused() {
+        let msg = acct_refusal(&acct_config(AccountingBackend::File, None, false));
+        assert!(
+            msg.contains("accounting_backend is \"file\" but accounting_log_path is not set"),
+            "unexpected refusal text"
+        );
+    }
+
+    #[test]
+    fn accounting_postgres_without_database_is_refused() {
+        let msg = acct_refusal(&acct_config(AccountingBackend::Postgres, None, false));
+        assert!(
+            msg.contains("accounting_backend is \"postgres\" but no accounting_database block"),
+            "unexpected refusal text"
+        );
+    }
+
+    #[test]
+    fn accounting_log_path_without_file_backend_is_refused() {
+        for backend in [AccountingBackend::Memory, AccountingBackend::Postgres] {
+            let config = acct_config(
+                backend,
+                Some(ACCT_FILE),
+                backend == AccountingBackend::Postgres,
+            );
+            let msg = acct_refusal(&config);
+            assert!(
+                msg.contains(&format!(
+                    "accounting_log_path is set but accounting_backend is \"{backend}\""
+                )),
+                "unexpected refusal text"
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_database_without_postgres_backend_is_refused() {
+        for (backend, path) in [
+            (AccountingBackend::Memory, None),
+            (AccountingBackend::File, Some(ACCT_FILE)),
+        ] {
+            let msg = acct_refusal(&acct_config(backend, path, true));
+            assert!(
+                msg.contains(&format!(
+                    "an accounting_database block is set but accounting_backend is \"{backend}\""
+                )),
+                "unexpected refusal text"
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_retention_requires_postgres() {
+        for (backend, path) in [
+            (AccountingBackend::Memory, None),
+            (AccountingBackend::File, Some(ACCT_FILE)),
+        ] {
+            let mut config = acct_config(backend, path, false);
+            config.accounting_retention_days = Some(30);
+            let msg = acct_refusal(&config);
+            assert!(
+                msg.contains("accounting_retention_days"),
+                "unexpected refusal text"
+            );
+            assert!(msg.contains("logrotate"), "unexpected refusal text");
+            assert!(
+                msg.contains(&format!("\"{backend}\"")),
+                "unexpected refusal text"
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_retention_zero_is_refused() {
+        let mut config = acct_config(AccountingBackend::Postgres, None, true);
+        config.accounting_retention_days = Some(0);
+        let msg = acct_refusal(&config);
+        assert!(
+            msg.contains("accounting_retention_days must be at least 1"),
+            "unexpected refusal text"
+        );
+    }
+
+    #[test]
+    fn accounting_retention_with_postgres_is_accepted() {
+        let mut config = acct_config(AccountingBackend::Postgres, None, true);
+        config.accounting_retention_days = Some(1);
+        assert!(config.validate().is_ok());
+        config.accounting_retention_days = Some(365);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn accounting_file_backend_with_path_is_accepted() {
+        let config = acct_config(AccountingBackend::File, Some(ACCT_FILE), false);
+        if cfg!(unix) {
+            assert!(config.validate().is_ok());
+        } else {
+            assert!(acct_refusal(&config).contains("needs a Unix platform"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accounting_log_path_must_be_absolute() {
+        for path in ["accounting.jsonl", "./a/b.jsonl", "", "/"] {
+            let msg = acct_refusal(&acct_config(AccountingBackend::File, Some(path), false));
+            assert!(
+                msg.contains("accounting_log_path must be an absolute path to a file"),
+                "refusal text for an invalid path"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accounting_log_path_must_differ_from_audit_log_path() {
+        let mut config = acct_config(AccountingBackend::File, Some(ACCT_FILE), false);
+        config.audit_log_path = Some(ACCT_FILE.to_string());
+        let msg = acct_refusal(&config);
+        assert!(
+            msg.contains("accounting_log_path must differ from audit_log_path"),
+            "unexpected refusal text"
+        );
+    }
+
+    /// Rules 2-6 name keys, never the configured `accounting_database`
+    /// password (built at runtime).
+    #[test]
+    fn accounting_errors_never_echo_secrets() {
+        let sentinel = pg_sentinel();
+        let mut retention_memory = acct_config(AccountingBackend::Memory, None, false);
+        retention_memory.accounting_retention_days = Some(7);
+        let mut retention_zero = acct_config(AccountingBackend::Postgres, None, true);
+        retention_zero.accounting_retention_days = Some(0);
+        let cases = [
+            acct_config(AccountingBackend::Postgres, None, false),
+            acct_config(AccountingBackend::Postgres, Some(ACCT_FILE), true),
+            acct_config(AccountingBackend::Memory, None, true),
+            acct_config(AccountingBackend::File, Some(ACCT_FILE), true),
+            retention_memory,
+            retention_zero,
+        ];
+        for config in &cases {
+            let msg = acct_refusal(config);
+            assert!(!msg.contains(&sentinel));
+            assert!(!msg.contains(&config.secret));
+        }
+    }
+
+    /// `Config::example()` selects file accounting and no retention; with
+    /// its placeholders replaced it validates.
+    #[test]
+    fn config_example_validates() {
+        let mut config = Config::example();
+        assert_eq!(config.accounting_backend, AccountingBackend::File);
+        assert_eq!(config.accounting_log_path.as_deref(), Some(ACCT_FILE));
+        assert!(config.accounting_retention_days.is_none());
+        let real = random_test_secret();
+        config.secret = real.clone();
+        for client in &mut config.clients {
+            client.secret = real.clone();
+        }
+        for user in &mut config.users {
+            user.password = real.clone();
+        }
+        if cfg!(unix) {
+            assert!(config.validate().is_ok());
+        }
+    }
+
+    /// `config.schema.json` mirrors the serde enum and its default, and
+    /// refuses a zero retention.
+    #[test]
+    fn schema_matches_accounting_backend() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let props = &schema["properties"];
+        let values: Vec<serde_json::Value> = [
+            AccountingBackend::Memory,
+            AccountingBackend::File,
+            AccountingBackend::Postgres,
+        ]
+        .into_iter()
+        .map(|b| serde_json::to_value(b).unwrap())
+        .collect();
+        assert_eq!(
+            props["accounting_backend"]["enum"],
+            serde_json::json!(values)
+        );
+        assert_eq!(
+            props["accounting_backend"]["default"],
+            serde_json::to_value(AccountingBackend::default()).unwrap()
+        );
+        assert_eq!(props["accounting_retention_days"]["minimum"], 1);
     }
 }

@@ -206,19 +206,33 @@ fields; an unset or empty variable stops the start.
   **not FIPS-approved** and is spoofable: User-Password hiding and the authenticators are
   protected only by MD5 and the shared secret. **Production must use RadSec**; see the
   next section.
-- **Accounting is in memory, per pod.** `accounting_log_path` is set but not read yet;
-  file and PostgreSQL accounting are part 2 of the backend work on the
-  [ROADMAP](../development/ROADMAP.md).
+- **Accounting goes to a per-pod file.** The base sets `"accounting_backend": "file"`
+  with `accounting_log_path` `/var/log/radius/accounting/accounting.jsonl` *(unreleased)*.
+  The file is on the pod's `logs` emptyDir: it is **lost with the pod**, the volume has
+  a 2 GiB `sizeLimit` (past it the kubelet evicts the pod, taking the file with it),
+  and nothing rotates it in the pod. Ship it off the pod (a sidecar or node log agent)
+  and rotate it (`logrotate` with `copytruncate`), size the limit to your shipping
+  interval (about 300 bytes per event), or use PostgreSQL below. An Accounting-Response
+  is sent only after the record is written; when the write fails the NAS gets no
+  response and retransmits.
+- **PostgreSQL accounting for more than one replica.** Each replica writes its own
+  file, so with several replicas select `"accounting_backend": "postgres"` with an
+  `accounting_database` block: `connection.socket_dir` `/run/usg-radius/pg`, `ca_path`
+  under `/etc/radius-backend-ca`, `password` `"${DB_ACCT_PASSWORD}"` from an env
+  Secret, a role that owns its schema, and optionally `accounting_retention_days`
+  (refused with `file`). See
+  [PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store).
 - **Prepared for LDAP and PostgreSQL.** The pod has an in-memory `run` volume at
-  `/run/usg-radius` with a non-root initContainer (`pg-socket-dir`, UID/GID 999,
-  read-only root filesystem, all capabilities dropped) that creates
-  `/run/usg-radius/pg` with mode 0700 for the PostgreSQL TLS bridge, and an optional
+  `/run/usg-radius` with a non-root initContainer (`private-dirs`, formerly
+  `pg-socket-dir`; UID/GID 999, read-only root filesystem, all capabilities dropped)
+  that creates `/run/usg-radius/pg` (PostgreSQL TLS bridge) and
+  `/var/log/radius/accounting` (accounting file) with mode 0700, and an optional
   Secret `radius-backend-ca` mounted read-only at `/etc/radius-backend-ca`. Both
   containers and the pod run as non-root UID/GID 999. The base starts without the CA
   Secret.
 
 Always run `usg-radius --validate` on the final config before rolling it out; it prints
-the selected authentication backend and any backend warning.
+the selected authentication and accounting backends and any backend warning.
 
 ---
 
@@ -252,7 +266,9 @@ kubectl -n radius create secret generic radius-radsec-cert \
 ```
 
 Under RadSec the UDP listeners are not used: authentication, accounting and
-Status-Server share the TLS connection on 2083/tcp. See
+Status-Server share the TLS connection on 2083/tcp. RadSec also matters for accounting:
+when a record cannot be stored, the server closes the connection so the NAS resends it on
+a new one, and a captured Accounting-Request cannot be replayed from off path. See
 [Transport Security (RadSec)](../security/overview.md#transport-security-radsec) for the
 optional `radsec.revocation` block and the connection limits.
 

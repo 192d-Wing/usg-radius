@@ -142,6 +142,9 @@ impl MetricsState {
         // Retransmissions answered from the reply cache
         Self::collect_retransmission_metrics(&mut metrics);
 
+        // Accounting-Requests not answered because the record was not stored
+        Self::collect_accounting_metrics(&mut metrics);
+
         // Admission drops (rate limits, concurrency caps, unknown clients)
         Self::collect_rate_limit_metrics(&mut metrics);
 
@@ -164,14 +167,27 @@ impl MetricsState {
         );
     }
 
-    /// Retransmitted Access-Requests answered from the reply cache
-    /// (RFC 5080 §2.2.2), process-wide counter kept by `cache`.
+    /// Retransmitted Access-Requests and Accounting-Requests answered from
+    /// the reply cache (RFC 5080 §2.2.2), process-wide counter kept by
+    /// `cache`.
     fn collect_retransmission_metrics(metrics: &mut PrometheusMetrics) {
         use std::sync::atomic::Ordering;
         metrics.add_counter(
             "radius_retransmissions_replayed_total",
             crate::cache::RETRANSMISSIONS_REPLAYED.load(Ordering::Relaxed),
-            "Retransmitted Access-Requests answered with the cached reply",
+            "Retransmitted Access-Requests and Accounting-Requests answered with the cached reply",
+        );
+    }
+
+    /// Accounting-Requests left unanswered because the record could not be
+    /// stored (RFC 2866 §2), process-wide counter kept by `server`. No
+    /// labels: one series to alert on.
+    fn collect_accounting_metrics(metrics: &mut PrometheusMetrics) {
+        use std::sync::atomic::Ordering;
+        metrics.add_counter(
+            "radius_accounting_records_not_stored_total",
+            crate::server::ACCOUNTING_RECORDS_NOT_STORED.load(Ordering::Relaxed),
+            "Accounting-Requests not answered because the record could not be stored (RFC 2866 §2)",
         );
     }
 
@@ -261,8 +277,12 @@ impl MetricsState {
                     &[("reason", "write_timeout")],
                     load(&rl::RADSEC_CLOSED_WRITE_TIMEOUT),
                 ),
+                (
+                    &[("reason", "accounting_not_stored")],
+                    load(&rl::RADSEC_CLOSED_ACCOUNTING_NOT_STORED),
+                ),
             ],
-            "Established RadSec connections closed by the server's limits, by reason",
+            "Established RadSec connections closed by the server (its limits, or an accounting record not stored), by reason",
         );
         metrics.add_counter(
             "radius_radsec_frames_delayed_total",
@@ -398,6 +418,16 @@ mod tests {
     }
 
     #[test]
+    fn accounting_not_stored_counter_is_exported() {
+        let mut metrics = PrometheusMetrics::new();
+        MetricsState::collect_accounting_metrics(&mut metrics);
+        let c = &metrics.content;
+        assert!(c.contains("# TYPE radius_accounting_records_not_stored_total counter"));
+        assert!(c.contains("radius_accounting_records_not_stored_total "));
+        assert!(c.contains("(RFC 2866 §2)"));
+    }
+
+    #[test]
     fn rate_limit_counters_are_exported_by_reason() {
         let mut metrics = PrometheusMetrics::new();
         MetricsState::collect_rate_limit_metrics(&mut metrics);
@@ -437,6 +467,7 @@ mod tests {
             "tracker_full",
             "idle_timeout",
             "write_timeout",
+            "accounting_not_stored",
         ] {
             assert!(c.contains(&format!(
                 "radius_radsec_connections_closed_total{{reason=\"{reason}\"}} "

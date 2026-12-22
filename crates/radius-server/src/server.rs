@@ -272,6 +272,12 @@ pub enum ServerError {
     RateLimited,
     #[error("Accounting error: {0}")]
     Accounting(#[from] AccountingError),
+    /// RFC 2866 §2: the accounting record could not be stored (store error
+    /// or a `Failure` result), so no Accounting-Response is sent and the NAS
+    /// retransmits. The message is static: the cause is logged, escaped,
+    /// where it happened, and never carries user names or store text here.
+    #[error("accounting record not stored")]
+    AccountingNotStored,
 }
 
 /// The authorization attributes of an accepted user could not be read (a
@@ -764,6 +770,29 @@ impl ServerConfig {
 /// UDP requests silently discarded because their source is not a configured
 /// client (RFC 2865 §3).
 pub static UNAUTHORIZED_CLIENT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Accounting-Requests left unanswered because their record could not be
+/// stored (RFC 2866 §2), exported as
+/// `radius_accounting_records_not_stored_total`.
+pub static ACCOUNTING_RECORDS_NOT_STORED: AtomicU64 = AtomicU64::new(0);
+
+/// The log message of an accounting record that was not stored. Interop
+/// checks match it verbatim.
+pub const ACCOUNTING_NOT_STORED_MESSAGE: &str =
+    "accounting record not stored; no Accounting-Response (RFC 2866 §2)";
+
+/// Codes whose replies the duplicate cache keeps and replays to a
+/// byte-identical retransmission (RFC 5080 §2.2.2). An Accounting-Response
+/// is replayed instead of recording the event twice.
+fn caches_reply(code: Code) -> bool {
+    matches!(code, Code::AccessRequest | Code::AccountingRequest)
+}
+
+/// The session an Accounting Start / Stop / Interim-Update is about.
+struct SessionIdentity {
+    session_id: String,
+    username: String,
+}
 
 /// Why a request or connection was dropped before reaching the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1564,12 +1593,13 @@ impl RadiusServer {
             .request_cache
             .admit(fingerprint.clone(), source, digest);
         if let Admission::Replay(reply) = &admission
-            && request.code == Code::AccessRequest
+            && caches_reply(request.code)
         {
             debug!(
                 client_ip = %source_ip,
                 request_id = request.identifier,
-                "Retransmitted Access-Request: resending the cached reply (RFC 5080 §2.2.2)"
+                packet_type = ?request.code,
+                "Retransmitted request: resending the cached reply (RFC 5080 §2.2.2)"
             );
             RETRANSMISSIONS_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(Some(reply.to_vec()));
@@ -1613,7 +1643,13 @@ impl RadiusServer {
                 }
             }
             Code::AccountingRequest => {
-                Self::handle_accounting_request(&request, config, source_ip, secret).await?
+                // RFC 2866 §2 / RFC 5080 §2.2.2: no reply was sent, so the
+                // NAS will retransmit; release the cache entry so that the
+                // retransmission is processed again rather than dropped as
+                // in progress.
+                Self::handle_accounting_request(&request, config, source_ip, secret)
+                    .await
+                    .inspect_err(|_| config.request_cache.release(&fingerprint, &digest))?
             }
             Code::StatusServer => match status_server_reply {
                 Some(response) => response,
@@ -1628,9 +1664,21 @@ impl RadiusServer {
         // Encode the response
         let response_data = response.encode()?;
 
-        // Keep the Access-Request's reply for its retransmissions (RFC 5080
-        // §2.2.2), for the cache TTL; see the duplicate check above.
-        if request.code == Code::AccessRequest {
+        // Keep the Access-Request's or Accounting-Request's reply for its
+        // retransmissions (RFC 5080 §2.2.2), for the cache TTL; see the
+        // duplicate check above. A replayed Accounting-Response never records
+        // the event a second time.
+        // TODO(gap): a retransmission with an updated Acct-Delay-Time (RFC
+        // 2866 §5.2: new Identifier and authenticator) is a new request and
+        // is recorded again. A byte-identical copy of an answered request
+        // from another source port of the same IP (UDP from several
+        // sockets) matches the entry but not its address, so it is dropped
+        // without a reply (`Admission::InProgress`) until the TTL expires or
+        // the entry is evicted, and only then recorded again. Over RadSec
+        // the closed connection's entries are purged (RFC 6613 §2.6.1,
+        // `RequestCache::purge_source`), so a resend on the new connection
+        // is processed and recorded again (at-least-once).
+        if caches_reply(request.code) {
             config
                 .request_cache
                 .store_reply(&fingerprint, &digest, &response_data);
@@ -2368,26 +2416,80 @@ impl RadiusServer {
         Ok(response)
     }
 
-    /// Handle Accounting-Request packet (RFC 2866)
+    /// Handle Accounting-Request packet (RFC 2866).
+    ///
+    /// RFC 2866 §2: the Accounting-Response is built only after the handler
+    /// reports the record stored. A store error or a `Failure` result gives
+    /// `Err(AccountingNotStored)` and nothing on the wire, so the NAS
+    /// retransmits. The Request Authenticator (RFC 2866 §3) was verified in
+    /// `process_request`, before the duplicate cache.
     async fn handle_accounting_request(
         request: &Packet,
         config: &ServerConfig,
         source_ip: std::net::IpAddr,
         secret: &[u8],
     ) -> Result<Packet, ServerError> {
-        // Check if accounting is enabled
         let accounting_handler = config
             .accounting_handler
             .as_ref()
             .ok_or_else(|| ServerError::Validation("Accounting not enabled".to_string()))?;
 
-        // `secret` is provided by the caller (per-client for UDP, "radsec" for RadSec).
+        let status_type = Self::accounting_status_type(request, source_ip)?;
+        debug!(
+            client_ip = %source_ip,
+            request_id = request.identifier,
+            status_type = ?status_type,
+            "Accounting request received"
+        );
+        let identity = if status_type.is_session_status() {
+            Some(Self::session_identity(request, source_ip, status_type)?)
+        } else {
+            info!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                status_type = ?status_type,
+                "Processing NAS accounting request"
+            );
+            None
+        };
 
-        // The Request Authenticator (RFC 2866 §3) was verified in
-        // `process_request`, before the duplicate cache.
+        let result = Self::dispatch_accounting(
+            accounting_handler.as_ref(),
+            status_type,
+            identity.as_ref(),
+            request,
+            source_ip,
+        )
+        .await;
+        match result {
+            Ok(crate::accounting::AccountingResult::Success) => {
+                info!(
+                    client_ip = %source_ip,
+                    request_id = request.identifier,
+                    status_type = ?status_type,
+                    "Accounting request successful"
+                );
+                Ok(Self::accounting_response(request, secret))
+            }
+            Ok(crate::accounting::AccountingResult::Failure(reason)) => {
+                Err(Self::not_stored(request, source_ip, status_type, &reason))
+            }
+            Err(e) => Err(Self::not_stored(
+                request,
+                source_ip,
+                status_type,
+                &e.to_string(),
+            )),
+        }
+    }
 
-        // Extract Acct-Status-Type (required)
-        let status_type_attr = request
+    /// Acct-Status-Type (RFC 2866 §5.1): required, exactly 4 octets, and one
+    /// of the values this server handles.
+    fn accounting_status_type(
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+    ) -> Result<AcctStatusType, ServerError> {
+        let attr = request
             .find_attribute(AttributeType::AcctStatusType as u8)
             .ok_or_else(|| {
                 warn!(
@@ -2397,139 +2499,132 @@ impl RadiusServer {
                 );
                 ServerError::Validation("Missing Acct-Status-Type attribute".to_string())
             })?;
-
-        if status_type_attr.value.len() < 4 {
-            return Err(ServerError::Validation(
-                "Invalid Acct-Status-Type attribute".to_string(),
-            ));
-        }
-
-        let status_type_value = u32::from_be_bytes([
-            status_type_attr.value[0],
-            status_type_attr.value[1],
-            status_type_attr.value[2],
-            status_type_attr.value[3],
-        ]);
-
-        let status_type = AcctStatusType::from_u32(status_type_value).ok_or_else(|| {
+        let bytes: [u8; 4] = attr.value.as_slice().try_into().map_err(|_| {
             warn!(
                 client_ip = %source_ip,
                 request_id = request.identifier,
-                status_type = status_type_value,
+                "Acct-Status-Type is not 4 octets"
+            );
+            ServerError::Validation("Invalid Acct-Status-Type attribute".to_string())
+        })?;
+        let value = u32::from_be_bytes(bytes);
+        AcctStatusType::from_u32(value).ok_or_else(|| {
+            warn!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                status_type = value,
                 "Invalid Acct-Status-Type value"
             );
-            ServerError::Validation(format!("Invalid Acct-Status-Type: {}", status_type_value))
-        })?;
+            ServerError::Validation(format!("Invalid Acct-Status-Type: {value}"))
+        })
+    }
 
-        debug!(
+    /// Acct-Session-Id (RFC 2866 §5.5) and User-Name of a session event,
+    /// both required. Logged escaped (CWE-117).
+    fn session_identity(
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+        status_type: AcctStatusType,
+    ) -> Result<SessionIdentity, ServerError> {
+        let text = |kind: AttributeType| {
+            request
+                .find_attribute(kind as u8)
+                .and_then(|attr| attr.as_string().ok())
+        };
+        let session_id = text(AttributeType::AcctSessionId).ok_or_else(|| {
+            warn!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                "Missing Acct-Session-Id attribute"
+            );
+            ServerError::Validation("Missing Acct-Session-Id attribute".to_string())
+        })?;
+        let username = text(AttributeType::UserName).ok_or_else(|| {
+            warn!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                "Missing User-Name attribute in Accounting-Request"
+            );
+            ServerError::Validation("Missing User-Name attribute".to_string())
+        })?;
+        info!(
+            username = %LogEscaped(&username),
+            session_id = %LogEscaped(&session_id),
             client_ip = %source_ip,
             request_id = request.identifier,
             status_type = ?status_type,
-            "Accounting request received"
+            "Processing accounting request"
         );
+        Ok(SessionIdentity {
+            session_id,
+            username,
+        })
+    }
 
-        // Handle based on status type
-        let result = if status_type.is_session_status() {
-            // Session-related accounting (Start, Stop, Interim-Update)
-            // Extract session ID and username (required for session accounting)
-            let session_id = request
-                .find_attribute(AttributeType::AcctSessionId as u8)
-                .and_then(|attr| attr.as_string().ok())
-                .ok_or_else(|| {
-                    ServerError::Validation("Missing Acct-Session-Id attribute".to_string())
-                })?;
-
-            let username = request
-                .find_attribute(AttributeType::UserName as u8)
-                .and_then(|attr| attr.as_string().ok())
-                .ok_or_else(|| {
-                    ServerError::Validation("Missing User-Name attribute".to_string())
-                })?;
-
-            info!(
-                username = %username,
-                session_id = %session_id,
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                status_type = ?status_type,
-                "Processing accounting request"
-            );
-
-            // Route to appropriate handler method
-            match status_type {
-                AcctStatusType::Start => {
-                    accounting_handler
-                        .handle_start(&session_id, &username, source_ip, request)
-                        .await?
-                }
-                AcctStatusType::Stop => {
-                    accounting_handler
-                        .handle_stop(&session_id, &username, source_ip, request)
-                        .await?
-                }
-                AcctStatusType::InterimUpdate => {
-                    accounting_handler
-                        .handle_interim_update(&session_id, &username, source_ip, request)
-                        .await?
-                }
-                _ => unreachable!(), // is_session_status() guarantees these three
+    /// Route the event to the handler method for its status type.
+    async fn dispatch_accounting(
+        handler: &dyn AccountingHandler,
+        status_type: AcctStatusType,
+        identity: Option<&SessionIdentity>,
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+    ) -> Result<crate::accounting::AccountingResult, AccountingError> {
+        match (status_type, identity) {
+            (AcctStatusType::Start, Some(id)) => {
+                handler
+                    .handle_start(&id.session_id, &id.username, source_ip, request)
+                    .await
             }
-        } else {
-            // NAS-related accounting (Accounting-On, Accounting-Off)
-            info!(
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                status_type = ?status_type,
-                "Processing NAS accounting request"
-            );
-
-            match status_type {
-                AcctStatusType::AccountingOn => {
-                    accounting_handler
-                        .handle_accounting_on(source_ip, request)
-                        .await?
-                }
-                AcctStatusType::AccountingOff => {
-                    accounting_handler
-                        .handle_accounting_off(source_ip, request)
-                        .await?
-                }
-                _ => unreachable!(), // is_nas_status() guarantees these two
+            (AcctStatusType::Stop, Some(id)) => {
+                handler
+                    .handle_stop(&id.session_id, &id.username, source_ip, request)
+                    .await
             }
-        };
-
-        // Check result
-        match result {
-            crate::accounting::AccountingResult::Success => {
-                info!(
-                    client_ip = %source_ip,
-                    request_id = request.identifier,
-                    status_type = ?status_type,
-                    "Accounting request successful"
-                );
+            (AcctStatusType::InterimUpdate, Some(id)) => {
+                handler
+                    .handle_interim_update(&id.session_id, &id.username, source_ip, request)
+                    .await
             }
-            crate::accounting::AccountingResult::Failure(reason) => {
-                warn!(
-                    client_ip = %source_ip,
-                    request_id = request.identifier,
-                    status_type = ?status_type,
-                    reason = %reason,
-                    "Accounting request failed"
-                );
+            (AcctStatusType::AccountingOn, _) => {
+                handler.handle_accounting_on(source_ip, request).await
             }
+            (AcctStatusType::AccountingOff, _) => {
+                handler.handle_accounting_off(source_ip, request).await
+            }
+            (_, None) => Err(AccountingError::MissingAttribute("Acct-Session-Id")),
         }
+    }
 
-        // Create Accounting-Response (always success per RFC 2866)
+    /// RFC 2866 §2: "If the RADIUS accounting server is unable to
+    /// successfully record the accounting packet it MUST NOT send an
+    /// Accounting-Response acknowledgment to the client." Log the cause
+    /// (escaped), count it, and return the static error.
+    fn not_stored(
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+        status_type: AcctStatusType,
+        reason: &str,
+    ) -> ServerError {
+        ACCOUNTING_RECORDS_NOT_STORED.fetch_add(1, Ordering::Relaxed);
+        error!(
+            client_ip = %source_ip,
+            request_id = request.identifier,
+            status_type = ?status_type,
+            reason = %LogEscaped(reason),
+            "{}",
+            ACCOUNTING_NOT_STORED_MESSAGE
+        );
+        ServerError::AccountingNotStored
+    }
+
+    /// The Accounting-Response (RFC 2866 §4.2): Proxy-State copied, Response
+    /// Authenticator under this hop's secret (RFC 2866 §3).
+    fn accounting_response(request: &Packet, secret: &[u8]) -> Packet {
         let mut response = Packet::new(Code::AccountingResponse, request.identifier, [0u8; 16]);
-
         copy_proxy_state(request, &mut response);
-
-        // Calculate and set Response Authenticator using client-specific secret
-        let response_auth =
+        response.authenticator =
             calculate_response_authenticator(&response, &request.authenticator, secret);
-        response.authenticator = response_auth;
-
-        Ok(response)
+        response
     }
 
     /// Handle Status-Server packet (RFC 5997).
@@ -5241,5 +5336,421 @@ mod tests {
             .collect();
         assert_eq!(failures.len(), 1, "exactly one auth_failure");
         assert_eq!(failures[0]["details"], detail);
+    }
+
+    // --- RFC 2866 §2: no Accounting-Response without a stored record, and
+    // the reply cache for Accounting-Request (RFC 5080 §2.2.2) ---
+
+    use crate::accounting::AccountingResult;
+    use std::sync::atomic::AtomicUsize;
+
+    /// What [`CountingStore`] answers.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum StoreMode {
+        Ok,
+        Err,
+        Failure,
+    }
+
+    /// An accounting handler that counts calls and answers per `mode`.
+    struct CountingStore {
+        calls: AtomicUsize,
+        mode: std::sync::Mutex<StoreMode>,
+    }
+
+    type AcctFut<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<AccountingResult, AccountingError>> + Send + 'a,
+        >,
+    >;
+
+    impl CountingStore {
+        fn new(mode: StoreMode) -> Arc<Self> {
+            Arc::new(CountingStore {
+                calls: AtomicUsize::new(0),
+                mode: std::sync::Mutex::new(mode),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn set(&self, mode: StoreMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+
+        fn answer(&self) -> AcctFut<'_> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            Box::pin(async move {
+                match mode {
+                    StoreMode::Ok => Ok(AccountingResult::Success),
+                    StoreMode::Err => Err(AccountingError::InvalidAttributeValue {
+                        attribute: "file_write",
+                        reason: "No space left on device".to_string(),
+                    }),
+                    StoreMode::Failure => Ok(AccountingResult::Failure("refused".to_string())),
+                }
+            })
+        }
+    }
+
+    impl AccountingHandler for CountingStore {
+        fn handle_start(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_stop(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_interim_update(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_accounting_on(&self, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_accounting_off(&self, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+    }
+
+    fn store_config(store: &Arc<CountingStore>) -> Arc<ServerConfig> {
+        let config = Config {
+            strict_rfc_compliance: false,
+            ..Config::default()
+        };
+        let handler: Arc<dyn AccountingHandler> = store.clone();
+        Arc::new(
+            ServerConfig::from_config(config, Arc::new(SimpleAuthHandler::new()))
+                .unwrap()
+                .with_accounting_handler(handler),
+        )
+    }
+
+    /// A signed Accounting-Request with the given attributes.
+    fn accounting_bytes(id: u8, secret: &[u8], attrs: &[(AttributeType, Vec<u8>)]) -> Vec<u8> {
+        let mut p = Packet::new(Code::AccountingRequest, id, [0u8; 16]);
+        for (kind, value) in attrs {
+            p.add_attribute(Attribute::new(*kind as u8, value.clone()).unwrap());
+        }
+        p.authenticator = calculate_accounting_request_authenticator(&p, secret);
+        p.encode().unwrap()
+    }
+
+    fn not_stored_count() -> u64 {
+        ACCOUNTING_RECORDS_NOT_STORED.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn accounting_store_error_sends_nothing_and_releases() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Err);
+        let cfg = store_config(&store);
+        let (bytes, _) = accounting_start_bytes(40, &secret);
+        let before = not_stored_count();
+        for expected_calls in 1..=2 {
+            let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+            assert!(matches!(out, Err(ServerError::AccountingNotStored)));
+            // Released: processed again, not dropped as a duplicate.
+            assert_eq!(store.calls(), expected_calls);
+        }
+        assert!(not_stored_count() >= before + 2);
+
+        // Healed: the next retransmission is recorded and answered.
+        store.set(StoreMode::Ok);
+        let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Ok(Some(_))));
+        assert_eq!(store.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn accounting_failure_result_sends_nothing() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Failure);
+        let cfg = store_config(&store);
+        let (bytes, _) = accounting_start_bytes(41, &secret);
+        let before = not_stored_count();
+        let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Err(ServerError::AccountingNotStored)));
+        assert!(not_stored_count() > before);
+        let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Err(ServerError::AccountingNotStored)));
+        assert_eq!(store.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn answered_accounting_request_is_replayed_byte_identical() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let (bytes, request_auth) = accounting_start_bytes(42, &secret);
+        let first = process_as(&bytes, &secret, PortRole::Any, &cfg)
+            .await
+            .unwrap()
+            .expect("answered");
+        let replayed_before = RETRANSMISSIONS_REPLAYED.load(Ordering::SeqCst);
+        let second = process_as(&bytes, &secret, PortRole::Any, &cfg)
+            .await
+            .unwrap()
+            .expect("replayed");
+        assert_eq!(first, second);
+        assert_eq!(store.calls(), 1, "never recorded twice");
+        assert!(RETRANSMISSIONS_REPLAYED.load(Ordering::SeqCst) > replayed_before);
+        let reply = Packet::decode(&second).unwrap();
+        assert_eq!(reply.code, Code::AccountingResponse);
+        assert!(verify_response_authenticator(
+            &reply,
+            &request_auth,
+            &secret
+        ));
+    }
+
+    #[tokio::test]
+    async fn accounting_replay_requires_same_source_and_bytes() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let (bytes, _) = accounting_start_bytes(43, &secret);
+        assert!(matches!(
+            process_as(&bytes, &secret, PortRole::Any, &cfg).await,
+            Ok(Some(_))
+        ));
+        // Another source port: dropped, not replayed.
+        let other: SocketAddr = "10.0.0.1:1999".parse().unwrap();
+        let out = RadiusServer::process_request(&bytes, other, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Err(ServerError::DuplicateRequest)));
+        // Same Identifier, new authenticator (different content): new request.
+        let fresh = accounting_bytes(
+            43,
+            &secret,
+            &[
+                (AttributeType::AcctStatusType, vec![0, 0, 0, 2]),
+                (AttributeType::AcctSessionId, b"sess-0001".to_vec()),
+                (AttributeType::UserName, b"alice".to_vec()),
+            ],
+        );
+        assert!(matches!(
+            process_as(&fresh, &secret, PortRole::Any, &cfg).await,
+            Ok(Some(_))
+        ));
+        assert_eq!(store.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn bad_authenticator_never_reaches_store() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let (mut bytes, _) = accounting_start_bytes(44, &secret);
+        bytes[4] ^= 0x01;
+        for _ in 0..2 {
+            let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+            assert!(matches!(out, Err(ServerError::Validation(_))));
+        }
+        assert_eq!(store.calls(), 0);
+        assert!(cfg.request_cache.is_empty(), "nothing cached");
+    }
+
+    #[tokio::test]
+    async fn missing_session_id_releases_entry() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let bytes = accounting_bytes(
+            45,
+            &secret,
+            &[
+                (AttributeType::AcctStatusType, vec![0, 0, 0, 1]),
+                (AttributeType::UserName, b"alice".to_vec()),
+            ],
+        );
+        for _ in 0..2 {
+            let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+            assert!(matches!(out, Err(ServerError::Validation(_))), "{out:?}");
+        }
+        assert_eq!(store.calls(), 0);
+        assert!(cfg.request_cache.is_empty(), "released");
+    }
+
+    #[test]
+    fn not_stored_error_display_is_static() {
+        assert_eq!(
+            ServerError::AccountingNotStored.to_string(),
+            "accounting record not stored"
+        );
+        let packet = Packet::new(Code::AccountingRequest, 1, [0u8; 16]);
+        let err = RadiusServer::not_stored(
+            &packet,
+            "192.0.2.1".parse().unwrap(),
+            AcctStatusType::Start,
+            "user alice session s-1 disk full",
+        );
+        let shown = err.to_string();
+        assert!(!shown.contains("alice") && !shown.contains("s-1"));
+    }
+
+    #[test]
+    fn accounting_status_type_requires_4_octets() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        for value in [vec![0, 0, 1], vec![0, 0, 0, 0, 1], vec![]] {
+            let mut p = Packet::new(Code::AccountingRequest, 1, [0u8; 16]);
+            p.add_attribute(Attribute::new(AttributeType::AcctStatusType as u8, value).unwrap());
+            assert!(matches!(
+                RadiusServer::accounting_status_type(&p, ip),
+                Err(ServerError::Validation(_))
+            ));
+        }
+        let mut p = Packet::new(Code::AccountingRequest, 1, [0u8; 16]);
+        p.add_attribute(
+            Attribute::new(AttributeType::AcctStatusType as u8, vec![0, 0, 0, 3]).unwrap(),
+        );
+        assert_eq!(
+            RadiusServer::accounting_status_type(&p, ip).unwrap(),
+            AcctStatusType::InterimUpdate
+        );
+    }
+
+    // --- QA: release/replay for every status type, forged copies, the
+    // replay bound, and refusals that never reach the store ---
+
+    /// RFC 2866 §2 for every status type, including the NAS events
+    /// (Accounting-On/Off carry no session): a store error sends nothing and
+    /// releases the entry; once the store heals the event is answered, and
+    /// the next byte-identical retransmission is replayed without a second
+    /// store call.
+    #[tokio::test]
+    async fn qa_every_status_type_releases_on_error_and_replays_after_success() {
+        let session = [
+            (AttributeType::AcctSessionId, b"qa-sess".to_vec()),
+            (AttributeType::UserName, b"qa-user".to_vec()),
+        ];
+        for (id, status) in [
+            (60u8, AcctStatusType::Start),
+            (61, AcctStatusType::Stop),
+            (62, AcctStatusType::InterimUpdate),
+            (63, AcctStatusType::AccountingOn),
+            (64, AcctStatusType::AccountingOff),
+        ] {
+            let secret = random_secret();
+            let store = CountingStore::new(StoreMode::Err);
+            let cfg = store_config(&store);
+            let mut attrs = vec![(
+                AttributeType::AcctStatusType,
+                (status as u32).to_be_bytes().to_vec(),
+            )];
+            if status.is_session_status() {
+                attrs.extend(session.iter().cloned());
+            }
+            let bytes = accounting_bytes(id, &secret, &attrs);
+            for expected in 1..=2 {
+                let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+                assert!(
+                    matches!(out, Err(ServerError::AccountingNotStored)),
+                    "{status:?}"
+                );
+                assert_eq!(store.calls(), expected, "{status:?}: reprocessed");
+            }
+            store.set(StoreMode::Ok);
+            let answered = process_as(&bytes, &secret, PortRole::Any, &cfg)
+                .await
+                .unwrap()
+                .expect("answered once stored");
+            assert_eq!(store.calls(), 3, "{status:?}");
+            let replayed = process_as(&bytes, &secret, PortRole::Any, &cfg)
+                .await
+                .unwrap()
+                .expect("replayed");
+            assert_eq!(answered, replayed, "{status:?}: byte-identical replay");
+            assert_eq!(store.calls(), 3, "{status:?}: never recorded twice");
+        }
+    }
+
+    /// A forged copy of an answered request (same Identifier and Request
+    /// Authenticator, one attribute octet changed, so it fails RFC 2866 §3)
+    /// is discarded before the cache: it neither reaches the store nor
+    /// disturbs the replay of the genuine retransmission.
+    #[tokio::test]
+    async fn qa_forged_copy_of_answered_request_does_not_disturb_replay() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let (bytes, _) = accounting_start_bytes(65, &secret);
+        let first = process_as(&bytes, &secret, PortRole::Any, &cfg)
+            .await
+            .unwrap()
+            .expect("answered");
+        let mut forged = bytes.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0x01;
+        let out = process_as(&forged, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Err(ServerError::Validation(_))));
+        let again = process_as(&bytes, &secret, PortRole::Any, &cfg)
+            .await
+            .unwrap()
+            .expect("genuine retransmission replayed");
+        assert_eq!(first, again);
+        assert_eq!(store.calls(), 1);
+    }
+
+    /// The replay of an Accounting-Response is bounded
+    /// (`MAX_REPLAYS_PER_REQUEST`); past the bound a retransmission is
+    /// dropped as a duplicate and still never recorded a second time.
+    #[tokio::test]
+    async fn qa_accounting_replay_is_bounded_and_never_rerecords() {
+        use crate::cache::MAX_REPLAYS_PER_REQUEST;
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let (bytes, _) = accounting_start_bytes(66, &secret);
+        let first = process_as(&bytes, &secret, PortRole::Any, &cfg)
+            .await
+            .unwrap()
+            .expect("answered");
+        for _ in 0..MAX_REPLAYS_PER_REQUEST {
+            let replay = process_as(&bytes, &secret, PortRole::Any, &cfg)
+                .await
+                .unwrap()
+                .expect("replayed");
+            assert_eq!(replay, first);
+        }
+        let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+        assert!(matches!(out, Err(ServerError::DuplicateRequest)));
+        assert_eq!(store.calls(), 1);
+    }
+
+    /// Refusals before the store (unknown or malformed Acct-Status-Type, no
+    /// User-Name) never call it, release the entry, and are not counted as
+    /// "not stored" by the error type (they are `Validation`).
+    #[tokio::test]
+    async fn qa_invalid_status_type_or_identity_never_reaches_store() {
+        let secret = random_secret();
+        let store = CountingStore::new(StoreMode::Ok);
+        let cfg = store_config(&store);
+        let user = (AttributeType::UserName, b"alice".to_vec());
+        let sess = (AttributeType::AcctSessionId, b"s".to_vec());
+        let cases: [Vec<(AttributeType, Vec<u8>)>; 4] = [
+            // 15 = Failed (RFC 2866 §5.1), not handled.
+            vec![
+                (AttributeType::AcctStatusType, vec![0, 0, 0, 15]),
+                user.clone(),
+                sess.clone(),
+            ],
+            vec![
+                (AttributeType::AcctStatusType, vec![0, 0, 1]),
+                user.clone(),
+                sess.clone(),
+            ],
+            vec![user.clone(), sess.clone()],
+            vec![(AttributeType::AcctStatusType, vec![0, 0, 0, 2]), sess],
+        ];
+        for (i, attrs) in cases.iter().enumerate() {
+            let bytes = accounting_bytes(70 + i as u8, &secret, attrs);
+            for _ in 0..2 {
+                let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
+                assert!(matches!(out, Err(ServerError::Validation(_))), "case {i}");
+            }
+        }
+        assert_eq!(store.calls(), 0);
+        assert!(cfg.request_cache.is_empty(), "every entry released");
     }
 }

@@ -21,6 +21,9 @@
 #             --[ldaps, TLS 1.3, ML-KEM-1024, AES-256-GCM]--> ldap 10.77.0.53:1636  (ldap.interop.test)
 #   nas --[nas-backend-secret-5]--> usg-home-pg   10.77.0.34  (auth_backend postgres)
 #             --[TLS bridge, as above]-------------------> postgres 10.77.0.50:5432
+#   Accounting (scenarios 28c, 29, 30): nas --> usg-home-pg:1813 (accounting_backend
+#   postgres, role radius_acct over the same bridge) and usg-home-ldap:1813
+#   (accounting_backend file, /var/log/radius/accounting/accounting.jsonl).
 #   usg-ldap-classic 10.77.0.35 --[must fail at startup]--> ldap-classic 10.77.0.54:1636 (classical groups)
 #   usg-pg-classic   10.77.0.36 --[must fail at startup]--> postgres-classic 10.77.0.51:5432
 #
@@ -286,7 +289,9 @@ services:
 
   # Scenarios 25, 28a: usg-radius with auth_backend ldap. Starts only once the
   # directory is healthy: the server checks the directory at startup and exits
-  # if it cannot reach it. Runs as nobody.
+  # if it cannot reach it. Runs as nobody. Scenario 30: accounting_backend
+  # file, in a 0700 tmpfs owned by nobody (the directory the deploy base's
+  # initContainer makes on the logs volume); the server creates the file 0600.
   usg-home-ldap:
     image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
     command: ["/etc/radius/home-ldap.json"]
@@ -296,6 +301,8 @@ services:
         ipv4_address: ${INTEROP_NET:-10.77.0}.33
     extra_hosts:
       - "ldap.interop.test:${INTEROP_NET:-10.77.0}.53"
+    tmpfs:
+      - /var/log/radius/accounting:mode=0700,uid=65534,gid=65534
     volumes:
       - ${INTEROP_CONF:-.}/usg-radius/home-ldap.json:/etc/radius/home-ldap.json:ro
       - ${INTEROP_CERTS:-./certs}:/certs:ro
@@ -307,7 +314,9 @@ services:
 
   # Scenarios 26, 28b: usg-radius with auth_backend postgres through the TLS
   # bridge, whose socket_dir is this 0700 tmpfs owned by nobody (the user it
-  # runs as), the same shape the deploy base's initContainer makes.
+  # runs as), the same shape the deploy base's initContainer makes. Scenarios
+  # 28c, 29: accounting_backend postgres as radius_acct, a second pool through
+  # the same bridge and socket_dir (one random 0700 subdirectory per pool).
   usg-home-pg:
     image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
     command: ["/etc/radius/home-pg.json"]
@@ -324,6 +333,7 @@ services:
       - ${INTEROP_CERTS:-./certs}:/certs:ro
     environment:
       PG_RADIUS_PASSWORD: ${PG_RADIUS_PASSWORD:-}
+      PG_ACCT_PASSWORD: ${PG_ACCT_PASSWORD:-}
     depends_on:
       postgres:
         condition: service_healthy

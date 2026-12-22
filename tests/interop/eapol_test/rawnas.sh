@@ -1,0 +1,82 @@
+#!/bin/bash
+# Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
+# (scenario 15) and backend-tests.sh (scenarios 29 and 30). radclient and
+# eapol_test never resend a request that was answered and cannot put
+# arbitrary octets in a string attribute, so these build, sign and send the
+# packets themselves (openssl for MD5 / HMAC-MD5) over a bash /dev/udp
+# socket.
+#
+# The sourcing script sets:
+#   SERVER  the server's IP address
+#   SECRET  the shared secret with that server
+#   WORK    a private scratch directory for the request and reply files
+# Secrets go on openssl's command line, visible in the process list:
+# acceptable only for these throwaway interop secrets, never a pattern for a
+# real one.
+
+hex() { printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n'; }
+unhex() { printf '%b' "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
+attr() { printf '%02x%02x%s' "$1" $((${#2} / 2 + 2)) "$2"; } # attr <type> <hex value>
+int_attr() { attr "$1" "$(printf '%08x' "$2")"; }            # int_attr <type> <integer>: RFC 2865 5 "integer", 4 octets
+ipv4_attr() { # ipv4_attr <type> <dotted quad>: RFC 2865 5 "address", 4 octets
+    local a b c d
+    IFS=. read -r a b c d <<<"$2"
+    attr "$1" "$(printf '%02x%02x%02x%02x' "$a" "$b" "$c" "$d")"
+}
+random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+
+# send_twice <packet hex> <name> [port]: send the packet twice over one
+# socket to $SERVER:<port> (default 1812), a true retransmission (same
+# source port, Identifier, Request Authenticator and bytes), and store each
+# reply's hex in $WORK/<name>.1 and $WORK/<name>.2 (empty when no reply came
+# within 3 s).
+send_twice() {
+    local port=${3:-1812} n
+    unhex "$1" >"$WORK/$2.req"
+    exec 3<>"/dev/udp/$SERVER/$port"
+    for n in 1 2; do
+        dd if="$WORK/$2.req" bs=4096 count=1 status=none >&3
+        timeout 3 dd bs=4096 count=1 status=none <&3 | od -An -tx1 -v | tr -d ' \n' >"$WORK/$2.$n"
+    done
+    exec 3<&-
+}
+
+# find_attr <reply hex> <type hex>: value of the first such attribute.
+find_attr() {
+    local r=$1 i=40 t l
+    while [ "$i" -lt "${#r}" ]; do
+        t=${r:$i:2}; l=$((16#${r:$((i + 2)):2}))
+        if [ "$t" = "$2" ]; then printf '%s' "${r:$((i + 4)):$((l * 2 - 4))}"; return 0; fi
+        i=$((i + l * 2))
+    done
+    return 1
+}
+
+# response_auth_ok <reply hex> <request authenticator hex>: RFC 2865 §3 /
+# RFC 2866 §3 Response Authenticator =
+# MD5(Code+ID+Length+RequestAuth+Attributes+Secret).
+response_auth_ok() {
+    local r=$1
+    local want
+    want=$({ unhex "${r:0:8}$2${r:40}"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')
+    [ "${r:8:32}" = "$want" ]
+}
+
+# accounting_request <id> <attributes hex>: an Accounting-Request (code 4)
+# with the RFC 2866 §3 Request Authenticator
+# MD5(Code+ID+Length+16 zero octets+Attributes+Secret) under $SECRET.
+accounting_request() {
+    local zeroed
+    zeroed=$(printf '04%02x%04x%s%s' "$1" $((20 + ${#2} / 2)) 00000000000000000000000000000000 "$2")
+    local auth
+    auth=$({ unhex "$zeroed"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')
+    printf '%s%s%s' "${zeroed:0:8}" "$auth" "$2"
+}
+
+# request_auth <packet hex>: its Request Authenticator.
+request_auth() { printf '%s' "${1:8:32}"; }
+
+# Reply files of send_twice.
+same_reply() { [ -s "$WORK/$1.1" ] && cmp -s "$WORK/$1.1" "$WORK/$1.2"; }
+code_is() { [ "$(head -c 2 "$WORK/$1.1")" = "$2" ]; }
+no_reply() { [ ! -s "$WORK/$1.1" ] && [ ! -s "$WORK/$1.2" ]; }

@@ -11,7 +11,8 @@ deployment path. The canonical reference is [`deploy/README.md`](../../../deploy
 3. [Verify](#verify)
 4. [Test Authentication](#test-authentication)
 5. [Authentication Backends](#authentication-backends)
-6. [Next Steps](#next-steps)
+6. [Accounting](#accounting)
+7. [Next Steps](#next-steps)
 
 ---
 
@@ -176,10 +177,51 @@ the EAP certificates as an additional Secret in your overlay (`deploy/overlays/u
 
 ---
 
+## Accounting
+
+*(unreleased)* The base records accounting to a per-pod file:
+
+```json
+{
+  "accounting_backend": "file",
+  "accounting_log_path": "/var/log/radius/accounting/accounting.jsonl"
+}
+```
+
+The file (mode 0600, one JSON line per event) lives on the pod's `logs` emptyDir, so it is
+lost with the pod and is not rotated in the pod; ship it off the pod or rotate it
+externally. With more than one replica, use PostgreSQL so every pod writes to one store:
+
+```json
+{
+  "accounting_backend": "postgres",
+  "accounting_database": {
+    "connection": {
+      "host": "db.example.mil",
+      "database": "radiusdb",
+      "username": "radius_acct",
+      "password": "${DB_ACCT_PASSWORD}",
+      "ca_path": "/etc/radius-backend-ca/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
+    }
+  },
+  "accounting_retention_days": 365
+}
+```
+
+Remove `accounting_log_path` when you switch: a key of a store that is not selected is
+refused at load. The server answers an Accounting-Request only after the record is
+stored, so a NAS whose store is down sees no Accounting-Response and retransmits; use
+RadSec for accounting where the NAS supports it. See
+[PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store).
+
+---
+
 ## Next Steps
 
 - **Scale**: increase the Deployment's replica count to add throughput — pods are
-  stateless and scale independently. See [HIGH_AVAILABILITY.md](./HIGH_AVAILABILITY.md).
+  stateless and scale independently; use PostgreSQL accounting before running more
+  than one replica if you need complete records. See [HIGH_AVAILABILITY.md](./HIGH_AVAILABILITY.md).
 - **Observability**: scrape `/metrics` (TCP 3812) with Prometheus; an optional Grafana
   dashboard ships under `deploy/monitoring/`.
 - **Migrating from FreeRADIUS**: see [FREERADIUS_MIGRATION.md](./FREERADIUS_MIGRATION.md).

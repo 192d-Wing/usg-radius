@@ -46,7 +46,7 @@
   "verbose": false,
   "log_level": "info",
   "audit_log_path": "/var/log/radius/audit.log",
-  "accounting_log_path": "/var/log/radius/accounting.jsonl",
+  "accounting_backend": "postgres",
   "accounting_database": {
     "connection": {
       "host": "db.example.mil",

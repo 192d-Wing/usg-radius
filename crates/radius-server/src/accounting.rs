@@ -739,8 +739,17 @@ mod tests {
     }
 }
 
+// Strict counter extraction shared by the durable stores
+pub(crate) mod attrs;
+
+// Composite handler: durable store first, then the in-memory live view
+pub mod durable;
+
 // File-based accounting backend
 pub mod file;
 
 // PostgreSQL accounting backend
 pub mod postgres;
+
+// Retention task for the PostgreSQL store
+pub mod retention;

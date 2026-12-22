@@ -34,15 +34,17 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::audit::{EventSampler, Sample};
+use crate::cache::RequestCache;
 use crate::coa::{CoaJob, NasRegistry};
 use crate::config::{Config, RadSecConfig};
 use crate::radsec_frame::{FrameError, RADIUS_MAX_LEN, take_frame};
 use crate::ratelimit::{
-    RADSEC_CLOSED_IDLE, RADSEC_CLOSED_WRITE_TIMEOUT, RADSEC_FRAMES_DELAYED,
-    RADSEC_HANDSHAKE_FIPS_PARAMS, RADSEC_HANDSHAKE_NO_CLIENT_CERT, RADSEC_HANDSHAKE_TIMEOUTS,
-    RADSEC_HANDSHAKE_TLS_ERRORS, RateLimitDecision, RateLimiter, SWEEP_INTERVAL,
+    RADSEC_CLOSED_ACCOUNTING_NOT_STORED, RADSEC_CLOSED_IDLE, RADSEC_CLOSED_WRITE_TIMEOUT,
+    RADSEC_FRAMES_DELAYED, RADSEC_HANDSHAKE_FIPS_PARAMS, RADSEC_HANDSHAKE_NO_CLIENT_CERT,
+    RADSEC_HANDSHAKE_TIMEOUTS, RADSEC_HANDSHAKE_TLS_ERRORS, RateLimitDecision, RateLimiter,
+    SWEEP_INTERVAL,
 };
-use crate::server::{DropReason, PortRole, RadiusServer, ServerConfig, record_drop};
+use crate::server::{DropReason, PortRole, RadiusServer, ServerConfig, ServerError, record_drop};
 
 /// RFC 6614 §2.3 fixed secret, shared with the outbound proxy link.
 pub(crate) use crate::radsec_frame::RADSEC_SECRET;
@@ -177,6 +179,8 @@ pub enum RadSecError {
     WriteTimeout(Duration),
     #[error("request not admitted by the rate limiter ({0}); connection closed")]
     RateLimitClose(&'static str),
+    #[error("accounting record not stored; connection closed so the NAS resends it")]
+    AccountingNotStored,
     #[error("{0}")]
     Frame(#[from] FrameError),
 }
@@ -375,6 +379,10 @@ async fn handle_connection(
 
     let (mut rd, mut wr) = tokio::io::split(tls);
 
+    // Purges this connection's cache entries when the function returns, on
+    // every path, once a request frame has been seen (see `CachePurge`).
+    let mut purge = CachePurge::new(&server_config, peer);
+
     // Channel for server-originated CoA/Disconnect jobs; registered under the NAS
     // identity so a trigger can reach this connection. The guard deregisters on
     // return (connection close).
@@ -413,6 +421,9 @@ async fn handle_connection(
         let mut got_frame = false;
         while let Some(frame) = take_frame(&mut buf)? {
             got_frame = true;
+            if !is_coa_reply(&frame) {
+                purge.arm();
+            }
             dispatch_inbound(
                 &frame,
                 peer,
@@ -455,6 +466,51 @@ async fn handle_connection(
     Ok(())
 }
 
+/// RFC 6613 §2.6.1: "If a TCP connection is broken or closed, any cached
+/// RADIUS response packets ... associated with that connection MUST be
+/// discarded." Dropped when `handle_connection` returns (or unwinds), and
+/// purges the peer's entries only if a request frame, which may have been
+/// admitted into the request cache, was seen. A connection that failed the
+/// handshake or carried only CoA/Disconnect replies never touched the
+/// cache, so it does not pay for a full-cache scan (SEC-011). Requests are
+/// processed inline, so none is still in progress when this runs.
+struct CachePurge {
+    cache: Arc<RequestCache>,
+    peer: SocketAddr,
+    armed: bool,
+}
+
+impl CachePurge {
+    fn new(server_config: &ServerConfig, peer: SocketAddr) -> Self {
+        Self {
+            cache: Arc::clone(&server_config.request_cache),
+            peer,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for CachePurge {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.purge_source(self.peer);
+        }
+    }
+}
+
+/// Whether `frame` answers one of our CoA/Disconnect requests (RFC 5176
+/// §3), rather than being a request from the NAS.
+fn is_coa_reply(frame: &[u8]) -> bool {
+    matches!(
+        frame.first().copied().and_then(Code::from_u8),
+        Some(Code::CoaAck | Code::CoaNak | Code::DisconnectAck | Code::DisconnectNak)
+    )
+}
+
 /// A server-originated request awaiting its ACK/NAK: where to deliver the reply,
 /// and the Request Authenticator needed to verify the response (RFC 5176 §3.5).
 struct Pending {
@@ -478,11 +534,8 @@ async fn dispatch_inbound(
     pending: &mut HashMap<u8, Pending>,
     limits: &RadSecLimits,
 ) -> Result<(), RadSecError> {
-    let code = frame.first().copied().and_then(Code::from_u8);
-    if matches!(
-        code,
-        Some(Code::CoaAck | Code::CoaNak | Code::DisconnectAck | Code::DisconnectNak)
-    ) {
+    if is_coa_reply(frame) {
+        let code = frame.first().copied().and_then(Code::from_u8);
         let id = frame[1]; // take_frame guarantees len >= 20
         match Packet::decode(frame) {
             Ok(packet) => {
@@ -569,6 +622,19 @@ async fn dispatch_inbound(
     {
         Ok(Some(response)) => write_frame(wr, &response, limits.write_timeout).await?,
         Ok(None) => {}
+        // RFC 2866 §2: a record that could not be stored gets no
+        // Accounting-Response, and recovery relies on the NAS resending it.
+        // RFC 6613 §2.6.1: over TCP the NAS MUST NOT resend on this
+        // connection, nor on another while this one is OKAY (other replies
+        // and the RFC 3539 watchdog keep it so), so an unanswered request on
+        // an open connection is lost for good. Close it, as the rate-limit
+        // path above does; the cache entry was released, so the resend on a
+        // new connection is processed again.
+        Err(ServerError::AccountingNotStored) => {
+            RADSEC_CLOSED_ACCOUNTING_NOT_STORED.fetch_add(1, Ordering::Relaxed);
+            warn!("RadSec: accounting record not stored; closing the connection (RFC 6613 §2.6.1)");
+            return Err(RadSecError::AccountingNotStored);
+        }
         Err(e) => warn!("RadSec request rejected: {e}"),
     }
     Ok(())
@@ -1276,6 +1342,199 @@ mod tests {
         send_status(&mut tls, 3).await;
         let reply = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
         assert_eq!((reply[0], reply[1]), (2, 3));
+    }
+
+    /// An accounting store that fails while `failing` is set and counts calls.
+    struct ToggleStore {
+        failing: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    type AcctFut<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::accounting::AccountingResult,
+                        radius_proto::AccountingError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+
+    impl ToggleStore {
+        fn answer(&self) -> AcctFut<'_> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let failing = self.failing.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if failing {
+                    Err(radius_proto::AccountingError::InvalidAttributeValue {
+                        attribute: "file_write",
+                        reason: "No space left on device".to_string(),
+                    })
+                } else {
+                    Ok(crate::accounting::AccountingResult::Success)
+                }
+            })
+        }
+    }
+
+    impl crate::accounting::AccountingHandler for ToggleStore {
+        fn handle_start(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_stop(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_interim_update(&self, _: &str, _: &str, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_accounting_on(&self, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+        fn handle_accounting_off(&self, _: IpAddr, _: &Packet) -> AcctFut<'_> {
+            self.answer()
+        }
+    }
+
+    /// An Accounting-Request Start signed with the RadSec secret.
+    fn accounting_start_packet(id: u8) -> (Vec<u8>, [u8; 16]) {
+        use radius_proto::attributes::{Attribute, AttributeType};
+        let mut p = Packet::new(Code::AccountingRequest, id, [0u8; 16]);
+        for (kind, value) in [
+            (AttributeType::AcctStatusType, vec![0, 0, 0, 1]),
+            (AttributeType::AcctSessionId, b"radsec-sess-1".to_vec()),
+            (AttributeType::UserName, b"alice".to_vec()),
+        ] {
+            p.add_attribute(Attribute::new(kind as u8, value).unwrap());
+        }
+        p.authenticator = calculate_accounting_request_authenticator(&p, RADSEC_SECRET);
+        (p.encode().unwrap(), p.authenticator)
+    }
+
+    /// RFC 2866 §2 + RFC 6613 §2.6.1: an Accounting-Request whose record is
+    /// not stored gets no response, and the server closes the connection so
+    /// the NAS may resend it on a new one, where it is processed and
+    /// answered. RFC 6613 §2.6.1 also discards a closed connection's cached
+    /// replies: a later resend on a third connection is processed again
+    /// rather than dropped as a duplicate from another address.
+    #[tokio::test]
+    async fn radsec_unstored_accounting_closes_connection_and_resend_is_processed() {
+        let chain = gen_chain();
+        let store = Arc::new(ToggleStore {
+            failing: std::sync::atomic::AtomicBool::new(true),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let config = crate::config::Config {
+            strict_rfc_compliance: false,
+            ..crate::config::Config::default()
+        };
+        let handler: Arc<dyn crate::accounting::AccountingHandler> = store.clone();
+        let server_config = Arc::new(
+            ServerConfig::from_config(config, Arc::new(crate::server::SimpleAuthHandler::new()))
+                .unwrap()
+                .with_accounting_handler(handler),
+        );
+        let cache = Arc::clone(&server_config.request_cache);
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        let (request, request_auth) = accounting_start_packet(7);
+
+        // (a) Store down: no Accounting-Response, the connection is closed.
+        let mut tls = connect(&chain, addr).await.unwrap();
+        send_status(&mut tls, 1).await;
+        let status = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+        assert_eq!((status[0], status[1]), (2, 1), "connection is OKAY first");
+        let closes = load(&RADSEC_CLOSED_ACCOUNTING_NOT_STORED);
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        assert_closed_without_reply(&mut tls).await;
+        assert!(load(&RADSEC_CLOSED_ACCOUNTING_NOT_STORED) > closes);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+
+        // (b) Store healed: the resend on a new connection is processed.
+        store.failing.store(false, Ordering::SeqCst);
+        let answer = |reply: Option<Vec<u8>>| {
+            let reply = Packet::decode(&reply.expect("answered")).unwrap();
+            assert_eq!(
+                (reply.code, reply.identifier),
+                (Code::AccountingResponse, 7)
+            );
+            assert!(verify_response_authenticator(
+                &reply,
+                &request_auth,
+                RADSEC_SECRET
+            ));
+        };
+        let mut tls = connect(&chain, addr).await.unwrap();
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        answer(read_frame(&mut tls, Duration::from_secs(5)).await);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+
+        // (c) That connection closes: its cached reply is discarded, so a
+        // resend on a third connection is processed (at-least-once), not
+        // dropped as a duplicate from another source port.
+        drop(tls);
+        assert!(
+            eventually(|| cache.is_empty()).await,
+            "the closed connection's cache entries are purged"
+        );
+        let mut tls = connect(&chain, addr).await.unwrap();
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        answer(read_frame(&mut tls, Duration::from_secs(5)).await);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// SEC-011: the RFC 6613 §2.6.1 close-time purge (a full-cache scan) runs
+    /// only for a connection that carried a request. A failed handshake, or
+    /// an mTLS connection that sent nothing, leaves the cache untouched (a
+    /// planted entry for its source survives); one that sent a request has
+    /// that source's entries purged.
+    #[tokio::test]
+    async fn radsec_purge_runs_only_after_a_request() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|_| {});
+        let cache = Arc::clone(&server_config.request_cache);
+        let limiter = Arc::clone(&server_config.rate_limiter);
+        let (addr, _registry, _dir) =
+            crate::test_pki::spawn_radsec_home(&chain, false, server_config).await;
+        // An answered entry from `source`, as a request on that connection
+        // would leave behind.
+        let plant = |source: SocketAddr, id: u8| {
+            let fp = crate::cache::RequestFingerprint::new(source.ip(), id, &[id; 16]);
+            let digest = [id; crate::cache::DIGEST_LEN];
+            cache.admit(fp.clone(), source, digest);
+            cache.store_reply(&fp, &digest, &[id]);
+        };
+        let slot_released = || limiter.get_connection_count(LOOPBACK) == 0;
+
+        // (a) Failed handshake: no purge.
+        let mut junk = TcpStream::connect(addr).await.unwrap();
+        plant(junk.local_addr().unwrap(), 1);
+        junk.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        drop(junk);
+        assert!(eventually(slot_released).await);
+        assert_eq!(cache.len(), 1, "a failed handshake does not purge");
+
+        // (b) mTLS connection that sends no request: no purge.
+        let tls = connect(&chain, addr).await.unwrap();
+        plant(tls.get_ref().0.local_addr().unwrap(), 2);
+        drop(tls);
+        assert!(eventually(slot_released).await);
+        assert_eq!(cache.len(), 2, "an unused connection does not purge");
+
+        // (c) A connection that carried a request: its source is purged.
+        let mut tls = connect(&chain, addr).await.unwrap();
+        plant(tls.get_ref().0.local_addr().unwrap(), 3);
+        send_status(&mut tls, 9).await;
+        assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
+        drop(tls);
+        assert!(
+            eventually(|| cache.len() == 2).await,
+            "the used connection's entries are purged, the others kept"
+        );
     }
 
     /// A new source that the limiter cannot track (map full) is closed at

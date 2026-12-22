@@ -43,6 +43,22 @@
     "attributes_query": "SELECT attribute_type, attribute_value FROM user_attributes WHERE username = $1"
   },
 
+  "accounting_backend": "postgres",
+  "accounting_database": {
+    "connection": {
+      "host": "db.example.mil",
+      "port": 5432,
+      "database": "radius",
+      "username": "radius_acct",
+      "password": "${DB_ACCT_PASSWORD}",
+      "ca_path": "/etc/radius/pg-ca.pem",
+      "socket_dir": "/run/usg-radius/pg"
+    },
+    "max_connections": 10,
+    "acquire_timeout_secs": 30
+  },
+  "accounting_retention_days": 365,
+
   "request_cache_ttl": 300,
   "request_cache_max_entries": 50000,
 

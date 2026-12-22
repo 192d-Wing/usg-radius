@@ -353,9 +353,10 @@ accounting {
 }
 ```
 
-**USG RADIUS** (PostgreSQL accounting store, library API):
+**USG RADIUS** (PostgreSQL accounting store, *unreleased*):
 ```json
 {
+  "accounting_backend": "postgres",
   "accounting_database": {
     "connection": {
       "host": "db.example.mil",
@@ -370,21 +371,17 @@ accounting {
 }
 ```
 
-`PostgresAccountingHandler` uses its own schema (it creates it with `migrate()`), not FreeRADIUS's `radacct` queries. The `usg-radius` binary validates `accounting_database` but keeps accounting in memory; applications that embed the library pass the block to `PostgresAccountingHandler::connect`. The same TLS and server requirements as for authentication apply.
+`PostgresAccountingHandler` uses its own schema (it creates it with `migrate()`), not FreeRADIUS's `radacct` queries. With `accounting_backend = "postgres"` the `usg-radius` binary records every event in one transaction and answers only after the commit (RFC 2866 §2); see [PostgreSQL Integration: Accounting Store](../backends/POSTGRES_INTEGRATION.md#accounting-store). The same TLS and server requirements as for authentication apply. Unlike FreeRADIUS's `radacct`, the NAS is identified by the packet's source address and sessions by Acct-Session-Id alone.
 
-Alternatively, file-based:
+Alternatively, file-based (one JSON Lines file, not one `detail` file per NAS):
 ```json
 {
-  "accounting_handler": {
-    "type": "file",
-    "directory": "/var/log/radius/acct",
-    "rotation": {
-      "max_size_mb": 100,
-      "max_age_days": 30
-    }
-  }
+  "accounting_backend": "file",
+  "accounting_log_path": "/var/log/radius/accounting/accounting.jsonl"
 }
 ```
+
+The server does not rotate the file; rotate it externally (for example `logrotate` with `copytruncate`). See [Server Configuration](../configuration/server.md#accounting_backend).
 
 ### 6. Proxy Configuration
 

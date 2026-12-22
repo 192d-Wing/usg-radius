@@ -446,9 +446,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate SAN/CN values or passwords. The success debug line carries
   `matched_by` and `anonymous`; the authorized identity reaches the log only
   through the escaped `authorized_identity` field.
+- **The accounting file store cannot be redirected, read by others or
+  forged through a NAS attribute (CWE-59, CWE-117, CWE-276).** The file
+  named by `accounting_log_path` is opened with `O_NOFOLLOW`, created with
+  mode 0600 and refused at startup if it is a symlink, not a regular file,
+  hard-linked, or has any group/other permission bit (the message says to
+  run `chmod 600`). Its directory must exist and must not be writable by
+  group or others without the sticky bit. A path that is the audit log
+  (`audit_log_path`), by device and inode or by canonical path, is refused.
+  Every NAS-supplied string is JSON-escaped, including U+007F, U+0085,
+  U+2028 and U+2029, and a line holding CR or LF is never written, so a
+  User-Name such as `x\n{"event":"forged"}` stays inside one record. Path
+  refusals are logged escaped.
+- **The request-cache key is SHA-384 and compared in constant time.** The
+  digest that matches a retransmission to its cached reply (keyed by the
+  client's shared secret) moves from SHA-256 to SHA-384 (CNSA 2.0) and is
+  compared without an early exit. It now also covers Accounting-Request
+  (see *Added*).
 
 ### Added
 
+- **Durable accounting: `accounting_backend` (`memory`, `file` or
+  `postgres`).** Accounting used to stay in memory per pod; the
+  `accounting_log_path` and `accounting_database` keys were validated but
+  never read. The new top-level `accounting_backend` selects one store:
+  `memory` (the default; the live session view only, not durable), `file`
+  (JSON Lines at `accounting_log_path`, one line per event with keys
+  `timestamp`, `event`, `session_id`, `username`, `nas_ip`, `framed_ip`,
+  `session_time`, the octet and packet counters and `terminate_cause`) or
+  `postgres` (`accounting_database`, through the same TLS 1.3 /
+  ML-KEM-1024 bridge as `postgres` auth). The store is opened at startup
+  (PostgreSQL: connect, then migrate the schema in one transaction behind
+  an advisory lock, so replicas starting together do not race); if it
+  cannot be, the server logs "Accounting backend could not be started" and
+  exits 1. The log and `--validate` name the store without secrets
+  (`Accounting backend: file (<path>)`, `postgres (host …, TLS 1.3 /
+  ML-KEM-1024)`). `/api/v1/sessions` still reads the in-memory live view,
+  which is updated after the durable write.
+- **Accounting-Response only after the record is stored (RFC 2866 §2).**
+  The file store writes, flushes and `sync_data`s each line under its lock;
+  PostgreSQL records each event in one transaction with
+  `SET LOCAL synchronous_commit TO on` and `SET LOCAL statement_timeout =
+  '5s'`. Counters and Framed-IP-Address must be exactly four octets and
+  are parsed before anything is written; Acct-Input/Output-Gigawords are
+  combined into 64-bit totals. When the record cannot be stored the server
+  sends no Accounting-Response, logs "accounting record not stored; no
+  Accounting-Response (RFC 2866 §2)" with the client, Identifier, status
+  type and an escaped reason, counts it in
+  `radius_accounting_records_not_stored_total`, and releases the request
+  cache entry so the NAS's retransmission is processed again. Over RadSec
+  the connection is closed (RFC 6613 §2.6.1, §2.6.4) and counted in
+  `radius_radsec_connections_closed_total{reason="accounting_not_stored"}`.
+  Delivery is at least once: a record whose commit landed but whose answer
+  was lost is stored again on retransmission.
+- **Accounting retransmissions get the cached Accounting-Response.** A
+  byte-identical Accounting-Request from the same source within
+  `request_cache_ttl` is answered from the request cache (RFC 5080 §2.2.2)
+  and is not recorded twice. `radius_retransmissions_replayed_total` now
+  counts these replays too. When a RadSec connection closes its cache
+  entries are dropped, so a resend on a new connection is processed (and
+  recorded) again.
+- **Accounting retention for PostgreSQL (`accounting_retention_days`).**
+  With `accounting_backend: "postgres"`, completed sessions and events older
+  than the given number of days (at least 1) are deleted at startup and then
+  hourly. A failed run is logged ("accounting retention failed; retrying in
+  1 h") and the task keeps going; the deletes are idempotent, so every
+  replica can run them.
+- **Deploy base: durable per-pod accounting file.** The base Secret selects
+  `"accounting_backend": "file"` at
+  `/var/log/radius/accounting/accounting.jsonl`. The renamed `private-dirs`
+  initContainer (UID 999, read-only root, no capabilities) creates that
+  directory with mode 0700 next to `/run/usg-radius/pg`, and the `logs`
+  emptyDir is capped at `sizeLimit: 2Gi`. The file is per pod and lost with
+  it; ship it off the pod and rotate it externally (logrotate with
+  `copytruncate`), or select `postgres` (the Secret's header has the
+  recipe: `socket_dir /run/usg-radius/pg`, CA under
+  `/etc/radius-backend-ca`, `${DB_ACCT_PASSWORD}`).
+  `examples/configs/postgres.json` and `config.example.json` select
+  `postgres` with a 365- and 90-day retention.
 - **The server authenticates against LDAP or PostgreSQL (`auth_backend`).**
   The `ldap` and `postgres` blocks were parsed and validated but the binary
   only ever used the in-memory `users` list. The new top-level
@@ -645,6 +720,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`PostgresAccountingHandler` stores and reads `inet` addresses, and each
+  event is atomic.** The handler (until now reachable only by library
+  users) bound NAS-IP-Address and Framed-IP-Address as text into `inet`
+  columns and comparisons, which PostgreSQL refuses, and read `inet`
+  columns as `String`, which panicked in `get_active_sessions`,
+  `get_session` and `export_sessions_csv`. Every statement now binds
+  `$n::inet` and reads `host(...)`. The session row and the event row of
+  one Accounting-Request are written in one transaction, counters are
+  checked for range instead of wrapping, and the schema migration runs in
+  one transaction under an advisory lock. Stop and Interim-Update also keep
+  `framed_ip` when only a later event carries it. A U+0000 in
+  User-Name or Acct-Session-Id, which PostgreSQL text cannot hold, is stored
+  as the six characters `\u0000` (the file store's JSON escape), so the
+  record is kept and every event of the session reaches the same row.
+- **An Accounting-Request for an unknown session is answered.** A Stop or
+  Interim-Update whose Acct-Session-Id the in-memory session view did not
+  know got no Accounting-Response, so the NAS retransmitted it until it gave
+  up. The response now depends only on the durable store; live-view errors
+  are logged at debug level.
 - **The `ldap` and `postgres` configuration blocks were ignored by the
   binary.** A server configured for LDAP or PostgreSQL silently
   authenticated against the `users` list instead, so the directory or
@@ -719,6 +813,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`accounting_log_path` and `accounting_database` are refused unless
+  `accounting_backend` selects them (breaking for configs that set
+  either).** Both keys used to be accepted and ignored. A file that sets
+  `accounting_log_path` without `"accounting_backend": "file"`, or an
+  `accounting_database` block without `"accounting_backend": "postgres"`,
+  now fails to load and names the key, and so does a selected store
+  without its key. `accounting_log_path` must be absolute and differ from
+  `audit_log_path`; `file` needs a Unix build. Add the matching
+  `accounting_backend` line, or remove the key to keep the in-memory
+  default. The previous `deploy/base` Secret, which set
+  `accounting_log_path` alone, is refused by this release.
+- **`accounting_retention_days` is refused unless `accounting_backend` is
+  `"postgres"`, and must be at least 1 (breaking).** It used to be accepted
+  with any store (and 0 was allowed) but nothing enforced it. With `file`
+  or `memory` it now fails to load with a message that points at external
+  rotation (logrotate with `copytruncate`).
+- **No Accounting-Response when the record is not stored (breaking for
+  NASes that relied on always being answered).** The server used to answer
+  every authenticated Accounting-Request. It now answers only after the
+  selected store has the record; a write failure, an unreachable database
+  or a malformed counter (an integer attribute or Framed-IP-Address that is
+  not four octets) leaves the request unanswered so the NAS retransmits or
+  fails over, and a RadSec connection carrying it is closed. `memory`
+  answers as before (nothing to write).
+- **Accounting file event names are snake_case (breaking for consumers of
+  `AccountingEvent` JSON).** `interimupdate`, `accountingon` and
+  `accountingoff` are now `interim_update`, `accounting_on` and
+  `accounting_off`, the same values as the PostgreSQL `event_type` column.
+  `start` and `stop` are unchanged.
+- **The accounting file must be private (breaking for existing files).**
+  It is created with mode 0600, and an existing file with any group or
+  other permission bit, a symlink or a hard-linked file is refused at
+  startup. Run `chmod 600` on a file kept from before, and make its
+  directory 0700 (see *Security*).
+- **Deploy base: the `pg-socket-dir` initContainer is now `private-dirs`
+  (breaking for overlays that patch it by name).** It also mounts `logs`
+  and creates `/var/log/radius/accounting` (0700); the `logs` emptyDir has
+  `sizeLimit: 2Gi`. The base now selects `accounting_backend: "file"`.
 - **`auth_backend` must be explicit when an `ldap` or `postgres` block is
   present (breaking for existing `ldap`/`postgres` configs).** A file with
   either block and no `auth_backend` used to load and authenticate against
@@ -779,8 +911,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"users": []` instead of a placeholder `admin`. The pod therefore refuses
   to start until the `CHANGE_ME` shared secret is replaced, and then rejects
   every request until users are added or `ldap`/`postgres` is selected.
-  `accounting_log_path` is still not read (accounting stays in memory per pod
-  until accounting persistence ships; see the ROADMAP).
+  Accounting goes to a per-pod file (`accounting_backend: "file"`; see
+  *Added*).
 
 - **Minimum supported Rust is now 1.94** (was 1.92), because sqlx 0.9
   requires it. CI's test matrix, the server `Dockerfile` (`RUST_VERSION`)
@@ -922,9 +1054,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `port` defaults to 5432 and `connect_timeout_secs` to 10. `ca_path` is
   required unless `allow_cleartext: true` (lab only). `password` is
   required and now expands `${VAR}`. `examples/configs/postgres.json` and
-  `config.example.json` use the new form. The `radius-server` binary does
-  not yet build a PostgreSQL handler or accounting sink from its config
-  file, so these keys are validated but only library users connect.
+  `config.example.json` use the new form. The binary connects with them
+  when `auth_backend` or `accounting_backend` is `"postgres"` (see *Added*).
 - **PostgreSQL server requirements.** The server must be PostgreSQL 18 or
   later (`ssl_groups`) built against OpenSSL 3.5 or later (ML-KEM), with
   `ssl = on`, `ssl_groups` including `MLKEM1024`,
@@ -1054,6 +1185,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 342
+  checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
+  over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
+  Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit
+  octet counts), answers a retransmitted Start from the cache without a
+  second event, stores a User-Name holding a NUL, runs retention at
+  startup without a failure, and keeps the accounting database password
+  out of the server log. A CHECK
+  constraint that refuses one user's insert gets no Accounting-Response to
+  the request or its retransmission, no row, the "not stored" log line and
+  `radius_accounting_records_not_stored_total`; once it is dropped the
+  same NAS is answered again. With the database stopped Accounting-Request
+  goes unanswered while Status-Server is still answered (28c).
+  `accounting_backend: "file"` writes one 0600 JSON line per event, in
+  order, with a hostile User-Name escaped inside its record (30). Unit and
+  end-to-end tests (`tests/accounting_persistence_tests.rs`) cover config
+  refusals, the file store's open checks and escaping, a store failure that
+  is not answered and is reprocessed on retransmission, the RadSec close,
+  and a bad Request Authenticator that writes nothing.
 - Interop scenarios 25–28 (`INTEROP_SUITE=backends`, included in `all`):
   usg-radius with `auth_backend` `ldap` against OpenLDAP 2.6 (TLS 1.3,
   ML-KEM-1024 only) and `postgres` against PostgreSQL 18: PAP accept, wrong

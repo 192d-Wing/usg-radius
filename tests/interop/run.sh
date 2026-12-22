@@ -4,13 +4,14 @@
 # EAP-TEAP home with client certificates), runs the checks in the `nas`
 # container (eapol_test + radclient), starts the two PostgreSQL 18 servers and
 # runs the PostgreSQL TLS bridge checks in the `pg-probe` container (scenario
-# 18), then the authentication backend scenarios (25-28: usg-radius with
-# auth_backend ldap against OpenLDAP and auth_backend postgres against
-# PostgreSQL 18, both over the CNSA TLS profile), and tears everything down.
+# 18), then the backend scenarios (25-28: usg-radius with auth_backend ldap
+# against OpenLDAP and auth_backend postgres against PostgreSQL 18, both over
+# the CNSA TLS profile; 29-30: accounting_backend postgres and file), and
+# tears everything down.
 #
 #   tests/interop/run.sh            # build, run, tear down; exit 0 iff all checks pass
 #   INTEROP_SUITE=pg tests/interop/run.sh   # only the PostgreSQL TLS scenario (no FreeRADIUS/eapol_test)
-#   INTEROP_SUITE=backends tests/interop/run.sh   # only the authentication backend scenarios (25-28)
+#   INTEROP_SUITE=backends tests/interop/run.sh   # only the backend scenarios (25-30)
 #   KEEP=1 tests/interop/run.sh     # leave the servers running afterwards
 #   LOGS=1 tests/interop/run.sh     # always print the servers' logs
 #   DOCKER="limactl shell myvm docker" tests/interop/run.sh   # explicit docker CLI
@@ -521,9 +522,9 @@ pg_lines_from() { # <client ip> <postgres log>: the lines of the backends that s
         p != "" && (p in from) { print }
     ' <<<"$2"
 }
-pg_authorized_tls13() { # <postgres lines>: radius was authorized inside TLS 1.3 / AES-256-GCM
+pg_authorized_tls13() { # <postgres lines> [role, default radius]: authorized inside TLS 1.3 / AES-256-GCM
     local authorized
-    authorized=$(grep -F "connection authorized: user=radius database=radius" <<<"$1") || return 1
+    authorized=$(grep -F "connection authorized: user=${2:-radius} database=radius" <<<"$1") || return 1
     has_line "$PAT_PG_TLS13_AES256" "$authorized"
 }
 every_accept_tls13() { # <slapd lines>: each accepted connection established TLS 1.3 / AES-256-GCM
@@ -599,15 +600,204 @@ classic_refusal_checks() { # 27a/27b: a peer without ML-KEM-1024 stops the start
         has_line "$PAT_KEY_SHARE" "$(pg_lines_from "$INTEROP_NET.36" "$(service_log postgres-classic)")"
 }
 
+# Scenarios 29-30: accounting_backend postgres (usg-home-pg) and file
+# (usg-home-ldap). The nas container sends the Accounting-Requests
+# (backend-tests.sh); the rows, the file and the logs are read here.
+# ACCT_FAIL_USER and ACCT_FAIL_REQUEST_ID are passed to the nas container,
+# which uses them for the refused record (29j).
+ACCT_FAIL_USER=acct-fail-user
+ACCT_FAIL_REQUEST_ID=211
+ACCT_PG_SESSION=acct-pg-1
+ACCT_PG_RETX_SESSION=acct-pg-2
+ACCT_PG_NUL_SESSION=acct-pg-3
+ACCT_NUL_USER=acct-nul
+ACCT_FILE_SESSION=acct-file-1
+ACCT_FRAMED_IP=192.0.2.10
+ACCT_SESSIONS=radius_acct.radius_sessions
+ACCT_EVENTS=radius_acct.radius_accounting_events
+ACCT_REFUSE_CHECK=interop_refuse_acct_fail_user
+ACCT_LOG_PATH=/var/log/radius/accounting/accounting.jsonl
+# The not-stored error line, up to the RFC citation (whose section sign is
+# left out so the match does not depend on the locale).
+MSG_NOT_STORED='accounting record not stored; no Accounting-Response'
+MSG_RETENTION_OK='accounting retention: deleted'
+MSG_RETENTION_FAILED='accounting retention failed'
+METRIC_NOT_STORED=radius_accounting_records_not_stored_total
+METRICS_PORT=3812 # main.rs default: listen_port 1812 + 2000
+FORGED_JSON='{"event":"forged"}'
+
+nas_backend() { # <mode>: backend-tests.sh <mode> in the nas container
+    compose run --rm --no-deps -e ACCT_FAIL_USER="$ACCT_FAIL_USER" \
+        -e ACCT_FAIL_REQUEST_ID="$ACCT_FAIL_REQUEST_ID" \
+        --entrypoint /usr/local/bin/backend-tests.sh nas "$1"
+}
+acct_sql() { # <query>: rows from the radius database as the superuser (local socket, trust)
+    compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U postgres -d radius -Atc "$1"
+}
+expect_rows() { # <description> <expected> <query>: PASS if the query returns exactly <expected>
+    local desc=$1 want=$2 got
+    got=$(acct_sql "$3" 2>&1) || true
+    if [[ $got == "$want" ]]; then echo "PASS  $desc"; else
+        echo "FAIL  $desc" >&2
+        echo "      expected: $want" >&2
+        echo "      got:      $got" >&2
+        exit 1
+    fi
+}
+lines_with_request_id() { # <fixed string> <request id> <text>: lines with both, one per line
+    local lines
+    lines=$(grep -F -- "$1" <<<"$3") || return 0
+    grep -E "request_id=$2([^0-9]|\$)" <<<"$lines" || true
+}
+at_least_lines() { # <count> <text>: the text has at least <count> non-empty lines
+    [[ $(grep -c . <<<"$2") -ge $1 ]]
+}
+metric_at_least() { # <metric> <min> <exposition text>
+    awk -v m="$1" -v min="$2" '$1 == m && $2 + 0 >= min { found = 1 } END { exit !found }' <<<"$3"
+}
+home_pg_metrics() { # usg-home-pg's /metrics, fetched inside its container (bash /dev/tcp; no curl in the image)
+    # shellcheck disable=SC2016 # expanded by the container's bash
+    compose exec -T -e METRICS_PORT="$METRICS_PORT" usg-home-pg bash -c '
+        exec 3<>"/dev/tcp/127.0.0.1/$METRICS_PORT" || exit 1
+        printf "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3
+        timeout 5 cat <&3' 2>/dev/null | tr -d '\r' || true
+}
+
+acct_pg_db_checks() { # 29e-29g, 29q: what usg-home-pg wrote, read back as the superuser
+    echo "== checking the accounting rows usg-home-pg stored (scenario 29)"
+    local nas_ip=$INTEROP_NET.40
+    # 29e: host() reads INET as text; the values were bound as text::inet.
+    expect_rows "radius_sessions $ACCT_PG_SESSION: stopped, nas_ip/framed_ip as INET, gigawords combined, cause 1 (29e)" \
+        "f|$nas_ip|$ACCT_FRAMED_IP|4294968296|2000|30|1|t" \
+        "SELECT is_active, host(nas_ip), host(framed_ip), input_octets, output_octets, session_time,
+                terminate_cause, stop_time IS NOT NULL
+           FROM $ACCT_SESSIONS WHERE session_id = '$ACCT_PG_SESSION'"
+    expect_rows "radius_accounting_events $ACCT_PG_SESSION: start, interim_update, stop in order, each from the NAS (29f)" \
+        "start@$nas_ip,interim_update@$nas_ip,stop@$nas_ip" \
+        "SELECT string_agg(event_type || '@' || host(nas_ip), ',' ORDER BY id)
+           FROM $ACCT_EVENTS WHERE session_id = '$ACCT_PG_SESSION'"
+    expect_rows "radius_accounting_events $ACCT_PG_RETX_SESSION: one row, the retransmission was replayed, not stored again (29g)" \
+        "1" "SELECT count(*) FROM $ACCT_EVENTS WHERE session_id = '$ACCT_PG_RETX_SESSION'"
+    # 29q: PostgreSQL text cannot hold U+0000; the NUL sent in 29p is stored
+    # as the text \u0000 (as the file store writes it), once.
+    expect_rows "radius_sessions $ACCT_PG_NUL_SESSION: User-Name NUL stored as the text \\u0000, one event (29q)" \
+        "$ACCT_NUL_USER\\u0000x|1" \
+        "SELECT s.username, (SELECT count(*) FROM $ACCT_EVENTS e WHERE e.session_id = s.session_id)
+           FROM $ACCT_SESSIONS s WHERE s.session_id = '$ACCT_PG_NUL_SESSION'"
+}
+
+acct_pg_log_checks() { # 29h, 29i, 29o
+    echo "== checking PostgreSQL's and usg-home-pg's logs for the accounting pool (scenario 29)"
+    local lines home_log
+    lines=$(pg_lines_from "$INTEROP_NET.34" "$(service_log postgres)")
+    home_log=$(service_log usg-home-pg)
+    backend_check "postgres authorized radius_acct from usg-home-pg over TLS 1.3 / TLS_AES_256_GCM_SHA384 (29h)" \
+        pg_authorized_tls13 "$lines" radius_acct
+    backend_check "usg-home-pg's log holds no accounting database password (29i)" \
+        lacks_secret PG_ACCT_PASSWORD "$home_log"
+    backend_check "usg-home-pg ran accounting retention at startup ($MSG_RETENTION_OK, 29o)" \
+        has_line "$MSG_RETENTION_OK" "$home_log"
+    backend_check "usg-home-pg logged no failed retention run (29o)" \
+        not_in_text "$MSG_RETENTION_FAILED" "$home_log"
+}
+
+file_events_in_order() { # <file>: the session's events are start, interim update, stop
+    local lines events
+    lines=$(grep -F "\"session_id\":\"$ACCT_FILE_SESSION\"" <<<"$1") || return 1
+    events=$(grep -oE '"event":"[a-z_]+"' <<<"$lines" | tr '\n' ' ')
+    # AccountingEvent is serialized snake_case, like PostgreSQL's event_type.
+    local want='^"event":"start" "event":"interim_update" "event":"stop" $'
+    [[ $events =~ $want ]]
+}
+no_forged_line() { # <text>: no line starts with the forged record (also after a compose log prefix)
+    ! grep -qE '(^|\| )\{"event":"forged"' <<<"$1"
+}
+has_line_ci() { # <fixed string> <text>, case-insensitive
+    grep -qiF -- "$1" <<<"$2"
+}
+not_in_text() { # <fixed string> <text>
+    ! grep -qF -- "$1" <<<"$2"
+}
+
+acct_file_checks() { # 30b-30f: the JSON Lines file usg-home-ldap wrote
+    echo "== checking usg-home-ldap's accounting file (scenario 30)"
+    local file mode home_log
+    file=$(compose exec -T usg-home-ldap cat "$ACCT_LOG_PATH" 2>/dev/null) || true
+    mode=$(compose exec -T usg-home-ldap stat -c '%a %u' "$ACCT_LOG_PATH" 2>/dev/null | tr -d '\r') || true
+    home_log=$(service_log usg-home-ldap)
+    printf '%s\n' "$file" | sed 's/^/    /'
+    backend_check "the file has exactly 3 lines: one per event, the retransmissions replayed (30b)" \
+        test "$(grep -c . <<<"$file")" -eq 3
+    backend_check "the lines of $ACCT_FILE_SESSION are start, interim update, stop in order (30b)" \
+        file_events_in_order "$file"
+    backend_check "the stop line records input_octets 4294968296 (Acct-Input-Gigawords combined, RFC 2869 5.1)" \
+        has_line '"event":"stop"' "$(grep -F '"input_octets":4294968296' <<<"$file")"
+    backend_check "no line starts with the forged record $FORGED_JSON (30c)" \
+        no_forged_line "$file"
+    backend_check "the line feed in User-Name is stored as the JSON escape, inside the string (30c)" \
+        has_line 'acct-file\n{\"event\":\"forged\"}' "$file"
+    backend_check "U+2028 (LINE SEPARATOR) in User-Name is stored as a \\u escape (30c)" \
+        has_line_ci 'forged\"}\u2028x' "$file"
+    backend_check "the file holds no raw U+2028 octets (30c)" \
+        not_in_text "$(printf '\342\200\250')" "$file"
+    backend_check "the file is mode 0600, owned by the server's user 65534 (30d, got '$mode')" \
+        test "$mode" = "600 65534"
+    backend_check "usg-home-ldap logged its accounting backend at startup (Accounting backend: file, 30e)" \
+        has_line "Accounting backend: file" "$home_log"
+    backend_check "usg-home-ldap's log has no line forged by the User-Name (30f, CWE-117)" \
+        no_forged_line "$home_log"
+}
+
+acct_refuse_setup() { # 29j: the events table refuses ACCT_FAIL_USER's rows
+    echo "== making $ACCT_EVENTS refuse $ACCT_FAIL_USER (scenario 29j)"
+    acct_sql "ALTER TABLE $ACCT_EVENTS ADD CONSTRAINT $ACCT_REFUSE_CHECK
+                CHECK (username IS DISTINCT FROM '$ACCT_FAIL_USER')"
+}
+acct_refuse_teardown() {
+    echo "== dropping that CHECK again (scenario 29n)"
+    acct_sql "ALTER TABLE $ACCT_EVENTS DROP CONSTRAINT IF EXISTS $ACCT_REFUSE_CHECK"
+}
+acct_refused_server_checks() { # 29k-29m
+    echo "== checking the refused record left no row and no reply (scenario 29)"
+    local home_log not_stored duplicates metrics
+    expect_rows "no radius_sessions row and no events row for $ACCT_FAIL_USER (the session upsert rolled back, 29k)" \
+        "0|0" "SELECT (SELECT count(*) FROM $ACCT_SESSIONS WHERE username = '$ACCT_FAIL_USER')
+                || '|' || (SELECT count(*) FROM $ACCT_EVENTS WHERE username = '$ACCT_FAIL_USER')"
+    home_log=$(service_log usg-home-pg)
+    not_stored=$(lines_with_request_id "$MSG_NOT_STORED" "$ACCT_FAIL_REQUEST_ID" "$home_log")
+    duplicates=$(lines_with_request_id "Rejected duplicate request" "$ACCT_FAIL_REQUEST_ID" "$home_log")
+    backend_check "usg-home-pg logged '$MSG_NOT_STORED' for both copies of request $ACCT_FAIL_REQUEST_ID (29l)" \
+        at_least_lines 2 "$not_stored"
+    backend_check "the retransmission was processed again, not dropped as a duplicate (cache entry released, 29l)" \
+        test -z "$duplicates"
+    metrics=$(home_pg_metrics)
+    backend_check "usg-home-pg's $METRIC_NOT_STORED is at least 2 (29m)" \
+        metric_at_least "$METRIC_NOT_STORED" 2 "$metrics"
+}
+acct_refused_checks() { # 29j-29n
+    acct_refuse_setup
+    nas_backend acct-refused
+    acct_refused_server_checks
+    acct_refuse_teardown
+    nas_backend acct-recovered
+    expect_rows "after the CHECK is dropped: one active session and one start event for $ACCT_FAIL_USER (29n)" \
+        "1|1" "SELECT (SELECT count(*) FROM $ACCT_SESSIONS WHERE username = '$ACCT_FAIL_USER' AND is_active)
+                || '|' || (SELECT count(*) FROM $ACCT_EVENTS WHERE username = '$ACCT_FAIL_USER')"
+}
+
 backend_checks() {
-    echo "== running backend checks (scenarios 25, 26) in the nas container"
-    compose run --rm --no-deps --entrypoint /usr/local/bin/backend-tests.sh nas up
+    echo "== running backend checks (scenarios 25, 26, 29, 30) in the nas container"
+    nas_backend up
     ldap_log_checks
     pg_backend_log_checks
+    acct_pg_db_checks
+    acct_pg_log_checks
+    acct_file_checks
+    acct_refused_checks
     classic_refusal_checks
     echo "== stopping ldap and postgres (scenario 28)"
     compose stop --timeout 5 ldap postgres
-    compose run --rm --no-deps --entrypoint /usr/local/bin/backend-tests.sh nas outage
+    nas_backend outage
 }
 
 if suite_has_radius; then radius_checks; fi
