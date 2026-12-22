@@ -549,6 +549,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client's shared secret) moves from SHA-256 to SHA-384 (CNSA 2.0) and is
   compared without an early exit. It now also covers Accounting-Request
   (see *Added*).
+- **TLS session resumption is off for EAP-TLS and EAP-TEAP (CWE-299,
+  CWE-298).** The TLS library re-checks no certificate when a session is
+  resumed, and set no age limit. A device whose certificate had been revoked
+  or had expired could keep authenticating until its session left the
+  in-memory cache or the server restarted, and an identity reject on a
+  resumed session sent no TLS alert (an RFC 9190 §2.1.4 MUST). The server now
+  stores no session, issues and accepts no session ID or ticket and sends no
+  NewSessionTicket, over TLS 1.3 and TLS 1.2. Every authentication checks the
+  chain, expiry and identity, and revocation when `revocation` is configured
+  (as current as the cached CRL or OCSP data). See *Changed* for the cost.
 - **EAP-TLS identity rejects send a TLS alert before EAP-Failure (RFC 5216
   §2.1.3, RFC 9190 §2.1.4).** When the certificate did not match the
   User-Name (SAN/CN mismatch, a malformed SAN or UPN) or an anonymous NAI was
@@ -568,10 +578,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another method). wpa_supplicant now logs `remote TLS alert (param=access
   denied)` (interop scenarios 20, 23a–23c). EAP-TEAP is unchanged by design:
   its identity decisions are made in Phase 2 and end with a protected
-  Result=Failure (RFC 9930 §3.6.6), not a TLS alert. Known gaps: a resumed
-  session that fails the identity binding is still rejected without an
-  alert (rustls runs no verifier on resumption; an RFC 9190 §2.1.4
-  deviation). Because the identity reject now happens before
+  Result=Failure (RFC 9930 §3.6.6), not a TLS alert. Known gap: because the
+  identity reject now happens before
   CertificateVerify, a peer holding only someone else's certificate can tell
   from the alert whether it is trusted and unrevoked.
 - **Every other failed EAP-TLS handshake, and a failed EAP-TEAP Phase 1
@@ -585,7 +593,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Response gets Access-Reject with EAP-Failure. These failures therefore take
   one more Access-Challenge round trip. The outcome is always a reject, and no
   keys are produced. EAP-TEAP identity rejects still send no alert. Not
-  covered: resumed sessions, and TLS errors in EAP-TEAP Phase 2.
+  covered: TLS errors in EAP-TEAP Phase 2.
 - **Proxy `suffix` realms match on a label boundary only (CWE-697).** A
   `suffix` rule compared the realm with a plain `ends_with`, so the pattern
   `example.com` also routed `user@evilexample.com`, and with it that user's
@@ -1069,6 +1077,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Every EAP-TLS and EAP-TEAP re-authentication is a full handshake.** No
+  configuration or supplicant change is needed: a supplicant that offers an
+  old session gets a full handshake. Expect more server CPU per
+  re-authentication and, with `revocation` set, a revocation check each time, which can be a network
+  request. Sites with many re-authentications and OCSP should check that the
+  responder can take the load. RFC 9190 §2.1.3 recommends resumption but
+  allows this. RFC 9427 §4 says EAP servers MUST support it for all TLS-based
+  methods, and RFC 9930 §3.5 says so for EAP-TEAP, so this is a documented
+  deviation; RFC 9427 §4 lets a server forbid it by policy. Library: `EapTlsServer::new`
+  ignores the session store, ticketer and ticket counts of the
+  `ServerConfig` it is given.
 - **Proxy realm rules refused at load (breaking).** A configuration with one
   of these no longer starts; `--validate` reports it:
   - a `suffix` pattern with fewer than two labels, such as `edu` or `.edu`
@@ -1721,6 +1740,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
+- Interop scenarios 35a–35d (`nas` suite; 516 checks in all): `eapol_test`
+  reauthenticates and usg-radius runs a full handshake, for EAP-TLS over TLS
+  1.3 and 1.2 and for EAP-TEAP. FreeRADIUS, with its session cache on, is the
+  control that resumes.
 - Interop scenarios 31a–31e (`nas` suite; 467 checks in all): the alert of a
   handshake the TLS stack refuses reaches wpa_supplicant before the
   EAP-Failure, for EAP-TLS over TLS 1.3 and 1.2, after a fragmented client
