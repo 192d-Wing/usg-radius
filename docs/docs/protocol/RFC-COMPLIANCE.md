@@ -1615,7 +1615,7 @@ A request that fails these checks is silently discarded (no reply).
 - ✅ Configuration validation tests
 - ✅ Known-answer vectors for wire and key-derivation code (CHAP, EAP-TEAP key schedule, OCSP request bytes, CRL/OCSP fixtures, the TLS 1.2 `access_denied` alert record *(unreleased)*); the TLS 1.3 alert ciphertext has no vector and is checked by OpenSSL decrypting it in interop
 
-**Test Results** (2026-12-22, the completed log escaping on fa61d29, `cargo test --workspace --all-targets --all-features`; 1526 passed, 0 failed, 55 ignored without `--all-features`):
+**Test Results** (2026-12-22, the proxy Identifier change merged with dcf4735, `cargo test --workspace --all-targets --all-features`; 1575 passed, 0 failed, 55 ignored without `--all-features`):
 
 ```text
 passed: 1722   failed: 0   ignored: 57

@@ -8,7 +8,7 @@
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
 # the first request, with a wrong password, is still in progress there when the
 # second one arrives. Under one shared Identifier FreeRADIUS would call that a
-# conflicting packet, give up on the first and answer only the second.
+# conflicting packet over UDP, give up on the first and answer only the second.
 set -u
 
 SERVER=${PROXY:-10.77.0.20}

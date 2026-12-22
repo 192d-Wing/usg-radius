@@ -213,9 +213,11 @@ changed.
 - A pool skips a server without a free Identifier if it has another one.
 - **When no server of the pool has one** the request is not forwarded, not
   answered and not authenticated locally, and the log has `No available
-  servers in pool`. The NAS's retransmission is tried again. The same applies
-  when every server is down or at its `max_outstanding`, and when the
-  `max_outstanding` of the `proxy` block is reached.
+  servers in pool` (for `default_realm`: `No available servers in the default
+  realm's pool`). The NAS's retransmission is tried again. The same applies
+  when every server is down or at its `max_outstanding`. When the
+  `max_outstanding` of the `proxy` block is reached, the request is dropped in
+  the same way and the log has `Proxy cache full`.
 - On RadSec, an Identifier whose request got no reply stays out of use for up
   to 60 s, because the home server may still answer it. A late reply or a new
   connection frees it.
