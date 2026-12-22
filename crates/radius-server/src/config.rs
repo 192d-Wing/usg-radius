@@ -688,6 +688,13 @@ pub struct MgmtConfig {
     pub trust_forwarded_identity: bool,
 }
 
+/// Why a build that serves the management API without the `tls` feature
+/// refuses `mgmt.tls`: ignoring it would serve plain HTTP.
+#[cfg(all(feature = "observability", not(feature = "tls")))]
+pub(crate) const MGMT_TLS_NEEDS_FEATURE: &str = "mgmt.tls is set but this binary was built \
+    without the `tls` feature, so the management API would be served over plain HTTP: use a \
+    build with the `tls` feature, or remove mgmt.tls";
+
 /// TLS certificate paths for the management API listener.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MgmtTlsConfig {
@@ -1434,6 +1441,11 @@ impl Config {
 
         // Validate management API security config.
         if let Some(mgmt) = &self.mgmt {
+            // Fail closed: never downgrade a configured TLS listener.
+            #[cfg(all(feature = "observability", not(feature = "tls")))]
+            if mgmt.tls.is_some() {
+                return Err(ConfigError::Invalid(MGMT_TLS_NEEDS_FEATURE.to_string()));
+            }
             if let Some(tls) = &mgmt.tls
                 && (tls.cert_path.is_empty() || tls.key_path.is_empty())
             {
@@ -3117,6 +3129,31 @@ mod tests {
             let err = result.unwrap_err().to_string();
             assert!(err.contains("`tls` feature"), "{err}");
         }
+    }
+
+    /// A build that would serve `mgmt.tls` over plain HTTP refuses it; every
+    /// build accepts an `mgmt` block without it.
+    #[test]
+    fn mgmt_tls_needs_the_tls_feature_to_be_served() {
+        let validate = |mgmt: &str| {
+            let secret = format!("s-{}", std::process::id());
+            let json = format!(r#"{{"secret": "{secret}", "mgmt": {mgmt}}}"#);
+            serde_json::from_str::<Config>(&json).unwrap().validate()
+        };
+        for tls in [
+            r#"{"tls": {"cert_path": "c", "key_path": "k"}}"#,
+            r#"{"tls": {"cert_path": "c", "key_path": "k", "client_ca_path": "ca"}}"#,
+        ] {
+            let result = validate(tls);
+            if cfg!(all(feature = "observability", not(feature = "tls"))) {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("mgmt.tls"), "names the key");
+                assert!(err.contains("`tls` feature"), "names the feature");
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+        assert!(validate("{}").is_ok());
     }
 
     /// Minimal config with an EAP-TLS block carrying the given `revocation` JSON

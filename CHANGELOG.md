@@ -601,6 +601,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Names from an authorization policy written through the management API are
   quoted. What is authorized does not change. Not covered: log events of
   libraries, such as the PostgreSQL notices that `sqlx` logs.
+- **A binary without the `tls` feature refuses `mgmt.tls` instead of serving
+  plain HTTP (CWE-319, CWE-636; breaking for such builds).** Built with
+  `observability` but without `tls`, the server ignored a configured
+  `mgmt.tls` block, `client_ca_path` included, and served the management API
+  over plain HTTP without client certificates. It now exits at startup, and
+  `--validate` fails, with an error that names the key and the feature. If
+  you run such a build, use one with the `tls` feature or remove `mgmt.tls`.
+  The default build and the released binaries include `tls` and are not
+  affected.
 - **A denied management API request is no longer attributed to a name the
   caller made up (CWE-290, NIST SP 800-53 AU-3).** Without a client
   certificate, `mgmt access DENIED` and its audit record took the principal
