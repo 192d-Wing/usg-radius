@@ -299,13 +299,15 @@ mod tests {
     /// its length and its padding, at each allowed length.
     #[test]
     fn rekey_user_password_is_octet_transparent() {
+        use rand::RngExt;
         let from: [u8; 16] = rand::random();
         let to: [u8; 24] = rand::random();
         let authenticator: [u8; 16] = rand::random();
         for blocks in 1..=8 {
-            // Never UTF-8 (0xFF first) and ending in a zero octet.
+            // Never UTF-8 (no sequence has an octet from 0xF8 up) and ending
+            // in a zero octet.
             let mut password: Vec<u8> = (0..blocks * 16).map(|_| rand::random()).collect();
-            password[0] = 0xff;
+            password[0] = rand::rng().random_range(0xf8..=0xff);
             *password.last_mut().unwrap() = 0;
             let hidden = encrypt_user_password(&password, &from, &authenticator).unwrap();
             let rekeyed = rekey_user_password(&hidden, &from, &to, &authenticator).unwrap();
@@ -322,8 +324,9 @@ mod tests {
     fn user_password_length_limits() {
         let secret: [u8; 16] = rand::random();
         let authenticator: [u8; 16] = rand::random();
-        assert!(encrypt_user_password([b'a'; 128], &secret, &authenticator).is_ok());
-        assert!(encrypt_user_password([b'a'; 129], &secret, &authenticator).is_err());
+        let password: [u8; 129] = rand::random();
+        assert!(encrypt_user_password(&password[..128], &secret, &authenticator).is_ok());
+        assert!(encrypt_user_password(password, &secret, &authenticator).is_err());
         for len in [0, 1, 15, 17, 127, 129, 144, 240] {
             let value = vec![0u8; len];
             assert!(
@@ -349,11 +352,15 @@ mod tests {
 
     #[test]
     fn test_password_encryption_decryption() {
-        let password = "mysecretpassword";
+        use rand::RngExt;
+        // Exactly one block, so without padding.
+        let password: String = (0..16)
+            .map(|_| char::from(rand::rng().random_range(b'!'..=b'~')))
+            .collect();
         let secret = b"sharedsecret";
         let authenticator = [1u8; 16];
 
-        let encrypted = encrypt_user_password(password, secret, &authenticator).unwrap();
+        let encrypted = encrypt_user_password(&password, secret, &authenticator).unwrap();
         let decrypted = decrypt_user_password(&encrypted, secret, &authenticator).unwrap();
 
         assert!(
@@ -416,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_password_encryption_empty() {
-        let password = "";
+        let password = String::new();
         let secret = b"sharedsecret";
         let authenticator = [1u8; 16];
 

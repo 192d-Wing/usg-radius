@@ -907,7 +907,7 @@ mod tests {
     /// Both functions take the same realm out of a User-Name.
     #[test]
     fn extract_and_strip_realm_agree() {
-        for (username, realm, user) in [
+        for (case, (username, realm, user)) in [
             ("DOM\\user@", Some("DOM"), "user@"),
             ("DOM\\user@example.com", Some("example.com"), "DOM\\user"),
             ("user@", None, "user@"),
@@ -916,9 +916,15 @@ mod tests {
             ("@example.com", Some("example.com"), ""),
             ("DOM\\", Some("DOM"), ""),
             ("", None, ""),
-        ] {
-            assert_eq!(extract_realm(username).as_deref(), realm, "{username}");
-            assert_eq!(strip_realm(username), user, "{username}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                extract_realm(username).as_deref() == realm,
+                "realm, case {case}"
+            );
+            assert!(strip_realm(username) == user, "user part, case {case}");
         }
     }
 

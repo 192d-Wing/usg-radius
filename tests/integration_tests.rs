@@ -22,11 +22,26 @@ use radius_server::{
     Effect, PolicyConfig, PolicySet, RadiusServer, ReplyAttribute, Rule, ServerConfig,
     SimpleAccountingHandler, SimpleAuthHandler,
 };
+use rand::RngExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 use tokio::time::sleep;
+
+/// A password of `len` printable characters, new on every call.
+fn random_password(len: usize) -> String {
+    (0..len)
+        .map(|_| char::from(rand::rng().random_range(b'a'..=b'z')))
+        .collect()
+}
+
+/// A PIN of four digits, new on every call.
+fn random_pin() -> String {
+    (0..4)
+        .map(|_| char::from(rand::rng().random_range(b'0'..=b'9')))
+        .collect()
+}
 
 /// Test helper to create a RADIUS Access-Request packet with PAP
 fn create_access_request(username: &str, password: &str, secret: &[u8], identifier: u8) -> Packet {
@@ -588,6 +603,8 @@ async fn test_nas_identifier_validation() {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    let password = random_password(8);
+
     // Create config with NAS-Identifier requirement
     let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
     write!(
@@ -607,7 +624,7 @@ async fn test_nas_identifier_validation() {
         "users": [
             {{
                 "username": "testuser",
-                "password": "testpass"
+                "password": "{password}"
             }}
         ]
     }}"#
@@ -619,7 +636,7 @@ async fn test_nas_identifier_validation() {
     config.accounting_port = AccountingPort::Dedicated(0); // ephemeral accounting socket
 
     let mut handler = SimpleAuthHandler::new();
-    handler.add_user("testuser", "testpass");
+    handler.add_user("testuser", password.as_str());
 
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
         .expect("Failed to create server config");
@@ -641,7 +658,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd1 = encrypt_user_password("testpass", b"testing123", &req_auth1).unwrap();
+    let encrypted_pwd1 = encrypt_user_password(&password, b"testing123", &req_auth1).unwrap();
     packet1.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd1)
             .expect("Failed to create User-Password attribute"),
@@ -665,7 +682,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd2 = encrypt_user_password("testpass", b"testing123", &req_auth2).unwrap();
+    let encrypted_pwd2 = encrypt_user_password(&password, b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd2)
             .expect("Failed to create User-Password attribute"),
@@ -693,7 +710,7 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd3 = encrypt_user_password("testpass", b"testing123", &req_auth3).unwrap();
+    let encrypted_pwd3 = encrypt_user_password(&password, b"testing123", &req_auth3).unwrap();
     packet3.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd3)
             .expect("Failed to create User-Password attribute"),
@@ -1061,7 +1078,7 @@ impl ChallengeAuthHandler {
     fn new() -> Self {
         ChallengeAuthHandler {
             users: std::collections::HashMap::new(),
-            pin: "1234".to_string(),
+            pin: random_pin(),
         }
     }
 
@@ -1127,7 +1144,9 @@ async fn test_access_challenge() {
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
-    handler.add_user("challengeuser", "password");
+    let password = random_password(8);
+    handler.add_user("challengeuser", password.as_str());
+    let pin = handler.pin.clone();
 
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
         .expect("Failed to create server config");
@@ -1143,7 +1162,7 @@ async fn test_access_challenge() {
     sleep(Duration::from_millis(500)).await;
 
     // First request - should get Access-Challenge
-    let packet1 = create_access_request("challengeuser", "password", b"testing123", 1);
+    let packet1 = create_access_request("challengeuser", &password, b"testing123", 1);
     let response1 = send_radius_request(&packet1, server_addr)
         .await
         .expect("Failed to send first request");
@@ -1173,7 +1192,7 @@ async fn test_access_challenge() {
     );
 
     // Add encrypted PIN as User-Password
-    let encrypted_pin = encrypt_user_password("1234", b"testing123", &req_auth2).unwrap();
+    let encrypted_pin = encrypt_user_password(&pin, b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1213,7 +1232,11 @@ async fn test_access_challenge_wrong_pin() {
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
-    handler.add_user("challengeuser", "password");
+    let password = random_password(8);
+    handler.add_user("challengeuser", password.as_str());
+    let wrong_pin = std::iter::repeat_with(random_pin)
+        .find(|pin| *pin != handler.pin)
+        .unwrap();
 
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
         .expect("Failed to create server config");
@@ -1229,7 +1252,7 @@ async fn test_access_challenge_wrong_pin() {
     sleep(Duration::from_millis(500)).await;
 
     // First request - should get Access-Challenge
-    let packet1 = create_access_request("challengeuser", "password", b"testing123", 1);
+    let packet1 = create_access_request("challengeuser", &password, b"testing123", 1);
     let response1 = send_radius_request(&packet1, server_addr)
         .await
         .expect("Failed to send first request");
@@ -1251,7 +1274,7 @@ async fn test_access_challenge_wrong_pin() {
     );
 
     // Add wrong PIN
-    let encrypted_pin = encrypt_user_password("9999", b"testing123", &req_auth2).unwrap();
+    let encrypted_pin = encrypt_user_password(&wrong_pin, b"testing123", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1601,7 +1624,8 @@ async fn test_message_authenticator_valid() {
     config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
-    handler.add_user("testuser", "testpass");
+    let password = random_password(8);
+    handler.add_user("testuser", password.as_str());
 
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
         .expect("Failed to create server config");
@@ -1628,7 +1652,7 @@ async fn test_message_authenticator_valid() {
     );
 
     // Add encrypted User-Password
-    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth).unwrap();
+    let encrypted_pwd = encrypt_user_password(&password, secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),
@@ -1688,7 +1712,8 @@ async fn test_message_authenticator_invalid() {
     config.secret = "testing123".into();
 
     let mut handler = SimpleAuthHandler::new();
-    handler.add_user("testuser", "testpass");
+    let password = random_password(8);
+    handler.add_user("testuser", password.as_str());
 
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
         .expect("Failed to create server config");
@@ -1715,7 +1740,7 @@ async fn test_message_authenticator_invalid() {
     );
 
     // Add encrypted User-Password
-    let encrypted_pwd = encrypt_user_password("testpass", secret, &req_auth).unwrap();
+    let encrypted_pwd = encrypt_user_password(&password, secret, &req_auth).unwrap();
     packet.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd)
             .expect("Failed to create User-Password attribute"),
