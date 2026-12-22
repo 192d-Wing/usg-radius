@@ -39,7 +39,7 @@ live() {
     cargo test "$@" -- --ignored --test-threads=1 "$filter" 2>&1 | tee "$log"
     passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; 0 failed;.*/\1/p' "$log")
     rm -f "$log"
-    if [ "$passed" != "$expected" ]; then
+    if [[ "$passed" != "$expected" ]]; then
         echo "error: $filter: expected $expected tests to pass, got '${passed:-none}'" >&2
         exit 1
     fi
