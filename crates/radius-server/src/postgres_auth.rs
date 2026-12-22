@@ -45,11 +45,15 @@ use crate::backend_attributes::encode_backend_attributes;
 use crate::ldap_auth::LogEscaped;
 use crate::pg_transport::{self, LegacyDbUrl, PgConnectError, PgConnectionConfig, PgTransportPool};
 use crate::server::{AttributeLookupError, AuthHandler};
+use argon2::password_hash::{Error as PhcError, PasswordHash, errors::InvalidValue};
+use aws_lc_rs::pbkdf2;
 use dashmap::DashMap;
 use radius_proto::attributes::Attribute;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::cmp::Ordering;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -555,22 +559,42 @@ impl PostgresAuthHandler {
 /// is a wrong password; `Err` is an unusable or refused verifier. Neither the
 /// hash nor the password is ever part of an error.
 pub(crate) fn verify_pbkdf2_sha512(password: &str, hash: &str) -> Result<bool, PostgresError> {
-    use pbkdf2::password_hash::{Error as PhcError, PasswordHash, PasswordVerifier};
-
     let parsed = PasswordHash::new(hash).map_err(|e| {
         PostgresError::PasswordVerification(format!("Invalid PBKDF2 hash format: {e}"))
     })?;
-    check_pbkdf2_phc(&parsed)?;
-    // The pbkdf2 crate decodes the PHC salt from B64 and compares the
-    // derived key with the stored one in constant time (password-hash
-    // `Output`); tests/vectors/pbkdf2_sha512_phc_vectors.py pins both.
-    match pbkdf2::Pbkdf2.verify_password(password.as_bytes(), &parsed) {
-        Ok(()) => Ok(true),
-        Err(PhcError::Password) => Ok(false),
-        Err(e) => Err(PostgresError::PasswordVerification(format!(
-            "PBKDF2 verification error: {e}"
-        ))),
-    }
+    let verifier = check_pbkdf2_phc(&parsed)?;
+    // The derivation uses exactly the inputs the policy checked: the
+    // iteration count, the salt as the octets its B64 text decodes to, and
+    // the stored key, whose length is the validated `l`.
+    // tests/vectors/pbkdf2_sha512_phc_vectors.py pins all three.
+    Ok(pbkdf2_sha512_matches(
+        verifier.iterations,
+        verifier.salt(),
+        password.as_bytes(),
+        verifier.key,
+    ))
+}
+
+/// PBKDF2-HMAC-SHA-512 (RFC 8018 §5.2, NIST SP 800-132) of `password` and
+/// `salt` with `iterations`, `stored_key.len()` octets long, compared with
+/// `stored_key` in constant time. This is the single aws-lc call site: AWS-LC
+/// `PKCS5_PBKDF2_HMAC` derives into a buffer aws-lc-rs zeroizes, and
+/// `CRYPTO_memcmp` compares. `verify` reports a mismatch and an internal
+/// AWS-LC failure alike; both are `false`, a Reject (fail closed).
+fn pbkdf2_sha512_matches(
+    iterations: NonZeroU32,
+    salt: &[u8],
+    password: &[u8],
+    stored_key: &[u8],
+) -> bool {
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA512,
+        iterations,
+        salt,
+        password,
+        stored_key,
+    )
+    .is_ok()
 }
 
 /// [`verify_pbkdf2_sha512`], but a verifier that is refused or unusable
@@ -590,6 +614,41 @@ fn pbkdf2_concurrency() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
+/// The inputs of one PBKDF2 derivation, validated by [`check_pbkdf2_phc`].
+/// It borrows the stored key and keeps no copy; its `Debug` prints the
+/// iteration count and lengths only.
+pub(crate) struct Pbkdf2Verifier<'h> {
+    pub(crate) iterations: NonZeroU32,
+    /// The decoded salt: B64 text of at most 64 characters is at most 48
+    /// octets (pbkdf2 0.12.2 decodes into the same 64-octet buffer).
+    salt_buf: [u8; 64],
+    salt_len: usize,
+    /// The stored derived key, borrowed from the parsed PHC string.
+    key: &'h [u8],
+}
+
+impl Pbkdf2Verifier<'_> {
+    fn salt(&self) -> &[u8] {
+        self.salt_buf.get(..self.salt_len).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for Pbkdf2Verifier<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pbkdf2Verifier")
+            .field("iterations", &self.iterations)
+            .field("salt_len", &self.salt_len)
+            .field("key_len", &self.key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `i` when absent: pbkdf2 0.12.2 `Params::RECOMMENDED_ROUNDS`.
+const PBKDF2_DEFAULT_ITERATIONS: u32 = 600_000;
+
+/// `l` when absent: pbkdf2 0.12.2 `Params::default().output_length`.
+const PBKDF2_DEFAULT_OUTPUT_OCTETS: usize = 32;
+
 /// Refuse every PHC string except `pbkdf2-sha512` that has all of:
 ///
 /// - [`PBKDF2_MIN_ITERATIONS`] ≤ `i` ≤ [`PBKDF2_MAX_ITERATIONS`];
@@ -600,47 +659,113 @@ fn pbkdf2_concurrency() -> usize {
 /// security parameter, and §5.3 sets the key-length minimum. SHA-1 and
 /// SHA-256 are not CNSA 2.0. The check runs before any key derivation, so a
 /// weaker or unbounded verifier is never evaluated.
-pub(crate) fn check_pbkdf2_phc(
-    hash: &pbkdf2::password_hash::PasswordHash<'_>,
-) -> Result<(), PostgresError> {
+///
+/// The parameters are read as pbkdf2 0.12.2 `Params::try_from` read them
+/// (`i` defaults to 600000, `l` to 32; a version field or any other
+/// parameter name is refused; `l` must equal the stored key length), with
+/// two stricter rules: a repeated `i` or `l` is refused rather than
+/// resolved to the last value, and a verifier without `l` whose key is not
+/// 32 octets is refused rather than left to never match.
+///
+/// Returns the validated inputs, so the derivation uses exactly what was
+/// checked.
+pub(crate) fn check_pbkdf2_phc<'h>(
+    hash: &'h PasswordHash<'_>,
+) -> Result<Pbkdf2Verifier<'h>, PostgresError> {
     let refuse = |msg: String| Err(PostgresError::PasswordVerification(msg));
     if hash.algorithm.as_str() != PBKDF2_PHC_ID {
         return refuse(
             "stored verifier is not PBKDF2-HMAC-SHA-512 (PHC id pbkdf2-sha512)".to_string(),
         );
     }
-    let params = pbkdf2::Params::try_from(hash).map_err(|e| {
+    let invalid_params = |e: PhcError| {
         PostgresError::PasswordVerification(format!("Invalid PBKDF2 parameters: {e}"))
-    })?;
-    if params.rounds < PBKDF2_MIN_ITERATIONS {
+    };
+    if hash.version.is_some() {
+        return Err(invalid_params(PhcError::Version));
+    }
+    let mut rounds: Option<u32> = None;
+    let mut output_length: Option<usize> = None;
+    for (ident, value) in hash.params.iter() {
+        match ident.as_str() {
+            "i" => {
+                if rounds.is_some() {
+                    return Err(invalid_params(PhcError::ParamNameDuplicated));
+                }
+                rounds = Some(value.decimal().map_err(invalid_params)?);
+            }
+            "l" => {
+                if output_length.is_some() {
+                    return Err(invalid_params(PhcError::ParamNameDuplicated));
+                }
+                let l = value.decimal().map_err(invalid_params)?;
+                output_length = Some(
+                    usize::try_from(l)
+                        .map_err(|_| invalid_params(InvalidValue::Malformed.param_error()))?,
+                );
+            }
+            _ => return Err(invalid_params(PhcError::ParamNameInvalid)),
+        }
+    }
+    let key = hash
+        .hash
+        .as_ref()
+        .map_or(&[][..], |output| output.as_bytes());
+    match output_length {
+        // An absent key is refused by the key-length rule below.
+        Some(len) if !key.is_empty() => match key.len().cmp(&len) {
+            Ordering::Less => return Err(invalid_params(InvalidValue::TooShort.param_error())),
+            Ordering::Greater => return Err(invalid_params(InvalidValue::TooLong.param_error())),
+            Ordering::Equal => {}
+        },
+        // `verify` derives as many octets as the stored key has, so a
+        // missing `l` must not become "the stored length": pbkdf2 0.12.2
+        // derived 32 octets here, which never equal a longer key.
+        None if !key.is_empty() && key.len() != PBKDF2_DEFAULT_OUTPUT_OCTETS => {
+            return refuse(
+                "stored verifier has no l parameter and a derived key other than 32 octets"
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    let rounds = rounds.unwrap_or(PBKDF2_DEFAULT_ITERATIONS);
+    if rounds < PBKDF2_MIN_ITERATIONS {
         return refuse(format!(
             "stored verifier has fewer than {PBKDF2_MIN_ITERATIONS} PBKDF2 iterations"
         ));
     }
-    if params.rounds > PBKDF2_MAX_ITERATIONS {
+    if rounds > PBKDF2_MAX_ITERATIONS {
         return refuse(format!(
             "stored verifier has more than {PBKDF2_MAX_ITERATIONS} PBKDF2 iterations"
         ));
     }
+    let Some(iterations) = NonZeroU32::new(rounds) else {
+        return refuse("stored verifier has zero PBKDF2 iterations".to_string());
+    };
     // The B64 salt text is at most 64 characters, which is 48 octets.
     let mut salt_buf = [0u8; 64];
-    let salt_octets = hash
+    let salt_len = hash
         .salt
         .as_ref()
         .and_then(|salt| salt.decode_b64(&mut salt_buf).ok())
         .map_or(0, <[u8]>::len);
-    if salt_octets < PBKDF2_MIN_SALT_OCTETS {
+    if salt_len < PBKDF2_MIN_SALT_OCTETS {
         return refuse(format!(
             "stored verifier has a salt shorter than {PBKDF2_MIN_SALT_OCTETS} octets"
         ));
     }
-    let output_octets = hash.hash.as_ref().map_or(0, |output| output.len());
-    if output_octets < PBKDF2_MIN_OUTPUT_OCTETS {
+    if key.len() < PBKDF2_MIN_OUTPUT_OCTETS {
         return refuse(format!(
             "stored verifier has a derived key shorter than {PBKDF2_MIN_OUTPUT_OCTETS} octets"
         ));
     }
-    Ok(())
+    Ok(Pbkdf2Verifier {
+        iterations,
+        salt_buf,
+        salt_len,
+        key,
+    })
 }
 
 /// Turn `attributes_query` rows into RADIUS attributes, each encoded by its
@@ -1055,7 +1180,7 @@ mod tests {
     /// contains the stored hash.
     #[test]
     fn pbkdf2_phc_policy() {
-        use pbkdf2::password_hash::PasswordHash;
+        use argon2::password_hash::PasswordHash;
 
         let tail = "$AAECAwQFBgcICQoLDA0ODw$7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLq53BgwdtReoqB0TW+8N9QBrBJ02onscZkYpYbwsxDAtw";
         let hash_b64 = tail.rsplit('$').next().unwrap();
@@ -1072,6 +1197,20 @@ mod tests {
             let parsed = PasswordHash::new(&phc).unwrap();
             let result = check_pbkdf2_phc(&parsed);
             assert_eq!(result.is_ok(), accepted, "{id_params}");
+            if let Ok(verifier) = &result {
+                // The validated inputs' Debug shows lengths, not the key.
+                let shown = format!("{verifier:?}");
+                let key = parsed.hash.unwrap();
+                let key_hex = hex::encode(key.as_bytes());
+                assert!(
+                    !shown.contains(hash_b64) && !shown.contains(&key_hex),
+                    "verifier Debug must not show the stored key"
+                );
+                assert!(
+                    shown.contains("key_len: 64"),
+                    "verifier Debug shows the key length"
+                );
+            }
             if let Err(e) = result {
                 assert!(
                     !e.to_string().contains(hash_b64),
@@ -1204,7 +1343,7 @@ mod tests {
         ] {
             let e = match verify_pbkdf2_sha512(&password, phc) {
                 Err(e) => e,
-                Ok(v) => panic!("weak verifier evaluated (result {v})"),
+                Ok(_) => panic!("weak verifier evaluated"),
             };
             assert!(
                 matches!(e, PostgresError::PasswordVerification(_)),
@@ -1236,13 +1375,13 @@ mod tests {
     }
 
     /// Parameter-level boundaries, checked without derivation: `i` absent
-    /// means the pbkdf2 crate default (600000), which is also what the
+    /// means the pbkdf2 0.12.2 default (600000), which is also what the
     /// derivation would use; the ceiling is inclusive. Refused: `i=0`, `i`
     /// above the ceiling (CRYPTO-002: never evaluated), a version field, an
     /// unknown parameter and the SHA-1 `pbkdf2` id.
     #[test]
     fn qa_pbkdf2_phc_parameter_boundaries() {
-        use pbkdf2::password_hash::PasswordHash;
+        use argon2::password_hash::PasswordHash;
 
         let tail = "$AAECAwQFBgcICQoLDA0ODw$7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLq53BgwdtReoqB0TW+8N9QBrBJ02onscZkYpYbwsxDAtw";
         for (head, accepted) in [
@@ -1277,12 +1416,11 @@ mod tests {
     /// costs a full derivation, and it matches no password (CWE-208).
     #[test]
     fn dummy_verifier_is_policy_conformant_and_matches_nothing() {
-        use pbkdf2::password_hash::PasswordHash;
+        use argon2::password_hash::PasswordHash;
 
         let parsed = PasswordHash::new(DUMMY_PBKDF2_PHC).unwrap();
-        check_pbkdf2_phc(&parsed).unwrap();
         assert_eq!(
-            pbkdf2::Params::try_from(&parsed).unwrap().rounds,
+            check_pbkdf2_phc(&parsed).unwrap().iterations.get(),
             PBKDF2_MIN_ITERATIONS
         );
         for password in [sentinel_password(), kat_password(KAT_ASCII_PASSWORD)] {
@@ -1358,6 +1496,557 @@ mod tests {
             verify_pbkdf2_sha512_equalized(&pw, KAT_ASCII_PHC),
             Ok(true)
         ));
+    }
+
+    // More producer output (tests/vectors/pbkdf2_sha512_phc_vectors.py):
+    // the empty password at i=210000, l=64, and a verifier with no
+    // parameter field (the reader's defaults, i=600000 and l=32).
+    const KAT_EMPTY_PASSWORD: &[u8] = &[];
+    const KAT_EMPTY_PHC: &str = "$pbkdf2-sha512$i=210000,l=64$AAECAwQFBgcICQoLDA0ODw$RhUCdwrKe8bd0NzBrbIO57ah/gRqb8dy7xk4jTAXnfcazdojgovDDb+XU0rMz+HD07quUdHUmf2KH+DYzQe7tg";
+    const DEFAULTS_PHC: &str =
+        "$pbkdf2-sha512$AAECAwQFBgcICQoLDA0ODw$XsxyYtvyTPx2MH4BcOG1Cx+u00wp4/VPxgAr0tci16E";
+
+    /// How `verify_pbkdf2_sha512` classifies a verifier for a password.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PhcClass {
+        /// `Ok(true)`.
+        Match,
+        /// `Ok(false)`.
+        NoMatch,
+        /// `Err`: refused or unusable, before any derivation.
+        Refused,
+        /// Not derived (the derivation would be slow): parse and
+        /// `check_pbkdf2_phc` admit the verifier.
+        Admitted,
+    }
+
+    /// The edge-case table of plan §4, pinned against pbkdf2 0.12.2 +
+    /// password-hash 0.5.0 semantics. Every row uses the correct password
+    /// for the key (the ASCII KAT key, cut where a row needs a shorter
+    /// one), so only the format and the policy decide. Rows marked
+    /// "stricter" differ from pbkdf2 0.12.2 on purpose.
+    #[test]
+    fn qa_pbkdf2_phc_edge_semantics() {
+        use PhcClass::{Admitted, Match, NoMatch, Refused};
+
+        const SALT: &str = "AAECAwQFBgcICQoLDA0ODw";
+        const KEY64: &str = "7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLq53BgwdtReoqB0TW+8N9QBrBJ02onscZkYpYbwsxDAtw";
+        const KEY33: &str = "7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLq5";
+        const KEY32: &str = "7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLo";
+        const KEY10: &str = "7W0WsPzhoqS3RA";
+        const KEY9: &str = "7W0WsPzhoqS3";
+        const KEY65: &str = "7W0WsPzhoqS3ROIv462vdHARHaFX07XRN97XAeXMGLq53BgwdtReoqB0TW+8N9QBrBJ02onscZkYpYbwsxDAtwA";
+        let phc = |head: &str, salt: &str, key: &str| format!("{head}${salt}${key}");
+        let p = |head: &str| phc(head, SALT, KEY64);
+
+        let rows: Vec<(&str, String, PhcClass)> = vec![
+            // 1, 2, 18: no params field: i=600000, l=32, 32-octet key.
+            ("1/2/18 defaults", DEFAULTS_PHC.to_string(), Match),
+            ("1 i absent", p("$pbkdf2-sha512$l=64"), Admitted),
+            // 2: l absent, 32-octet key.
+            (
+                "2 l absent, key 32",
+                phc("$pbkdf2-sha512$i=210000", SALT, KEY32),
+                Match,
+            ),
+            // 3: l absent, key other than 32 octets. stricter than pbkdf2
+            // 0.12.2: was Ok(false) (it derived 32 octets, which never
+            // equal a longer stored key).
+            ("3 l absent, key 64", p("$pbkdf2-sha512$i=210000"), Refused),
+            (
+                "3 l absent, key 33",
+                phc("$pbkdf2-sha512$i=210000", SALT, KEY33),
+                Refused,
+            ),
+            // 18 (via 3): no params field and a 64-octet key; was admitted
+            // (and then could never match).
+            ("18 no params, key 64", p("$pbkdf2-sha512"), Refused),
+            // 4: l present and not the stored length.
+            ("4 l short", p("$pbkdf2-sha512$i=210000,l=63"), Refused),
+            ("4 l long", p("$pbkdf2-sha512$i=210000,l=65"), Refused),
+            // 5: l = key length, below 32.
+            ("5 l=31", POLICY_SHORT_KEY_PHC.to_string(), Refused),
+            (
+                "5 l=10",
+                phc("$pbkdf2-sha512$i=210000,l=10", SALT, KEY10),
+                Refused,
+            ),
+            // 6: stored key below 10 or above 64 octets.
+            (
+                "6 key 9",
+                phc("$pbkdf2-sha512$i=210000,l=9", SALT, KEY9),
+                Refused,
+            ),
+            (
+                "6 key 65",
+                phc("$pbkdf2-sha512$i=210000,l=65", SALT, KEY65),
+                Refused,
+            ),
+            // 7: malformed l.
+            ("7 l=0", p("$pbkdf2-sha512$i=210000,l=0"), Refused),
+            ("7 l=064", p("$pbkdf2-sha512$i=210000,l=064"), Refused),
+            (
+                "7 l=2^32",
+                p("$pbkdf2-sha512$i=210000,l=4294967296"),
+                Refused,
+            ),
+            // 8: a version field.
+            ("8 v=1", p("$pbkdf2-sha512$v=1$i=210000,l=64"), Refused),
+            ("8 v=x", p("$pbkdf2-sha512$v=x$i=210000,l=64"), Refused),
+            // 9: unknown parameters.
+            ("9 x=1", p("$pbkdf2-sha512$i=210000,l=64,x=1"), Refused),
+            (
+                "9 v in params",
+                p("$pbkdf2-sha512$v=1,i=210000,l=64"),
+                Refused,
+            ),
+            ("9 I=", p("$pbkdf2-sha512$I=210000,l=64"), Refused),
+            // 10: a repeated parameter, last value valid; stricter than
+            // pbkdf2 0.12.2: was evaluated at the last value.
+            (
+                "10 i repeated",
+                p("$pbkdf2-sha512$i=1,i=210000,l=64"),
+                Refused,
+            ),
+            (
+                "10 l repeated",
+                p("$pbkdf2-sha512$i=210000,l=64,l=64"),
+                Refused,
+            ),
+            // 10: repeated, last value invalid: refused either way.
+            (
+                "10 i repeated, last low",
+                p("$pbkdf2-sha512$i=210000,i=1,l=64"),
+                Refused,
+            ),
+            // 11: other ids.
+            (
+                "11 uppercase id",
+                p("$PBKDF2-SHA512$i=210000,l=64"),
+                Refused,
+            ),
+            ("11 pbkdf2", p("$pbkdf2$i=210000,l=64"), Refused),
+            ("11 pbkdf2-sha1", p("$pbkdf2-sha1$i=210000,l=64"), Refused),
+            ("11 pbkdf2-sha256", POLICY_SHA256_PHC.to_string(), Refused),
+            ("11 argon2id", p("$argon2id$v=19$m=65536,t=3,p=4"), Refused),
+            // 12: iteration count outside the window or malformed.
+            ("12 i=0", p("$pbkdf2-sha512$i=0,l=64"), Refused),
+            ("12 i=209999", POLICY_BELOW_FLOOR_PHC.to_string(), Refused),
+            (
+                "12 i=10000001",
+                p("$pbkdf2-sha512$i=10000001,l=64"),
+                Refused,
+            ),
+            ("12 i=0210000", p("$pbkdf2-sha512$i=0210000,l=64"), Refused),
+            ("12 i=2^32", p("$pbkdf2-sha512$i=4294967296,l=64"), Refused),
+            ("12 i=21000a", p("$pbkdf2-sha512$i=21000a,l=64"), Refused),
+            (
+                "12 i=10000000",
+                p("$pbkdf2-sha512$i=10000000,l=64"),
+                Admitted,
+            ),
+            // 13: salt text that does not decode.
+            (
+                "13 salt '.'",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=64",
+                    "AAECAwQFBgcICQoLDA0O.w",
+                    KEY64,
+                ),
+                Refused,
+            ),
+            (
+                "13 salt '-'",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=64",
+                    "AAECAwQFBgcICQoLDA0O-w",
+                    KEY64,
+                ),
+                Refused,
+            ),
+            (
+                "13 salt len 1 mod 4",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=64",
+                    "AAECAwQFBgcICQoLDA0ODwAAA",
+                    KEY64,
+                ),
+                Refused,
+            ),
+            (
+                "13 salt non-canonical",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=64",
+                    "AAECAwQFBgcICQoLDA0ODx",
+                    KEY64,
+                ),
+                Refused,
+            ),
+            // 14: salt text too short or too long, or empty.
+            (
+                "14 salt 3 chars",
+                phc("$pbkdf2-sha512$i=210000,l=64", "AAE", KEY64),
+                Refused,
+            ),
+            (
+                "14 salt 65 chars",
+                phc("$pbkdf2-sha512$i=210000,l=64", &"A".repeat(65), KEY64),
+                Refused,
+            ),
+            (
+                "14 salt empty",
+                phc("$pbkdf2-sha512$i=210000,l=64", "", KEY64),
+                Refused,
+            ),
+            // 15: salt below 16 octets.
+            ("15 salt 15", POLICY_SHORT_SALT_PHC.to_string(), Refused),
+            // 16: key B64 errors.
+            (
+                "16 key padded",
+                phc("$pbkdf2-sha512$i=210000,l=32", SALT, &[KEY32, "="].concat()),
+                Refused,
+            ),
+            (
+                "16 key bad char",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=32",
+                    SALT,
+                    &[&KEY32[..42], "*"].concat(),
+                ),
+                Refused,
+            ),
+            (
+                "16 key non-canonical",
+                phc(
+                    "$pbkdf2-sha512$i=210000,l=32",
+                    SALT,
+                    &[&KEY32[..42], "p"].concat(),
+                ),
+                Refused,
+            ),
+            // 17: salt or key absent.
+            (
+                "17 salt and key absent",
+                "$pbkdf2-sha512$i=210000,l=64".to_string(),
+                Refused,
+            ),
+            (
+                "17 key absent",
+                ["$pbkdf2-sha512$i=210000,l=64$", SALT].concat(),
+                Refused,
+            ),
+            // 19: trailing field, leading text, empty.
+            ("19 trailing field", [KAT_ASCII_PHC, "$x"].concat(), Refused),
+            ("19 leading text", ["x", KAT_ASCII_PHC].concat(), Refused),
+            ("19 empty", String::new(), Refused),
+            // Control: the KAT itself.
+            ("control KAT", KAT_ASCII_PHC.to_string(), Match),
+        ];
+
+        let password = kat_password(KAT_ASCII_PASSWORD);
+        for (label, verifier, expected) in &rows {
+            let class = if *expected == Admitted {
+                let admitted = argon2::password_hash::PasswordHash::new(verifier)
+                    .map(|parsed| check_pbkdf2_phc(&parsed).is_ok())
+                    .unwrap_or(false);
+                if admitted { Admitted } else { Refused }
+            } else {
+                match verify_pbkdf2_sha512(&password, verifier) {
+                    Ok(true) => Match,
+                    Ok(false) => NoMatch,
+                    Err(_) => Refused,
+                }
+            };
+            assert_eq!(class, *expected, "row {label}");
+        }
+
+        // 20: the empty password verifies against its own verifier only.
+        assert!(matches!(
+            verify_pbkdf2_sha512(&kat_password(KAT_EMPTY_PASSWORD), KAT_EMPTY_PHC),
+            Ok(true)
+        ));
+        assert!(matches!(
+            verify_pbkdf2_sha512(&password, KAT_EMPTY_PHC),
+            Ok(false)
+        ));
+        assert!(matches!(
+            verify_pbkdf2_sha512(&kat_password(KAT_EMPTY_PASSWORD), KAT_ASCII_PHC),
+            Ok(false)
+        ));
+    }
+
+    /// Published PBKDF2-HMAC-SHA-512 vectors: the RFC 6070 inputs with PRF
+    /// HMAC-SHA-512, as in CPython `Lib/test/test_hashlib.py`
+    /// (`pbkdf2_test_vectors` x `pbkdf2_results["sha512"]`). They run through
+    /// `pbkdf2_sha512_matches`, the aws-lc call site production uses; the
+    /// inputs (4-octet salt, c = 1) are below policy, so
+    /// `verify_pbkdf2_sha512` would rightly refuse them. Distinct salt and
+    /// password pin the argument order.
+    #[test]
+    fn pbkdf2_sha512_published_vectors() {
+        // (P hex, S hex, c, DK hex)
+        const VECTORS: &[(&str, &str, u32, &str)] = &[
+            (
+                "70617373776f7264",
+                "73616c74",
+                1,
+                "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252\
+                 c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+            ),
+            (
+                "70617373776f7264",
+                "73616c74",
+                4096,
+                "d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5\
+                 143f30602641b3d55cd335988cb36b84376060ecd532e039b742a239434af2d5",
+            ),
+            (
+                "70617373776f726450415353574f524470617373776f7264",
+                "73616c7453414c5473616c7453414c5473616c7453414c5473616c7453414c5473616c74",
+                4096,
+                "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71\
+                 115b59f9e60cd9532fa33e0f75aefe30225c583a186cd82bd4daea9724a3d3b8",
+            ),
+            (
+                "7061737300776f7264",
+                "7361006c74",
+                4096,
+                "9d9e9c4cd21fe4be24d5b8244c759665",
+            ),
+            (
+                "70617373776f7264",
+                "73616c7473616c7473616c7473616c74",
+                4096,
+                "7dc69993c22ab444a13574b9d71b2cafc54e68914d9ddfd00ed5c23545b854d5\
+                 e0e68b7f5614eef5df9087573bab8360b20267791ed7a77669005fd94b5731e2",
+            ),
+        ];
+        let octets = |h: &str| hex::decode(h).unwrap();
+        for (row, (p_hex, s_hex, c, dk_hex)) in VECTORS.iter().enumerate() {
+            let p = octets(p_hex);
+            let s = octets(s_hex);
+            let dk = octets(dk_hex);
+            let c = NonZeroU32::new(*c).unwrap();
+            assert!(pbkdf2_sha512_matches(c, &s, &p, &dk), "row {row}");
+            let mut flipped = dk.clone();
+            *flipped.last_mut().unwrap() ^= 0x01;
+            assert!(
+                !pbkdf2_sha512_matches(c, &s, &p, &flipped),
+                "row {row}: DK flipped"
+            );
+            assert!(
+                !pbkdf2_sha512_matches(c, &p, &s, &dk),
+                "row {row}: P and S swapped"
+            );
+            if let Some(fewer) = NonZeroU32::new(c.get() - 1) {
+                assert!(
+                    !pbkdf2_sha512_matches(fewer, &s, &p, &dk),
+                    "row {row}: c - 1"
+                );
+            }
+        }
+        // Row 0 byte for byte, so a failure shows the derived octets.
+        let (p_hex, s_hex, c, dk_hex) = VECTORS[0];
+        let mut out = [0u8; 64];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA512,
+            NonZeroU32::new(c).unwrap(),
+            &octets(s_hex),
+            &octets(p_hex),
+            &mut out,
+        );
+        assert_eq!(hex::encode(out), dk_hex, "row 0 DK");
+    }
+
+    // QA vector, two independent producers (Python 3.15 hashlib and
+    // OpenSSL 4.1.1 `openssl kdf ... PBKDF2`, both outside this codebase):
+    // the ASCII KAT password, i=210000, l=64, and the largest salt the PHC
+    // grammar admits, 64 B64 characters = 48 octets 0x40..=0x6f. It pins
+    // the `salt_buf` / `salt_len` slice at its upper bound.
+    const QA_MAX_SALT_PHC: &str = "$pbkdf2-sha512$i=210000,l=64$QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5v$dnzIc3X1nybjTpbNm0NrG4MBJPvG8V+zZrFYbReHvYBF0h360ZtgsBJNhNQ/3I8ziMiWBPnXRqOnV1aMwgleuA";
+
+    /// QA boundary: a 48-octet salt (the PHC maximum) is decoded in full
+    /// and fed to aws-lc; one salt octet changed does not verify.
+    #[test]
+    fn qa_max_salt_vector_verifies_on_aws_lc() {
+        use argon2::password_hash::PasswordHash;
+
+        let password = kat_password(KAT_ASCII_PASSWORD);
+        let parsed = PasswordHash::new(QA_MAX_SALT_PHC).unwrap();
+        let verifier = check_pbkdf2_phc(&parsed).unwrap();
+        assert_eq!(verifier.salt().len(), 48, "salt decoded in full");
+        assert_eq!(verifier.salt().first(), Some(&0x40));
+        assert_eq!(verifier.salt().last(), Some(&0x6f));
+        assert!(matches!(
+            verify_pbkdf2_sha512(&password, QA_MAX_SALT_PHC),
+            Ok(true)
+        ));
+        // Last salt character 'v' -> 'w' changes the final decoded octet.
+        let other_salt = QA_MAX_SALT_PHC.replace("bW5v$", "bW5w$");
+        assert!(matches!(
+            verify_pbkdf2_sha512(&password, &other_salt),
+            Ok(false)
+        ));
+        let mut wrong = KAT_ASCII_PASSWORD.to_vec();
+        wrong[17] ^= 0x01;
+        assert!(matches!(
+            verify_pbkdf2_sha512(&kat_password(&wrong), QA_MAX_SALT_PHC),
+            Ok(false)
+        ));
+    }
+
+    /// QA fail-secure: the aws-lc `Unspecified` path is a Reject. An empty
+    /// stored key makes `aws_lc_rs::pbkdf2::verify` return `Unspecified`
+    /// before deriving; `pbkdf2_sha512_matches` must map that to `false`
+    /// for every password (an empty derivation must never "equal" an empty
+    /// key). A PHC with no key never reaches aws-lc and is an `Err`.
+    #[test]
+    fn qa_aws_lc_unspecified_is_reject() {
+        let c = NonZeroU32::new(PBKDF2_MIN_ITERATIONS).unwrap();
+        let salt = [0u8; 16];
+        let ascii = kat_password(KAT_ASCII_PASSWORD);
+        let empty = kat_password(KAT_EMPTY_PASSWORD);
+        for password in [ascii.as_bytes(), empty.as_bytes()] {
+            assert!(!pbkdf2_sha512_matches(c, &salt, password, &[]));
+            assert!(!pbkdf2_sha512_matches(c, &[], password, &[]));
+        }
+        for phc in [
+            "$pbkdf2-sha512$i=210000,l=64$AAECAwQFBgcICQoLDA0ODw",
+            "$pbkdf2-sha512$i=210000$AAECAwQFBgcICQoLDA0ODw",
+            "$pbkdf2-sha512$i=210000,l=64$AAECAwQFBgcICQoLDA0ODw$",
+        ] {
+            for password in [&ascii, &empty] {
+                assert!(
+                    verify_pbkdf2_sha512_equalized(password, phc).is_err(),
+                    "keyless verifier {phc} must be refused"
+                );
+            }
+        }
+    }
+
+    /// QA, the two stricter rows (plan §4 rows 3/18 and 10). Each verifier
+    /// is *correct* for the password under some reading, yet is refused
+    /// (Err, never Ok(true)) before derivation, still costs one decoy
+    /// derivation through the equalized wrapper, and the error carries
+    /// neither the stored key nor the password.
+    #[test]
+    fn qa_stricter_rows_refuse_and_stay_equalized() {
+        let pw = kat_password(KAT_ASCII_PASSWORD);
+        let key_b64 = KAT_ASCII_PHC.rsplit('$').next().unwrap();
+        // Row 3 is load-bearing: reading a missing `l` as "the stored key
+        // length" would derive 64 octets, which DO equal this key (looser
+        // than pbkdf2 0.12.2, which derived 32 and never matched).
+        let parsed = argon2::password_hash::PasswordHash::new(KAT_ASCII_PHC).unwrap();
+        let v = check_pbkdf2_phc(&parsed).unwrap();
+        assert!(pbkdf2_sha512_matches(
+            v.iterations,
+            v.salt(),
+            pw.as_bytes(),
+            v.key
+        ));
+        // pbkdf2 0.12.2 derived 32 octets: a prefix of this key (PBKDF2
+        // output is truncated, not re-derived), so it failed only on the
+        // length difference. The prefix itself verifies as an l=32 key.
+        assert!(pbkdf2_sha512_matches(
+            v.iterations,
+            v.salt(),
+            pw.as_bytes(),
+            v.key.get(..32).unwrap()
+        ));
+
+        let rows = [
+            KAT_ASCII_PHC.replace(",l=64", ""),
+            KAT_ASCII_PHC.replace("$i=210000,l=64", ""),
+            KAT_ASCII_PHC.replace("i=210000", "i=1,i=210000"),
+            KAT_ASCII_PHC.replace("l=64", "l=64,l=64"),
+            KAT_ASCII_PHC.replace("i=210000,l=64", "l=64,i=210000,i=210000"),
+        ];
+        let timed = |f: &dyn Fn()| {
+            let started = Instant::now();
+            f();
+            started.elapsed()
+        };
+        let derivation = (0..2)
+            .map(|_| {
+                timed(&|| {
+                    assert!(matches!(
+                        verify_pbkdf2_sha512(&pw, DUMMY_PBKDF2_PHC),
+                        Ok(false)
+                    ));
+                })
+            })
+            .min()
+            .unwrap();
+        for (row, phc) in rows.iter().enumerate() {
+            let e = match verify_pbkdf2_sha512(&pw, phc) {
+                Err(e) => e,
+                Ok(_) => panic!("stricter row {row} was evaluated"),
+            };
+            for shown in [e.to_string(), format!("{e:?}")] {
+                assert!(!shown.contains(key_b64), "row {row}: key in error");
+                assert!(!shown.contains(&pw), "row {row}: password in error");
+            }
+            let took = timed(&|| {
+                assert!(
+                    verify_pbkdf2_sha512_equalized(&pw, phc).is_err(),
+                    "row {row}"
+                );
+            });
+            assert!(
+                took * 3 >= derivation,
+                "row {row} took {took:?}, a derivation takes {derivation:?}"
+            );
+        }
+    }
+
+    /// QA, CWE-208 on the aws-lc path: the unknown-user decoy
+    /// (`run_pbkdf2(DUMMY_PBKDF2_PHC)`, i.e. the equalized wrapper on the
+    /// decoy itself) and a refused verifier each cost one derivation, the
+    /// same as a wrong password on a real verifier: not less (the
+    /// account-existence oracle) and not two (a refused verifier costs only
+    /// the decoy, never its own derivation plus the decoy).
+    /// Minimum of three runs each; coarse bounds for a loaded CI host.
+    #[test]
+    fn qa_unknown_user_and_refused_cost_one_aws_lc_derivation() {
+        let pw = kat_password(KAT_ASCII_PASSWORD);
+        let mut wrong = KAT_ASCII_PASSWORD.to_vec();
+        wrong[0] ^= 0x01;
+        let wrong = kat_password(&wrong);
+        let min_of_3 = |f: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    f();
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let wrong_password = min_of_3(&|| {
+            assert!(matches!(
+                verify_pbkdf2_sha512_equalized(&wrong, KAT_ASCII_PHC),
+                Ok(false)
+            ));
+        });
+        let unknown_user = min_of_3(&|| {
+            assert!(matches!(
+                verify_pbkdf2_sha512_equalized(&pw, DUMMY_PBKDF2_PHC),
+                Ok(false)
+            ));
+        });
+        let refused = min_of_3(&|| {
+            assert!(verify_pbkdf2_sha512_equalized(&pw, POLICY_SHORT_KEY_PHC).is_err());
+        });
+        for (what, took) in [("unknown user", unknown_user), ("refused", refused)] {
+            assert!(
+                took * 2 >= wrong_password,
+                "{what} took {took:?}, a wrong password {wrong_password:?}"
+            );
+            assert!(
+                took * 10 <= wrong_password * 17,
+                "{what} took {took:?}: more than one derivation ({wrong_password:?})"
+            );
+        }
     }
 
     /// RFC 2865 §5: a string attribute carries at most 253 octets. 253 is

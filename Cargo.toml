@@ -111,7 +111,11 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 bcrypt = "0.19"
 argon2 = "0.5"
-pbkdf2 = { version = "0.12", features = ["simple"] }
+# PBKDF2-HMAC-SHA-512 for PostgreSQL stored passwords (aws_lc_rs::pbkdf2),
+# the same aws-lc-rs as the rustls provider. Default features only: the set
+# rustls already enables, so the default build's feature set is unchanged.
+# Never add `fips` here alone; a FIPS build is a ROADMAP item.
+aws-lc-rs = "1.18.2"
 
 # Development
 hex = "0.4"

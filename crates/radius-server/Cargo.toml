@@ -31,7 +31,9 @@ zeroize.workspace = true
 sqlx.workspace = true
 bcrypt.workspace = true
 argon2.workspace = true
-pbkdf2.workspace = true
+# PBKDF2-HMAC-SHA-512 (postgres_auth); unconditional because postgres_auth
+# compiles without the `tls` feature too.
+aws-lc-rs.workspace = true
 sha2.workspace = true
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

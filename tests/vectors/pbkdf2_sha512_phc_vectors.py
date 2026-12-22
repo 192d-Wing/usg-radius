@@ -41,7 +41,20 @@ VECTORS = [
         bytes.fromhex("70c3a4737377c3b672642de29883"),
         bytes.fromhex("f0e1d2c3b4a5968778695a4b3c2d1e0f"),
     ),
+    # The empty password: PBKDF2 with a zero-length HMAC key (RFC 8018 5.2
+    # allows any octet string as P).
+    (
+        "EMPTY",
+        b"",
+        bytes.fromhex("000102030405060708090a0b0c0d0e0f"),
+    ),
 ]
+
+# A verifier with no parameter field at all: the reader's defaults apply
+# (pbkdf2 0.12 `Params::default()`: i = 600000, l = 32). ASCII password and
+# salt of the first vector.
+DEFAULTS_ITERATIONS = 600000
+DEFAULTS_KEY_LENGTH = 32
 
 
 # Policy vectors: correct verifiers the backend must still REFUSE (the policy
@@ -74,6 +87,14 @@ def policy_phc(phc_id, digest, iterations, key_length, salt_length):
     return "$%s$i=%d,l=%d$%s$%s" % (phc_id, iterations, key_length, b64(salt), b64(key))
 
 
+def defaults_phc():
+    password, salt = VECTORS[0][1], VECTORS[0][2]
+    key = hashlib.pbkdf2_hmac(
+        "sha512", password, salt, DEFAULTS_ITERATIONS, DEFAULTS_KEY_LENGTH
+    )
+    return "$pbkdf2-sha512$%s$%s" % (b64(salt), b64(key))
+
+
 def rust_bytes(data):
     return "&[" + ", ".join("0x%02x" % b for b in data) + "]"
 
@@ -95,6 +116,13 @@ def main():
         else:
             print("POLICY_%s (ASCII password)" % name)
             print("  " + hashed)
+    hashed = defaults_phc()
+    if rust:
+        print('const DEFAULTS_PHC: &str = "%s";' % hashed)
+    else:
+        print("DEFAULTS (ASCII password, no params: i=%d, l=%d)"
+              % (DEFAULTS_ITERATIONS, DEFAULTS_KEY_LENGTH))
+        print("  " + hashed)
 
 
 if __name__ == "__main__":
