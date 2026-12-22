@@ -75,10 +75,21 @@ deploy/
      externally (e.g. `logrotate` with `copytruncate`). With more than one
      replica use `accounting_backend: "postgres"` with an `accounting_database`
      block (`connection.socket_dir` `/run/usg-radius/pg`, `ca_path` under
-     `/etc/radius-backend-ca`, password `${DB_ACCT_PASSWORD}`, a role that owns
-     its schema) and, optionally, `accounting_retention_days`; see
-     `docs/docs/backends/POSTGRES_INTEGRATION.md`. An Accounting-Response is
-     sent only after the record is written.
+     `/etc/radius-backend-ca`, password `${DB_ACCT_PASSWORD}`).
+     These manifests create no database, role or schema, and the server runs no
+     DDL: before the first start a DBA creates the owner, writer and retention
+     roles and applies `crates/radius-server/migrations/accounting/` (order in
+     the header of `grants.sql`; the files are in the source tree of the
+     release, not in the image). `connection.username` is the writer role, which
+     can add records but not erase them (NIST SP 800-53 AU-9). The pod exits at
+     startup if the schema is missing or the role can do more; do not set
+     `allow_privileged_role` to get past that. Nothing is deleted until the
+     owner role sets a retention period and a job in the database runs
+     `radius_accounting_purge()` as the retention role;
+     `accounting_retention_days` is refused. A database whose tables an earlier
+     server created needs `upgrade_single_role.sql` first, with every pod
+     stopped. See `docs/docs/backends/POSTGRES_INTEGRATION.md`. An
+     Accounting-Response is sent only after the record is written.
    - The base runs plain UDP (`"transport": "udp-insecure"`) so it starts
      without certificates. Use RadSec (`"transport": "radsec"`, a certificate
      Secret and a 2083/TCP Service) in production, for accounting too (an

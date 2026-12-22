@@ -167,7 +167,7 @@
     },
     "accounting_database": {
       "type": "object",
-      "description": "PostgreSQL database for accounting storage, read only when accounting_backend is 'postgres' (refused otherwise). The schema is migrated at startup; the role must own its schema. Replaces the removed accounting_database_url key, which is refused at load",
+      "description": "PostgreSQL database for accounting storage, read only when accounting_backend is 'postgres' (refused otherwise). The server never runs DDL: the schema comes from crates/radius-server/migrations/accounting, and the role is checked at startup (it must be able to add records but not change or erase them). Replaces the removed accounting_database_url key, which is refused at load",
       "required": ["connection"],
       "properties": {
         "connection": {
@@ -185,17 +185,14 @@
           "description": "Seconds to wait for a pooled connection, including opening one",
           "default": 30,
           "minimum": 1
+        },
+        "allow_privileged_role": {
+          "type": "boolean",
+          "description": "Start even though the accounting role can change or erase records (superuser, owner, DELETE, TRUNCATE, ...). Not recommended: a compromised server could then erase its accounting trail (NIST SP 800-53 AU-9). Logged as a warning at every start. A missing schema or grant is refused either way",
+          "default": false
         }
       },
       "additionalProperties": false
-    },
-    "accounting_retention_days": {
-      "type": ["integer", "null"],
-      "description": "Accounting retention in days, postgres only (accounting_backend 'postgres'): completed sessions and events older than this are deleted at startup and then hourly. Refused with 'file' and 'memory'; use external rotation for file (for example logrotate with copytruncate). Leave null to keep records indefinitely",
-      "default": null,
-      "minimum": 1,
-      "maximum": 4294967295,
-      "examples": [90, 365]
     },
     "strict_rfc_compliance": {
       "type": "boolean",

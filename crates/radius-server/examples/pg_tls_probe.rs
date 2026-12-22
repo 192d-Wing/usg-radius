@@ -12,7 +12,8 @@
 //!     ssl_groups=…                                      (the server's configured groups)
 //! pg_tls_probe auth …   seeds user `pgprobe`, then PostgresAuthHandler:
 //!     auth_ok=<bool> auth_bad=<bool>
-//! pg_tls_probe acct …   PostgresAccountingHandler::connect, migrate, a query:
+//! pg_tls_probe acct …   PostgresAccountingHandler::connect, verify_store, a query
+//! (`--user` must be the append-only writer role; the probe runs no DDL):
 //!     acct_negotiated version=… suite=… group=…
 //!     acct_ok=true
 //! ```
@@ -165,12 +166,14 @@ async fn acct(target: &Target) -> Result<(), String> {
         connection: target.connection()?,
         max_connections: 2,
         acquire_timeout_secs: 15,
+        allow_privileged_role: false,
     };
     let handler = PostgresAccountingHandler::connect(&config)
         .await
         .map_err(err)?;
     print_negotiated("acct_negotiated", handler.last_negotiated());
-    handler.migrate().await.map_err(err)?;
+    // Ok without the opt-out means the role has no violation.
+    handler.verify_store(false).await.map_err(err)?;
     let active = handler.get_active_sessions_count().await.map_err(err)?;
     println!("acct_active_sessions={active}");
     println!("acct_ok=true");

@@ -293,6 +293,13 @@ pub struct AccountingDatabaseConfig {
     /// (default 30).
     #[serde(default = "default_acct_acquire_timeout")]
     pub acquire_timeout_secs: u64,
+
+    /// Start even though the role can change or erase accounting records
+    /// (default false: such a role is refused at startup, NIST SP 800-53
+    /// AU-9). Logged as a warning at every start. A missing schema or grant
+    /// is refused either way.
+    #[serde(default)]
+    pub allow_privileged_role: bool,
 }
 
 fn default_acct_max_connections() -> u32 {
@@ -577,6 +584,7 @@ pub(crate) fn test_db_config_from_env() -> AccountingDatabaseConfig {
         },
         max_connections: 5,
         acquire_timeout_secs: 10,
+        allow_privileged_role: false,
     }
 }
 
@@ -788,6 +796,7 @@ mod tests {
             connection: tls_config(),
             max_connections: 1,
             acquire_timeout_secs: 1,
+            allow_privileged_role: false,
         };
         assert!(!format!("{acct:?}").contains(&pw));
     }
@@ -808,6 +817,7 @@ mod tests {
             connection: cleartext_config(),
             max_connections: 10,
             acquire_timeout_secs: 30,
+            allow_privileged_role: false,
         };
         assert!(base.validate().is_ok());
         let zero_pool = AccountingDatabaseConfig {
@@ -1103,6 +1113,7 @@ mod tests {
             connection: tls_config(),
             max_connections: 1,
             acquire_timeout_secs: 1,
+            allow_privileged_role: false,
         };
         let msg = acct.validate().unwrap_err().to_string();
         assert!(msg.contains("accounting_database.connection"), "{msg}");

@@ -181,7 +181,7 @@ spec:
         # 5-minute interims. Past it the kubelet evicts the pod and the
         # emptyDir, with its records, goes with it, as on any pod deletion.
         # Ship the file off the pod (sidecar or log agent) and rotate it, or
-        # use the postgres overlay for durable accounting; size the cap to
+        # select accounting_backend "postgres" for durable accounting; size the cap to
         # the shipping interval.
         - name: logs
           emptyDir:

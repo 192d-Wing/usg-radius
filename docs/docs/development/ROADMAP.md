@@ -140,8 +140,11 @@ record that could not be stored gets no response, a log line and a counter,
 while its cache entry is released so the retransmission is processed again;
 over RadSec the connection is closed so the NAS resends on a new one.
 Byte-identical retransmissions get the cached Accounting-Response (SHA-384
-digest). PostgreSQL retention runs at startup and hourly. Interop scenarios
-28c, 29 and 30 (373 checks in all). Limitations are listed under RFC 2866 in
+digest). PostgreSQL records are append-only for the server's role (NIST SP
+800-53 AU-9): the schema comes from versioned SQL files, retention runs in the
+database under a separate role, and the server refuses to start with a role that
+could change or erase records. Interop scenarios
+28c, 29 and 30 (393 checks in all). Limitations are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
@@ -182,11 +185,13 @@ Interop scenarios 3a–3b. Follow-ups:
   `file` requires `accounting_log_path`, `postgres` requires
   `accounting_database`, and a key that is set but not selected is refused, as
   for `auth_backend`
-- [x] `accounting_retention_days` (≥ 1) accepted only with `postgres` and
-  enforced by a task that runs `cleanup_old_data` at startup and hourly
-  (errors logged, the task keeps going; idempotent across replicas); refused
-  with `file` and `memory`, pointing at external rotation. The key used to be
-  silently ignored, so this is a breaking change
+- [x] Retention for PostgreSQL: `radius_accounting_purge()`, run in the database
+  by a separate role with a period the owner sets. `accounting_retention_days`,
+  which used to be silently ignored, is refused with every backend, so this is
+  a breaking change
+- [x] Append-only PostgreSQL records: owner, writer and retention roles, SQL
+  migrations instead of DDL at startup, a role check at startup, and an upgrade
+  script for tables that an earlier unreleased build created
 - [x] RFC 2866 §2: send the Accounting-Response only after the record is
   durably written (`sync_data()` for the file store; one transaction per
   event for PostgreSQL, with `synchronous_commit = on` documented). On a write
@@ -222,25 +227,31 @@ Interop scenarios 3a–3b. Follow-ups:
   (RFC 2866 §5.1; a NAS that reboots without Accounting-Off leaves its
   sessions active)
 - [ ] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
-  when present (falling back to the source address), and key
-  `radius_sessions` on (NAS, Acct-Session-Id) with `AND nas_ip = …` on Stop
-  and Interim-Update, so a proxy or aggregating peer, or a colliding
-  Acct-Session-Id, cannot close or rewrite another NAS's session
+  when present (falling back to the source address). Active sessions are keyed
+  by source address and Acct-Session-Id today, so NASes behind one proxy still
+  share a key, and a session whose source address changes is never closed. Add
+  an owner procedure that closes stale active rows
+- [ ] Repeat the PostgreSQL role check after startup (periodically or per
+  connection): a privilege granted later is noticed only at the next restart
+- [ ] Compare the columns, NOT NULL and row security of the accounting tables
+  with the shipped schema at startup: a change made by hand can make PostgreSQL
+  refuse a record on every resend
+- [ ] Key the live session view (`/api/v1/sessions`) by NAS and Acct-Session-Id;
+  it uses Acct-Session-Id alone, so it shows one of two sessions with the same id
 - [ ] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
-  never let a Start re-open a session already stopped after that time
+  store only the event of a Start that belongs to an already stopped session
+  (today it adds a second session row, so usage can be counted twice)
   (RFC 2866 §5.2); optionally refuse an Event-Timestamp (RFC 2869 §5.3)
   outside a window to bound replay after the cache TTL
 - [ ] Record Calling-Station-Id and Called-Station-Id in both stores (an
-  additive JSON Lines key; `ADD COLUMN IF NOT EXISTS` in `migrate()`)
+  additive JSON Lines key; a new SQL migration for PostgreSQL)
 - [ ] Owner check on the accounting file's parent directory (refuse a
   directory owned by another UID even with the sticky bit)
-- [ ] Document and support a separate retention / migration role (or
-  `pg_cron`) so the ingest role needs only INSERT and UPDATE (NIST SP 800-53
-  AU-9); supervise the retention task's handle
 - [ ] Client-side timeout around the store call (a black-holed PostgreSQL
   connection, a hung `sync_data`), without leaving a stored record unanswered
   more often than today's at-least-once semantics
-- [ ] Reporting queries: read `SUM(bigint)` (NUMERIC) correctly and escape
+- [ ] Reporting queries: read `SUM(bigint)` (NUMERIC) correctly (three ignored
+  live tests fail on this against PostgreSQL 18) and escape
   CSV/JSON fully (`TODO(gap)` above `get_user_usage`); expose exports through
   the management API; run the `#[ignore]`d PostgreSQL live tests in CI
 - [ ] Optional: answer or close consistently over RadSec for Accounting-Requests
@@ -631,12 +642,12 @@ Interop scenarios 3a–3b. Follow-ups:
     - ✅ PostgresAccountingHandler implementation
     - ✅ Schema design (radius_sessions, radius_accounting_events)
     - ✅ Connection pooling with sqlx
-    - ✅ Automatic migrations
+    - ✅ Automatic migrations (replaced by SQL files run by the owner role, unreleased)
     - ✅ All accounting event types supported
     - ✅ Session query methods
 - ✅ Accounting data retention policies
-  - ✅ Configurable retention periods (accounting_retention_days)
-  - ✅ Automated cleanup method for PostgreSQL backend
+  - ✅ Configurable retention period (`retention_days` in the database; `accounting_retention_days` is refused, unreleased)
+  - ✅ PostgreSQL purge function, run by a separate role (unreleased)
   - ✅ Deletes old sessions and events based on age
 
 **Status**: ✅ Complete
@@ -707,13 +718,13 @@ Interop scenarios 3a–3b. Follow-ups:
 - **PostgreSQL Backend** (radius-server/accounting/postgres.rs):
   - 1900+ lines of production-ready code
   - Two-table schema: radius_sessions and radius_accounting_events
-  - Automatic migrations with comprehensive indexes
+  - SQL migrations with comprehensive indexes (run by the owner role, not the server, unreleased)
   - Connection pooling with sqlx::PgPool
   - All AccountingHandler trait methods implemented
   - Session query APIs (get_active_sessions, get_session)
   - IP address conversion (IpAddr ↔ INET)
   - Configuration support via accounting_database_url (replaced by the `accounting_database` block, unreleased)
-  - Data retention and cleanup (cleanup_old_data method)
+  - Data retention (`radius_accounting_purge()` in the database, unreleased; it replaces `cleanup_old_data`)
   - Usage aggregation methods:
     - get_user_usage: Total usage by user with time range filtering
     - get_nas_usage: Total usage by NAS device

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **PostgreSQL accounting is append-only for the server's role (NIST SP
+  800-53 AU-9, AC-6).** The role in `accounting_database` used to own its
+  tables, so a compromised server could erase its own accounting trail. The
+  design now has three roles: an owner without login that holds the schema,
+  the server's writer, and a retention role that can only run the purge. The
+  writer can insert events, insert sessions and update active ones. It cannot
+  delete or truncate either table or change a stored event, a trigger refuses
+  any UPDATE of a closed session, and `id`, `created_at` and `closed_at` are
+  set by the database. A compromised server can still add forged records and
+  change or close active sessions; the owner role and superusers can still
+  erase records.
+- **The server refuses to start with an accounting role that can change or
+  erase records.** At every start with `accounting_backend: "postgres"` it
+  checks the schema and the role, including every role it is a member of. It
+  exits 1 and names each reason: superuser, `BYPASSRLS` or `CREATEROLE`,
+  ownership of any object in the database, `DELETE`, `TRUNCATE` or `TRIGGER`
+  on the tables, `CREATE` on the database or any schema, `EXECUTE` on the
+  purge, and others. `accounting_database.allow_privileged_role: true`
+  (default `false`) starts anyway and logs a warning with the reasons at
+  every start; it gives up this protection and is not recommended. It does
+  not cover a missing schema or grant, or a trigger, rule, policy, foreign
+  key, CHECK constraint or extra unique index that a site added to the two
+  tables: those are always refused. The check runs at startup only, so a
+  later grant is not noticed until the next restart.
 - **A PEM file that lost its line breaks no longer puts the private key in
   the error and the log (CWE-532, CWE-209).** When a key file, or a
   certificate or CA file that also holds a key, had its line breaks removed
@@ -581,10 +605,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session_time`, the octet and packet counters and `terminate_cause`) or
   `postgres` (`accounting_database`, through the same TLS 1.3 /
   ML-KEM-1024 bridge as `postgres` auth). The store is opened at startup
-  (PostgreSQL: connect, then migrate the schema in one transaction behind
-  an advisory lock, so replicas starting together do not race); if it
-  cannot be, the server logs "Accounting backend could not be started" and
-  exits 1. The log and `--validate` name the store without secrets
+  (PostgreSQL: connect, then check the schema and the role, see
+  *Security*); if it cannot be, the server logs "Accounting backend could
+  not be started" and exits 1. The log and `--validate` name the store without secrets
   (`Accounting backend: file (<path>)`, `postgres (host …, TLS 1.3 /
   ML-KEM-1024)`). `/api/v1/sessions` still reads the in-memory live view,
   which is updated after the durable write.
@@ -611,12 +634,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts these replays too. When a RadSec connection closes its cache
   entries are dropped, so a resend on a new connection is processed (and
   recorded) again.
-- **Accounting retention for PostgreSQL (`accounting_retention_days`).**
-  With `accounting_backend: "postgres"`, completed sessions and events older
-  than the given number of days (at least 1) are deleted at startup and then
-  hourly. A failed run is logged ("accounting retention failed; retrying in
-  1 h") and the task keeps going; the deletes are idempotent, so every
-  replica can run them.
+- **Accounting retention for PostgreSQL runs in the database (NIST SP
+  800-53 AU-11).** The owner role sets `retention_days` (1 to 36500) in
+  `radius_accounting_settings`, and a scheduled job, for example pg_cron,
+  runs `SELECT * FROM radius_accounting_purge()` as the retention role. It
+  deletes sessions closed, and events older, than that many days ago, never
+  an active session, and returns both counts. The caller cannot choose the
+  period. The default is NULL: records are kept forever.
 - **Deploy base: durable per-pod accounting file.** The base Secret selects
   `"accounting_backend": "file"` at
   `/var/log/radius/accounting/accounting.jsonl`. The renamed `private-dirs`
@@ -628,7 +652,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recipe: `socket_dir /run/usg-radius/pg`, CA under
   `/etc/radius-backend-ca`, `${DB_ACCT_PASSWORD}`).
   `examples/configs/postgres.json` and `config.example.json` select
-  `postgres` with a 365- and 90-day retention.
+  `postgres`.
 - **Proxy realms match case-insensitively (RFC 7542 §3, RFC 4343 §3).**
   Realms are DNS-like, but `exact` and `suffix` rules compared them byte for
   byte, so `alice@Example.COM` missed the `example.com` rule and was
@@ -769,9 +793,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pg_tls_probe` example (in the interop image only, not the shipping
   image) checks that the bridge negotiates TLS 1.3 /
   TLS_AES_256_GCM_SHA384 / MLKEM1024 as seen from both ends, that
-  authentication and `migrate()` work through it, and that an unknown CA, a
-  name mismatch, the classical server, and MD5 and cleartext roles are
-  refused: 30 assertions in the `pg-probe` container plus 10 checks of the
+  authentication and the accounting role check work through it, and that an
+  unknown CA, a name mismatch, the classical server, and MD5 and cleartext
+  roles are refused: 30 assertions in the `pg-probe` container plus 10 checks of the
   PostgreSQL logs (142 in all). Per-run role passwords are generated by
   `run.sh` and never committed. `INTEROP_SUITE=pg tests/interop/run.sh`
   runs only this scenario (`all`, the default, runs everything); CI's
@@ -842,8 +866,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_session` and `export_sessions_csv`. Every statement now binds
   `$n::inet` and reads `host(...)`. The session row and the event row of
   one Accounting-Request are written in one transaction, counters are
-  checked for range instead of wrapping, and the schema migration runs in
-  one transaction under an advisory lock. Stop and Interim-Update also keep
+  checked for range instead of wrapping, and the library's `migrate()` runs
+  in one transaction under an advisory lock. Stop and Interim-Update also keep
   `framed_ip` when only a later event carries it. A U+0000 in
   User-Name or Acct-Session-Id, which PostgreSQL text cannot hold, is stored
   as the six characters `\u0000` (the file store's JSON escape), so the
@@ -884,7 +908,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sqlx::query`, which sqlx 0.9 prepares, and PostgreSQL refuses a prepared
   statement with several commands, so `migrate()` always failed. Those
   statements now go through `sqlx::raw_sql` (simple-query protocol, static
-  SQL). The interop scenario runs `migrate()` against PostgreSQL 18.
+  SQL). The server binary does not call `migrate()` (see *Changed*).
 
 - RFC 3579 §2.6.2: an Access-Request carrying an EAP-Request (role
   reversal), EAP-Success or EAP-Failure is rejected without touching any
@@ -935,6 +959,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The server no longer creates the PostgreSQL accounting schema
+  (breaking).** It runs no DDL. A DBA applies the files in
+  `crates/radius-server/migrations/accounting/` before the first start:
+  create the three roles and the schema as the header of `grants.sql` shows,
+  run `0001_accounting_tables.sql` and `0002_append_only.sql` as the owner
+  role, then `grants.sql`. Without them the server exits 1 and names what is
+  missing. The writer needs its own role that owns nothing in the database
+  and has no `CREATE` on the database or any schema. A cluster upgraded from
+  PostgreSQL 14 or earlier may need `REVOKE CREATE ON SCHEMA public FROM
+  PUBLIC`. The files are not in the container image or the Linux tarball;
+  take them from the source archive of the same release.
+- **An accounting database written by an earlier build of `main` must be
+  upgraded by an operator, with downtime (breaking).** This applies only to
+  tables that the server created itself with `accounting_backend:
+  "postgres"`, which no release up to 0.13.0 did. The new server refuses
+  them. Create the owner and retention roles, stop every server that uses
+  the role, and run `upgrade_single_role.sql` with `psql` as a superuser. In
+  one transaction it copies the rows into a new schema, compares them, and
+  sets the old schema aside as `<schema>_old`; any error undoes everything.
+  Then back up and drop the old schema and start the new server, which
+  refuses to start before the drop. NASes get no Accounting-Response in the
+  meantime. Do not hand the old tables to the owner role with `REASSIGN
+  OWNED` or `ALTER ... OWNER TO`, and do not query them as a superuser: code
+  left on them would run with that role's privileges. The file's header has
+  the steps, including how to go back before the drop; going back gives up
+  the append-only protection.
+- **PostgreSQL accounting sessions are identified by NAS source address
+  and Acct-Session-Id (breaking for readers of `radius_sessions`).** The id
+  alone was the primary key, so two NASes using the same id overwrote each
+  other's session, and a reused id overwrote the closed record. A Stop or
+  Interim-Update now matches only the active session of the same NAS, and a
+  Start that reuses a closed id adds a row. The table has a new key `id` and
+  a `closed_at` column, and one `session_id` can have several rows, so
+  update reports that assume it is unique.
+  `PostgresAccountingHandler::get_session` returns the active row, else the
+  latest. `/api/v1/sessions` still shows the in-memory view, which is keyed
+  by the id alone. A NAS whose source address changes during a session no
+  longer matches its row; its events are still recorded.
 - **Peer-supplied log fields are now always quoted (breaking for log
   parsers).** In the RADIUS, EAP and proxy log lines a structured field
   such as `username`, `realm`, `session_id`, `authorized_identity` or
@@ -980,11 +1042,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `accounting_backend` line, or remove the key to keep the in-memory
   default. The previous `deploy/base` Secret, which set
   `accounting_log_path` alone, is refused by this release.
-- **`accounting_retention_days` is refused unless `accounting_backend` is
-  `"postgres"`, and must be at least 1 (breaking).** It used to be accepted
-  with any store (and 0 was allowed) but nothing enforced it. With `file`
-  or `memory` it now fails to load with a message that points at external
-  rotation (logrotate with `copytruncate`).
 - **No Accounting-Response when the record is not stored (breaking for
   NASes that relied on always being answered).** The server used to answer
   every authenticated Accounting-Request. It now answers only after the
@@ -1380,6 +1437,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **`accounting_retention_days` (breaking for every config that sets it).**
+  The server's role can no longer delete records, so the key is refused at
+  load with any `accounting_backend`, and `--validate` reports it. Earlier
+  releases accepted it without effect, and their `config.example.json` set
+  it to 90. Remove the key. For PostgreSQL, set the period and schedule the
+  purge in the database (see *Added*); **until both are done nothing is
+  deleted and the tables keep growing**. Rotate an accounting file with an
+  external tool, for example `logrotate` with `copytruncate`.
+- **Accounting retention API (breaking for library users).**
+  `PostgresAccountingHandler::cleanup_old_data` is removed; use
+  `radius_accounting_purge()`. `verify_store` is the new startup check, and
+  `migrate` is for tests and tooling only: run it as the owner role, then
+  apply `grants.sql`. `Config::accounting_retention_days` is now an
+  `Option<serde_json::Value>` that exists only to refuse the key, and
+  `AccountingDatabaseConfig` has the new field `allow_privileged_role`.
 - **Unused rate-limiter API (breaking for library users).**
   `RateLimiter::track_connection` and `release_connection` are replaced by
   `try_acquire_connection`, whose guard releases the slot on drop.
@@ -1394,14 +1466,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
-- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 373
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 393
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
   Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit
   octet counts), answers a retransmitted Start from the cache without a
-  second event, stores a User-Name holding a NUL, runs retention at
-  startup without a failure, and keeps the accounting database password
-  out of the server log. A CHECK
+  second event, stores a User-Name holding a NUL, and keeps the accounting
+  database password out of the server log. The writer role is refused
+  DELETE, TRUNCATE, UPDATE and the purge; the retention role is refused
+  DELETE and its purge removes only the aged records; a Start reusing a
+  stopped session's id adds a row; and a role that belongs to the schema
+  owner stops the server unless `allow_privileged_role` is set. A CHECK
   constraint that refuses one user's insert gets no Accounting-Response to
   the request or its retransmission, no row, the "not stored" log line and
   `radius_accounting_records_not_stored_total`; once it is dropped the

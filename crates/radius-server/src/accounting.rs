@@ -751,5 +751,5 @@ pub mod file;
 // PostgreSQL accounting backend
 pub mod postgres;
 
-// Retention task for the PostgreSQL store
-pub mod retention;
+// PostgreSQL accounting schema and the startup check of the server's role
+pub mod pg_schema;

@@ -57,7 +57,6 @@
     "max_connections": 10,
     "acquire_timeout_secs": 30
   },
-  "accounting_retention_days": 365,
 
   "request_cache_ttl": 300,
   "request_cache_max_entries": 50000,

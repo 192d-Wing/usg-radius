@@ -4,6 +4,7 @@
 //! that stores accounting records and active sessions in a PostgreSQL database.
 
 use super::attrs::AcctFields;
+use super::pg_schema::{self, RoleFacts, StoreCheck, StoreCheckError};
 use super::{AccountingHandler, AccountingResult, Session};
 use crate::ldap_auth::LogEscaped;
 use crate::pg_transport::{self, AccountingDatabaseConfig, PgConnectError, PgTransportPool};
@@ -14,32 +15,42 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 
-/// Key of the transaction-scoped advisory lock `migrate` takes, so replicas
-/// (and the interop probe) starting together serialize their DDL instead of
-/// racing on `pg_type` unique violations. ASCII "usg_acct".
+/// Key of the transaction-scoped advisory lock `migrate` takes, so
+/// concurrent runs serialize their DDL instead of racing on `pg_type` unique
+/// violations. ASCII "usg_acct".
 const MIGRATE_LOCK_KEY: i64 = 0x7573_675f_6163_6374;
 
 // `nas_ip` / `framed_ip` are INET columns. Text is bound and cast with
 // `$n::inet` (there is no implicit text -> inet assignment for a bind
 // parameter typed text), and read back as text with `host(...)`.
 
-/// Start: insert, or re-open a session id seen before.
+// The guard trigger refuses any UPDATE of a closed session row, which would
+// fail the transaction and leave the NAS unanswered. Every session statement
+// therefore addresses active rows only.
+
+// A session is one Acct-Session-Id on one NAS: two NASes may use the same id at
+// the same time, and must not close or overwrite each other's record.
+// `id`, `created_at`, `updated_at` and `closed_at` are set by the database; the
+// server's role has no privilege to write them (grants.sql).
+
+/// Start: insert, or refresh this NAS's active session with this id. A closed
+/// record with the same id is kept and a new row is added (NIST SP 800-53
+/// AU-9).
 const SQL_START_SESSION: &str = r#"
     INSERT INTO radius_sessions (
         session_id, username, nas_ip, framed_ip,
         start_time, last_update, is_active
     ) VALUES ($1, $2, $3::inet, $4::inet, $5, $6, true)
-    ON CONFLICT (session_id) DO UPDATE SET
+    ON CONFLICT (nas_ip, session_id) WHERE is_active DO UPDATE SET
         username = EXCLUDED.username,
-        nas_ip = EXCLUDED.nas_ip,
         framed_ip = EXCLUDED.framed_ip,
         start_time = EXCLUDED.start_time,
-        last_update = EXCLUDED.last_update,
-        is_active = true,
-        stop_time = NULL
+        last_update = EXCLUDED.last_update
 "#;
 
-/// Stop: close the session with its final counters.
+/// Stop: close the active session whose Start carried the same Acct-Session-Id
+/// (RFC 2866 §5.5) from the same NAS, with its final counters. A repeated Stop
+/// matches no row; its event is still recorded.
 const SQL_STOP_SESSION: &str = r#"
     UPDATE radius_sessions
     SET
@@ -52,9 +63,8 @@ const SQL_STOP_SESSION: &str = r#"
         input_packets = COALESCE($5, input_packets),
         output_packets = COALESCE($6, output_packets),
         terminate_cause = $7,
-        framed_ip = COALESCE($9::inet, framed_ip),
-        updated_at = NOW()
-    WHERE session_id = $8
+        framed_ip = COALESCE($9::inet, framed_ip)
+    WHERE session_id = $8 AND nas_ip = $10::inet AND is_active = true
 "#;
 
 /// Interim-Update: refresh an active session's counters.
@@ -67,9 +77,8 @@ const SQL_INTERIM_SESSION: &str = r#"
         output_octets = COALESCE($4, output_octets),
         input_packets = COALESCE($5, input_packets),
         output_packets = COALESCE($6, output_packets),
-        framed_ip = COALESCE($8::inet, framed_ip),
-        updated_at = NOW()
-    WHERE session_id = $7 AND is_active = true
+        framed_ip = COALESCE($8::inet, framed_ip)
+    WHERE session_id = $7 AND nas_ip = $9::inet AND is_active = true
 "#;
 
 /// Accounting-Off: close every active session of the NAS.
@@ -78,8 +87,7 @@ const SQL_NAS_OFF: &str = r#"
     SET
         is_active = false,
         stop_time = $1,
-        last_update = $1,
-        updated_at = NOW()
+        last_update = $1
     WHERE nas_ip = $2::inet AND is_active = true
 "#;
 
@@ -102,6 +110,9 @@ const SQL_ACTIVE_SESSIONS: &str = r#"
     ORDER BY start_time DESC
 "#;
 
+/// The active session with this id, else the most recent closed one. The
+/// lookup has no NAS: when several NASes use the id, the latest started of the
+/// active sessions is returned.
 const SQL_GET_SESSION: &str = r#"
     SELECT
         session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
@@ -109,6 +120,8 @@ const SQL_GET_SESSION: &str = r#"
         input_packets, output_packets, session_time, terminate_cause
     FROM radius_sessions
     WHERE session_id = $1
+    ORDER BY is_active DESC, start_time DESC, id DESC
+    LIMIT 1
 "#;
 
 const SQL_NAS_USAGE: &str = r#"
@@ -207,23 +220,12 @@ const SQL_SYNCHRONOUS_COMMIT: &str = "SET LOCAL synchronous_commit TO on";
 /// the NAS's in-flight slots indefinitely.
 const SQL_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = '5s'";
 
-/// The Unix time before which retention deletes, or an error (logged by the
-/// retention task, which keeps running) when the clock reads before the
-/// epoch: a clock fault must not panic the task and stop retention silently.
-fn retention_cutoff(now: std::time::SystemTime, retention_days: u32) -> Result<i64, sqlx::Error> {
-    let since_epoch = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| sqlx::Error::Io(std::io::Error::other("system clock is before 1970")))?;
-    let now = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
-    Ok(now.saturating_sub(i64::from(retention_days) * 86_400))
-}
-
 /// How a U+0000 in a text value is stored: the six characters `\u0000`,
 /// the same text the file store writes for it (JSON escaping).
 const PG_NUL_ESCAPE: &str = "\\u0000";
 
-/// A NAS-supplied string as PostgreSQL `text` can hold it. RFC 2866 §5.5 /
-/// RFC 2865 §5.1 allow any octets in Acct-Session-Id and User-Name, and the
+/// A NAS-supplied string as PostgreSQL `text` can hold it. Acct-Session-Id
+/// SHOULD be UTF-8 (RFC 2866 §5.5) and User-Name may be (RFC 2865 §5.1). The
 /// server accepts U+0000 in valid UTF-8, but PostgreSQL rejects it in `text`
 /// (SQLSTATE 22021): every insert, and every retransmission, would fail and
 /// the record would never be answered. Replacing it makes the record
@@ -374,8 +376,12 @@ fn decode_session(row: &PgRow) -> Option<Session> {
 /// PostgreSQL accounting handler
 ///
 /// Stores accounting data in a PostgreSQL database with two main tables:
-/// - `radius_sessions`: Active and completed sessions
-/// - `radius_accounting_events`: All accounting events for audit trail
+/// - `radius_sessions`: active and completed sessions; a trigger refuses any
+///   change to a completed one
+/// - `radius_accounting_events`: every accounting event, insert-only
+///
+/// The server's role can neither delete nor truncate either table
+/// ([`Self::verify_store`]); the schema is in `migrations/accounting/`.
 pub struct PostgresAccountingHandler {
     /// Declared before `transport` so this handle drops first.
     pool: PgPool,
@@ -433,137 +439,57 @@ impl PostgresAccountingHandler {
         }
     }
 
-    /// Run database migrations to create the required schema
+    /// Apply the embedded schema migrations (`migrations/accounting/`).
     ///
-    /// This creates the necessary tables if they don't exist:
-    /// - radius_sessions
-    /// - radius_accounting_events
+    /// For tests and tooling: run as the owner role, which can then erase
+    /// records. The server binary never calls this; it only checks the schema
+    /// with [`Self::verify_store`]. `grants.sql` is not applied.
     ///
     /// Runs in one transaction behind a transaction-scoped advisory lock, so
-    /// replicas starting together serialize (PostgreSQL DDL is
-    /// transactional). The role must own its schema.
+    /// concurrent runs serialize (PostgreSQL DDL is transactional).
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(MIGRATE_LOCK_KEY)
             .execute(&mut *tx)
             .await?;
-
-        // Create sessions table
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS radius_sessions (
-                session_id VARCHAR(255) PRIMARY KEY,
-                username VARCHAR(255) NOT NULL,
-                nas_ip INET NOT NULL,
-                framed_ip INET,
-                start_time BIGINT NOT NULL,
-                last_update BIGINT NOT NULL,
-                stop_time BIGINT,
-                input_octets BIGINT NOT NULL DEFAULT 0,
-                output_octets BIGINT NOT NULL DEFAULT 0,
-                input_packets BIGINT NOT NULL DEFAULT 0,
-                output_packets BIGINT NOT NULL DEFAULT 0,
-                session_time INTEGER NOT NULL DEFAULT 0,
-                terminate_cause INTEGER,
-                is_active BOOLEAN NOT NULL DEFAULT true,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Create indexes for sessions table. Several statements in one string
-        // need the simple-query protocol (`raw_sql`): PostgreSQL refuses
-        // multiple commands in a prepared statement, which `query` would use.
-        sqlx::raw_sql(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_sessions_username ON radius_sessions(username);
-            CREATE INDEX IF NOT EXISTS idx_sessions_nas_ip ON radius_sessions(nas_ip);
-            CREATE INDEX IF NOT EXISTS idx_sessions_is_active ON radius_sessions(is_active);
-            CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON radius_sessions(start_time);
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Create accounting events table for audit trail
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS radius_accounting_events (
-                id BIGSERIAL PRIMARY KEY,
-                timestamp BIGINT NOT NULL,
-                event_type VARCHAR(50) NOT NULL,
-                session_id VARCHAR(255),
-                username VARCHAR(255),
-                nas_ip INET NOT NULL,
-                framed_ip INET,
-                session_time INTEGER,
-                input_octets BIGINT,
-                output_octets BIGINT,
-                input_packets BIGINT,
-                output_packets BIGINT,
-                terminate_cause INTEGER,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Create indexes for events table
-        sqlx::raw_sql(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_events_session_id ON radius_accounting_events(session_id);
-            CREATE INDEX IF NOT EXISTS idx_events_username ON radius_accounting_events(username);
-            CREATE INDEX IF NOT EXISTS idx_events_timestamp ON radius_accounting_events(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_events_event_type ON radius_accounting_events(event_type);
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
+        // Several statements in one string need the simple-query protocol
+        // (`raw_sql`): PostgreSQL refuses multiple commands in a prepared
+        // statement, which `query` would use.
+        for migration in [
+            pg_schema::MIGRATION_TABLES,
+            pg_schema::MIGRATION_APPEND_ONLY,
+        ] {
+            sqlx::raw_sql(migration).execute(&mut *tx).await?;
+        }
         tx.commit().await
     }
 
-    /// Clean up old accounting data based on retention period
+    /// Check that the schema is in place and that the connected role can add
+    /// accounting records but not change or erase them (NIST SP 800-53 AU-9).
+    /// Read-only.
     ///
-    /// # Arguments
-    /// * `retention_days` - Number of days to retain data (older data will be deleted)
-    ///
-    /// # Returns
-    /// Tuple of (sessions_deleted, events_deleted)
-    pub async fn cleanup_old_data(&self, retention_days: u32) -> Result<(u64, u64), sqlx::Error> {
-        let cutoff_timestamp = retention_cutoff(std::time::SystemTime::now(), retention_days)?;
-
-        // Delete old completed sessions (not active, older than retention period)
-        let sessions_result = sqlx::query(
-            r#"
-            DELETE FROM radius_sessions
-            WHERE is_active = false AND stop_time < $1
-            "#,
-        )
-        .bind(cutoff_timestamp)
-        .execute(&self.pool)
-        .await?;
-
-        // Delete old accounting events (older than retention period)
-        let events_result = sqlx::query(
-            r#"
-            DELETE FROM radius_accounting_events
-            WHERE timestamp < $1
-            "#,
-        )
-        .bind(cutoff_timestamp)
-        .execute(&self.pool)
-        .await?;
-
-        Ok((
-            sessions_result.rows_affected(),
-            events_result.rows_affected(),
-        ))
+    /// # Errors
+    /// [`StoreCheckError`] when the schema or a needed grant is missing, the
+    /// check cannot run, or the role is over-privileged. With
+    /// `allow_privileged_role` only the last is returned as
+    /// [`StoreCheck::violations`] instead, for the caller to log.
+    pub async fn verify_store(
+        &self,
+        allow_privileged_role: bool,
+    ) -> Result<StoreCheck, StoreCheckError> {
+        let row = sqlx::query(pg_schema::SQL_ROLE_FACTS)
+            .fetch_one(&self.pool)
+            .await?;
+        let facts = RoleFacts::from_row(&row)?;
+        let version: Option<i32> = if facts.can_read_version() {
+            sqlx::query_scalar(pg_schema::SQL_SCHEMA_VERSION)
+                .fetch_optional(&self.pool)
+                .await?
+        } else {
+            None
+        };
+        pg_schema::evaluate(&facts, version, allow_privileged_role)
     }
 
     /// Start a transaction for one accounting event.
@@ -1187,6 +1113,7 @@ impl PostgresAccountingHandler {
             .bind(event.terminate_cause)
             .bind(event.session_id.as_deref())
             .bind(event.framed_ip.as_deref())
+            .bind(&event.nas_ip)
             .execute(&mut *tx)
             .await
             .map_err(|e| store_error("database_update", e))?;
@@ -1205,6 +1132,7 @@ impl PostgresAccountingHandler {
             .bind(event.output_packets)
             .bind(event.session_id.as_deref())
             .bind(event.framed_ip.as_deref())
+            .bind(&event.nas_ip)
             .execute(&mut *tx)
             .await
             .map_err(|e| store_error("database_update", e))?;
@@ -1528,122 +1456,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires running PostgreSQL instance
-    async fn test_postgres_cleanup_old_data() {
-        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
-            .await
-            .expect("Failed to connect to database");
-
-        handler.migrate().await.expect("Failed to run migrations");
-
-        // Clean up any existing test data
-        sqlx::query("DELETE FROM radius_sessions WHERE username = 'test_cleanup_user'")
-            .execute(&handler.pool)
-            .await
-            .expect("Failed to clean up test data");
-
-        sqlx::query("DELETE FROM radius_accounting_events WHERE username = 'test_cleanup_user'")
-            .execute(&handler.pool)
-            .await
-            .expect("Failed to clean up test data");
-
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        // Create old session (100 days ago)
-        let old_time = current_time - (100 * 86400);
-        sqlx::query(
-            r#"
-            INSERT INTO radius_sessions (
-                session_id, username, nas_ip, start_time, last_update,
-                stop_time, is_active
-            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7)
-            "#,
-        )
-        .bind("old_session")
-        .bind("test_cleanup_user")
-        .bind("192.168.1.1")
-        .bind(old_time)
-        .bind(old_time)
-        .bind(old_time + 3600)
-        .bind(false) // Not active
-        .execute(&handler.pool)
-        .await
-        .expect("Failed to insert old session");
-
-        // Create recent session (1 day ago)
-        let recent_time = current_time - 86400;
-        sqlx::query(
-            r#"
-            INSERT INTO radius_sessions (
-                session_id, username, nas_ip, start_time, last_update,
-                stop_time, is_active
-            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7)
-            "#,
-        )
-        .bind("recent_session")
-        .bind("test_cleanup_user")
-        .bind("192.168.1.1")
-        .bind(recent_time)
-        .bind(recent_time)
-        .bind(recent_time + 3600)
-        .bind(false) // Not active
-        .execute(&handler.pool)
-        .await
-        .expect("Failed to insert recent session");
-
-        // Create old accounting event
-        sqlx::query(
-            r#"
-            INSERT INTO radius_accounting_events (
-                timestamp, event_type, session_id, username, nas_ip
-            ) VALUES ($1, $2, $3, $4, $5::inet)
-            "#,
-        )
-        .bind(old_time)
-        .bind("start")
-        .bind("old_session")
-        .bind("test_cleanup_user")
-        .bind("192.168.1.1")
-        .execute(&handler.pool)
-        .await
-        .expect("Failed to insert old event");
-
-        // Run cleanup with 90 day retention
-        let (sessions_deleted, events_deleted) = handler
-            .cleanup_old_data(90)
-            .await
-            .expect("Failed to cleanup old data");
-
-        assert_eq!(sessions_deleted, 1, "Expected 1 old session to be deleted");
-        assert_eq!(events_deleted, 1, "Expected 1 old event to be deleted");
-
-        // Verify old session was deleted
-        let old_session = handler.get_session("old_session").await;
-        assert!(old_session.is_none(), "Old session should be deleted");
-
-        // Verify recent session still exists
-        let recent_session = handler.get_session("recent_session").await;
-        assert!(
-            recent_session.is_some(),
-            "Recent session should still exist"
-        );
-
-        // Clean up test data
-        sqlx::query("DELETE FROM radius_sessions WHERE username = 'test_cleanup_user'")
-            .execute(&handler.pool)
-            .await
-            .expect("Failed to clean up test data");
-
-        sqlx::query("DELETE FROM radius_accounting_events WHERE username = 'test_cleanup_user'")
-            .execute(&handler.pool)
-            .await
-            .expect("Failed to clean up test data");
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires running PostgreSQL instance
     async fn test_export_user_usage_csv() {
         let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
             .await
@@ -1889,6 +1701,7 @@ mod tests {
             connection: conn,
             max_connections: 2,
             acquire_timeout_secs: 3,
+            allow_privileged_role: false,
         }
     }
 
@@ -2091,14 +1904,80 @@ mod tests {
         assert_eq!(plain.session_id.as_deref(), Some("s-1"));
     }
 
-    /// A clock before the epoch is an error, not a panic (SEC-007).
+    /// The part of `sql` after its last WHERE, whitespace collapsed.
+    fn last_where(sql: &str) -> String {
+        let tail = sql.rsplit("WHERE").next().unwrap_or_default();
+        tail.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// No session statement addresses a closed row: the guard trigger would
+    /// fail the transaction and the NAS would never be answered.
     #[test]
-    fn retention_cutoff_handles_clock_fault() {
-        use std::time::{Duration, UNIX_EPOCH};
-        let now = UNIX_EPOCH + Duration::from_secs(10 * 86_400);
-        assert_eq!(retention_cutoff(now, 3).unwrap(), 7 * 86_400);
-        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
-        assert!(retention_cutoff(before_epoch, 3).is_err());
+    fn session_statements_address_active_rows_only() {
+        assert!(
+            SQL_START_SESSION
+                .contains("ON CONFLICT (nas_ip, session_id) WHERE is_active DO UPDATE")
+        );
+        assert!(!SQL_START_SESSION.contains("stop_time"));
+        for (name, sql) in [
+            ("stop", SQL_STOP_SESSION),
+            ("interim", SQL_INTERIM_SESSION),
+            ("off", SQL_NAS_OFF),
+        ] {
+            assert!(last_where(sql).ends_with("AND is_active = true"), "{name}");
+        }
+        // One NAS's Stop or Interim-Update never reaches another's session.
+        for (name, sql, nas) in [
+            ("stop", SQL_STOP_SESSION, "nas_ip = $10::inet"),
+            ("interim", SQL_INTERIM_SESSION, "nas_ip = $9::inet"),
+        ] {
+            assert!(last_where(sql).contains(nas), "{name}");
+        }
+        // One id can have several rows: the active one is preferred.
+        assert_eq!(
+            last_where(SQL_GET_SESSION),
+            "session_id = $1 ORDER BY is_active DESC, start_time DESC, id DESC LIMIT 1"
+        );
+    }
+
+    /// The writer role may not write these columns.
+    #[test]
+    fn no_statement_writes_a_database_assigned_column() {
+        for sql in [
+            SQL_START_SESSION,
+            SQL_STOP_SESSION,
+            SQL_INTERIM_SESSION,
+            SQL_NAS_OFF,
+            SQL_INSERT_EVENT,
+        ] {
+            for column in ["created_at", "updated_at", "closed_at"] {
+                assert!(!sql.contains(column), "{column}: {sql}");
+            }
+        }
+    }
+
+    /// The writer role has neither privilege (NIST SP 800-53 AU-9).
+    #[test]
+    fn no_statement_deletes_or_truncates() {
+        for sql in [
+            SQL_START_SESSION,
+            SQL_STOP_SESSION,
+            SQL_INTERIM_SESSION,
+            SQL_NAS_OFF,
+            SQL_INSERT_EVENT,
+            SQL_ACTIVE_SESSIONS,
+            SQL_GET_SESSION,
+            SQL_NAS_USAGE,
+            SQL_ACTIVE_BY_NAS,
+            SQL_EXPORT_SESSIONS_ACTIVE,
+            SQL_EXPORT_SESSIONS_ALL,
+            SQL_SYNCHRONOUS_COMMIT,
+            SQL_STATEMENT_TIMEOUT,
+        ] {
+            assert!(!sql.contains("DELETE"), "{sql}");
+            assert!(!sql.contains("TRUNCATE"), "{sql}");
+        }
+        assert!(!SQL_INSERT_EVENT.contains("UPDATE"));
     }
 
     /// Every accounting transaction is durable and time-bounded; both
@@ -2188,48 +2067,5 @@ mod tests {
         .map(|r| r.get("event_type"))
         .collect();
         assert_eq!(events, ["start", "interim_update", "stop"]);
-    }
-
-    /// One transaction per event: a refused event insert (CHECK on the
-    /// events table, the second statement) rolls back the session upsert.
-    #[tokio::test]
-    #[ignore] // Requires running PostgreSQL instance (the role owns the tables)
-    async fn refused_event_insert_rolls_back_session_row() {
-        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
-            .await
-            .expect("Failed to connect to database");
-        handler.migrate().await.expect("Failed to run migrations");
-        let user = ["rb-user-", &std::process::id().to_string()].concat();
-        let constraint = "usg_test_refuse_user";
-        let add = format!(
-            "ALTER TABLE radius_accounting_events ADD CONSTRAINT {constraint} \
-             CHECK (username IS DISTINCT FROM '{user}')"
-        );
-        sqlx::raw_sql(sqlx::AssertSqlSafe(add))
-            .execute(&handler.pool)
-            .await
-            .unwrap();
-        let result = handler
-            .handle_start(
-                &user,
-                &user,
-                "192.0.2.40".parse().unwrap(),
-                &create_test_packet(),
-            )
-            .await;
-        let drop = format!("ALTER TABLE radius_accounting_events DROP CONSTRAINT {constraint}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
-            .execute(&handler.pool)
-            .await
-            .unwrap();
-        assert!(result.is_err());
-        let sessions: i64 =
-            sqlx::query("SELECT COUNT(*) AS n FROM radius_sessions WHERE username = $1")
-                .bind(&user)
-                .fetch_one(&handler.pool)
-                .await
-                .unwrap()
-                .get("n");
-        assert_eq!(sessions, 0, "the session upsert was rolled back");
     }
 }

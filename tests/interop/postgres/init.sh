@@ -38,7 +38,15 @@ psql -v ON_ERROR_STOP=1 --no-psqlrc -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
     -v pguser_hash="$pguser_hash" -v pgweak_hash="$pgweak_hash" <<'SQL'
 -- SCRAM-SHA-256 verifiers (password_encryption is scram-sha-256).
 CREATE ROLE radius LOGIN PASSWORD :'radius_pw';
-CREATE ROLE radius_acct LOGIN PASSWORD :'acct_pw';
+-- Accounting roles (NIST SP 800-53 AU-9), as in the header of
+-- crates/radius-server/migrations/accounting/grants.sql: the owner of the
+-- schema, the server's append-only writer and the role that runs the purge.
+CREATE ROLE radius_acct_owner NOLOGIN;
+CREATE ROLE radius_acct LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS PASSWORD :'acct_pw';
+CREATE ROLE radius_acct_retention NOLOGIN;
+-- Over-privileged on purpose: a member of the owner role, which radius-server
+-- must refuse at startup (29ad) unless allow_privileged_role is set (29ae).
+CREATE ROLE radius_acct_priv LOGIN PASSWORD :'acct_pw' IN ROLE radius_acct_owner;
 CREATE ROLE radius_clear LOGIN PASSWORD :'clear_pw';
 -- An MD5 verifier, so the md5 pg_hba line really sends an MD5 challenge
 -- (with a SCRAM verifier the server would upgrade md5 to SCRAM). PostgreSQL
@@ -93,7 +101,21 @@ INSERT INTO user_attributes (username, attribute_type, attribute_value) VALUES
     ('pgbadattr', 11, 'pg-users'),
     ('pgbadattr', 26, 'usg-interop-offlist-26h');
 
--- Accounting store: PostgresAccountingHandler::migrate creates its tables in
--- a schema radius_acct owns (first on its search_path, "$user").
-CREATE SCHEMA radius_acct AUTHORIZATION radius_acct;
+-- Accounting store: the shipped migrations and grants (bind-mounted by
+-- compose.yaml), applied as their headers tell an operator to. The server
+-- runs no DDL.
+CREATE SCHEMA radius_acct AUTHORIZATION radius_acct_owner;
+ALTER ROLE radius_acct SET search_path = radius_acct;
+ALTER ROLE radius_acct_priv SET search_path = radius_acct;
+\set acct_schema radius_acct
+\set writer_role radius_acct
+\set retention_role radius_acct_retention
+BEGIN;
+SET ROLE radius_acct_owner;
+SET search_path = radius_acct;
+\i /migrations/accounting/0001_accounting_tables.sql
+\i /migrations/accounting/0002_append_only.sql
+RESET ROLE;
+\i /migrations/accounting/grants.sql
+COMMIT;
 SQL

@@ -8,7 +8,7 @@
 #
 #   backend-tests.sh up              # directory and database running (25, 26, 29a-d, 29p, 30a)
 #   backend-tests.sh acct-refused    # run.sh made the events table refuse ACCT_FAIL_USER (29j)
-#   backend-tests.sh acct-recovered  # run.sh dropped that CHECK again (29n)
+#   backend-tests.sh acct-recovered  # run.sh dropped that CHECK again (29n); a closed session's id reused (29ac)
 #   backend-tests.sh outage          # after run.sh stopped both (28): Reject, never Accept, never silence;
 #                                    # no Accounting-Response without the database (28c)
 #
@@ -304,6 +304,13 @@ acct_recovered_checks() { # 29n: no sticky failure once the store accepts again
     local log=$LOGDIR/acct-pg-recovered.log
     radius_acct "$log" "$USG_HOME_PG" 5 "$(acct_attrs Start "$ACCT_FAIL_SESSION" "$ACCT_FAIL_USER")"
     check "29n CHECK dropped, new Start for $ACCT_FAIL_USER: $MSG_ACCT_RESPONSE" \
+        grep -qF "$PAT_ACCT_RESPONSE" "$log"
+    # A Start naming a session that was stopped (29c). The stored record is
+    # append-only, so a statement addressing it would fail and leave the NAS
+    # without a response; run.sh checks a second row was added.
+    log=$LOGDIR/acct-pg-reused.log
+    radius_acct "$log" "$USG_HOME_PG" 5 "$(acct_attrs Start "$ACCT_PG_SESSION" "$ACCT_USER")"
+    check "29ac Start reusing the id of a stopped session: $MSG_ACCT_RESPONSE" \
         grep -qF "$PAT_ACCT_RESPONSE" "$log"
 }
 

@@ -59,7 +59,6 @@
     "max_connections": 10,
     "acquire_timeout_secs": 30
   },
-  "accounting_retention_days": 90,
   "strict_rfc_compliance": true,
   "request_cache_ttl": 60,
   "request_cache_max_entries": 10000,

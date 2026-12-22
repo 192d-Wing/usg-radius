@@ -15,6 +15,7 @@
 
 use crate::accounting::durable::DurableAccounting;
 use crate::accounting::file::FileAccountingHandler;
+use crate::accounting::pg_schema::StoreCheckError;
 use crate::accounting::postgres::PostgresAccountingHandler;
 use crate::accounting::{AccountingHandler, SimpleAccountingHandler};
 use crate::config::{AccountingBackend, AuthBackend, Config, User};
@@ -24,7 +25,7 @@ use crate::postgres_auth::{PostgresAuthHandler, PostgresConfig, PostgresError};
 use crate::server::{AuthHandler, SimpleAuthHandler};
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Why the selected backend could not be built. The payloads are the
 /// backends' own errors, which escape peer-supplied text and never carry a
@@ -45,9 +46,42 @@ pub enum BackendInitError {
     /// The accounting database could not be reached or authenticated to.
     #[error("accounting_backend postgres: {0}")]
     AccountingPostgres(PgConnectError),
-    /// The accounting schema could not be created (the text is escaped).
-    #[error("accounting_backend postgres: schema migration failed: {0}")]
-    AccountingMigrate(String),
+    /// The accounting schema is missing or out of date.
+    #[error("accounting_backend postgres: {0}")]
+    AccountingSchema(String),
+    /// The accounting role lacks a privilege ingest needs.
+    #[error("accounting_backend postgres: {0}")]
+    AccountingGrants(String),
+    /// The accounting role could change or erase records (NIST SP 800-53
+    /// AU-9) and `allow_privileged_role` is not set.
+    #[error("accounting_backend postgres: {0}")]
+    AccountingPrivileges(String),
+    /// The accounting role could not be checked (the text is escaped).
+    #[error("accounting_backend postgres: {0}")]
+    AccountingCheck(String),
+}
+
+impl From<StoreCheckError> for BackendInitError {
+    fn from(e: StoreCheckError) -> Self {
+        // Only the query error holds text from the database. The others are
+        // static, and LogEscaped would cut a long list of causes before the
+        // remedy at its end (LOG_FIELD_MAX_BYTES).
+        let text = match &e {
+            StoreCheckError::Query(_) => LogEscaped(&e.to_string()).to_string(),
+            StoreCheckError::Schema(_)
+            | StoreCheckError::Unexpected(_)
+            | StoreCheckError::MissingGrants(_)
+            | StoreCheckError::Privileged(_) => e.to_string(),
+        };
+        match e {
+            StoreCheckError::Schema(_) | StoreCheckError::Unexpected(_) => {
+                Self::AccountingSchema(text)
+            }
+            StoreCheckError::MissingGrants(_) => Self::AccountingGrants(text),
+            StoreCheckError::Privileged(_) => Self::AccountingPrivileges(text),
+            StoreCheckError::Query(_) => Self::AccountingCheck(text),
+        }
+    }
 }
 
 /// The accounting handler the binary installs, and its parts.
@@ -58,20 +92,22 @@ pub struct BuiltAccounting {
     /// The per-pod live view (`/api/v1/sessions`), for the stale-session
     /// reaper.
     pub live: Arc<SimpleAccountingHandler>,
-    /// The PostgreSQL store, when selected, for the retention task.
+    /// The PostgreSQL store, when selected.
     pub postgres: Option<Arc<PostgresAccountingHandler>>,
 }
 
 /// Build the accounting handler `config.accounting_backend` selects.
 ///
 /// Connect-or-fail, like [`build_auth_handler`]: the file is opened (and
-/// checked) and the database reached, authenticated to and migrated before
-/// the server starts, so a store that cannot record stops the process with
-/// its reason instead of leaving every NAS without an Accounting-Response.
+/// checked) and the database reached, authenticated to and its schema and
+/// role checked before the server starts, so a store that cannot record
+/// stops the process with its reason instead of leaving every NAS without an
+/// Accounting-Response.
 ///
 /// # Errors
 /// [`BackendInitError`] when the store's key is missing, the file is
-/// refused, or the database cannot be reached or migrated.
+/// refused, or the database cannot be reached, lacks the schema, or its role
+/// is not append-only.
 pub async fn build_accounting(config: &Config) -> Result<BuiltAccounting, BackendInitError> {
     let live = Arc::new(SimpleAccountingHandler::new());
     let (store, postgres): (Option<Arc<dyn AccountingHandler>>, _) = match config.accounting_backend
@@ -137,7 +173,8 @@ fn same_file(accounting: &std::path::Path, audit: &std::path::Path) -> bool {
 }
 
 /// Connect through the TLS bridge (`connect` only, never a caller-built
-/// pool), then create the schema.
+/// pool), then check the schema and that the role cannot change or erase
+/// records (NIST SP 800-53 AU-9). No DDL: the schema belongs to another role.
 async fn postgres_store(
     config: &Config,
 ) -> Result<Arc<PostgresAccountingHandler>, BackendInitError> {
@@ -150,10 +187,18 @@ async fn postgres_store(
     let handler = PostgresAccountingHandler::connect(db)
         .await
         .map_err(BackendInitError::AccountingPostgres)?;
-    handler
-        .migrate()
-        .await
-        .map_err(|e| BackendInitError::AccountingMigrate(LogEscaped(&e.to_string()).to_string()))?;
+    let check = handler.verify_store(db.allow_privileged_role).await?;
+    if check.violations.is_empty() {
+        info!("accounting store is append-only for the accounting_database role");
+    } else {
+        // NIST SP 800-53 AC-6(9): the opt-out is logged at every start.
+        warn!(
+            "accounting_database.allow_privileged_role is set: the accounting_database role is \
+             not append-only ({}); a compromised server could erase or rewrite accounting \
+             records (NIST SP 800-53 AU-9)",
+            check.violations.join(", ")
+        );
+    }
     Ok(Arc::new(handler))
 }
 
@@ -488,6 +533,7 @@ mod tests {
                 },
                 max_connections: 2,
                 acquire_timeout_secs: 2,
+                allow_privileged_role: false,
             }),
             ..Config::default()
         }
@@ -618,6 +664,97 @@ mod tests {
                 Err(_) => panic!("expected Missing, got another error"),
                 Ok(_) => panic!("expected Missing, got a handler"),
             }
+        }
+    }
+
+    /// The role-check errors keep their kind and text, and hold no
+    /// configured role name or password.
+    #[test]
+    fn store_check_errors_name_the_backend_and_the_fix() {
+        let grants = "crates/radius-server/migrations/accounting/grants.sql";
+        let cases: [(StoreCheckError, &str); 4] = [
+            (
+                StoreCheckError::Schema(vec!["x"]),
+                "crates/radius-server/migrations/accounting/0002_append_only.sql",
+            ),
+            (StoreCheckError::MissingGrants(vec!["x"]), grants),
+            (
+                StoreCheckError::Privileged(vec!["x"]),
+                "accounting_database.allow_privileged_role",
+            ),
+            (
+                StoreCheckError::Query(sqlx::Error::PoolTimedOut),
+                "role check failed",
+            ),
+        ];
+        for (error, want) in cases {
+            let text = error.to_string();
+            let built = BackendInitError::from(error);
+            assert_eq!(
+                built.to_string(),
+                ["accounting_backend postgres: ", &text].concat(),
+                "the static text needs no escaping"
+            );
+            assert!(text.contains(want), "{text}");
+        }
+    }
+
+    /// However many causes there are, the operator sees all of them and the
+    /// remedy after them.
+    #[test]
+    fn long_store_refusals_are_not_cut() {
+        use crate::accounting::pg_schema::FORBIDDEN;
+        use crate::log_escape::LOG_FIELD_MAX_BYTES;
+        let labels: Vec<_> = FORBIDDEN.iter().map(|(_, label)| *label).collect();
+        for (error, remedy) in [
+            (
+                StoreCheckError::Privileged(labels.clone()),
+                "allow_privileged_role = true",
+            ),
+            (
+                StoreCheckError::Schema(labels.clone()),
+                "upgrade_single_role.sql",
+            ),
+            (
+                StoreCheckError::Unexpected(labels.clone()),
+                "drop it as the owner role",
+            ),
+            (StoreCheckError::MissingGrants(labels.clone()), "grants.sql"),
+        ] {
+            let text = BackendInitError::from(error).to_string();
+            assert!(
+                text.len() > LOG_FIELD_MAX_BYTES,
+                "too short to test the limit"
+            );
+            assert!(text.contains(remedy), "the remedy is missing");
+            for label in &labels {
+                assert!(text.contains(label), "a cause is missing");
+            }
+        }
+    }
+
+    /// The removed retention key is refused at load, so no store is built
+    /// and no connection is made.
+    #[cfg(unix)]
+    #[test]
+    fn retention_key_is_refused_at_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let path = dir.path().join("config.json");
+        let pw = sentinel("db");
+        let load = |extra: serde_json::Value| {
+            let mut json = serde_json::to_value(accounting_postgres(1, &pw)).unwrap();
+            json["secret"] = sentinel("shared-secret").into();
+            json["accounting_database"]["connection"]["password"] = pw.as_str().into();
+            json["accounting_retention_days"] = extra;
+            std::fs::write(&path, json.to_string()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            Config::from_file(&path).map_err(|e| e.to_string())
+        };
+        assert!(load(serde_json::Value::Null).is_ok());
+        match load(serde_json::json!(30)) {
+            Err(msg) => assert!(msg.contains("accounting_retention_days is no longer supported")),
+            Ok(_) => panic!("the removed key must be refused"),
         }
     }
 

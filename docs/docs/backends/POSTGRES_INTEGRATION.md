@@ -51,7 +51,7 @@ What the PostgreSQL backend serves:
 | CHAP | Access-Reject: the database holds verifiers, not the cleartext password CHAP needs (RFC 2865 §5.3) |
 | Any `eap` block (EAP-TLS, EAP-TEAP) | **Refused at load.** EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted: PostgreSQL would not be consulted to authorize the certificate identity. Use `auth_backend = "users"` for EAP. "Check EAP-TLS certificate identities against the PostgreSQL users table" on the [ROADMAP](../development/ROADMAP.md) would lift this |
 
-Set `"accounting_backend": "postgres"` next to an `accounting_database` block and the binary records accounting in PostgreSQL *(unreleased)*; see [Accounting Store](#accounting-store). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)` and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
+Set `"accounting_backend": "postgres"` next to an `accounting_database` block and the binary records accounting in PostgreSQL *(unreleased)*; see [Accounting Store](#accounting-store). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)`, followed by `verify_store(false)` for the role check, and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
 
 TLS to PostgreSQL needs a build with the `tls` cargo feature (a default feature) on a Unix platform. Other builds refuse every configuration that does not set `allow_cleartext`.
 
@@ -242,6 +242,7 @@ The `url` key is no longer accepted; see [Migrating from the URL Form](#migratin
 | `connection` | object | required | See above. Use a separate role from the authentication backend. |
 | `max_connections` | integer | `10` | Maximum connections in pool. At least 1. |
 | `acquire_timeout_secs` | integer | `30` | Seconds to wait for a pooled connection. At least 1. |
+| `allow_privileged_role` | boolean | `false` | Start even though the role can change or erase accounting records. Not recommended; logged as a warning at every start. See [Startup Check](#startup-check). |
 
 The `accounting_database_url` key is no longer accepted. The binary reads `accounting_database` only with `accounting_backend = "postgres"`, and refuses the block with any other backend; embedders pass it to `PostgresAccountingHandler::connect`. See [Accounting Store](#accounting-store).
 
@@ -310,36 +311,341 @@ Each row is encoded by the attribute's data type; see [RADIUS Attributes](#radiu
     },
     "max_connections": 10,
     "acquire_timeout_secs": 30
-  },
-  "accounting_retention_days": 365
+  }
 }
 ```
 
-**Startup.** The server connects and runs `migrate()`, which creates `radius_sessions` and `radius_accounting_events` if they are missing. `migrate()` runs in one transaction behind `pg_advisory_xact_lock`, so replicas starting together wait for each other instead of failing. If the connection or the migration fails, the server logs `Accounting backend could not be started: accounting_backend postgres: …` (no password) and exits 1. The startup log and `usg-radius --validate` print `Accounting backend: postgres (host …, port …, database …, TLS 1.3 / ML-KEM-1024)`.
+The server never creates or changes tables. Before the first start, set up the roles and the schema ([Roles and Privileges](#roles-and-privileges), [Installing the Accounting Schema](#installing-the-accounting-schema)). If an unreleased server created the tables itself, use [Upgrading from a single role](#upgrading-from-a-single-role) instead.
 
-**One transaction per event.** Each Accounting-Request writes its session row (upsert on Start, update on Interim-Update and Stop, close-all on Accounting-Off) and its `radius_accounting_events` row in one transaction. The transaction starts with `SET LOCAL synchronous_commit TO on`, so a role, database or server default of `off` cannot make PostgreSQL acknowledge a commit that a crash would lose, and `SET LOCAL statement_timeout = '5s'`, so a held lock or a stalled primary fails the record instead of hanging. Only after `COMMIT` returns is the Accounting-Response sent (RFC 2866 §2). If any step fails, the transaction rolls back, **no** response is sent, `accounting record not stored; no Accounting-Response (RFC 2866 §2)` is logged and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. A byte-identical retransmission of an answered request is answered from the request cache and not stored again.
+**Startup.** The server connects and runs a read-only check of the schema and of its own role (see [Startup Check](#startup-check)). If the connection or the check fails, the server logs `Accounting backend could not be started: accounting_backend postgres: …` (no password) and exits 1. When the check passes it logs `accounting store is append-only for the accounting_database role`. The startup log and `usg-radius --validate` print `Accounting backend: postgres (host …, port …, database …, TLS 1.3 / ML-KEM-1024)`; `--validate` does not connect, so it does not check the role.
+
+**One transaction per event.** Each Accounting-Request writes its `radius_accounting_events` row and, except for Accounting-On, updates `radius_sessions` (insert or refresh the active row on Start, update it on Interim-Update, close it on Stop, close every active session of the NAS on Accounting-Off) in one transaction. The transaction starts with `SET LOCAL synchronous_commit TO on`, so a role, database or server default of `off` cannot make PostgreSQL acknowledge a commit that a crash would lose, and `SET LOCAL statement_timeout = '5s'`, so a held lock or a stalled primary fails the record instead of hanging. Only after `COMMIT` returns is the Accounting-Response sent (RFC 2866 §2). If any step fails, the transaction rolls back, **no** response is sent, `accounting record not stored; no Accounting-Response (RFC 2866 §2)` is logged and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. A byte-identical retransmission of an answered request is answered from the request cache and not stored again.
 
 **Data notes.**
 
 - `nas_ip` is the packet's source address and `framed_ip` the Framed-IP-Address, both stored as `INET` (bound as `$n::inet`, read with `host(…)`).
-- Sessions are keyed by Acct-Session-Id alone, and the NAS by source address: put each NAS in its own client entry, and do not send accounting for several NASes through one proxy address if you rely on `radius_sessions` (`radius_accounting_events` always keeps the per-event source address).
+- **`radius_accounting_events` is the authoritative record**: one row for every stored request. `radius_sessions` is a summary. Take billing data from the `stop` events, and allow for resent copies. The summary can differ from the events in these cases:
+  - *Stop after Accounting-Off*: the Stop is stored as an event and answered, but the session was already closed, so its row keeps the counters of the last Interim-Update and no terminate cause.
+  - *Start and Stop both resent as new requests* (Acct-Delay-Time changed, or a new RadSec connection): the session has two closed rows, so totals taken from `radius_sessions` count it twice.
+  - *A late or replayed Start after the Stop*: a second, active row is added. No Stop follows, so it stays active, and retention never removes active rows.
+  - *The NAS's source address changes during a session* (failover, NAT, redundant proxies): the Stop is stored as an event and answered, but it does not match the session row, which stays active and is never removed by retention.
+- An active session is identified by the packet's source address and Acct-Session-Id. NASes with different addresses can use the same id. NASes behind one proxy share the address, so they can still overwrite or close each other's active rows, and one NAS's Accounting-Off closes all sessions from that address. Give each NAS its own client entry.
+- A closed session row is never changed. A Start that reuses its id adds a new row.
+- The live view `GET /api/v1/sessions` is held in memory and still keyed by Acct-Session-Id alone, so it shows only one of two sessions with the same id.
 - PostgreSQL text cannot hold a NUL character. A NUL in User-Name or Acct-Session-Id is stored as the six characters `\u0000`, so the record is still stored and answered. The mapping is lossy: a value that literally contains `\u0000` stores the same text. The file store keeps both forms apart.
 - Event times are arrival times; Acct-Delay-Time is not subtracted.
 - Delivery is at-least-once: a COMMIT that landed but was reported as failed (for example cancelled by the statement timeout) gets no response, and the NAS's retransmission adds a second event row.
 
-**Retention.** `accounting_retention_days` (at least 1, `postgres` only) deletes stopped sessions and events older than that many days, at startup and then every hour, on every replica (the DELETEs are idempotent). A failed run is logged (`accounting retention failed; retrying in 1 h`) and the task keeps running. Without the key nothing is deleted.
-
-**Roles and least privilege.** The configured role must own the accounting schema, because `migrate()` runs DDL at every startup and retention runs DELETE. The same credentials that ingest accounting can therefore delete it (NIST SP 800-53 AU-9); the server has no setting that separates the two. What you can do today:
-
-- use a dedicated role (`radius_acct`) and schema for accounting, separate from the authentication role;
-- run retention from a separate role (for example `pg_cron` or a scheduled job running the two DELETEs above) and leave `accounting_retention_days` unset in the server, so the server never deletes anything itself;
-- keep PostgreSQL-side auditing (`pgaudit`) or replicate the accounting tables to a replica the server cannot write, if the records must survive a compromised server.
-
-An ingest role limited to `INSERT` and `UPDATE`, with migration by a separate role, is on the [ROADMAP](../development/ROADMAP.md); it is not supported or tested today.
-
 **Durability and replicas.** With several replicas, PostgreSQL is the shared store; the file store is per pod. Prefer RadSec between NAS and server: over RadSec a record that could not be stored also closes the connection, so the NAS resends it on a new one (RFC 6613 §2.6.1).
 
-**Interop.** Scenarios 28c, 29 and 30 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md) check the rows, the refused-insert path and the outage path against PostgreSQL 18.
+**Interop.** Scenarios 28c, 29 and 30 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md) check the rows, the refused-insert path, the outage path, the privilege split and the startup check against PostgreSQL 18.
+
+### Roles and Privileges
+
+*(unreleased)* The server's role can add accounting records but cannot change or erase stored events or closed sessions (NIST SP 800-53 AU-9). Three roles share the work:
+
+| Role (name in the examples) | Used by | May do | May not do |
+|------|---------|--------|------------|
+| Owner (`radius_acct_owner`, NOLOGIN) | A DBA, through `SET ROLE` | Owns the schema, tables and functions; applies migrations; sets the retention period | Never used by the server |
+| Writer (`radius_acct`) | The server: `accounting_database.connection.username` | Insert events; insert sessions and update active ones; read sessions and settings | DELETE, TRUNCATE, change an event or a closed session, run the purge, create objects |
+| Retention (`radius_acct_retention`) | The scheduled purge | Run `radius_accounting_purge()` | Read or delete rows directly, choose the period |
+
+A trigger on `radius_sessions` refuses every UPDATE of a closed row, from any role. It also sets `created_at`, `updated_at` and `closed_at` from the database clock.
+
+[`grants.sql`](../../../crates/radius-server/migrations/accounting/grants.sql) grants exactly the following, after revoking everything else the two roles held on these objects. The names after the colons are psql variables:
+
+```sql
+-- The server: insert events, insert and update sessions (the trigger refuses
+-- closed rows), read the schema version. No DELETE, TRUNCATE or TRIGGER. Only
+-- the columns the server writes: id, created_at, updated_at and closed_at are
+-- the database's, and session_id and nas_ip are fixed once inserted.
+GRANT USAGE ON SCHEMA :"acct_schema" TO :"writer_role";
+GRANT SELECT ON TABLE radius_sessions TO :"writer_role";
+GRANT INSERT (session_id, username, nas_ip, framed_ip, start_time, last_update, is_active)
+    ON TABLE radius_sessions TO :"writer_role";
+GRANT UPDATE (username, framed_ip, start_time, last_update, is_active, stop_time, session_time,
+              input_octets, output_octets, input_packets, output_packets, terminate_cause)
+    ON TABLE radius_sessions TO :"writer_role";
+GRANT INSERT (timestamp, event_type, session_id, username, nas_ip, framed_ip, session_time,
+              input_octets, output_octets, input_packets, output_packets, terminate_cause)
+    ON TABLE radius_accounting_events TO :"writer_role";
+GRANT USAGE ON SEQUENCE radius_accounting_events_id_seq TO :"writer_role";
+GRANT SELECT ON TABLE radius_accounting_settings TO :"writer_role";
+
+-- Retention: run the purge function, nothing else.
+GRANT USAGE ON SCHEMA :"acct_schema" TO :"retention_role";
+GRANT EXECUTE ON FUNCTION radius_accounting_purge() TO :"retention_role";
+```
+
+Rules for the writer role:
+
+- It must own nothing in the database and must not have CREATE on the database or on any schema. A cluster upgraded from PostgreSQL 14 or earlier may need this, as a superuser:
+
+  ```sql
+  REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  ```
+
+- Do not make it a member of the owner role, the retention role, or any role that can delete records. Membership counts even with NOINHERIT.
+- If `auth_backend = "postgres"` uses the same role, that role may only hold grants on the authentication tables, not own them. Separate roles are better.
+- Reports on `radius_accounting_events` need a separate read-only role: the writer cannot read that table.
+
+### Installing the Accounting Schema
+
+For a new database. The files are in [`crates/radius-server/migrations/accounting/`](../../../crates/radius-server/migrations/accounting/):
+
+| File | Run as | Purpose |
+|------|--------|---------|
+| `0001_accounting_tables.sql` | owner | The tables `radius_sessions` and `radius_accounting_events` |
+| `0002_append_only.sql` | owner | Trigger, active-session index, settings table, purge function |
+| `grants.sql` | superuser (or owner) | Privileges of the writer and retention roles; run it again after every migration |
+| `upgrade_single_role.sql` | superuser | Only for tables an unreleased server created itself; see [Upgrading from a single role](#upgrading-from-a-single-role) |
+
+1. As a superuser in the accounting database, create the roles and the schema:
+
+   ```sql
+   CREATE ROLE radius_acct_owner NOLOGIN;
+   CREATE ROLE radius_acct LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+   \password radius_acct
+   CREATE ROLE radius_acct_retention NOLOGIN;
+   CREATE SCHEMA radius_acct AUTHORIZATION radius_acct_owner;
+   ALTER ROLE radius_acct SET search_path = radius_acct;
+   ```
+
+2. Save this as `install.sql` in the migrations directory:
+
+   ```sql
+   SET ROLE radius_acct_owner;
+   SET search_path = radius_acct;
+   \i 0001_accounting_tables.sql
+   \i 0002_append_only.sql
+   RESET ROLE;
+   \i grants.sql
+   ```
+
+3. From that directory, run it as a superuser in one transaction (`-1`). Without `-1`, PUBLIC can execute the purge function for a moment during the first install:
+
+   ```bash
+   psql -X -1 -v ON_ERROR_STOP=1 -v acct_schema=radius_acct \
+       -v writer_role=radius_acct -v retention_role=radius_acct_retention \
+       -d radius -f install.sql
+   ```
+
+4. Start the server and look for `accounting store is append-only for the accounting_database role`.
+5. Set a retention period and schedule the purge ([Retention](#retention)). Until then nothing is deleted.
+
+The files can be applied again. `0002` stops, without changing anything, if the tables have the layout of an older server or carry a trigger, constraint or other object that the files did not create. Do not rename the accounting schema without running `0002` again: the purge function stores the schema's name.
+
+### Startup Check
+
+At every start the server checks, in this order:
+
+1. **Schema**: both record tables, the settings table and the purge function exist in one schema, the trigger is active and unaltered, the active-session index is right, and `schema_version` is at least 2.
+2. **Unexpected objects** on the two record tables: a trigger, rule, policy, foreign key, CHECK constraint, extra unique index, parent or child table, or anything that uses a function, operator or type that is not built in. Such an object could erase, change or refuse records whatever the grants say. Plain additional indexes are allowed.
+3. **Missing grants** the server needs to store records.
+4. **Too many privileges**: superuser, BYPASSRLS or CREATEROLE; membership of `pg_write_server_files` or `pg_execute_server_program`; the right to set `session_replication_role` or to use ALTER SYSTEM; ownership of the database, the accounting objects or any other object in the database; CREATE on the database or a schema; DELETE, TRUNCATE or TRIGGER on a record table; UPDATE on events; writing the settings or the columns the database assigns; running the purge; and access to other functions or tables of the owner that would get round the grants. Every role the login role is a member of is included, because it could `SET ROLE` to it.
+
+Any finding stops the start. The message names each cause and the file to apply.
+
+**`allow_privileged_role`** (default `false`) skips step 4 only. The server then starts and logs a warning with the causes at every start. **With it set, a compromised server can erase or rewrite its accounting records.** It does not skip a missing schema, unexpected objects or missing grants.
+
+Limits of the check:
+
+- It runs at startup only. A privilege granted later is not noticed until the next restart; audit GRANT and role changes in PostgreSQL (for example with `pgaudit`).
+- It does not find SECURITY DEFINER functions of privileged roles other than the owner of the accounting tables.
+- It does not compare columns, NOT NULL or row security with the shipped schema. If the owner or a superuser changes those by hand, PostgreSQL can refuse a record on every resend. Nothing is acknowledged that was not stored; watch the log and `radius_accounting_records_not_stored_total`.
+
+What append-only does not cover, even when the check passes:
+
+- A compromised server can still add false records, choose an event's `timestamp`, and change active sessions or close them early. An event written with an old timestamp is removed by the next purge; the timestamps of existing events cannot be changed.
+- It can stop accounting: the writer can change its own password or settings such as `search_path`, and can lock session rows, which can delay the purge and other replicas.
+- The owner role and superusers can erase records. Limit who can use them. If records must survive that too, replicate them to a system those roles cannot write.
+
+### Retention
+
+The server deletes nothing, and `accounting_retention_days` is refused at load with every backend. PostgreSQL deletes old records through `radius_accounting_purge()`.
+
+1. Set the period, 1 to 36500 days. NULL, the default, keeps everything:
+
+   ```sql
+   SET ROLE radius_acct_owner;
+   UPDATE radius_acct.radius_accounting_settings SET retention_days = 365;
+   RESET ROLE;
+   ```
+
+2. Schedule the purge as the retention role, with `pg_cron` or cron, at a quiet time: it deletes in bulk.
+
+The function deletes closed sessions by `closed_at` (database clock) and events by `timestamp` (the server's clock when the request arrived), and returns both row counts. The caller cannot influence the period or the cutoff. Active sessions are never deleted, including the stale ones listed under *Data notes*.
+
+**With `pg_cron`** there is no network connection and no stored password. As a superuser in the database where `pg_cron` is installed:
+
+```sql
+SELECT cron.schedule_in_database(
+    'usg-radius-accounting-retention', '17 3 * * *',
+    'SELECT * FROM radius_acct.radius_accounting_purge()',
+    'radius', 'radius_acct_retention');
+```
+
+This example was not tested. `pg_cron` opens a session as the job's role, so expect to need `ALTER ROLE radius_acct_retention LOGIN`; without a password and a matching `pg_hba.conf` line, that does not allow remote logins. Check the first runs in `cron.job_run_details`.
+
+**With cron and `psql`**, the retention role needs LOGIN, a password and a `pg_hba.conf` line (`hostssl … scram-sha-256`):
+
+```text
+17 3 * * *  psql -X -v ON_ERROR_STOP=1 "host=db.example.mil dbname=radius user=radius_acct_retention sslmode=verify-full sslrootcert=/etc/radius/pg-ca.pem" -c "SELECT * FROM radius_acct.radius_accounting_purge()"
+```
+
+Treat that login as a sensitive credential: keep the password in a `~/.pgpass` file with mode 0600, use `sslmode=verify-full`, and share no role membership with the writer. If the database server allows only `MLKEM1024`, the OpenSSL that `psql` uses must offer that group too. This example was not tested either; interop runs the purge as the retention role through a local `psql`.
+
+### Upgrading from a single role
+
+An unreleased server created the accounting tables itself, so its role owns them. The new server refuses such a database. Upgrade it with [`upgrade_single_role.sql`](../../../crates/radius-server/migrations/accounting/upgrade_single_role.sql), which copies the rows into a new schema, compares them, and sets the old schema aside.
+
+**Never hand the old objects to the owner role** with `ALTER ... OWNER TO` or `REASSIGN OWNED`. The old role could have left code on them that would then run with the owner's privileges.
+
+**Downtime.** Accounting stops from the moment you stop the servers until the old schema is dropped and the new server has started. NASes get no Accounting-Response in that time. They resend, but a record is lost if its NAS gives up first, and a session whose Stop is lost stays active. The time was not measured on a large store; the copy and comparison read both tables several times, so rehearse on a copy of yours. To lose fewer records, let NASes fail over to a second accounting server, or run a server with `accounting_backend: "file"` meanwhile; its records are not merged into PostgreSQL.
+
+**Before you start:**
+
+- Use the current minor release of the PostgreSQL server and of `pg_dump`. Without the fix for CVE-2024-7348, the owner of a table can run code as the superuser who dumps it.
+- **Never query the old tables as a superuser**, whatever their schema is called: views, index expressions and casts there run with the privileges of whoever reads. For the same reason, never restore the dump as a superuser into this cluster; use an isolated one.
+- The schema name may have at most 59 bytes. Tables in the schema `public` must first move to a schema of their own (`ALTER TABLE ... SET SCHEMA`, both tables).
+- Keep the old server's image and configuration for a rollback.
+
+**Steps.** In the examples `radius_acct` is both the schema and the server's role.
+
+1. Create the owner and retention roles (as a superuser):
+
+   ```sql
+   CREATE ROLE radius_acct_owner NOLOGIN;
+   CREATE ROLE radius_acct_retention NOLOGIN;
+   ```
+
+2. Stop every server that uses the role, and let nothing else log in as it until step 5. If you may need the original tables as evidence, dump them now: a dump taken after the upgrade does not prove what they held.
+3. As a superuser, from the migrations directory. The script opens its own transaction, so do not add `-1`:
+
+   ```bash
+   psql -X -v acct_schema=radius_acct -v writer_role=radius_acct \
+       -v owner_role=radius_acct_owner -v retention_role=radius_acct_retention \
+       -d radius -f upgrade_single_role.sql
+   ```
+
+   It stops, with nothing changed, if the role still has sessions, owns something outside the schema, or if the old tables are not exactly as the server created them. The message says what to do. Read the warnings: they list what the later drop also removes, and settings of the database or the role to review. Those settings stay when the database gets another owner. Note each access reported as revoked; a rollback needs the list.
+4. Back up the old schema, then drop it. `DROP` lists what `CASCADE` removes, including objects outside the schema (psql shows the first 100, the server log all of them). COMMIT only if the list is right:
+
+   ```bash
+   pg_dump -Fc -n radius_acct_old -f radius_acct_old.dump radius
+   psql -X radius
+   ```
+
+   ```sql
+   BEGIN;
+   SET LOCAL search_path = pg_catalog, pg_temp;
+   DROP SCHEMA radius_acct_old CASCADE;
+   COMMIT;    -- or ROLLBACK;
+   ```
+
+   The old role can no longer reach the old schema, but it still owns the tables, and they can still be deleted with the help of a role that is a member of it. The proof of the copy is the comparison before COMMIT, not this dump.
+5. Remove `accounting_retention_days` from the configuration and start the new server. Before step 4 it refuses to start because its role still owns the old tables; do not set `allow_privileged_role` for this. If it reports missing tables, set the role's `search_path` as in [Installing the Accounting Schema](#installing-the-accounting-schema).
+6. Set the retention period and schedule the purge ([Retention](#retention)). The old `accounting_retention_days` value is not carried over. Copied closed sessions count from their stop time, or from their last update if they have none.
+
+The copy keeps what the old role stored, including anything it changed or forged earlier.
+
+### Rolling Back the Upgrade
+
+#### Before COMMIT
+
+Nothing to do. Any error rolls everything back. Start the old server.
+
+**For both procedures below:**
+
+They return to a design in which the server's role can erase its records, until the upgrade is run again. `radius_acct` belongs to the old role again afterwards. Do not query the old tables as a superuser, whatever their schema is called (`radius_acct` before the upgrade and after going back, `radius_acct_old` in between): their views, index expressions and casts run with the privileges of whoever reads.
+
+Leave the purge job disabled until the upgrade has been run again: the kept schema has no purge function, and the job would call whatever the old role puts in `radius_acct`. The old role keeps its new grants on `radius_acct_new`: it can add records there and change active sessions, but not change or delete stored events or closed sessions.
+
+#### After COMMIT, before the drop
+
+1. Stop every server and disable the job that runs the purge.
+2. As a superuser, with `psql -X`:
+
+   ```sql
+   BEGIN;
+   SET LOCAL search_path = pg_catalog, pg_temp;
+   ALTER SCHEMA radius_acct RENAME TO radius_acct_new;
+   DROP FUNCTION radius_acct_new.radius_accounting_purge();
+   ALTER SCHEMA radius_acct_old RENAME TO radius_acct;
+   ALTER SCHEMA radius_acct OWNER TO radius_acct;
+   -- and a GRANT for each access the upgrade reported as revoked, for example
+   -- GRANT USAGE ON SCHEMA radius_acct TO report;
+   COMMIT;
+   ```
+
+   The kept purge function has to go: it looks for its tables in `radius_acct`, where the old role could prepare them, and it runs as the owner role.
+3. Before starting the old server, look for records written after COMMIT by a server that was still running. Log in as the old role for this query. Do not use a superuser, not even with `SET ROLE`, which code of the old role can undo:
+
+   ```sql
+   SELECT COALESCE(max(id), 0) FROM radius_acct.radius_accounting_events;
+   ```
+
+   Then as a superuser, with that number in place of `<number>`, on the new schema only:
+
+   ```sql
+   SELECT * FROM radius_acct_new.radius_accounting_events
+    WHERE id > <number> ORDER BY id;
+   ```
+
+4. Start the old server. Drop `radius_acct_new` when no record in it is needed any more, and before another upgrade.
+
+#### After the drop
+
+1. Stop the new server, disable the job that runs the purge, and block NAS traffic to the accounting port.
+2. As a superuser, with `psql -X`:
+
+   ```sql
+   BEGIN;
+   SET LOCAL search_path = pg_catalog, pg_temp;
+   ALTER SCHEMA radius_acct RENAME TO radius_acct_new;
+   DROP FUNCTION radius_acct_new.radius_accounting_purge();
+   CREATE SCHEMA radius_acct AUTHORIZATION radius_acct;
+   GRANT USAGE ON SCHEMA radius_acct_new TO radius_acct;
+   GRANT SELECT ON radius_acct_new.radius_sessions,
+                   radius_acct_new.radius_accounting_events TO radius_acct;
+   COMMIT;
+   ```
+
+3. Start the old server once so that it creates its tables, then stop it. An event stored now takes a low id and step 4 fails on the duplicate key.
+4. Log in as `radius_acct`, not as a superuser with `SET ROLE`:
+
+   ```sql
+   BEGIN;
+   INSERT INTO radius_acct.radius_accounting_events
+     (id, timestamp, event_type, session_id, username, nas_ip, framed_ip,
+      session_time, input_octets, output_octets, input_packets, output_packets,
+      terminate_cause, created_at)
+   SELECT id, timestamp, event_type, session_id, username, nas_ip, framed_ip,
+          session_time, input_octets, output_octets, input_packets, output_packets,
+          terminate_cause, created_at
+     FROM radius_acct_new.radius_accounting_events;
+   SELECT setval('radius_acct.radius_accounting_events_id_seq', max(id))
+     FROM radius_acct.radius_accounting_events HAVING max(id) IS NOT NULL;
+   INSERT INTO radius_acct.radius_sessions
+     (session_id, username, nas_ip, framed_ip, start_time, last_update, stop_time,
+      input_octets, output_octets, input_packets, output_packets, session_time,
+      terminate_cause, is_active, created_at, updated_at)
+   SELECT DISTINCT ON (session_id)
+          session_id, username, nas_ip, framed_ip, start_time, last_update, stop_time,
+          input_octets, output_octets, input_packets, output_packets, session_time,
+          terminate_cause, is_active, created_at, updated_at
+     FROM radius_acct_new.radius_sessions
+    ORDER BY session_id, is_active DESC, start_time DESC;
+   COMMIT;
+   ```
+
+5. Start the old server and unblock the traffic.
+
+The old layout holds one row per Acct-Session-Id, so where two NASes used the same id only one session row is kept (the active one, else the latest). The events keep both. Keep `radius_acct_new` until that is accepted; after the drop it is the only protected copy. Drop it before you run the upgrade again: the new server refuses a role that can write another table of the owner role, and the old role keeps its grants there.
+
+In the first procedure, the highest id in step 3 comes from tables the old role controls. If you suspect that the role was compromised, it may be too high and hide later records: also look in `radius_acct_new` by `created_at` (UTC, set by the database) from the time of the upgrade.
+
+**What was tested.** The upgrade and both rollback procedures were run through psql on PostgreSQL 18. In the rollbacks the old server was represented by its table definitions and SQL, not by its binary. Other PostgreSQL versions were not tested.
 
 ---
 
@@ -554,9 +860,15 @@ PGTEST_PASSWORD=... PGTEST_CA=/etc/radius/pg-ca.pem \
     cargo test --test postgres_tests -- --ignored
 ```
 
+The accounting role, retention and upgrade tests need a superuser in `PGTEST_USER` and a throwaway server, because they create and drop roles, schemas and databases:
+
+```bash
+cargo test -p radius-server --lib accounting::pg_schema -- --ignored
+```
+
 ### Interop Test Against PostgreSQL 18
 
-`INTEROP_SUITE=pg tests/interop/run.sh` starts PostgreSQL 18 with the required TLS settings and a second server with classical groups only, and checks TLS 1.3 / `TLS_AES_256_GCM_SHA384` / ML-KEM-1024 from both ends, SCRAM-SHA-256 login through `PostgresAuthHandler`, the accounting `migrate()`, and that a wrong CA, a host-name mismatch, a classical server and `md5` / `password` pg_hba methods are all refused. See scenario 18 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md).
+`INTEROP_SUITE=pg tests/interop/run.sh` starts PostgreSQL 18 with the required TLS settings and a second server with classical groups only, and checks TLS 1.3 / `TLS_AES_256_GCM_SHA384` / ML-KEM-1024 from both ends, SCRAM-SHA-256 login through `PostgresAuthHandler`, the accounting schema and role check, and that a wrong CA, a host-name mismatch, a classical server and `md5` / `password` pg_hba methods are all refused. See scenario 18 in [INTEROP_TESTING.md](../development/INTEROP_TESTING.md).
 
 `INTEROP_SUITE=backends tests/interop/run.sh` runs the `usg-radius` binary with `auth_backend = "postgres"` against PostgreSQL 18 (scenarios 26, 27b and 28b): PAP accept with typed attributes, wrong password, unknown user, CHAP, an off-list attribute row and a verifier below 210000 iterations each rejected, a classical-only database stopping the start, and a stopped database giving Access-Reject.
 
@@ -660,7 +972,7 @@ GRANT SELECT ON user_attributes TO radius;
 GRANT INSERT ON auth_attempts TO radius;
 ```
 
-Use a separate role for the accounting store (`radius_acct` in the examples). That role must own its schema, because `migrate()` creates the tables and retention deletes rows; see [Accounting Store](#accounting-store) for the retention role.
+Use a separate role for the accounting store, with only the privileges `grants.sql` gives it. The server refuses a role that could change or erase accounting records; see [Roles and Privileges](#roles-and-privileges).
 
 ### 3. Keep TLS On
 
@@ -719,7 +1031,7 @@ With `log_connections = on` the server also records, per session, the role and t
 ### 7. Network Security
 
 - Use firewall rules to restrict database access to the RADIUS servers
-- Keep `pg_hba.conf` limited to the RADIUS servers' addresses and the two roles
+- Keep `pg_hba.conf` limited to the RADIUS servers' addresses and the two server roles (plus the retention role, if it logs in over the network)
 
 ---
 
@@ -730,6 +1042,11 @@ With `log_connections = on` the server also records, per session, the role and t
 | Error | Cause |
 |-------|-------|
 | `postgres.url is no longer supported …` / `accounting_database_url is no longer supported …` | Old URL form; see [Migrating from the URL Form](#migrating-from-the-url-form). |
+| `accounting_retention_days is no longer supported …` | Remove the key; retention runs in PostgreSQL. See [Retention](#retention). |
+| `accounting schema not ready: …` | The migrations were not applied, or the tables were created by an older server. See [Installing the Accounting Schema](#installing-the-accounting-schema) and [Upgrading from a single role](#upgrading-from-a-single-role). |
+| `… carries an object the migrations did not create: …` | See [Startup Check](#startup-check), step 2. Review the object, then drop it. |
+| `the accounting_database role lacks …` | Run `grants.sql` again. |
+| `the accounting_database role is not append-only: …` | The role has too many privileges. After an upgrade, the old schema is not dropped yet. See [Startup Check](#startup-check). |
 | `… ca_path is required (the CA bundle that issued the PostgreSQL server certificate) …` | TLS without `ca_path`. |
 | `… ca_path and allow_cleartext are mutually exclusive` | Both set; choose one. |
 | `… TLS to PostgreSQL requires the tls feature on a Unix platform …` (the feature name is quoted in the real message) | Build without the `tls` feature, or a non-Unix build. |
