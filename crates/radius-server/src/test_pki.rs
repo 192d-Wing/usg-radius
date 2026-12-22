@@ -46,18 +46,51 @@ pub(crate) struct TestChain {
     pub crl_der: Vec<u8>,
 }
 
+/// What [`gen_chain_from`] puts in the certificates and the CRL.
+pub(crate) struct ChainSpec<'a> {
+    /// subjectAltName dNSNames of the server certificate, as is.
+    pub server_sans: &'a [&'a str],
+    /// The CRL revokes the server certificate instead of the client's.
+    pub revoke_server: bool,
+    /// Common Name of the client certificate, as is.
+    pub client_cn: &'a str,
+    /// CRL Distribution Point URI of the client certificate, as is.
+    pub client_crl_uri: Option<&'a str>,
+}
+
+impl Default for ChainSpec<'_> {
+    fn default() -> Self {
+        ChainSpec {
+            server_sans: &["localhost"],
+            revoke_server: false,
+            client_cn: "switch-eth0",
+            client_crl_uri: None,
+        }
+    }
+}
+
 /// The default chain: server cert for `localhost`, CRL revoking the client.
 pub(crate) fn gen_chain() -> TestChain {
-    gen_chain_with(&["localhost"], false)
+    gen_chain_from(&ChainSpec::default())
 }
 
 /// A chain whose server certificate carries `server_sans` and whose CRL
 /// revokes either the client (`revoke_server == false`) or the server
 /// certificate (`revoke_server == true`).
 pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestChain {
+    gen_chain_from(&ChainSpec {
+        server_sans,
+        revoke_server,
+        ..ChainSpec::default()
+    })
+}
+
+/// A chain built from `spec`.
+pub(crate) fn gen_chain_from(spec: &ChainSpec<'_>) -> TestChain {
     use rcgen::{
-        BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa, Issuer,
-        KeyIdMethod, KeyPair, RevocationReason, RevokedCertParams, SerialNumber, date_time_ymd,
+        BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
+        DnType, IsCa, Issuer, KeyIdMethod, KeyPair, RevocationReason, RevokedCertParams,
+        SerialNumber, date_time_ymd,
     };
 
     let ca_key = KeyPair::generate().unwrap();
@@ -71,7 +104,7 @@ pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestC
 
     let server_key = KeyPair::generate().unwrap();
     let mut server_params = CertificateParams::new(
-        server_sans
+        spec.server_sans
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>(),
@@ -85,13 +118,20 @@ pub(crate) fn gen_chain_with(server_sans: &[&str], revoke_server: bool) -> TestC
     let mut client_params = CertificateParams::new(vec!["nas-1.usg.test".to_string()]).unwrap();
     client_params
         .distinguished_name
-        .push(DnType::CommonName, "switch-eth0");
+        .push(DnType::CommonName, spec.client_cn);
+    client_params.crl_distribution_points = spec
+        .client_crl_uri
+        .iter()
+        .map(|uri| CrlDistributionPoint {
+            uris: vec![uri.to_string()],
+        })
+        .collect();
     let client_serial = SerialNumber::from(vec![0x4e, 0x41, 0x53, 0x01]);
     client_params.serial_number = Some(client_serial.clone());
     let client = client_params.signed_by(&client_key, &issuer).unwrap();
 
     // A CRL from the same CA that revokes one of the two end-entity certs.
-    let revoked_serial = if revoke_server {
+    let revoked_serial = if spec.revoke_server {
         server_serial
     } else {
         client_serial

@@ -79,9 +79,13 @@ Follow-ups:
     `ServerConfig` (`configure_tls_with_server_config`,
     `configure_tls_with_client_auth`) get no in-handshake check and no alert;
     the binary always uses a template
-- Escaping the remaining `username` log fields in `eap_auth.rs` (identity
-  dispatch, Nak and session-claim warnings) and on `server.rs`'s
-  `Authentication received` / `Authentication successful` lines (CWE-117)
+- Log output (CWE-117), after the unreleased escaping of peer-supplied text
+  in `server.rs`, `eap_auth.rs`, `radsec.rs` and `proxy/`:
+  - Escape the client certificate CN on `mgmt access DENIED` and the TLS
+    handshake error in `mgmt.rs`; both are still logged raw
+  - Quote the escaped log fields in `ldap_auth.rs`, `postgres_auth.rs` and
+    `accounting/` (`?LogEscaped` instead of `%LogEscaped`), so a space or
+    `=` in a value cannot look like another field
 - Deriving the client-certificate requirement from the rustls verifier
   instead of a caller-supplied flag (`configure_tls_with_server_config`
   always registers "optional")

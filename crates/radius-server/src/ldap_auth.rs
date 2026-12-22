@@ -114,16 +114,9 @@ impl From<&str> for BindPassword {
     }
 }
 
-/// Display adapter that escapes control, line-break and format characters
-/// (`\n`, `\r`, ESC, U+202E, ...) in untrusted text placed in log fields, so
-/// a User-Name, DN or directory value cannot forge a log line or hide text.
-pub(crate) struct LogEscaped<'a>(pub(crate) &'a str);
-
-impl fmt::Display for LogEscaped<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0.escape_debug(), f)
-    }
-}
+// The log-field escaper moved to `crate::log_escape`; re-exported so existing
+// `crate::ldap_auth::LogEscaped` callers keep compiling.
+pub(crate) use crate::log_escape::LogEscaped;
 
 /// LDAP authentication handler configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
