@@ -167,8 +167,9 @@ image build (default 2).
 
 ## What is checked
 
-166 assertions inside the `nas` container across scenarios 1–17 and 19–24
-(90 in scenarios 1–17, 39 in scenarios 19–23, 37 in scenario 24), plus 37
+175 assertions inside the `nas` container across scenarios 1–17 and 19–24
+(99 in scenarios 1–17, including 9 in scenarios 3a–3b; 39 in scenarios
+19–23; 37 in scenario 24), plus 37
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions,
@@ -183,11 +184,12 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 46: 23 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered` and `outage`) and 23 host-side checks of the
 PostgreSQL rows, the accounting file, the servers' logs and the not-stored
-metric: 342 in all.
+metric: 351 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
-place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks, and
-295/0 the same day with scenarios 25–28, and 342/0 the same day with the
-accounting scenarios (after the review fixes, including 29p and 29q).
+place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
+295/0 the same day with scenarios 25–28, 304/0 the same day with
+scenarios 3a–3b, and 342/0 the same day with the accounting scenarios
+before scenarios 3a–3b were merged in, and 351/0 on the merged tree.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -214,6 +216,40 @@ under the NAS↔proxy secret (RFC 2548). Proven:
 - Control: the NAS secret presented **directly** to FreeRADIUS is rejected,
   confirming the secrets genuinely differ per hop, so nothing above passed by a
   shared secret.
+
+### 3a & 3b — Proxy realm matching: case and label boundary (RFC 7542 §3)
+
+The proxy's realm rule for FreeRADIUS is `suffix` `freeradius.test`; the
+proxy has no local users and `default_realm: "local"`, so only FreeRADIUS can
+accept. FreeRADIUS's users file (`freeradius/authorize`) has two extra
+entries, and rlm_files compares User-Name keys case-sensitively.
+
+**3a** sends `mixedcase@FreeRADIUS.Test` (PAP) to the proxy:
+
+- radclient exits 0 and gets Access-Accept: the mixed-case realm was routed to
+  FreeRADIUS (on the old, case-sensitive matcher it fell to `local` and was
+  rejected).
+- FreeRADIUS's Reply-Message, `PAP via usg-radius proxy for %{User-Name}`,
+  comes back expanded as `... for mixedcase@FreeRADIUS.Test`: the proxy
+  forwarded the User-Name without changing its case.
+- Control: `mixedcase@freeradius.test` (same local part, lower-case realm)
+  reaches FreeRADIUS but gets Access-Reject with neither the mixed-case
+  Reply-Message nor the proxy's own `Reply-Message = "Authentication failed"`:
+  the reject came from FreeRADIUS, which shows rlm_files compares keys
+  case-sensitively, so the match above is itself evidence of the case.
+
+**3b** sends `mixedcase@notfreeradius.test`, which has a FreeRADIUS users-file
+entry that answers `label-boundary misroute`:
+
+- Access-Reject carrying the proxy's own `Reply-Message = "Authentication
+  failed"`: the proxy decided locally (default realm `local`) and FreeRADIUS
+  was never asked.
+- No `label-boundary misroute` Reply-Message: the `suffix` rule did not match
+  across the label boundary (the old `ends_with` matcher routed this realm to
+  FreeRADIUS).
+
+The UDP hop with `strip_realm: false` is the only path tested here; mixed-case
+realms over the RadSec hop, stripping and U-label realms are unit-tested only.
 
 ### 4 — EAP-TLS directly against usg-radius as the home server
 

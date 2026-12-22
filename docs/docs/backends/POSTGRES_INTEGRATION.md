@@ -448,16 +448,16 @@ $pbkdf2-sha512$i=210000,l=64$<salt>$<key>
 ```
 
 - `<salt>` and `<key>` are standard base64 without `=` padding. The salt is fed to PBKDF2 as the octets its base64 decodes to, not as the base64 text.
-- Accepted: PHC id exactly `pbkdf2-sha512`, 210000 ≤ `i` ≤ 10000000, a salt of at least 16 octets, a derived key of at least 32 octets. **Provision every user at exactly `i=210000`, `l=64` with a 16-octet random salt.**
-- Refused before any derivation, with Access-Reject and a log line that names the rule but never the verifier: `pbkdf2-sha256`, `pbkdf2` (SHA-1), bcrypt (`$2b$…`), argon2, scrypt, plain text, a count outside the window, a short salt or key, or a malformed string. An existing bcrypt or argon2 table therefore has to be re-provisioned (users reset their passwords, or you re-hash from a source that holds the cleartext).
+- Accepted: PHC id exactly `pbkdf2-sha512`, 210000 ≤ `i` ≤ 10000000, a salt of at least 16 octets, a derived key of at least 32 octets, and `l` equal to the key length. `i` and `l` may be left out and then mean 600000 and 32; write both. **Provision every user at exactly `i=210000`, `l=64` with a 16-octet random salt.**
+- Refused before any derivation, with Access-Reject and a log line that names the rule but never the verifier: `pbkdf2-sha256`, `pbkdf2` (SHA-1), bcrypt (`$2b$…`), argon2, scrypt, plain text, a count outside the window, a short salt or key, a repeated `i` or `l`, a missing `l` with a key other than 32 octets *(unreleased)*, or a malformed string. An existing bcrypt or argon2 table therefore has to be re-provisioned (users reset their passwords, or you re-hash from a source that holds the cleartext).
 
 Why exactly 210000 iterations: an unknown user, and a refused verifier, cost one derivation against a fixed dummy verifier at 210000 iterations, so they take as long as a wrong password for a user stored at 210000. A user stored at a higher count (for example 600000, which also applies when `i` is left out) takes measurably longer, and a party holding a NAS shared secret can then tell existing accounts from missing ones by timing.
 
 Other properties:
 
-- The derived key is compared in constant time.
+- The key is derived and compared by `aws_lc_rs::pbkdf2::verify` *(unreleased)*: AWS-LC derives into a buffer that is zeroized after the derivation and compares it with the stored key in constant time.
 - Derivations run off the async runtime, bounded by a semaphore sized to the CPU count. A request that cannot get a slot within 5 s gets Access-Reject, never an Accept.
-- PBKDF2 runs in the RustCrypto `pbkdf2` / `sha2` crates, not inside the FIPS 140-3 validated aws-lc-rs module (the TLS stack uses the validated module). Moving PBKDF2 to aws-lc-rs is on the [ROADMAP](../development/ROADMAP.md).
+- PBKDF2 and the TLS stack both use aws-lc-rs (AWS-LC) *(unreleased; PBKDF2 used the RustCrypto `pbkdf2` crate before)*. This repository builds aws-lc-rs without its `fips` feature, so neither runs in the FIPS 140-3 validated AWS-LC module. A `fips` build is on the [ROADMAP](../development/ROADMAP.md).
 
 **Generate a verifier** (Python standard library only; the same construction as the project's independent known-answer vectors in [pbkdf2_sha512_phc_vectors.py](../../../tests/vectors/pbkdf2_sha512_phc_vectors.py)):
 

@@ -21,6 +21,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; event times ignore Acct-Delay-Time; the NAS is identified by source address and PostgreSQL sessions by Acct-Session-Id alone; Accounting-On closes no sessions; exports remain library API
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
+- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
@@ -59,8 +60,6 @@ Follow-ups:
   `@realm` and `anonymous@realm` are recognised
 - A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
   binding rejects a peer (RFC 5216 §2.1.3 SHOULD)
-- Case-insensitive proxy realm matching (`exact` and `suffix` compare
-  octets today)
 - Escaping the remaining `username` log fields in `eap_auth.rs` (identity
   dispatch, Nak and session-claim warnings) and on `server.rs`'s
   `Authentication received` / `Authentication successful` lines (CWE-117)
@@ -119,8 +118,40 @@ while its cache entry is released so the retransmission is processed again;
 over RadSec the connection is closed so the NAS resends on a new one.
 Byte-identical retransmissions get the cached Accounting-Response (SHA-384
 digest). PostgreSQL retention runs at startup and hourly. Interop scenarios
-28c, 29 and 30 (342 checks in all). Limitations are listed under RFC 2866 in
+28c, 29 and 30 (351 checks in all). Limitations are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
+
+Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
+`suffix` and `regex` rules compare realms ASCII case-insensitively (RFC 7542
+§3 MAY for all-ASCII realms, folding per RFC 4343 §3); realms that are not
+printable ASCII (U-labels, controls, spaces) match no rule and take
+`default_realm`. `suffix` rules match on label boundaries only, so
+`evilexample.com` no longer reaches the `example.com` pool. The User-Name is
+forwarded unchanged. Configuration load refuses empty, non-ASCII / control
+and `@`-bearing patterns and rules or names that differ only in case.
+Interop scenarios 3a–3b. Follow-ups:
+
+- `default_realm` is validated against pool names but looked up among realm
+  entry names, exactly (case-sensitively): a value that names a pool but no
+  realm entry, or names an entry in another case (`"FreeRADIUS.test"` for an
+  entry `freeradius.test`), loads and then rejects every request that falls
+  to it. Validate and look it up the same way
+- `extract_realm` and `strip_realm` disagree on `DOM\user@`: routing uses
+  the prefix realm `DOM`, while stripping cuts at the last `@` and forwards
+  `DOM\user`. Derive the stripped name from the same split that chose the
+  realm
+- Regex realm rules are not anchored for the operator (`example\.com$` also
+  matches `evilexample.com`); the proxy guide tells operators to anchor.
+  Consider anchoring implicitly or warning at load on an unanchored pattern
+- Refuse single-label (TLD) `suffix` rules such as `edu` or `.edu`, which
+  RFC 7542 §3 forbids routing on (keep `exact`, which also serves the
+  `DOMAIN\user` prefix form), and update the `^.*\.edu$` example in
+  `examples/proxy_config.json` to a two-label rule
+- Refuse regex patterns that name a code point above U+007F through an
+  escape (`\x{...}`, `\u...`), which folds onto ASCII realms under the
+  case-insensitive matcher (QA-001); documented today
+- Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
+  without Unicode case folding
 
 **Part 2: accounting persistence** (done, unreleased):
 
@@ -210,9 +241,20 @@ digest). PostgreSQL retention runs at startup and hourly. Interop scenarios
 - [ ] Backend chaining with an explicit `on_not_found: next` (for example
   break-glass local users in front of a directory), never falling through on
   a backend error
-- [ ] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` so stored-password
-  verification runs inside the FIPS 140-3 validated module, keeping the PHC
-  policy check and the known-answer vectors
+- [x] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` (unreleased): stored
+  verifiers and the timing decoy are derived and compared by
+  `aws_lc_rs::pbkdf2::verify`, the same library as the TLS stack, with the PHC
+  policy check and the known-answer vectors kept and published vectors added.
+  This is not a FIPS 140-3 validated build; see the next item
+- [ ] A FIPS build: aws-lc-rs `fips` (`aws-lc-fips-sys`, the FIPS 140-3
+  validated AWS-LC module) together with `usg-fips-tls`'s `fips` feature, so
+  that PBKDF2 and TLS run in the validated module, with the service indicator
+  checked for both. aws-lc-rs documents PBKDF2 as approved only for a
+  password of at least 14 octets (with a salt of at least 16 octets and at least 1000 iterations,
+  which the policy already enforces), so shorter PAP passwords would run as a
+  non-approved service: check the indicator per derivation, or require
+  14-octet passwords for an approved-mode claim. Every build today uses
+  `aws-lc-sys`, which is not the validated module
 - [ ] Make the timing-equalization dummy verifier follow the deployment's
   iteration count (today it is pinned at 210000, the documented provisioning
   count)
@@ -301,7 +343,7 @@ digest). PostgreSQL retention runs at startup and hourly. Interop scenarios
 #### Enterprise Features (v0.6.0)
 
 - ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; built by the binary through `auth_backend` since the unreleased backend wiring)
-- ✅ Password hashing (Bcrypt, Argon2id, PBKDF2-SHA256 in the library; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
+- ✅ Password hashing (Bcrypt and Argon2id in the library; PBKDF2 PHC verifiers (SHA-1, SHA-256 or SHA-512) in v0.13.0, restricted to PBKDF2-HMAC-SHA-512 and derived by aws-lc-rs since the unreleased changes; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
 - ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
 - ✅ Group membership queries and RADIUS attribute mapping

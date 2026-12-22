@@ -19,6 +19,19 @@ ANON_IDENTITY_SENT='EAP: using anonymous identity'
 ANON_IDENTITY_CHECK="wpa_supplicant sent its anonymous identity"
 SAN_USER='sanuser@usg.test'
 PAT_ACCT_RESPONSE='Received Accounting-Response'
+# PAP users for the realm-matching scenarios (3a, 3b) and what they assert on.
+PAP_PASSWORD='pap-password-123'
+MIXED_CASE_USER='mixedcase@FreeRADIUS.Test'
+LABEL_BOUNDARY_USER='mixedcase@notfreeradius.test'
+# Same local part, lower-case realm: routed to FreeRADIUS, whose users-file key
+# (mixedcase@FreeRADIUS.Test) differs in case, so rlm_files must not match it.
+LOWER_REALM_USER='mixedcase@freeradius.test'
+PAT_MIXED_CASE_REPLY='PAP via usg-radius proxy for'
+PAT_ACCESS_ACCEPT='Received Access-Accept'
+PAT_ACCESS_REJECT='Received Access-Reject'
+# Reply-Message usg-radius puts on its own local Access-Reject; FreeRADIUS's
+# reject for an unmatched users-file key carries none. Tells the two apart.
+PAT_LOCAL_REJECT_REPLY='Reply-Message = "Authentication failed"'
 mkdir -p "$LOGDIR"
 
 failures=0
@@ -115,6 +128,18 @@ check_anon_rejected() { # check_anon_rejected <log> <rc>
     check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$_car_log'"
 }
 
+# PAP Access-Request with the interop password through the proxy; prints the
+# outcome lines and returns radclient's exit status.
+pap_via_proxy() { # pap_via_proxy <log> <user-name>
+    _pvp_log=$1 _pvp_user=$2
+    printf 'User-Name = "%s"\nUser-Password = "%s"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' \
+        "$_pvp_user" "$PAP_PASSWORD" |
+        radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$_pvp_log" 2>&1
+    _pvp_rc=$?
+    grep -E 'Received|Reply-Message|Sent|No reply' "$_pvp_log" | sed 's/^/    /'
+    return $_pvp_rc
+}
+
 section "readiness"
 wait_ready usg-proxy "$PROXY" "$NAS_PROXY_SECRET" || exit 2
 wait_ready usg-home "$USG_HOME" "$NAS_USGHOME_SECRET" || exit 2
@@ -148,20 +173,55 @@ printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "pap-password-123
 rc=$?
 grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
-check "Access-Accept received" grep -q 'Received Access-Accept' "$LOG"
+check "Access-Accept received" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message relayed" grep -q 'PAP via usg-radius proxy OK' "$LOG"
 
 LOG=$LOGDIR/pap-wrong-password-via-proxy.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
-check "wrong password: Access-Reject received (not a timeout, not an accept)" grep -q 'Received Access-Reject' "$LOG"
+check "wrong password: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 LOG=$LOGDIR/pap-direct-with-nas-secret.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "pap-password-123"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 2 -r 1 "$FREERADIUS" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 check "control: NAS secret is not accepted by FreeRADIUS directly (secrets really differ per hop)" \
-    sh -c "! grep -q 'Received Access-Accept' '$LOG'"
+    sh -c "! grep -q '$PAT_ACCESS_ACCEPT' '$LOG'"
+
+# ---------------------------------------------------------------------------
+section "3a. PAP: mixed-case realm -> usg-radius proxy -> FreeRADIUS (ASCII case-insensitive realm, RFC 7542 3 MAY for all-ASCII realms, octets per RFC 4343 3)"
+# The proxy has no local users, so only FreeRADIUS (realm rule suffix
+# freeradius.test) can accept; its Reply-Message echoes the User-Name it
+# received, which proves the proxy forwarded it without changing its case.
+LOG=$LOGDIR/pap-mixed-case-realm-via-proxy.log
+pap_via_proxy "$LOG" "$MIXED_CASE_USER"
+rc=$?
+check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "Access-Accept received (mixed-case realm routed to FreeRADIUS)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
+check "FreeRADIUS Reply-Message echoes the User-Name with its case intact" \
+    grep -qF "$PAT_MIXED_CASE_REPLY $MIXED_CASE_USER" "$LOG"
+# Control for the harness assumption: rlm_files compares User-Name keys
+# case-sensitively, so a lower-case realm reaches FreeRADIUS but not this entry.
+LOG=$LOGDIR/pap-lower-case-realm-via-proxy.log
+pap_via_proxy "$LOG" "$LOWER_REALM_USER"
+check "control: Access-Reject for the users-file key in another case" \
+    grep -q "$PAT_ACCESS_REJECT" "$LOG"
+# The proxy's local reject carries a Reply-Message, FreeRADIUS's does not: its
+# absence shows FreeRADIUS rejected (rlm_files is case-sensitive), not the proxy.
+check "control: the reject came from FreeRADIUS (rlm_files is case-sensitive), not the proxy" \
+    sh -c "! grep -qF '$PAT_LOCAL_REJECT_REPLY' '$LOG'"
+check "control: no mixed-case Reply-Message for the users-file key in another case" \
+    sh -c "! grep -qF '$PAT_MIXED_CASE_REPLY' '$LOG'"
+
+section "3b. PAP: realm notfreeradius.test is not routed by suffix freeradius.test (label boundary)"
+LOG=$LOGDIR/pap-label-boundary-via-proxy.log
+pap_via_proxy "$LOG" "$LABEL_BOUNDARY_USER"
+check "Access-Reject received (default realm local, no local users)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
+# Origin of the reject: the proxy's own local reject, so FreeRADIUS was never asked.
+check "the reject is the proxy's local reject (its Reply-Message), not FreeRADIUS's" \
+    grep -qF "$PAT_LOCAL_REJECT_REPLY" "$LOG"
+check "FreeRADIUS did not answer (no misroute Reply-Message)" \
+    sh -c "! grep -q 'label-boundary misroute' '$LOG'"
 
 # ---------------------------------------------------------------------------
 section "4. EAP-TLS: eapol_test -> usg-radius as home server (no proxy, TLS 1.3, CRL-checked)"
@@ -317,10 +377,10 @@ section "14. Status-Server (RFC 5997) and the accounting port (RFC 2866)"
 reply_has_ma() { sed -n '/Received /,$p' "$1" | grep -q 'Message-Authenticator = 0x'; }
 ss() { printf 'Message-Authenticator = 0x00\n' | radclient -x -t 3 -r 1 "$1" status "$2"; }
 LOG=$LOGDIR/status-server-proxy.log;      ss "$PROXY:1812"    "$NAS_PROXY_SECRET"   >"$LOG" 2>&1
-check "Status-Server to the proxy (1812): Access-Accept (RFC 5997 4.2)" grep -q 'Received Access-Accept' "$LOG"
+check "Status-Server to the proxy (1812): Access-Accept (RFC 5997 4.2)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "Status-Server to the proxy (1812): the reply carries a Message-Authenticator radclient verified (RFC 5997 5, RFC 2869 5.14)" reply_has_ma "$LOG"
 LOG=$LOGDIR/status-server-home-auth.log;  ss "$USG_HOME:1812" "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
-check "Status-Server to usg-home 1812: Access-Accept (RFC 5997 4.2)" grep -q 'Received Access-Accept' "$LOG"
+check "Status-Server to usg-home 1812: Access-Accept (RFC 5997 4.2)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "Status-Server to usg-home 1812: the reply carries a Message-Authenticator radclient verified (RFC 5997 5, RFC 2869 5.14)" reply_has_ma "$LOG"
 LOG=$LOGDIR/status-server-home-acct.log;  ss "$USG_HOME:1813" "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
 check "Status-Server to usg-home 1813: Accounting-Response (RFC 5997 4.2)" grep -q "$PAT_ACCT_RESPONSE" "$LOG"
@@ -397,14 +457,14 @@ printf 'User-Name = "papuser@radsec.test"\nUser-Password = "pap-password-123"\nN
 rc=$?
 grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
-check "Access-Accept received (User-Password re-encrypted to the RadSec secret, RFC 6614 2.3)" grep -q 'Received Access-Accept' "$LOG"
+check "Access-Accept received (User-Password re-encrypted to the RadSec secret, RFC 6614 2.3)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message from the RadSec realm relayed" grep -q 'PAP via usg-radius proxy over RadSec OK' "$LOG"
 
 LOG=$LOGDIR/pap-wrong-password-via-proxy-radsec.log
 printf 'User-Name = "papuser@radsec.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
-check "wrong password over RadSec: Access-Reject received (not a timeout, not an accept)" grep -q 'Received Access-Reject' "$LOG"
+check "wrong password over RadSec: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "19. EAP-TLS: SAN rfc822Name equals the identity, CN differs -> usg-radius home server (RFC 5216 5.2)"

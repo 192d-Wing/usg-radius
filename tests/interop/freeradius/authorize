@@ -10,3 +10,17 @@ papuser@freeradius.test    Cleartext-Password := "pap-password-123"
 # Reply-Message shows the Access-Accept really came back through this realm.
 papuser@radsec.test        Cleartext-Password := "pap-password-123"
     Reply-Message = "PAP via usg-radius proxy over RadSec OK"
+
+# Mixed-case realm (scenario 3a). The proxy's realm rule is suffix
+# "freeradius.test"; it compares all-ASCII realms case-insensitively (RFC 7542
+# 3 permits this, octets fold per RFC 4343 3), so this User-Name is routed here. rlm_files keys compare
+# case-sensitively, so matching this entry also proves the proxy forwarded the
+# User-Name with its case intact; the expanded Reply-Message echoes it.
+mixedcase@FreeRADIUS.Test  Cleartext-Password := "pap-password-123"
+    Reply-Message = "PAP via usg-radius proxy for %{User-Name}"
+
+# Label boundary (scenario 3b). Suffix "freeradius.test" must not match the
+# realm notfreeradius.test; if the proxy ever routes it here, this entry
+# accepts it and the Reply-Message gives the misroute away.
+mixedcase@notfreeradius.test  Cleartext-Password := "pap-password-123"
+    Reply-Message = "label-boundary misroute"

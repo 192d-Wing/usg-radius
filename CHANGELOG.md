@@ -79,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   costs one derivation against a fixed dummy verifier, so the response time
   does not reveal which usernames exist. Pinned by known-answer vectors from
   an independent Python producer, cross-checked with OpenSSL.
+- **PostgreSQL PBKDF2-HMAC-SHA-512 verification runs in aws-lc-rs (RFC 8018
+  §5.2; NIST SP 800-132).** Stored `$pbkdf2-sha512$` verifiers, and the
+  dummy derivation that equalises timing, used to be derived by the
+  RustCrypto `pbkdf2` crate. They are now derived and compared in constant
+  time by `aws_lc_rs::pbkdf2::verify`, the same AWS-LC library as the TLS
+  stack, so password hashing and TLS share one crypto module. This build of
+  aws-lc-rs does not enable `fips`, so it is not the FIPS 140-3 validated
+  module; a `fips` build is on the ROADMAP. The accepted format and limits
+  are unchanged and every existing verifier still verifies. Two malformed
+  verifiers are now refused rather than treated as a wrong password: a
+  repeated `i` or `l` parameter (the last value used to win), and a missing
+  `l` with a derived key other than 32 octets (which could never match).
+  Both are still an Access-Reject at the same cost as before. Pinned by the
+  existing known-answer vectors, new empty-password and default-parameter
+  vectors, and published PBKDF2-HMAC-SHA-512 vectors (the RFC 6070 inputs,
+  as in CPython `test_hashlib`).
 - **Published placeholder credentials are refused (CWE-798).** A
   configuration in which any of these starts with `CHANGE_ME` fails
   `--validate` and startup: the top-level `secret`, `clients[].secret`,
@@ -463,6 +479,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client's shared secret) moves from SHA-256 to SHA-384 (CNSA 2.0) and is
   compared without an early exit. It now also covers Accounting-Request
   (see *Added*).
+- **Proxy `suffix` realms match on a label boundary only (CWE-697).** A
+  `suffix` rule compared the realm with a plain `ends_with`, so the pattern
+  `example.com` also routed `user@evilexample.com`, and with it that user's
+  credentials, to the `example.com` home servers. A suffix rule now matches
+  only the realm itself (`example.com`) or a subdomain of it
+  (`sub.example.com`); a pattern written with a leading dot
+  (`.example.com`) matches subdomains only. A realm that used to match by
+  accident now falls through to the next rule or to `default_realm`. `regex`
+  rules are unchanged by this: an unanchored `example\.com$` still matches
+  `evilexample.com`, so anchor regex patterns (`(^|\.)example\.com$`).
+- **The proxy logs usernames and realms escaped (CWE-117).** The routing
+  log lines wrote the peer-supplied User-Name and realm verbatim, so control
+  characters in them could forge or split log lines. They are now written
+  escaped. A realm that matches no rule because it is not printable ASCII
+  (see *Changed*) is logged by its length only.
 
 ### Added
 
@@ -524,6 +555,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/radius-backend-ca`, `${DB_ACCT_PASSWORD}`).
   `examples/configs/postgres.json` and `config.example.json` select
   `postgres` with a 365- and 90-day retention.
+- **Proxy realms match case-insensitively (RFC 7542 §3, RFC 4343 §3).**
+  Realms are DNS-like, but `exact` and `suffix` rules compared them byte for
+  byte, so `alice@Example.COM` missed the `example.com` rule and was
+  authenticated locally or sent to `default_realm`. `exact` and `suffix`
+  rules now compare with ASCII case folding, and `regex` rules are compiled
+  case-insensitive; a regex that must stay case-sensitive can opt out with
+  `(?-i)`. Only the comparison folds: the User-Name, and the local part left
+  by `strip_realm`, are forwarded with their case unchanged.
+
 - **The server authenticates against LDAP or PostgreSQL (`auth_backend`).**
   The `ldap` and `postgres` blocks were parsed and validated but the binary
   only ever used the in-memory `users` list. The new top-level
@@ -810,6 +850,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REALM\`) was stripped to an empty string, which RFC 2865 §5.1 forbids
   and home servers reject. Such a User-Name is now forwarded unchanged.
   `anonymous@realm` is still stripped to `anonymous`.
+- **The `eduroam` rule in `examples/proxy_config.json` could never match.**
+  Its regex `^.*@.*\.edu$` required an `@`, but rules are matched against
+  the realm, which never contains one. It is now `^.*\.edu$`.
 
 ### Changed
 
@@ -851,6 +894,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (breaking for overlays that patch it by name).** It also mounts `logs`
   and creates `/var/log/radius/accounting` (0700); the `logs` emptyDir has
   `sizeLimit: 2Gi`. The base now selects `accounting_backend: "file"`.
+- **Proxy realm rules are validated at config load (breaking for some
+  existing `proxy.realms`; check before upgrading).** A config that loaded
+  before can now fail to load, and `--validate` reports it. Refused: an
+  empty `pattern`; a pattern with a non-ASCII byte or a control character
+  (`exact` and `suffix` also refuse a space); an `@` in an `exact` or
+  `suffix` pattern (a realm never contains one, so such a rule never
+  matched); two realm entries with the same match type whose patterns are
+  equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`);
+  and two realm entries whose `name`s are equal ignoring case. With
+  case-insensitive matching (see *Added*), the second of two case-variant
+  rules could never match, so the config is refused instead of silently
+  routing to the first. The error names the realm entry and never echoes
+  the pattern. Run `usg-radius --validate` against your config before
+  upgrading.
+- **Non-ASCII realms match no proxy rule and go to `default_realm`
+  (breaking for catch-all regexes).** A realm with a non-ASCII byte (a
+  UTF-8 U-label such as `münchen.example`), a space or a control character,
+  or longer than 253 octets, now matches no rule, including a catch-all
+  regex such as `.*`, and is handled by `default_realm`; with
+  `default_realm` unset or `"local"`, it is authenticated locally. This
+  keeps Unicode case-folding look-alikes (U+212A KELVIN SIGN, U+017F LONG
+  S) from matching an ASCII rule. A proxy that forwarded every realm
+  upstream through a catch-all regex now authenticates such users against
+  its local backend instead: set `default_realm` to the intended pool, and
+  give a realm entry the same `name` (validation checks `default_realm`
+  against pool names, routing looks it up among realm entry names).
+  Configure and send IDN realms as A-labels (`xn--mnchen-3ya.example`),
+  which match normally; there is no U-label to A-label conversion.
+- **`suffix` realm rules no longer match across a label boundary.**
+  `example.com` no longer matches `evilexample.com`; see *Security*.
+- **`aws-lc-rs` is a direct dependency of `radius-server`; `pbkdf2` and
+  `hmac` 0.12 are gone.** PostgreSQL password verification needs aws-lc-rs
+  in every build, so a `--no-default-features` (non-`tls`) build now
+  compiles AWS-LC too and needs its C toolchain (a C compiler and CMake;
+  NASM on some targets). Default, `tls` and container builds already did,
+  and their feature set is unchanged. The tree still has a single
+  `aws-lc-sys` and no `ring`.
+
 - **`auth_backend` must be explicit when an `ldap` or `postgres` block is
   present (breaking for existing `ldap`/`postgres` configs).** A file with
   either block and no `auth_backend` used to load and authenticate against
@@ -1185,7 +1266,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
-- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 342
+- Interop scenarios 29 and 30 and 28c (`INTEROP_SUITE=backends`; 351
   checks in all): `accounting_backend: "postgres"` against PostgreSQL 18
   over the TLS 1.3 / ML-KEM-1024 bridge records Start, Interim-Update and
   Stop (rows read back with `host(nas_ip)` / `host(framed_ip)` and 64-bit
@@ -1204,6 +1285,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusals, the file store's open checks and escaping, a store failure that
   is not answered and is reprocessed on retransmission, the RadSec close,
   and a bad Request Authenticator that writes nothing.
+- Interop scenarios 3a and 3b (`nas` suite): a PAP request for a
+  mixed-case realm (`@FreeRADIUS.Test`) is routed through the proxy to
+  FreeRADIUS and comes back with the User-Name's case intact, and a realm
+  that only ends with a routed suffix (`@notfreeradius.test`) is rejected
+  locally rather than proxied. Unit tests cover case folding for each match
+  type and `(?-i)`, label boundaries, non-ASCII realms (including U+212A and
+  U+017F) and A-labels, every config refusal and its error text, and a
+  startup test that a case-variant duplicate exits 1 without echoing the
+  pattern or a secret.
 - Interop scenarios 25–28 (`INTEROP_SUITE=backends`, included in `all`):
   usg-radius with `auth_backend` `ldap` against OpenLDAP 2.6 (TLS 1.3,
   ML-KEM-1024 only) and `postgres` against PostgreSQL 18: PAP accept, wrong

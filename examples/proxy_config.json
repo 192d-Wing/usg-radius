@@ -132,7 +132,7 @@
         "name": "eduroam",
         "match": {
           "type": "regex",
-          "pattern": "^.*@.*\\.edu$"
+          "pattern": "^.*\\.edu$"
         },
         "pool": "eduroam_pool",
         "strip_realm": false
