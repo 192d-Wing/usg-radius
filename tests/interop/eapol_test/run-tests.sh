@@ -58,7 +58,7 @@ wait_ready() { # wait_ready <name> <ip> <secret>
 # Lines worth keeping from an eapol_test run: outcome, TLS version, key material,
 # and for TEAP the version, Compound MAC algorithm and Phase 2 outcome.
 summarize_eapol() {
-    grep -E '^(SUCCESS|FAILURE)$|MPPE keys OK|Using TLS version|EAP: Status notification|EAP-Key-Name|PMK mismatch|MS-MPPE-(Send|Recv)-Key|EAP-TLS: Derived key|PMK from (EAPOL|AS)|RADIUS message: code=|EAP-TEAP: (Using TEAP version|TLS cipher suite|MAC algorithm|Crypto-Binding TLV: Version|Authentication completed|Server rejected|Result:|Intermediate Result:|No username|.*did not match|Invalid)' "$1" |
+    grep -E '^(SUCCESS|FAILURE)$|SSL: SSL3 alert|MPPE keys OK|Using TLS version|EAP: Status notification|EAP-Key-Name|PMK mismatch|MS-MPPE-(Send|Recv)-Key|EAP-TLS: Derived key|PMK from (EAPOL|AS)|RADIUS message: code=|EAP-TEAP: (Using TEAP version|TLS cipher suite|MAC algorithm|Crypto-Binding TLV: Version|Authentication completed|Server rejected|Result:|Intermediate Result:|No username|.*did not match|Invalid)' "$1" |
         sed 's/^/    /'
 }
 
@@ -66,6 +66,47 @@ summarize_eapol() {
 MSG_PRINTED_FAILURE='eapol_test printed FAILURE, not SUCCESS'
 MSG_EAP_FAILURE='EAP-Failure received (rejected, not timed out)'
 PAT_EAP_FAILURE='EAP: Status notification: completion (param=failure)'
+
+# The server's fatal access_denied TLS alert on an EAP-TLS identity reject, as
+# wpa_supplicant 2.12 logs it (eap.c TLS_ALERT status event; tls_openssl.c
+# ssl_info_cb), and the peer's ACK of the RFC 9190 commitment (eap_tls.c),
+# which a rejected peer must never log.
+PAT_REMOTE_ALERT='EAP: Status notification: remote TLS alert'
+PAT_ACCESS_DENIED_ALERT="$PAT_REMOTE_ALERT (param=access denied)"
+PAT_SSL_ACCESS_DENIED='SSL: SSL3 alert: read (remote end reported an error):fatal:access denied'
+PAT_COMMITMENT_ACK='EAP-TLS: ACKing protected success indication'
+MSG_ALERT_RECEIVED="peer received the server's fatal access_denied TLS alert (RFC 5216 2.1.3, RFC 9190 2.1.4)"
+MSG_ALERT_OPENSSL='OpenSSL reported the alert as fatal access denied'
+MSG_ALERT_BEFORE_FAILURE='the TLS alert arrived before the EAP-Failure'
+MSG_NO_COMMITMENT='peer never received the RFC 9190 commitment'
+MSG_NO_TLS_ALERT='peer received no TLS alert (Phase 2 failure is the protected Result=Failure, RFC 9930 3.9)'
+
+# The first line of <log> containing <first> comes before the first line
+# containing <second>, and both occur (fixed strings, not regexes).
+first_line_precedes() { # first_line_precedes <log> <first> <second>
+    _flp_log=$1 _flp_first=$2 _flp_second=$3
+    awk -v a="$_flp_first" -v b="$_flp_second" '
+        !fa && index($0, a) { fa = NR }
+        !fb && index($0, b) { fb = NR }
+        END { exit !(fa && fb && fa < fb) }
+    ' "$_flp_log"
+}
+# The EAP-TLS identity-reject scenarios share their alert checks: the peer
+# logged the access_denied alert (wpa_supplicant and OpenSSL), before the
+# EAP-Failure, and never got the commitment.
+check_access_denied_alert() { # check_access_denied_alert <log>
+    _cada_log=$1
+    check "$MSG_ALERT_RECEIVED" grep -qF "$PAT_ACCESS_DENIED_ALERT" "$_cada_log"
+    check "$MSG_ALERT_OPENSSL" grep -qF "$PAT_SSL_ACCESS_DENIED" "$_cada_log"
+    check "$MSG_ALERT_BEFORE_FAILURE" \
+        first_line_precedes "$_cada_log" "$PAT_ACCESS_DENIED_ALERT" "$PAT_EAP_FAILURE"
+    check "$MSG_NO_COMMITMENT" sh -c "! grep -qF '$PAT_COMMITMENT_ACK' '$_cada_log'"
+}
+# The EAP-TEAP rejects send no TLS alert by design (RFC 9930 3.6.6, 3.9; #113).
+check_no_tls_alert() { # check_no_tls_alert <log>
+    _cnta_log=$1
+    check "$MSG_NO_TLS_ALERT" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$_cnta_log'"
+}
 
 # User-Name values of the RADIUS messages with code <code> in an eapol_test
 # log, one per line. eapol_test dumps every message it sends and receives
@@ -236,6 +277,11 @@ check "MS-MPPE keys from usg-radius match the supplicant MSK (RFC 9190 exporter)
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-Id exporter)" \
     grep -q 'Locally derived EAP Session-Id matches EAP-Key-Name from server' "$LOG"
+# Control for the no-commitment checks of scenarios 20 and 23a-23c: a TLS 1.3
+# success logs the commitment ACK.
+check "peer ACKed the RFC 9190 commitment (control for the rejected scenarios)" \
+    grep -qF "$PAT_COMMITMENT_ACK" "$LOG"
+check "peer received no TLS alert on success" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$LOG'"
 # usg-home enforces certs/ca.crl (fail-closed), so this success also shows the
 # unrevoked certificate passes the CRL check; scenario 5 shows the revoked one fails.
 
@@ -364,6 +410,7 @@ check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUC
 check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check_no_tls_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "14. Status-Server (RFC 5997) and the accounting port (RFC 2866)"
@@ -477,8 +524,10 @@ check "MS-MPPE keys from usg-radius match the supplicant MSK" \
 section "20. EAP-TLS: SAN present but naming someone else, CN equals the identity -> usg-radius home server (rejected)"
 # Local policy (RFC 5216 5.2 / RFC 9190 2.2, modelled on RFC 6125 6.4.4): once the certificate carries an rfc822Name, dNSName or UPN,
 # the CN is not consulted. client-usg-san-mismatch's CN equals the identity but
-# its rfc822Name does not, so the peer is rejected after the handshake and
-# before the RFC 9190 commitment. run.sh checks the reason code san_mismatch.
+# its rfc822Name does not, so the handshake ends on its Certificate with a
+# fatal access_denied TLS alert, sent before the EAP-Failure and without the
+# RFC 9190 commitment (RFC 5216 2.1.3, RFC 9190 2.1.4). run.sh checks the
+# reason code san_mismatch and the server's alert line.
 LOG=$LOGDIR/eap-tls-san-mismatch-usg-home.log
 eapol_test -c /etc/eapol_test/eap-tls-usg-san-mismatch.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
@@ -487,6 +536,7 @@ summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
+check_access_denied_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "21. EAP-TLS: UPN otherName equals the identity (domain case differs), CN differs -> usg-radius home server"
@@ -563,6 +613,7 @@ eapol_test -c /etc/eapol_test/eap-tls-usg-anon-wrongrealm.conf -a "$USG_HOME" -p
 rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
+check_access_denied_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "23b. EAP-TLS: anonymous NAI with a CN-only certificate -> usg-radius home server (rejected)"
@@ -574,6 +625,7 @@ eapol_test -c /etc/eapol_test/eap-tls-usg-anon-cnonly.conf -a "$USG_HOME" -p 181
 rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
+check_access_denied_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "23c. EAP-TLS: anonymous NAI over TLS 1.2 -> usg-radius home server (rejected)"
@@ -586,6 +638,7 @@ rc=$?
 summarize_eapol "$LOG"
 check "TLS 1.2 negotiated" grep -q 'Using TLS version TLSv1.2' "$LOG"
 check_anon_rejected "$LOG" "$rc"
+check_access_denied_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "24a. EAP-TEAP: anonymous outer identity @usg.test + Phase 1 client certificate -> usg-radius (RFC 9930 2, 3.7)"
@@ -628,6 +681,7 @@ summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
 check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check_no_tls_alert "$LOG"
 
 # ---------------------------------------------------------------------------
 section "24c. EAP-TEAP: anonymous outer identity @usg.test, inner identity in another realm -> usg-radius (rejected)"

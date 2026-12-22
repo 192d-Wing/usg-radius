@@ -516,6 +516,9 @@ pub mod eap_tls {
         PeerIdentity, PeerIdentityError, classify_outer_identity, mailbox_realm,
         match_anonymous_peer_identity, match_peer_identity,
     };
+    pub use super::tls_identity_verifier::{
+        PeerIdentityCheck, TlsIdentityBindingVerifier, TlsIdentityRule,
+    };
 
     /// EAP-TLS flags (first byte of Type-Data)
     ///
@@ -1383,8 +1386,22 @@ pub mod eap_tls {
     pub fn build_server_config(
         cert_config: &TlsCertificateConfig,
     ) -> Result<rustls::ServerConfig, EapError> {
+        build_server_config_with_client_verifier(
+            cert_config,
+            client_cert_verifier_for(cert_config)?,
+        )
+    }
+
+    /// The client-certificate verifier [`build_server_config`] uses for
+    /// `cert_config`: WebPKI over `ca_cert_path` when client certificates are
+    /// required, none otherwise.
+    #[cfg(feature = "tls")]
+    fn client_cert_verifier_for(
+        cert_config: &TlsCertificateConfig,
+    ) -> Result<Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>, EapError>
+    {
         if !cert_config.require_client_cert {
-            return build_server_config_with_client_verifier(cert_config, None);
+            return Ok(None);
         }
         // Load CA certificates for client verification
         let Some(ca_path) = &cert_config.ca_cert_path else {
@@ -1393,8 +1410,7 @@ pub mod eap_tls {
                     .to_string(),
             ));
         };
-        let verifier = build_client_cert_verifier(ca_path)?;
-        build_server_config_with_client_verifier(cert_config, Some(verifier))
+        build_client_cert_verifier(ca_path).map(Some)
     }
 
     /// Load a PEM CA bundle into a rustls [`RootCertStore`](rustls::RootCertStore).
@@ -1436,8 +1452,23 @@ pub mod eap_tls {
         cert_config: &TlsCertificateConfig,
         client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     ) -> Result<rustls::ServerConfig, EapError> {
+        let (certs, private_key) = load_server_identity(cert_config)?;
+        server_config_with_identity(certs, private_key, client_verifier)
+    }
+
+    /// Load and check the server certificate chain and private key named by
+    /// `cert_config`.
+    #[cfg(feature = "tls")]
+    fn load_server_identity(
+        cert_config: &TlsCertificateConfig,
+    ) -> Result<
+        (
+            Vec<pki_types::CertificateDer<'static>>,
+            pki_types::PrivateKeyDer<'static>,
+        ),
+        EapError,
+    > {
         use pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
 
         // Load server certificates
         let cert_ders = load_certificates_from_pem(&cert_config.server_cert_path)?;
@@ -1447,14 +1478,41 @@ pub mod eap_tls {
         let key_der = load_private_key_from_pem(&cert_config.server_key_path)?;
 
         // Validate server certificate before converting
-        validate_cert_key_pair(&certs[0], &key_der)?;
+        let Some(end_entity) = certs.first() else {
+            return Err(EapError::CertificateError(
+                "No server certificate found".to_string(),
+            ));
+        };
+        validate_cert_key_pair(end_entity, &key_der)?;
 
         let private_key = PrivateKeyDer::try_from(key_der).map_err(|e| {
             EapError::CertificateError(format!("Invalid private key format: {:?}", e))
         })?;
+        Ok((certs, private_key))
+    }
 
-        // Build ServerConfig
-        let config = ServerConfig::builder();
+    /// The protocol versions every EAP-TLS / EAP-TEAP server configuration
+    /// enables: rustls's defaults, TLS 1.3 and TLS 1.2 (RFC 9190, RFC 5216),
+    /// exactly what `ServerConfig::builder()` selects. The base configuration
+    /// and every per-conversation configuration of an
+    /// [`EapTlsConfigTemplate`] use this one list.
+    #[cfg(feature = "tls")]
+    fn eap_tls_protocol_versions() -> &'static [&'static rustls::SupportedProtocolVersion] {
+        rustls::DEFAULT_VERSIONS
+    }
+
+    /// Build the EAP server configuration from a loaded certificate chain
+    /// and key, with the process-default CryptoProvider (aws-lc-rs).
+    #[cfg(feature = "tls")]
+    fn server_config_with_identity(
+        certs: Vec<pki_types::CertificateDer<'static>>,
+        private_key: pki_types::PrivateKeyDer<'static>,
+        client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    ) -> Result<rustls::ServerConfig, EapError> {
+        use rustls::ServerConfig;
+
+        // Build ServerConfig (equivalent to `ServerConfig::builder()`).
+        let config = ServerConfig::builder_with_protocol_versions(eap_tls_protocol_versions());
 
         // Configure client certificate requirements
         let config = match client_verifier {
@@ -1471,6 +1529,156 @@ pub mod eap_tls {
         server_config.alpn_protocols = vec![];
 
         Ok(server_config)
+    }
+
+    /// The EAP-TLS server configuration plus the client-certificate verifier
+    /// it was built with, from which each conversation gets its own
+    /// configuration whose verifier also binds the certificate to that
+    /// conversation's outer identity (see [`TlsIdentityBindingVerifier`]).
+    ///
+    /// rustls keeps `ServerConfig`'s verifier private, so a per-conversation
+    /// configuration cannot be a clone with the verifier swapped; it is
+    /// rebuilt from [`Self::base`] with the same CryptoProvider, protocol
+    /// versions, certificate resolver, session storage and ticketer. No file
+    /// is read and no key is parsed per conversation.
+    ///
+    /// EAP-TEAP uses [`Self::base`] unchanged: its identity is only known in
+    /// Phase 2.
+    #[cfg(feature = "tls")]
+    #[derive(Clone)]
+    pub struct EapTlsConfigTemplate {
+        base: std::sync::Arc<rustls::ServerConfig>,
+        inner_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    }
+
+    #[cfg(feature = "tls")]
+    impl std::fmt::Debug for EapTlsConfigTemplate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // The base configuration holds the server's signing key.
+            f.debug_struct("EapTlsConfigTemplate")
+                .field("client_verifier", &self.inner_verifier.is_some())
+                .finish_non_exhaustive()
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    impl EapTlsConfigTemplate {
+        /// Build the template from the certificate files in `cert_config`
+        /// and `client_verifier` (`None`: server-only authentication, no
+        /// per-conversation configuration and no in-handshake binding).
+        ///
+        /// # Errors
+        ///
+        /// The certificate or key cannot be loaded, or rustls rejects them.
+        pub fn new(
+            cert_config: &TlsCertificateConfig,
+            client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+        ) -> Result<Self, EapError> {
+            let (certs, private_key) = load_server_identity(cert_config)?;
+            Self::from_single_cert(certs, private_key, client_verifier)
+        }
+
+        /// Build the template as [`build_server_config`] would: a WebPKI
+        /// client verifier over `ca_cert_path` when `require_client_cert`.
+        ///
+        /// # Errors
+        ///
+        /// As [`build_server_config`].
+        pub fn from_cert_config(cert_config: &TlsCertificateConfig) -> Result<Self, EapError> {
+            Self::new(cert_config, client_cert_verifier_for(cert_config)?)
+        }
+
+        /// Build the template from an already loaded certificate chain and
+        /// private key.
+        ///
+        /// # Errors
+        ///
+        /// rustls rejects the certificate or key.
+        pub fn from_single_cert(
+            certs: Vec<pki_types::CertificateDer<'static>>,
+            private_key: pki_types::PrivateKeyDer<'static>,
+            client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+        ) -> Result<Self, EapError> {
+            let base = server_config_with_identity(certs, private_key, client_verifier.clone())?;
+            Ok(Self {
+                base: std::sync::Arc::new(base),
+                inner_verifier: client_verifier,
+            })
+        }
+
+        /// The configuration with the configured verifier alone: used as is
+        /// by EAP-TEAP, and by EAP-TLS when there is no client verifier.
+        pub fn base(&self) -> &std::sync::Arc<rustls::ServerConfig> {
+            &self.base
+        }
+
+        /// Whether a client-certificate verifier is configured (and so a
+        /// per-conversation configuration is built).
+        pub fn has_client_verifier(&self) -> bool {
+            self.inner_verifier.is_some()
+        }
+
+        /// The per-conversation configuration: [`Self::base`] with
+        /// `verifier` as the client-certificate verifier.
+        ///
+        /// Pinned to rustls 0.23.46's `ServerConfig`: the provider, versions
+        /// and certificate resolver go through the builder, and every other
+        /// public field is copied below. `session_config_copies_template_fields`
+        /// fails when a rustls upgrade adds a field this does not carry over.
+        pub(crate) fn session_config(
+            &self,
+            verifier: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        ) -> Result<std::sync::Arc<rustls::ServerConfig>, EapError> {
+            use std::sync::Arc;
+
+            let base = &*self.base;
+            // The template's own provider (no second CryptoProvider) and the
+            // versions the base was built with (no widening).
+            let mut config =
+                rustls::ServerConfig::builder_with_provider(Arc::clone(base.crypto_provider()))
+                    .with_protocol_versions(eap_tls_protocol_versions())
+                    .map_err(|e| {
+                        EapError::TlsError(format!("Failed to build session TLS config: {}", e))
+                    })?
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(Arc::clone(&base.cert_resolver));
+            config.ignore_client_order = base.ignore_client_order;
+            config.max_fragment_size = base.max_fragment_size;
+            // Shared stores: resumption works across conversations, and the
+            // post-handshake binding re-checks every resumed session.
+            config.session_storage = Arc::clone(&base.session_storage);
+            config.ticketer = Arc::clone(&base.ticketer);
+            config.alpn_protocols = base.alpn_protocols.clone();
+            config.key_log = Arc::clone(&base.key_log);
+            // Never extract traffic secrets, whatever the base says.
+            config.enable_secret_extraction = false;
+            config.max_early_data_size = base.max_early_data_size;
+            config.send_half_rtt_data = base.send_half_rtt_data;
+            config.send_tls13_tickets = base.send_tls13_tickets;
+            config.max_tls13_tickets = base.max_tls13_tickets;
+            config.require_ems = base.require_ems;
+            config.time_provider = Arc::clone(&base.time_provider);
+            config.cert_compressors = base.cert_compressors.clone();
+            config.cert_compression_cache = Arc::clone(&base.cert_compression_cache);
+            config.cert_decompressors = base.cert_decompressors.clone();
+            Ok(Arc::new(config))
+        }
+    }
+
+    /// Take every TLS record rustls has queued, such as the fatal alert it
+    /// queues when `process_new_packets` fails (RFC 8446 §6.2). `None` if
+    /// writing fails, so a partial record is never forwarded.
+    #[cfg(feature = "tls")]
+    fn drain_tls(conn: &mut rustls::ServerConnection) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        while conn.wants_write() {
+            match conn.write_tls(&mut out) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(out)
     }
 
     /// EAP Type-Code of EAP-TLS (RFC 5216): the exporter context octet
@@ -1507,6 +1715,15 @@ pub mod eap_tls {
         /// The Peer-Id bound by [`Self::bind_anonymous_peer`]; `None` on the
         /// named path. There is deliberately no public setter.
         authorized_identity: Option<AuthenticatedPeerId>,
+        /// The in-handshake identity binding of this conversation, the same
+        /// object as the client verifier in `config`; `None` without one.
+        binding_verifier: Option<std::sync::Arc<TlsIdentityBindingVerifier>>,
+        /// The TLS handshake failed: the connection is gone, and nothing
+        /// (keys, commitment, Session-Id) can be produced any more.
+        aborted: bool,
+        /// The fatal `access_denied` alert rustls queued when the identity
+        /// binding refused the certificate, until the caller takes it.
+        identity_reject_alert: Option<Vec<u8>>,
     }
 
     #[cfg(feature = "tls")]
@@ -1521,7 +1738,46 @@ pub mod eap_tls {
                 client_cert_required: false,
                 allow_anonymous_identity: false,
                 authorized_identity: None,
+                binding_verifier: None,
+                aborted: false,
+                identity_reject_alert: None,
             }
+        }
+
+        /// Create a handler whose handshake binds the client certificate to
+        /// `rule` (RFC 5216 §5.2, RFC 9190 §2.1.8): the template's verifier
+        /// checks the chain, then [`TlsIdentityBindingVerifier`] applies the
+        /// rule, and a mismatch ends the handshake with a fatal
+        /// `access_denied` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4), which
+        /// [`Self::take_identity_reject_alert`] returns.
+        ///
+        /// Without a client verifier in `template` this is
+        /// [`Self::new`] over [`EapTlsConfigTemplate::base`]: no certificate
+        /// is requested and only the post-handshake binding applies.
+        ///
+        /// # Errors
+        ///
+        /// The per-conversation TLS configuration cannot be built.
+        pub fn with_identity_binding(
+            template: &EapTlsConfigTemplate,
+            rule: TlsIdentityRule,
+            client_cert_required: bool,
+        ) -> Result<Self, EapError> {
+            let Some(inner) = template.inner_verifier.clone() else {
+                let mut server = Self::new(std::sync::Arc::clone(template.base()));
+                server.set_client_cert_required(client_cert_required);
+                return Ok(server);
+            };
+            let verifier = std::sync::Arc::new(TlsIdentityBindingVerifier::new(
+                inner,
+                rule,
+                client_cert_required,
+            ));
+            let config = template.session_config(verifier.clone())?;
+            let mut server = Self::new(config);
+            server.set_client_cert_required(client_cert_required);
+            server.binding_verifier = Some(verifier);
+            Ok(server)
         }
 
         /// Record whether this conversation's configuration requires a client
@@ -1574,6 +1830,11 @@ pub mod eap_tls {
             &mut self,
             eap_tls_packet: &EapTlsPacket,
         ) -> Result<Option<Vec<u8>>, EapError> {
+            // RFC 9190 §2.5: after a fatal alert nothing restarts or resumes
+            // the conversation.
+            if self.aborted {
+                return Err(EapError::InvalidState);
+            }
             // RFC 5216 §3.2: the S bit is only meaningful in an EAP-TLS Start
             // sent by the server. A peer that sets it would reset our
             // reassembly state and, with M, be acknowledged forever.
@@ -1594,9 +1855,19 @@ pub mod eap_tls {
             conn.read_tls(&mut std::io::Cursor::new(&tls_data))
                 .map_err(|e| EapError::TlsError(format!("Failed to read TLS: {}", e)))?;
 
+            // The identity verifier needs the negotiated version (RFC 9190
+            // §2.1.8); the client's Certificate always arrives at least one
+            // round after the ServerHello, so it is known by then.
+            if let Some(verifier) = &self.binding_verifier {
+                verifier.note_version(conn.protocol_version());
+            }
+
             // Process TLS messages
-            conn.process_new_packets()
-                .map_err(|e| EapError::TlsError(format!("TLS processing error: {}", e)))?;
+            if let Err(e) = conn.process_new_packets() {
+                let alert = drain_tls(conn);
+                self.abort(alert);
+                return Err(EapError::TlsError(format!("TLS processing error: {}", e)));
+            }
 
             // Update handshake state
             if conn.is_handshaking() {
@@ -1617,12 +1888,52 @@ pub mod eap_tls {
             }
         }
 
+        /// End the conversation after a TLS error: drop the connection, and
+        /// keep the alert rustls queued only when the identity binding
+        /// caused the error (other handshake failures forward no alert).
+        fn abort(&mut self, alert: Option<Vec<u8>>) {
+            self.connection = None;
+            self.aborted = true;
+            self.commitment_sent = false;
+            self.authorized_identity = None;
+            let identity_reject = self.identity_reject_reason().is_some();
+            self.identity_reject_alert = alert.filter(|a| identity_reject && !a.is_empty());
+        }
+
+        /// Whether the TLS handshake failed. An aborted conversation has no
+        /// connection, keys, commitment or Session-Id; the caller rejects
+        /// whatever the peer sends next.
+        pub fn is_aborted(&self) -> bool {
+            self.aborted
+        }
+
+        /// The TLS record carrying the fatal `access_denied` alert rustls
+        /// produced when the in-handshake identity binding refused the
+        /// certificate (RFC 5216 §2.1.3, RFC 9190 §2.1.4), at most once.
+        /// TLS 1.3: one encrypted record (outer type application_data);
+        /// TLS 1.2: the plaintext alert record. `None` for every other
+        /// failure.
+        pub fn take_identity_reject_alert(&mut self) -> Option<Vec<u8>> {
+            self.identity_reject_alert.take()
+        }
+
+        /// The static reason code with which the in-handshake identity
+        /// binding refused the certificate (the codes of
+        /// [`NoMatchReason::as_str`] / [`PeerIdentityError::as_str`]).
+        pub fn identity_reject_reason(&self) -> Option<&'static str> {
+            self.binding_verifier
+                .as_ref()
+                .and_then(|v| v.rejection_reason())
+        }
+
         /// Check if handshake is complete
         pub fn is_handshake_complete(&self) -> bool {
-            self.connection
-                .as_ref()
-                .map(|c| !c.is_handshaking())
-                .unwrap_or(false)
+            !self.aborted
+                && self
+                    .connection
+                    .as_ref()
+                    .map(|c| !c.is_handshaking())
+                    .unwrap_or(false)
         }
 
         /// The cipher suite negotiated in the handshake, once known. EAP-TEAP
@@ -1653,6 +1964,10 @@ pub mod eap_tls {
         /// called once the handshake is complete; sets [`Self::commitment_sent`].
         pub fn write_commitment_record(&mut self) -> Result<Vec<u8>, EapError> {
             use std::io::Write as _;
+            // RFC 9190 §2.5: never a commitment after an alert.
+            if self.aborted {
+                return Err(EapError::InvalidState);
+            }
             let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
             if conn.is_handshaking() {
                 return Err(EapError::InvalidState);
@@ -1820,6 +2135,9 @@ pub mod eap_tls {
         /// expose, so this returns `None` for TLS 1.2 sessions and before the
         /// handshake completes.
         pub fn session_id(&self) -> Option<Vec<u8>> {
+            if self.aborted {
+                return None;
+            }
             let conn = self.connection.as_ref()?;
             if conn.is_handshaking()
                 || conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
@@ -1985,24 +2303,51 @@ pub mod eap_tls {
             &mut self,
             realm: &str,
         ) -> Result<PeerIdentity, PeerIdentityError> {
+            let rule = TlsIdentityRule::Anonymous {
+                realm: realm.to_owned(),
+            };
+            // The anonymous path always applies, so this is always `Some`.
+            self.bind_peer_identity(&rule)
+                .unwrap_or(Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)))
+        }
+
+        /// Bind the peer's end-entity certificate to `rule` once the
+        /// handshake has completed (full or resumed): the post-handshake
+        /// check, which runs even when the in-handshake
+        /// [`TlsIdentityBindingVerifier`] already passed (defence in depth),
+        /// and is the only check on resumption, where rustls calls no
+        /// verifier. Same rule, same matchers.
+        ///
+        /// `None` when the binding does not apply (named path, certificate
+        /// optional and none presented: server-only authentication). Any
+        /// stored Peer-Id is cleared first and set again only on an
+        /// anonymous match. An aborted conversation never matches. Callers
+        /// reject on every outcome but `Some(Ok(Matched(_)))`.
+        pub fn bind_peer_identity(
+            &mut self,
+            rule: &TlsIdentityRule,
+        ) -> Option<Result<PeerIdentity, PeerIdentityError>> {
             self.authorized_identity = None;
-            let Some(certs) = self.connection.as_ref().and_then(|c| c.peer_certificates()) else {
-                return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
-            };
-            let Some(end_entity) = certs.first() else {
-                return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
-            };
-            if !self.is_tls13() {
-                return Ok(PeerIdentity::NoMatch(NoMatchReason::AnonymousRequiresTls13));
+            if self.aborted {
+                return Some(Ok(rule.check_without_certificate().outcome()));
             }
-            match match_anonymous_peer_identity(end_entity.as_ref(), realm)? {
-                AnonymousPeerIdentity::Matched(peer_id) => {
-                    let by = peer_id.matched_by();
-                    self.authorized_identity = Some(peer_id);
-                    Ok(PeerIdentity::Matched(by))
+            let tls13 = self.is_tls13();
+            let certs = self.connection.as_ref().and_then(|c| c.peer_certificates());
+            if !rule.applies(self.client_cert_required, certs.is_some()) {
+                return None;
+            }
+            // The first certificate is the end-entity certificate.
+            let check = match certs.and_then(|c| c.first()) {
+                Some(end_entity) => rule.check(end_entity.as_ref(), tls13),
+                None => Ok(rule.check_without_certificate()),
+            };
+            Some(check.map(|check| match check {
+                PeerIdentityCheck::Matched { by, peer_id } => {
+                    self.authorized_identity = peer_id;
+                    PeerIdentity::Matched(by)
                 }
-                AnonymousPeerIdentity::NoMatch(reason) => Ok(PeerIdentity::NoMatch(reason)),
-            }
+                PeerIdentityCheck::NoMatch(reason) => PeerIdentity::NoMatch(reason),
+            }))
         }
 
         /// The Peer-Id stored by [`Self::bind_anonymous_peer`]: the identity
@@ -4732,3 +5077,10 @@ pub mod eap_teap;
 /// identity (RFC 5216 §5.2).
 #[cfg(feature = "tls")]
 pub mod peer_identity;
+
+/// EAP-TLS identity binding inside the TLS handshake: one identity rule for
+/// the in-handshake verifier and the post-handshake binding, so a mismatch
+/// ends the handshake with a fatal `access_denied` alert (RFC 5216 §2.1.3,
+/// RFC 9190 §2.1.4).
+#[cfg(feature = "tls")]
+pub mod tls_identity_verifier;

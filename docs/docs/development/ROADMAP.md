@@ -58,8 +58,27 @@ Follow-ups:
 - A configurable list of anonymous local parts (for example `anon`), or
   treating any non-matching username in a realm as anonymous; today only
   `@realm` and `anonymous@realm` are recognised
-- A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
-  binding rejects a peer (RFC 5216 §2.1.3 SHOULD)
+- ~~A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
+  binding rejects a peer~~ — **done** for full handshakes *(unreleased)*: a
+  per-session rustls verifier ends the handshake with a fatal `access_denied`
+  alert (TLS 1.3 and 1.2), then EAP-Failure. EAP-TEAP sends none by design
+  (Result=Failure, RFC 9930 §3.6.6). Remaining:
+  - A TLS alert on identity rejects of **resumed** sessions (RFC 9190 §2.1.4
+    MUST for TLS 1.3; RFC 5216 §2.1.3 SHOULD for TLS 1.2). rustls calls no
+    verifier on resumption and cannot send a fatal alert on an established
+    connection, so this needs a rustls API or disabling resumption for
+    EAP-TLS. Re-checking revocation on resumption belongs here too
+  - Forward the alerts rustls itself queues on a failed handshake (unknown
+    CA, `certificate_revoked`, `certificate_required`, bad CertificateVerify)
+    for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190 §2.1.4, RFC 9930 §3.9.2).
+    This would also remove the trusted-versus-untrusted certificate
+    difference a NAS can observe today
+  - Tests of the alert through the proxy and after a client Certificate
+    flight that arrived in several fragments; neither path is tested today
+  - Optionally, library registrations through a caller-built
+    `ServerConfig` (`configure_tls_with_server_config`,
+    `configure_tls_with_client_auth`) get no in-handshake check and no alert;
+    the binary always uses a template
 - Escaping the remaining `username` log fields in `eap_auth.rs` (identity
   dispatch, Nak and session-claim warnings) and on `server.rs`'s
   `Authentication received` / `Authentication successful` lines (CWE-117)
