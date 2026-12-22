@@ -858,7 +858,9 @@ mod tests {
     #[test]
     fn nas_identity_migration_keeps_the_guard() {
         let sql = normalized(MIGRATION_NAS_IDENTITY);
-        let version = format!("GREATEST(schema_version, {SCHEMA_VERSION})");
+        let version = format!(
+            "SET schema_version = {SCHEMA_VERSION} WHERE schema_version < {SCHEMA_VERSION};"
+        );
         for text in [
             "OR NEW.nas_id IS DISTINCT FROM OLD.nas_id",
             "ON radius_sessions (nas_ip, nas_id, session_id) NULLS NOT DISTINCT WHERE is_active",

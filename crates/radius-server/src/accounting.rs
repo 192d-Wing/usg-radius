@@ -6,11 +6,12 @@
 use self::attrs::AcctFields;
 use self::origin::{EventTime, NasKey};
 use radius_proto::{AccountingError, Packet};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Session information tracked by the accounting system
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -133,12 +134,8 @@ pub trait AccountingHandler: Send + Sync {
 /// NAS and Acct-Session-Id: the id alone is unique per NAS only.
 type SessionKey = (NasKey, String);
 
-/// How many ended sessions the live view remembers of one source address.
-/// The oldest goes first, so one client cannot displace another's.
-const MAX_ENDED_PER_SOURCE: usize = 256;
-
-/// How many source addresses it remembers ended sessions of.
-const MAX_ENDED_SOURCES: usize = 1_000;
+/// Bound on the ended sessions the live view remembers, over all sources.
+const MAX_ENDED: usize = 10_000;
 
 /// How long the live view remembers an ended session, in seconds.
 const ENDED_MEMORY: u64 = 3600;
@@ -151,6 +148,65 @@ struct Ended {
     /// When that was reported, which is what its age is counted from: the
     /// event may be days old by then.
     arrival: u64,
+}
+
+/// The sessions that ended in the last [`ENDED_MEMORY`] seconds, at most
+/// [`MAX_ENDED`], by source address and in order of arrival.
+#[derive(Default)]
+struct EndedSessions {
+    by_source: HashMap<IpAddr, VecDeque<Ended>>,
+    total: usize,
+}
+
+impl EndedSessions {
+    fn insert(&mut self, ended: Ended) {
+        if self.total >= MAX_ENDED {
+            self.evict();
+        }
+        let source = ended.key.0.source;
+        self.by_source.entry(source).or_default().push_back(ended);
+        self.total += 1;
+    }
+
+    /// Forget the oldest session of the source that has the most, so that a
+    /// client that ends many displaces its own first.
+    fn evict(&mut self) {
+        let largest = self
+            .by_source
+            .iter()
+            .max_by_key(|(_, ended)| (ended.len(), Reverse(ended.front().map(|e| e.arrival))))
+            .map(|(source, _)| *source);
+        if let Some(source) = largest
+            && let Some(ended) = self.by_source.get_mut(&source)
+        {
+            if ended.pop_front().is_some() {
+                self.total -= 1;
+            }
+            if ended.is_empty() {
+                self.by_source.remove(&source);
+            }
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        self.by_source.retain(|_, ended| {
+            while ended
+                .front()
+                .is_some_and(|e| now.saturating_sub(e.arrival) > ENDED_MEMORY)
+            {
+                ended.pop_front();
+            }
+            !ended.is_empty()
+        });
+        self.total = self.by_source.values().map(VecDeque::len).sum();
+    }
+
+    /// Whether a session with this key ended at or after `since`.
+    fn contains_since(&self, key: &SessionKey, since: u64) -> bool {
+        self.by_source
+            .get(&key.0.source)
+            .is_some_and(|ended| ended.iter().any(|e| e.event >= since && e.key == *key))
+    }
 }
 
 fn unix_now() -> u64 {
@@ -169,9 +225,8 @@ fn unix_now() -> u64 {
 pub struct SimpleAccountingHandler {
     sessions: Arc<dashmap::DashMap<SessionKey, Session>>,
     /// When recently ended sessions ended, so that a delayed Start of one
-    /// does not show it as active again. By source address, in order of
-    /// arrival, bounded by [`MAX_ENDED_PER_SOURCE`] and [`MAX_ENDED_SOURCES`].
-    ended: dashmap::DashMap<IpAddr, VecDeque<Ended>>,
+    /// does not show it as active again.
+    ended: Mutex<EndedSessions>,
     /// Session timeout in seconds (0 = no timeout)
     session_timeout: u64,
     /// Maximum concurrent sessions per user (0 = unlimited)
@@ -183,7 +238,7 @@ impl SimpleAccountingHandler {
     pub fn new() -> Self {
         SimpleAccountingHandler {
             sessions: Arc::new(dashmap::DashMap::new()),
-            ended: dashmap::DashMap::new(),
+            ended: Mutex::default(),
             session_timeout: 3600,    // Default: 1 hour timeout
             max_sessions_per_user: 0, // Default: unlimited sessions
         }
@@ -193,7 +248,7 @@ impl SimpleAccountingHandler {
     pub fn with_config(session_timeout: u64, max_sessions_per_user: usize) -> Self {
         SimpleAccountingHandler {
             sessions: Arc::new(dashmap::DashMap::new()),
-            ended: dashmap::DashMap::new(),
+            ended: Mutex::default(),
             session_timeout,
             max_sessions_per_user,
         }
@@ -207,33 +262,21 @@ impl SimpleAccountingHandler {
     /// Clear all sessions (for testing)
     pub fn clear(&self) {
         self.sessions.clear();
-        self.ended.clear();
+        *self.ended() = EndedSessions::default();
+    }
+
+    fn ended(&self) -> MutexGuard<'_, EndedSessions> {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Remember that a session ended. Best effort: once it is forgotten, a
     /// delayed Start shows until the session timeout.
     fn note_ended(&self, key: SessionKey, time: &EventTime) {
-        let source = key.0.source;
-        if self.ended.len() >= MAX_ENDED_SOURCES && !self.ended.contains_key(&source) {
-            return;
-        }
-        let mut ended = self.ended.entry(source).or_default();
-        if ended.len() >= MAX_ENDED_PER_SOURCE {
-            ended.pop_front();
-        }
-        ended.push_back(Ended {
+        self.ended().insert(Ended {
             key,
             event: time.event(),
             arrival: time.arrival,
         });
-    }
-
-    /// Whether a session with this key is known to have ended at or after
-    /// `since`.
-    fn ended_since(&self, key: &SessionKey, since: u64) -> bool {
-        self.ended
-            .get(&key.0.source)
-            .is_some_and(|ended| ended.iter().any(|e| e.key == *key && e.event >= since))
     }
 
     /// Accounting-On / Accounting-Off: end the sessions of `nas` that started
@@ -256,15 +299,7 @@ impl SimpleAccountingHandler {
     /// Clean up stale sessions (sessions that haven't been updated within timeout period)
     pub fn cleanup_stale_sessions(&self) -> usize {
         let now = unix_now();
-        self.ended.retain(|_, ended| {
-            while ended
-                .front()
-                .is_some_and(|e| now.saturating_sub(e.arrival) > ENDED_MEMORY)
-            {
-                ended.pop_front();
-            }
-            !ended.is_empty()
-        });
+        self.ended().expire(now);
         if self.session_timeout == 0 {
             return 0; // No timeout configured
         }
@@ -373,7 +408,7 @@ impl AccountingHandler for SimpleAccountingHandler {
 
             // A delayed Start of a session that has already ended
             if let Some(since) = time.belongs_if_closed_since()
-                && self.ended_since(&key, since)
+                && self.ended().contains_since(&key, since)
             {
                 return Ok(AccountingResult::Success);
             }
@@ -801,32 +836,57 @@ mod tests {
     /// However many sessions one client ends, another client's are still
     /// remembered, and the memory is bounded.
     #[tokio::test]
-    async fn live_ended_sessions_are_bounded_per_source() {
+    async fn live_ended_sessions_are_bounded_and_fair() {
         let handler = SimpleAccountingHandler::new();
         let _ = handler
             .handle_stop("s", "u", source(2), &from_nas("a", 0))
             .await;
-        for n in 0..=MAX_ENDED_PER_SOURCE {
+        for n in 0..MAX_ENDED {
             let _ = handler
                 .handle_stop(&n.to_string(), "u", source(1), &from_nas("a", 0))
                 .await;
         }
-        assert_eq!(
-            handler.ended.get(&source(1)).unwrap().len(),
-            MAX_ENDED_PER_SOURCE
-        );
+        assert_eq!(handler.ended().total, MAX_ENDED);
         // The first of source 1 is forgotten, its last and source 2's are not.
-        for (id, from, shown) in [
-            ("0", source(1), 1),
-            (&MAX_ENDED_PER_SOURCE.to_string(), source(1), 1),
-            ("s", source(2), 1),
+        for (id, from) in [
+            ("0", source(1)),
+            (&(MAX_ENDED - 1).to_string(), source(1)),
+            ("s", source(2)),
         ] {
             handler
                 .handle_start(id, "u", from, &from_nas("a", 30))
                 .await
                 .unwrap();
-            assert_eq!(handler.session_count(), shown, "{id}");
+            assert_eq!(handler.session_count(), 1, "{id}");
         }
+    }
+
+    /// With one ended session per source the oldest is displaced, a new
+    /// source is remembered, and all are forgotten after their time.
+    #[test]
+    fn ended_sessions_of_many_sources_stay_bounded() {
+        let ended = |n: usize| {
+            let source = IpAddr::from(std::net::Ipv4Addr::from(n as u32));
+            let nas_id = String::new();
+            Ended {
+                key: (NasKey { source, nas_id }, "s".to_string()),
+                event: n as u64,
+                arrival: n as u64,
+            }
+        };
+        let mut memory = EndedSessions::default();
+        for n in 0..=MAX_ENDED {
+            memory.insert(ended(n));
+        }
+        assert_eq!(
+            (memory.total, memory.by_source.len()),
+            (MAX_ENDED, MAX_ENDED)
+        );
+        assert!(!memory.contains_since(&ended(0).key, 0));
+        assert!(memory.contains_since(&ended(1).key, 0));
+        assert!(memory.contains_since(&ended(MAX_ENDED).key, 0));
+        memory.expire(MAX_ENDED as u64 + ENDED_MEMORY);
+        assert_eq!((memory.total, memory.by_source.len()), (1, 1));
     }
 }
 
