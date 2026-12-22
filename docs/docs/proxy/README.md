@@ -202,28 +202,87 @@ Interop: `tests/interop/run.sh` scenario 17 drives EAP-TLS and PAP through the p
 
 ### Realm Matching
 
-Three match types are supported:
+The realm is the part of the User-Name after the last `@`, or before the
+first `\` (see Username Formats). Rules are tried in order and the first
+match wins. Three match types are supported:
 
-1. **Exact**: Exact string match
+1. **Exact**: the whole realm equals the pattern
    - Pattern: `"CORPORATE"`
-   - Matches: `CORPORATE\john`
+   - Matches: `CORPORATE\john`, `corporate\john`, `john@Corporate`
    - Doesn't match: `CORPORATE_LOCAL\john`
 
-2. **Suffix**: Ends with pattern
+2. **Suffix**: the realm is the pattern or a subdomain of it, on a label
+   boundary
    - Pattern: `"example.com"`
-   - Matches: `user@example.com`, `user@sub.example.com`
-   - Doesn't match: `user@example.org`
+   - Matches: `user@example.com`, `user@Sub.Example.COM`
+   - Doesn't match: `user@example.org`, `user@evilexample.com`
+   - A pattern starting with `.` (`".example.com"`) matches subdomains only,
+     not `example.com` itself
 
-3. **Regex**: Regular expression match
+3. **Regex**: a regular expression tested against the realm alone
    - Pattern: `"^.*\\.example\\.com$"`
-   - Matches: `user@sub.example.com`
+   - Matches: `user@sub.example.com`, `user@SUB.EXAMPLE.COM`
    - Doesn't match: `user@example.com` (no subdomain)
 
-Exact and suffix matching compare octets, so they are case-sensitive:
-`user@EXAMPLE.com` does not match the pattern `example.com`. Configure the
-realm in the case your supplicants send (an EAP-TLS home server compares the
-realm of an anonymous NAI case-insensitively, but the proxy must route it
-first).
+**Case.** *(Unreleased; before, `exact` and `suffix` compared octets and
+were case-sensitive.)* All three types compare realms ASCII
+case-insensitively: RFC 7542 §3 permits case-insensitive matching where the
+realm is entirely ASCII, and only the ASCII letters fold (RFC 4343 §3), so
+`user@FreeRADIUS.Test` is routed by a rule for `freeradius.test`. Nothing
+forwarded changes case: the User-Name goes to the home server exactly as the
+NAS sent it, or, with `strip_realm`, as its local part with its case intact.
+
+**Regex rules.** Patterns are compiled case-insensitive. Escape classes keep
+their meaning (`\d` is not `\D`), and a pattern that must be case-sensitive
+can opt out with `(?-i)`, for example `"(?-i)^CORP$"`. A regex matches
+anywhere in the realm unless it is anchored, so `example\.com$` also matches
+`evilexample.com`: always anchor with `^...$`, and write
+`"(^|\\.)example\\.com$"` for a domain and its subdomains (or use a `suffix`
+rule, which is label-aligned). Write patterns in ASCII and do not name
+non-ASCII code points through escapes: `\x{212A}` (KELVIN SIGN) folds onto
+`k` under the regex engine's Unicode case rules, so `"^\\x{212A}orp\\.example$"`
+matches `korp.example`.
+
+**Non-ASCII realms and IDN.** A realm is compared only if it is 1–253 octets
+of printable ASCII. A realm with a non-ASCII byte (a U-label such as
+`bücher.example`), a control character or a space matches **no rule, not even
+a catch-all regex such as `.*`**, and takes the `default_realm` path, which
+is local authentication when `default_realm` is unset or `"local"`. On a
+proxy-only node, set `default_realm` to the pool such realms are meant for
+and give a realm entry the same `name`: validation checks `default_realm`
+against pool names, but routing looks it up among realm entry names.
+*(Unreleased; before, a catch-all regex forwarded them.)* Internationalized
+realms are supported as A-labels only (`xn--bcher-kva.example`), in the rule
+and in the User-Name; the proxy does not convert U-labels to A-labels. RFC
+7542 §3 asks for UTF-8 realms to be normalized and matched, so this is a
+local restriction; it keeps Unicode look-alikes (U+212A KELVIN SIGN, U+017F
+LONG S) from folding onto ASCII realms.
+
+**Single-label rules.** RFC 7542 §3 forbids routing on a single label such as
+a top-level domain. The proxy still accepts `suffix` patterns like `edu` or
+`.edu` and TLD-wide regexes; the eduroam rule `"^.*\\.edu$"` in
+`examples/proxy_config.json` is one. Prefer a rule for the partner's own
+domain (`example.edu`).
+
+**Refused at load.** `ProxyConfig` validation (at startup and with
+`--validate`) refuses:
+
+- an empty pattern of any type (an empty `suffix` would match every realm);
+- non-ASCII or control bytes in any pattern, and spaces in `exact` and
+  `suffix` patterns (write IDN realms as A-labels);
+- `@` in an `exact` or `suffix` pattern: the realm is taken after the last
+  `@`, so such a rule could never match (write `example.com`, not
+  `@example.com`);
+- two rules of the same type whose patterns are equal ignoring ASCII case
+  (`exact`, `suffix`) or byte-identical (`regex`): the second could never
+  match. Two regexes that differ only in the case of a literal both load, and
+  the first wins;
+- two realm entries whose `name`s differ only in case.
+
+The error names the realm entry and never repeats the pattern, for example
+`proxy: Invalid realm pattern: realm 'partner': suffix pattern contains '@'; ...`.
+A configuration that loaded on an earlier release may need these entries
+fixed before it starts.
 
 ### Username Formats
 
@@ -239,7 +298,13 @@ When `strip_realm` is enabled, the realm is removed before forwarding:
 - `user@corp.example.com` → `user`
 - `GUEST\john` → `john`
 
-This is useful when the home server doesn't need the realm information.
+This is useful when the home server doesn't need the realm information. The
+local part keeps its case byte for byte (`Alice@USG.Test` → `Alice`).
+
+Stripping departs from RFC 7542 §3, which says intermediate nodes MUST NOT
+modify the identifiers they forward; RFC 2865 §2.3 allows it as local policy.
+Enable `strip_realm` only toward home servers you control, never toward a
+roaming partner or another proxy that routes on the realm.
 
 A User-Name whose user part is empty (`@corp.example.com`, `GUEST\`) is
 forwarded unchanged, because stripping it would leave an empty User-Name,
@@ -427,10 +492,11 @@ The proxy respects the main server's client authorization:
 
 **Solutions**:
 
-1. Check realm match patterns
+1. Check realm match patterns; rules are tried in order and the first match wins
 2. Verify realm extraction (check logs for extracted realm)
-3. Test regex patterns independently
+3. Test regex patterns independently, anchored (`^...$`) and case-insensitively, as the proxy compiles them
 4. Check default_realm setting
+5. A realm with non-ASCII characters (a U-label), a control character or a space matches no rule; the debug log records only its length. Configure and send IDN realms as A-labels (`xn--...`)
 
 ### High Latency
 
@@ -675,6 +741,7 @@ Results:
 The proxy implementation follows:
 
 - **RFC 2865**: RADIUS protocol (Proxy-State handling, User-Password re-encryption per hop)
+- **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(unreleased)*; U-label realms match no rule, single-label rules are accepted, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
 - **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, Tunnel-Password and Message-Authenticator re-keyed per hop
 - **RFC 5997**: Status-Server probes to home servers; Status-Server to the proxy answered locally, never forwarded
 - **RFC 6614**: RadSec to `transport: "radsec"` home servers (TLS 1.3, mutual certificates, fixed `"radsec"` secret, `Length`-delimited packets, CoA/Disconnect NAK with Error-Cause 406)

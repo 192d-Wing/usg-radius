@@ -285,3 +285,54 @@ fn generated_example_is_mode_0600() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+/// Two proxy realm entries whose suffix patterns differ only in case select
+/// the same realms (ASCII case-insensitive: RFC 7542 §3 MAY for all-ASCII
+/// realms, folding per RFC 4343 §3), so
+/// the second is unreachable: the binary refuses the file at load, exit 1,
+/// leaves it byte-identical, and names both entries without echoing the
+/// patterns or the secrets.
+#[test]
+fn proxy_realms_differing_only_in_case_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = runtime_secret("realm-case");
+    let home_secret = runtime_secret("realm-case-home");
+    let contents = serde_json::json!({
+        "secret": secret,
+        "proxy": {
+            "enabled": true,
+            "pools": [{"name": "home", "servers": [
+                {"address": "192.0.2.10:1812", "secret": home_secret}
+            ]}],
+            "realms": [
+                {"name": "lower-entry", "match": {"type": "suffix", "pattern": "usg.test"}, "pool": "home"},
+                {"name": "mixed-entry", "match": {"type": "suffix", "pattern": "USG.Test"}, "pool": "home"}
+            ],
+        },
+    })
+    .to_string();
+    let path = dir.path().join("realm-case.json");
+    std::fs::write(&path, &contents).unwrap();
+
+    match Config::from_file(&path) {
+        Err(ConfigError::Invalid(msg)) => {
+            assert!(msg.contains("'lower-entry' and 'mixed-entry'"), "{msg}")
+        }
+        Err(e) => panic!("expected a validation refusal, got {e}"),
+        Ok(_) => panic!("a case-duplicate realm config loaded"),
+    }
+
+    let out = run(&path);
+    assert_eq!(out.status.code(), Some(1), "exit status");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        contents,
+        "the existing file was modified"
+    );
+    let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+    let all = String::from_utf8_lossy(&all);
+    assert!(all.contains("mixed-entry"), "{all}");
+    assert!(!all.contains("USG.Test"), "output echoes the pattern");
+    assert!(!all.contains(&secret), "output echoes the secret");
+    assert!(!all.contains(&home_secret), "output echoes the home secret");
+}
