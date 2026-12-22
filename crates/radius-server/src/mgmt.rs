@@ -5,8 +5,8 @@
 //! as JSON for the operator UI. Behind the `observability` feature (pulls in axum).
 //!
 //! Access control is **opt-in** (see [`MgmtSecurity`] and [`crate::access`]): with
-//! `mgmt.tls` configured the listener serves mTLS and verifies client certificates;
-//! with `mgmt.access_policy_file` configured an IAM-style ABAC policy authorizes
+//! `mgmt.tls` configured the listener serves TLS, and with its `client_ca_path` it
+//! requires and verifies client certificates (mTLS); with `mgmt.access_policy_file` configured an IAM-style ABAC policy authorizes
 //! every request (default deny). With neither configured the API is open and a
 //! prominent warning is logged at startup.
 
@@ -24,10 +24,11 @@ use crate::log_escape::{LogEscaped, TRUNCATION_MARKER};
 use crate::policy::{Decision, Dictionary, PolicyConfig, RequestContext, dictionary};
 #[cfg(feature = "observability")]
 use crate::state::SharedSessionManager;
+#[cfg(all(feature = "observability", any(feature = "tls", test)))]
+use axum::body::Body;
 #[cfg(feature = "observability")]
 use axum::{
     Json, Router,
-    body::Body,
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
@@ -785,10 +786,10 @@ fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'s
 /// Start the management API server on `addr`.
 ///
 /// Serving mode is chosen from `config.mgmt.tls`:
-/// * with TLS configured (and the `tls` feature built in) the listener serves
-///   HTTPS and, when `client_ca_path` is set, requires + verifies client
-///   certificates (mTLS) and exposes the verified identity to the authorization
-///   middleware;
+/// * with TLS configured the listener serves HTTPS (a build without the `tls`
+///   feature returns an error before it binds) and, when `client_ca_path` is
+///   set, requires + verifies client certificates (mTLS) and exposes the
+///   verified identity to the authorization middleware;
 /// * otherwise it serves plain HTTP. When no access policy is configured the API
 ///   is **unauthenticated** and a prominent warning is logged.
 #[cfg(feature = "observability")]
@@ -806,6 +807,12 @@ pub async fn start_mgmt_server(
     coa_registry: Arc<crate::coa::NasRegistry>,
     addr: std::net::SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // `Config::validate` refuses this too; an embedder may not have called it.
+    #[cfg(not(feature = "tls"))]
+    if config.mgmt.as_ref().is_some_and(|m| m.tls.is_some()) {
+        return Err(crate::config::MGMT_TLS_NEEDS_FEATURE.into());
+    }
+
     if security.access_policy.is_none() {
         tracing::warn!(
             "management API is UNAUTHENTICATED (no mgmt.access_policy_file): anyone who can \
@@ -1400,6 +1407,40 @@ mod tests {
         let state = mgmt_state_with_accounting(None);
         let Json(list) = sessions(State(state)).await;
         assert!(list.is_empty());
+    }
+
+    /// Without the `tls` feature a configured TLS listener is refused before
+    /// the port is bound, also when the config was never validated.
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn configured_tls_is_never_served_as_plain_http() {
+        let mut config = Config::example();
+        config.mgmt = Some(crate::config::MgmtConfig {
+            tls: Some(crate::config::MgmtTlsConfig {
+                cert_path: "c".into(),
+                key_path: "k".into(),
+                client_ca_path: Some("ca".into()),
+            }),
+            ..Default::default()
+        });
+        let state = mgmt_state_with_accounting(None);
+        let start = start_mgmt_server(
+            Arc::new(config),
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        // A listener that did start would never return.
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), start)
+            .await
+            .expect("refused, not served")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mgmt.tls") && err.contains("`tls` feature"));
     }
 
     // --- CWE-117: what the management API writes to the log ---

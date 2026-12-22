@@ -611,6 +611,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Names from an authorization policy written through the management API are
   quoted. What is authorized does not change. Not covered: log events of
   libraries, such as the PostgreSQL notices that `sqlx` logs.
+- **A binary without the `tls` feature refuses `mgmt.tls` instead of serving
+  plain HTTP (CWE-319, CWE-636; breaking for such builds).** Built with
+  `observability` but without `tls`, the server ignored a configured
+  `mgmt.tls` block, `client_ca_path` included, and served the management API
+  over plain HTTP without client certificates. It now exits at startup, and
+  `--validate` fails, with an error that names the key and the feature. If
+  you run such a build, use one with the `tls` feature or remove `mgmt.tls`.
+  The default build and the released binaries include `tls` and are not
+  affected.
 - **A denied management API request is no longer attributed to a name the
   caller made up (CWE-290, NIST SP 800-53 AU-3).** Without a client
   certificate, `mgmt access DENIED` and its audit record took the principal
@@ -1010,8 +1019,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policies used without client certificates).** You are affected if
   `mgmt.access_policy_file` is set, the policy has `identity:User`,
   `identity:Email` or `identity:Group` conditions, `mgmt.tls.client_ca_path`
-  is not set (or the binary is built without the `tls` feature), and the
-  config does not set `trust_forwarded_identity`. The
+  is not set, and the config does not set `trust_forwarded_identity`. The
   policy then sees no user, email or group: a request that only a group
   statement allows gets 403. **Some policies become more permissive**: a
   `Deny` that names a user or group stops blocking, and an `Allow` with
@@ -1025,9 +1033,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RADIUS_API_URL`), or, only if something in
   front of the listener such as a service mesh authenticates every caller,
   set `"trust_forwarded_identity": true`. Deployments with `client_ca_path`
-  and a build with the `tls` feature (the default) need no change. For users
-  of the `radius-server` crate, `Config::validate` no longer logs the
-  spoofing warning; `start_mgmt_server` does.
+  need no change. For users of the `radius-server` crate, `Config::validate`
+  no longer logs the spoofing warning; `start_mgmt_server` does.
 - **The server no longer creates the PostgreSQL accounting schema
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:
