@@ -8,7 +8,8 @@ policy** for fine-grained authorization.
 
 > **Opt-in.** With no `mgmt` config block the management API stays open (and logs a
 > prominent startup warning). Authorization is enforced only once you configure
-> `mgmt.access_policy_file`; mTLS is enforced once you configure `mgmt.tls`.
+> `mgmt.access_policy_file`; mTLS is enforced once you configure `mgmt.tls` with
+> `client_ca_path`.
 
 ## How it fits together
 
@@ -46,16 +47,18 @@ Add an `mgmt` block to `config.json`:
 
 * `tls.client_ca_path` **present** ⇒ client certificates are **required** and
   verified (true mTLS). Absent ⇒ server-only TLS.
+* `tls` needs a binary with the `tls` feature (the default). A binary built with
+  `observability` but without `tls` **refuses to start** when `mgmt.tls` is set
+  *(unreleased)*; it used to serve plain HTTP.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
 * `trust_forwarded_identity` (default `true`): honor the forwarded OIDC headers
   **even when no client certificate authenticated the peer**. Set it to `false` to
   honor them only over mTLS. `false` is the safer value when `client_ca_path` is
   set: it changes nothing for a client whose certificate the server can read, and
-  it also covers a certificate that passes TLS verification but cannot be parsed,
-  and a binary built without the `tls` feature, which serves plain HTTP. Without
-  `client_ca_path`, leave it `true` only if something in front of the listener (for
-  example a service mesh) authenticates every caller and removes these headers from
-  requests it does not trust: otherwise anyone can claim to be any user or group.
+  it also covers a certificate that passes TLS verification but cannot be parsed.
+  Without `client_ca_path`, leave it `true` only if something in front of the
+  listener (for example a service mesh) authenticates every caller and removes these
+  headers from requests it does not trust: otherwise anyone can claim to be any user or group.
   With an access policy, no `client_ca_path` and this `true`, the server only logs
   a warning at startup.
 

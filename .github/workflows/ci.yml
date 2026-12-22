@@ -194,6 +194,12 @@ jobs:
         # stay lint-clean.
         run: cargo clippy -p radius-server --no-default-features --all-targets -- -D warnings
 
+      - name: Check the management API without tls
+        # The only build that must refuse `mgmt.tls` rather than serve HTTP.
+        run: |
+          cargo clippy -p radius-server --no-default-features --features observability --all-targets -- -D warnings
+          cargo test -p radius-server --no-default-features --features observability --lib
+
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest
