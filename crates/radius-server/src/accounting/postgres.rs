@@ -126,9 +126,9 @@ const SQL_GET_SESSION: &str = r#"
 
 const SQL_NAS_USAGE: &str = r#"
     SELECT
-        COALESCE(SUM(input_octets), 0) as total_input,
-        COALESCE(SUM(output_octets), 0) as total_output,
-        COALESCE(SUM(session_time), 0) as total_time,
+        COALESCE(SUM(input_octets), 0)::bigint as total_input,
+        COALESCE(SUM(output_octets), 0)::bigint as total_output,
+        COALESCE(SUM(session_time), 0)::bigint as total_time,
         COUNT(*) as session_count
     FROM radius_sessions
     WHERE nas_ip = $1::inet
@@ -528,9 +528,9 @@ impl PostgresAccountingHandler {
     /// Get total usage for a specific user within a time range
     ///
     /// Returns (total_input_octets, total_output_octets, total_session_time, session_count)
-    // TODO(gap): the reporting queries read `SUM(bigint)` (PostgreSQL type
-    // NUMERIC) as i64 and build CSV/JSON by escaping `"` only; not used by
-    // the binary, covered only by `#[ignore]`d live tests (ROADMAP).
+    // `SUM(bigint)` and `AVG(integer)` are NUMERIC in PostgreSQL, which sqlx
+    // does not decode as i64 or f64, so the reporting queries cast them. A
+    // total outside the i64 range is an `sqlx::Error`.
     pub async fn get_user_usage(
         &self,
         username: &str,
@@ -543,9 +543,9 @@ impl PostgresAccountingHandler {
         let row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(session_time), 0) as total_time,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
+                COALESCE(SUM(session_time), 0)::bigint as total_time,
                 COUNT(*) as session_count
             FROM radius_sessions
             WHERE username = $1
@@ -610,9 +610,9 @@ impl PostgresAccountingHandler {
             r#"
             SELECT
                 username,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(input_octets + output_octets), 0) as total_octets,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
+                COALESCE(SUM(input_octets + output_octets), 0)::bigint as total_octets,
                 COUNT(*) as session_count
             FROM radius_sessions
             WHERE start_time >= $1
@@ -657,10 +657,10 @@ impl PostgresAccountingHandler {
         let row = sqlx::query(
             r#"
             SELECT
-                COALESCE(AVG(session_time), 0) as avg_time,
+                COALESCE(AVG(session_time), 0)::float8 as avg_time,
                 COALESCE(MIN(session_time), 0) as min_time,
                 COALESCE(MAX(session_time), 0) as max_time,
-                COALESCE(SUM(session_time), 0) as total_time
+                COALESCE(SUM(session_time), 0)::bigint as total_time
             FROM radius_sessions
             WHERE username = $1
                 AND start_time >= $2
@@ -699,8 +699,8 @@ impl PostgresAccountingHandler {
             r#"
             SELECT
                 TO_CHAR(TO_TIMESTAMP(start_time), 'YYYY-MM-DD') as date,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
                 COUNT(*) as session_count
             FROM radius_sessions
             WHERE username = $1
@@ -742,8 +742,8 @@ impl PostgresAccountingHandler {
             r#"
             SELECT
                 EXTRACT(HOUR FROM TO_TIMESTAMP(start_time))::INTEGER as hour,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
                 COUNT(*) as session_count
             FROM radius_sessions
             WHERE start_time >= $1
@@ -812,11 +812,11 @@ impl PostgresAccountingHandler {
             r#"
             SELECT
                 username,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(input_octets + output_octets), 0) as total_octets,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
+                COALESCE(SUM(input_octets + output_octets), 0)::bigint as total_octets,
                 COUNT(*) as session_count,
-                COALESCE(AVG(session_time), 0) as avg_session_time
+                COALESCE(AVG(session_time), 0)::float8 as avg_session_time
             FROM radius_sessions
             WHERE start_time >= $1
                 AND start_time <= $2
@@ -943,10 +943,10 @@ impl PostgresAccountingHandler {
             SELECT
                 COUNT(DISTINCT username) as total_users,
                 COUNT(*) as total_sessions,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(session_time), 0) as total_time,
-                COALESCE(AVG(session_time), 0) as avg_session_time
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
+                COALESCE(SUM(session_time), 0)::bigint as total_time,
+                COALESCE(AVG(session_time), 0)::float8 as avg_session_time
             FROM radius_sessions
             WHERE start_time >= $1
                 AND start_time <= $2
@@ -963,15 +963,17 @@ impl PostgresAccountingHandler {
         let total_output: i64 = summary.get("total_output");
         let total_time: i64 = summary.get("total_time");
         let avg_session_time: f64 = summary.get("avg_session_time");
+        // Two in-range i64 totals can exceed i64 when added.
+        let total_bytes = i128::from(total_input) + i128::from(total_output);
 
         // Get top 10 users by bandwidth
         let top_users_rows = sqlx::query(
             r#"
             SELECT
                 username,
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(input_octets + output_octets), 0) as total_octets,
+                COALESCE(SUM(input_octets), 0)::bigint as total_input,
+                COALESCE(SUM(output_octets), 0)::bigint as total_output,
+                COALESCE(SUM(input_octets + output_octets), 0)::bigint as total_octets,
                 COUNT(*) as session_count
             FROM radius_sessions
             WHERE start_time >= $1
@@ -1002,7 +1004,8 @@ impl PostgresAccountingHandler {
         if start_timestamp.is_some() || end_timestamp.is_some() {
             json.push_str("  \"time_range\": {\n");
             if let Some(start) = start_timestamp {
-                json.push_str(&format!("    \"start\": {},\n", start));
+                let comma = if end_timestamp.is_some() { "," } else { "" };
+                json.push_str(&format!("    \"start\": {start}{comma}\n"));
             }
             if let Some(end) = end_timestamp {
                 json.push_str(&format!("    \"end\": {}\n", end));
@@ -1016,10 +1019,7 @@ impl PostgresAccountingHandler {
         json.push_str(&format!("    \"total_sessions\": {},\n", total_sessions));
         json.push_str(&format!("    \"total_input_bytes\": {},\n", total_input));
         json.push_str(&format!("    \"total_output_bytes\": {},\n", total_output));
-        json.push_str(&format!(
-            "    \"total_bytes\": {},\n",
-            total_input + total_output
-        ));
+        json.push_str(&format!("    \"total_bytes\": {},\n", total_bytes));
         json.push_str(&format!(
             "    \"total_input_mb\": {:.2},\n",
             total_input as f64 / 1_048_576.0
@@ -1030,7 +1030,7 @@ impl PostgresAccountingHandler {
         ));
         json.push_str(&format!(
             "    \"total_mb\": {:.2},\n",
-            (total_input + total_output) as f64 / 1_048_576.0
+            total_bytes as f64 / 1_048_576.0
         ));
         json.push_str(&format!(
             "    \"total_session_time_seconds\": {},\n",
@@ -1053,8 +1053,8 @@ impl PostgresAccountingHandler {
 
             json.push_str("    {\n");
             json.push_str(&format!(
-                "      \"username\": \"{}\",\n",
-                username.replace('"', "\\\"")
+                "      \"username\": {},\n",
+                serde_json::Value::from(username)
             ));
             json.push_str(&format!("      \"total_input_bytes\": {},\n", total_input));
             json.push_str(&format!(
@@ -1439,13 +1439,14 @@ mod tests {
         );
 
         // Test get_hourly_usage
-        let _hourly_usage = handler
+        let hourly_usage = handler
             .get_hourly_usage(base_time - 86400, base_time)
             .await
             .expect("Failed to get hourly usage");
 
-        // May or may not have hourly data depending on when test runs
-        // Just verify it doesn't error
+        // Other tests may share the database, so these are lower bounds.
+        assert!(hourly_usage.iter().map(|h| h.3).sum::<i64>() >= 5);
+        assert!(hourly_usage.iter().map(|h| h.1).sum::<i64>() >= 12_000_000);
 
         // Clean up test data
         sqlx::query("DELETE FROM radius_sessions WHERE username LIKE 'test_%'")
@@ -1513,6 +1514,8 @@ mod tests {
         // Should have header + 2 users
         let lines: Vec<&str> = csv.lines().collect();
         assert!(lines.len() >= 3, "Expected at least header + 2 data rows");
+        // 10 + 30 MB in, 5 + 15 MB out, mean of 600 s and 1800 s
+        assert!(lines.contains(&"\"export_test_user0\",40.00,20.00,60.00,2,20.00"));
 
         // Clean up test data
         sqlx::query("DELETE FROM radius_sessions WHERE username LIKE 'export_test_%'")
@@ -1657,6 +1660,50 @@ mod tests {
                 .await
                 .expect("Failed to insert test session");
             }
+        }
+
+        // A username with a quote, a backslash and a control character, and
+        // enough traffic to be in the top ten.
+        let odd_user = "report_test_\"a\\b\n";
+        sqlx::query(
+            r#"
+            INSERT INTO radius_sessions (
+                session_id, username, nas_ip, start_time, last_update,
+                input_octets, output_octets, session_time, is_active
+            ) VALUES ('report_session_odd', $1, '192.168.1.1', $2, $2, $3, $4, 60, false)
+            "#,
+        )
+        .bind(odd_user)
+        .bind(base_time)
+        .bind(1_i64 << 40)
+        .bind(1_i64 << 39)
+        .execute(&handler.pool)
+        .await
+        .expect("Failed to insert test session");
+
+        // Every combination of range bounds gives valid JSON.
+        for (start, end) in [
+            (None, None),
+            (Some(0), None),
+            (None, Some(i64::MAX)),
+            (Some(0), Some(i64::MAX)),
+        ] {
+            let json = handler
+                .generate_usage_report_json(start, end)
+                .await
+                .expect("Failed to generate JSON report");
+            let report: serde_json::Value =
+                serde_json::from_str(&json).expect("the report is not valid JSON");
+            assert_eq!(report["time_range"]["start"].as_i64(), start);
+            assert_eq!(report["time_range"]["end"].as_i64(), end);
+            let top = report["top_users"].as_array().unwrap();
+            let odd = top
+                .iter()
+                .find(|u| u["username"] == odd_user)
+                .expect("the odd username is not in the report");
+            assert_eq!(odd["total_input_bytes"], 1_i64 << 40);
+            assert_eq!(odd["total_output_bytes"], 1_i64 << 39);
+            assert_eq!(odd["total_bytes"], (1_i64 << 40) + (1_i64 << 39));
         }
 
         // Generate JSON report
