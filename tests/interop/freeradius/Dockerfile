@@ -9,15 +9,17 @@
 # OpenSSL 3.5 (trixie ships 3.5 and freeradius 3.2.7). bookworm's OpenSSL 3.0
 # has no ML-KEM groups at all. The eapol_test image stays on bookworm (see its
 # Dockerfile for why).
+#
+# /var/lib/freeradius-tlscache is the TLS session cache for the control of
+# scenario 32 (persist_dir in the eap file).
 FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         freeradius freeradius-utils openssl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && freeradius -v | head -1 \
-    && openssl list -tls-groups | grep -qw MLKEM1024
-# TLS session cache for the control of scenario 32 (persist_dir in the eap file).
-RUN install -d -m 700 -o freerad -g freerad /var/lib/freeradius-tlscache
+    && openssl list -tls-groups | grep -qw MLKEM1024 \
+    && install -d -m 700 -o freerad -g freerad /var/lib/freeradius-tlscache
 # Interop configuration is bind-mounted over the package defaults at run time:
 #   clients.conf, mods-available/eap, mods-config/files/authorize,
 #   sites-enabled/radsec, certs.
