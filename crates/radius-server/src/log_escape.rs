@@ -340,6 +340,53 @@ pub(crate) mod test_support {
         );
     }
 
+    /// Text that would pass for a `key=value` field, were it written bare.
+    pub(crate) const FORGED_FIELD: &str = "client=forged";
+
+    /// `prefix`, a forged field, a quote that tries to close the value, and
+    /// a forged line.
+    pub(crate) fn hostile_value(prefix: &str) -> String {
+        forged_value(&format!("{prefix} {FORGED_FIELD}\" {FORGED_FIELD}"))
+    }
+
+    /// `line` without its quoted values (`\` escapes the next char inside).
+    fn outside_quotes(line: &str) -> String {
+        let mut outside = String::new();
+        let mut quoted = false;
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => quoted = !quoted,
+                '\\' if quoted => {
+                    chars.next();
+                }
+                _ if !quoted => outside.push(c),
+                _ => {}
+            }
+        }
+        outside
+    }
+
+    /// Every line carrying `message` (at least one) writes `field="..."`, and
+    /// a [`hostile_value`] in it stays on that line and inside the quotes. It
+    /// also holds for error text that is escaped twice (by its own `Display`
+    /// and at the call site).
+    pub(crate) fn assert_hostile_field_contained(log: &str, message: &str, field: &str) {
+        assert!(!has_forged_line(log, FORGED), "forged log line: {message}");
+        let lines = lines_with(log, message);
+        assert!(!lines.is_empty(), "expected log line missing: {message}");
+        for line in lines {
+            let (_, value) = line
+                .split_once(&format!("{field}=\""))
+                .unwrap_or_else(|| panic!("{field} not quoted: {message}"));
+            assert!(value.contains(FORGED_FIELD), "{field} not hostile");
+            assert!(
+                !outside_quotes(line).contains(FORGED_FIELD),
+                "{field} forges a field: {message}"
+            );
+        }
+    }
+
     /// Whether some line of `log` starts with `forged`, i.e. a peer value
     /// split the record and forged a line of its own.
     pub(crate) fn has_forged_line(log: &str, forged: &str) -> bool {
@@ -562,6 +609,45 @@ mod tests {
         ] {
             assert!(!source.contains(BARE_FIELD), "bare field in {name}");
         }
+    }
+
+    /// In these files no structured field at all is written with `%`, so a
+    /// value cannot be logged bare by leaving `LogEscaped` out.
+    #[test]
+    fn backend_and_mgmt_fields_are_never_bare() {
+        const BARE: &str = concat!("= ", "%");
+        for (name, source) in [
+            ("mgmt.rs", include_str!("mgmt.rs")),
+            ("ldap_auth.rs", include_str!("ldap_auth.rs")),
+            ("postgres_auth.rs", include_str!("postgres_auth.rs")),
+            ("backends.rs", include_str!("backends.rs")),
+            (
+                "accounting/durable.rs",
+                include_str!("accounting/durable.rs"),
+            ),
+            (
+                "accounting/postgres.rs",
+                include_str!("accounting/postgres.rs"),
+            ),
+            ("pg_transport/mod.rs", include_str!("pg_transport/mod.rs")),
+            (
+                "pg_transport/bridge.rs",
+                include_str!("pg_transport/bridge.rs"),
+            ),
+        ] {
+            assert!(!source.contains(BARE), "bare field in {name}");
+        }
+    }
+
+    /// No `error` field of the EAP handler is written with `?` alone, which
+    /// escapes but does not bound it.
+    #[test]
+    fn eap_error_fields_are_bounded() {
+        const UNBOUNDED: &str = concat!("error = ?", "e");
+        assert!(
+            !include_str!("eap_auth.rs").contains(UNBOUNDED),
+            "unbounded error in eap_auth.rs"
+        );
     }
 
     #[test]

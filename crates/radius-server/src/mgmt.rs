@@ -19,6 +19,8 @@ use crate::audit::{AuditEntry, AuditEventType, AuditLogger};
 #[cfg(feature = "observability")]
 use crate::config::Config;
 #[cfg(feature = "observability")]
+use crate::log_escape::LogEscaped;
+#[cfg(feature = "observability")]
 use crate::policy::{Decision, Dictionary, PolicyConfig, RequestContext, dictionary};
 #[cfg(feature = "observability")]
 use crate::state::SharedSessionManager;
@@ -459,7 +461,7 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     let decision = policy.evaluate(action, resource, &ctx);
 
     if decision.allowed {
-        tracing::debug!(action, resource, reason = %decision.reason, "mgmt access allowed");
+        tracing::debug!(action, resource, reason = ?LogEscaped(&decision.reason), "mgmt access allowed");
         return next.run(req).await;
     }
 
@@ -471,7 +473,7 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
         .and_then(|c| c.common_name.clone())
         .or_else(|| header_str(req.headers(), "x-auth-request-user"))
         .unwrap_or_else(|| "unknown".to_string());
-    tracing::warn!(action, resource, principal = %principal, reason = %decision.reason, "mgmt access DENIED");
+    tracing::warn!(action, resource, principal = ?LogEscaped(&principal), reason = ?LogEscaped(&decision.reason), "mgmt access DENIED");
     if let Some(audit) = &st.security.audit {
         let mut entry = AuditEntry::new(AuditEventType::UnauthorizedClient)
             .with_username(&principal)
@@ -734,7 +736,7 @@ async fn serve_mtls(
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("mgmt accept error: {e}");
+                tracing::warn!("mgmt accept error: {}", LogEscaped(&e.to_string()));
                 continue;
             }
         };
@@ -744,9 +746,7 @@ async fn serve_mtls(
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
                 Err(e) => {
-                    // A failed handshake (incl. a missing/invalid client cert under
-                    // mTLS) is expected noise from scanners — log at debug.
-                    tracing::debug!("mgmt TLS handshake from {peer} failed: {e}");
+                    log_handshake_failure(peer, &e);
                     return;
                 }
             };
@@ -772,10 +772,30 @@ async fn serve_mtls(
                 .serve_connection(io, hyper_service)
                 .await
             {
-                tracing::debug!("mgmt connection from {peer} ended: {e}");
+                log_connection_end(peer, &e);
             }
         });
     }
+}
+
+/// A failed handshake (including a missing or invalid client certificate under
+/// mTLS) is expected noise from scanners, so it is logged at debug. The error
+/// text can quote what the peer sent: escaped and bounded (CWE-117).
+#[cfg(all(feature = "observability", feature = "tls"))]
+fn log_handshake_failure(peer: SocketAddr, error: &dyn std::fmt::Display) {
+    tracing::debug!(
+        "mgmt TLS handshake from {peer} failed: {}",
+        LogEscaped(&error.to_string())
+    );
+}
+
+/// Log the error that ended a management connection, escaped and bounded.
+#[cfg(all(feature = "observability", feature = "tls"))]
+fn log_connection_end(peer: SocketAddr, error: &dyn std::fmt::Display) {
+    tracing::debug!(
+        "mgmt connection from {peer} ended: {}",
+        LogEscaped(&error.to_string())
+    );
 }
 
 /// Build a rustls `ServerConfig` for the management listener. When
@@ -1191,5 +1211,119 @@ mod tests {
         let state = mgmt_state_with_accounting(None);
         let Json(list) = sessions(State(state)).await;
         assert!(list.is_empty());
+    }
+
+    // --- CWE-117: what the management API writes to the log ---
+
+    /// The log of one `GET /api/v1/status` that `policy` denies.
+    async fn denied_log(policy: AccessPolicy, conn: Option<ConnContext>, user: &str) -> String {
+        use crate::log_escape::test_support::LogCapture;
+        use crate::state::{MemoryStateBackend, SharedSessionManager};
+        use tower::ServiceExt;
+
+        let app = create_mgmt_server(
+            Arc::new(Config::example()),
+            Arc::new(SharedSessionManager::new(Arc::new(
+                MemoryStateBackend::new(),
+            ))),
+            Arc::new(RwLock::new(PolicyConfig::default())),
+            None,
+            MgmtSecurity {
+                access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                ..MgmtSecurity::default()
+            },
+            None,
+            crate::coa::NasRegistry::new(),
+        );
+        let mut request = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        *request.headers_mut() = headers(user, "staff");
+        if let Some(conn) = conn {
+            request.extensions_mut().insert(conn);
+        }
+        let capture = LogCapture::start();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        capture.text()
+    }
+
+    const DENIED: &str = "mgmt access DENIED";
+
+    /// A client certificate whose Common Name holds a line break and
+    /// `key=value` text cannot forge a log line or a field when its request
+    /// is denied.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn denied_request_log_escapes_certificate_cn() {
+        use crate::log_escape::test_support::{
+            assert_field_escaped_on, assert_hostile_field_contained, hostile_value,
+        };
+        use crate::test_pki::{ChainSpec, gen_chain_from};
+
+        let chain = gen_chain_from(&ChainSpec {
+            client_cn: &hostile_value("bff"),
+            ..ChainSpec::default()
+        });
+        let cert = parse_cert_identity(&chain.client_cert_der).map(Arc::new);
+        assert!(cert.is_some(), "the certificate parses");
+        let conn = ConnContext {
+            cert,
+            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
+        };
+        let log = denied_log(AccessPolicy::default(), Some(conn), "alice").await;
+        assert_field_escaped_on(&log, DENIED, "principal");
+        assert_hostile_field_contained(&log, DENIED, "principal");
+    }
+
+    /// Without a certificate the principal is the forwarded-user header. A
+    /// header value cannot hold a line break, but it can hold `key=value`.
+    #[tokio::test]
+    async fn denied_request_log_quotes_forwarded_user() {
+        use crate::log_escape::test_support::{FORGED_FIELD, assert_hostile_field_contained};
+
+        let user = format!("mallory {FORGED_FIELD}");
+        let log = denied_log(AccessPolicy::default(), None, &user).await;
+        assert_hostile_field_contained(&log, DENIED, "principal");
+    }
+
+    /// The deny reason names the policy statement.
+    #[tokio::test]
+    async fn denied_request_log_quotes_reason() {
+        use crate::log_escape::test_support::{assert_hostile_field_contained, hostile_value};
+
+        let policy = AccessPolicy {
+            version: None,
+            statements: vec![Statement {
+                sid: Some(hostile_value("sid")),
+                effect: AEffect::Deny,
+                action: vec!["*".into()],
+                resource: vec!["*".into()],
+                condition: Vec::new(),
+            }],
+        };
+        let log = denied_log(policy, None, "alice").await;
+        assert_hostile_field_contained(&log, DENIED, "reason");
+    }
+
+    /// TLS and connection errors are prose: escaped and bounded.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn connection_error_logs_are_escaped_and_bounded() {
+        use crate::log_escape::TRUNCATION_MARKER;
+        use crate::log_escape::test_support::{assert_escaped_on, capture_logs, forged_value};
+
+        let peer = SocketAddr::from(([192, 0, 2, 7], 5555));
+        for error in [forged_value("x"), forged_value("x") + &"y".repeat(5_000)] {
+            let ((), log) = capture_logs(|| {
+                log_handshake_failure(peer, &error);
+                log_connection_end(peer, &error);
+            });
+            assert_escaped_on(&log, "mgmt TLS handshake from 192.0.2.7:5555 failed: ");
+            assert_escaped_on(&log, "mgmt connection from 192.0.2.7:5555 ended: ");
+            assert_eq!(log.lines().count(), 2);
+            assert_eq!(log.contains(TRUNCATION_MARKER), error.len() > 5_000);
+        }
     }
 }

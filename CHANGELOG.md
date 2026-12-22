@@ -588,10 +588,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values now go through one shared escaper (`log_escape.rs`), which limits
   each to 512 bytes and marks a cut value with `...[truncated]`. Structured
   fields are also quoted, so a space or `=` in a User-Name cannot pass for
-  another field; see *Changed* for the format. Not covered yet: the
-  management API still logs a client certificate's CN and TLS handshake
-  errors unescaped, and the LDAP, PostgreSQL and accounting-store fields
-  are escaped but not quoted.
+  another field; see *Changed* for the format.
+- **Management API, backend and EAP error logs follow the same rule
+  (CWE-117).** `mgmt access DENIED` wrote the Common Name of the client
+  certificate as received, so a certificate from a trusted management CA
+  whose CN held a line break could forge a log line when its request was
+  denied; TLS handshake errors were unescaped too. Both are now escaped and
+  limited to 512 bytes. The LDAP, PostgreSQL and accounting fields were
+  escaped but not quoted, so a space or `=` could pass for another field;
+  they are now quoted. `error` fields in the EAP handler had no length
+  limit and now have it, and an EAP-Nak line lists at most 16 desired types.
+  Names from an authorization policy written through the management API are
+  quoted. What is authorized, and the JSON audit record, do not change. Not
+  covered: log events of libraries, such as the PostgreSQL notices that
+  `sqlx` logs.
 
 ### Added
 
@@ -1022,6 +1032,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `realm=None` when the User-Name has no realm, and
   `realm="example.com"` instead of `realm=Some("example.com")` when it has
   one. Update any parser, alert or SIEM rule that matches the old forms.
+- **More log fields are quoted (breaking for log parsers).** These fields
+  used to be written bare:
+  - Management API: `principal` on `mgmt access DENIED` (`principal=bff`
+    becomes `principal="bff"`), and `reason` there and on `mgmt access
+    allowed`.
+  - LDAP: `username`, `dn`, `bind_dn`, `base_dn`, `filter`, `url` and
+    `error`.
+  - PostgreSQL and its TLS bridge: `username`, `host`, `database`,
+    `algorithm` and `error`.
+  - Accounting: `reason` and `error` on the live-view and skipped-row lines.
+  - Startup: `username` on `Added user`.
+  - RADIUS: `reason` on `Authorization policy denied access`, and
+    `attribute` on `policy reply attribute not encodable`.
+  - EAP: `error` holds the message in quotes, not the Rust form:
+    `error=TlsError("...")` becomes `error="TLS error: ..."`.
+    `EAP-Nak: peer accepts no method configured here` has a new
+    `desired_len` field, and `desired` lists at most 16 types.
+
+  Inside the quotes `\`, `"` and `'` are written with a backslash. LDAP and
+  PostgreSQL error text is escaped twice, so an apostrophe shows as `\\\'`.
 - **Secret-bearing Rust types and PEM errors changed (breaking for users of
   the `radius-proto` and `radius-server` crates only).** No config key,
   accepted config value or wire output changes.
@@ -1483,6 +1513,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- CI lints the tests of the build without default features
+  (`cargo clippy -p radius-server --no-default-features --all-targets`).
 - **The live PostgreSQL tests run in CI.** The new job `PostgreSQL Live
   Tests` runs the 54 ignored tests that need a database against PostgreSQL
   18: 46 for the accounting schema, roles and upgrade, six for the

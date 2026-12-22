@@ -66,7 +66,7 @@ use zeroize::Zeroizing;
 ///
 /// Payloads can carry peer-supplied text (the RADIUS User-Name, a server
 /// diagnostic), so `Display` escapes control and format characters: an
-/// `error = %e` log field cannot start a forged log line. No variant ever
+/// `error = ?LogEscaped(&e.to_string())` log field cannot start a forged log line. No variant ever
 /// carries a password.
 #[derive(Error, Debug)]
 pub enum PostgresError {
@@ -327,9 +327,9 @@ impl PostgresAuthHandler {
         config.validate()?;
         let conn = &config.connection;
         debug!(
-            host = %conn.host.escape_debug(),
+            host = ?LogEscaped(&conn.host),
             port = conn.port,
-            database = %conn.database.escape_debug(),
+            database = ?LogEscaped(&conn.database),
             "Creating PostgreSQL connection pool"
         );
 
@@ -341,9 +341,9 @@ impl PostgresAuthHandler {
         .await?;
 
         info!(
-            host = %conn.host.escape_debug(),
+            host = ?LogEscaped(&conn.host),
             port = conn.port,
-            database = %conn.database.escape_debug(),
+            database = ?LogEscaped(&conn.database),
             max_connections = config.max_connections,
             "PostgreSQL connection pool created successfully"
         );
@@ -414,13 +414,13 @@ impl PostgresAuthHandler {
             let age = entry.verified_at.elapsed();
             if age.as_secs() < self.config.password_cache_ttl {
                 debug!(
-                    username = %LogEscaped(username),
+                    username = ?LogEscaped(username),
                     age_secs = age.as_secs(),
                     "Password cache hit"
                 );
                 return Some(entry.hash.clone());
             } else {
-                debug!(username = %LogEscaped(username), "Password cache entry expired");
+                debug!(username = ?LogEscaped(username), "Password cache entry expired");
                 // Entry expired, remove it
                 drop(entry);
                 self.password_cache.remove(&key);
@@ -455,7 +455,7 @@ impl PostgresAuthHandler {
         );
 
         debug!(
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             cache_size = self.password_cache.len(),
             "Cached password verification"
         );
@@ -508,7 +508,7 @@ impl PostgresAuthHandler {
                 Ok(password == hash)
             }
             other => {
-                error!(algorithm = %other, "Unsupported password hashing algorithm");
+                error!(algorithm = ?LogEscaped(other), "Unsupported password hashing algorithm");
                 Err(PostgresError::PasswordVerification(format!(
                     "Unsupported password algorithm: {}",
                     other
@@ -519,7 +519,7 @@ impl PostgresAuthHandler {
 
     /// Retrieve user credentials from database
     async fn get_user_credentials(&self, username: &str) -> Result<String, PostgresError> {
-        debug!(username = %LogEscaped(username), "Querying database for user credentials");
+        debug!(username = ?LogEscaped(username), "Querying database for user credentials");
 
         // The SQL text comes from operator configuration, never from a request;
         // the username is a bind parameter. sqlx 0.9 requires that assertion to
@@ -536,11 +536,11 @@ impl PostgresAuthHandler {
                     .try_get("password_hash")
                     .map_err(|e| PostgresError::Query(e.to_string()))?;
 
-                debug!(username = %LogEscaped(username), "User credentials retrieved from database");
+                debug!(username = ?LogEscaped(username), "User credentials retrieved from database");
                 Ok(password_hash)
             }
             None => {
-                warn!(username = %LogEscaped(username), "User not found in database");
+                warn!(username = ?LogEscaped(username), "User not found in database");
                 Err(PostgresError::UserNotFound(username.to_string()))
             }
         }
@@ -553,7 +553,7 @@ impl PostgresAuthHandler {
         let Some(query) = &self.config.attributes_query else {
             return Ok(Vec::new());
         };
-        debug!(username = %LogEscaped(username), "Querying database for user attributes");
+        debug!(username = ?LogEscaped(username), "Querying database for user attributes");
 
         // Operator-configured SQL; the username is bound, never interpolated.
         let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
@@ -573,7 +573,7 @@ impl PostgresAuthHandler {
             .map_err(|e| PostgresError::Query(e.to_string()))?;
         let attributes = rows_to_attributes(&pairs)?;
         debug!(
-            username = %LogEscaped(username),
+            username = ?LogEscaped(username),
             count = attributes.len(),
             "Retrieved user attributes from database"
         );
@@ -825,15 +825,15 @@ impl AuthHandler for PostgresAuthHandler {
                     // Verify the cached hash is still the current hash
                     match self.get_user_credentials(username).await {
                         Ok(current_hash) if current_hash == cached_hash => {
-                            info!(username = %LogEscaped(username), "PostgreSQL authentication successful (cached)");
+                            info!(username = ?LogEscaped(username), "PostgreSQL authentication successful (cached)");
                             return true;
                         }
                         Ok(_) => {
-                            debug!(username = %LogEscaped(username), "Password hash changed, invalidating cache");
+                            debug!(username = ?LogEscaped(username), "Password hash changed, invalidating cache");
                             // Hash changed, fall through to full verification
                         }
                         Err(e) => {
-                            debug!(username = %LogEscaped(username), error = %e, "Failed to get user credentials");
+                            debug!(username = ?LogEscaped(username), error = ?LogEscaped(&e.to_string()), "Failed to get user credentials");
                             return false;
                         }
                     }
@@ -843,7 +843,7 @@ impl AuthHandler for PostgresAuthHandler {
                 let password_hash = match self.get_user_credentials(username).await {
                     Ok(hash) => hash,
                     Err(e) => {
-                        debug!(username = %LogEscaped(username), error = %e, "Failed to get user credentials");
+                        debug!(username = ?LogEscaped(username), error = ?LogEscaped(&e.to_string()), "Failed to get user credentials");
                         if matches!(e, PostgresError::UserNotFound(_)) {
                             self.equalize_unknown_user(password).await;
                         }
@@ -855,17 +855,17 @@ impl AuthHandler for PostgresAuthHandler {
                 match self.verify_password(password, &password_hash).await {
                     Ok(valid) => {
                         if valid {
-                            info!(username = %LogEscaped(username), "PostgreSQL authentication successful");
+                            info!(username = ?LogEscaped(username), "PostgreSQL authentication successful");
                             // Cache successful verification
                             self.cache_verification(username, password, password_hash);
                             true
                         } else {
-                            warn!(username = %LogEscaped(username), "PostgreSQL authentication failed - invalid password");
+                            warn!(username = ?LogEscaped(username), "PostgreSQL authentication failed - invalid password");
                             false
                         }
                     }
                     Err(e) => {
-                        error!(username = %LogEscaped(username), error = %e, "Password verification error");
+                        error!(username = ?LogEscaped(username), error = ?LogEscaped(&e.to_string()), "Password verification error");
                         false
                     }
                 }
@@ -897,8 +897,8 @@ impl AuthHandler for PostgresAuthHandler {
         })
         .map_err(|e| {
             error!(
-                username = %LogEscaped(username),
-                error = %e,
+                username = ?LogEscaped(username),
+                error = ?LogEscaped(&e.to_string()),
                 "Failed to retrieve user attributes"
             );
             AttributeLookupError
@@ -2162,5 +2162,39 @@ mod tests {
             (11, "v".repeat(254)),
         ];
         assert!(rows_to_attributes(&rows).is_err());
+    }
+
+    /// CWE-117: the User-Name, and error text, stay inside one quoted field
+    /// on the cache, lookup and failure lines. The database is a closed port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn log_fields_with_peer_text_are_quoted() {
+        use crate::log_escape::test_support::{
+            assert_field_escaped_on, assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        let handler = PostgresAuthHandler {
+            transport: pg_transport::unconnected_pool(),
+            config: valid_config(),
+            password_cache: Arc::new(DashMap::new()),
+            pbkdf2_permits: Arc::new(Semaphore::new(1)),
+        };
+        let user = hostile_value("u");
+        let password = sentinel_password();
+        let (accepted, log) = capture_logs(|| {
+            handler.cache_verification(&user, &password, sentinel_password());
+            assert!(handler.check_cache(&user, &password).is_some());
+            handler.authenticate(&user, &password)
+        });
+        assert!(!accepted, "no database, no Accept");
+        assert!(!log.contains(&password), "the password is never logged");
+        for message in [
+            "Cached password verification",
+            "Password cache hit",
+            "Querying database for user credentials",
+            "Failed to get user credentials",
+        ] {
+            assert_field_escaped_on(&log, message, "username");
+            assert_hostile_field_contained(&log, message, "username");
+        }
+        assert!(log.contains("error=\"Database "), "error text is quoted");
     }
 }

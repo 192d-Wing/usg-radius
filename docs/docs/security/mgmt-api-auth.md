@@ -166,6 +166,14 @@ Authorization denials are logged at `WARN` and written to the JSON audit log
 (`audit_log_path`) as `UnauthorizedClient` events, including the principal, action,
 resource, and the reason (which statement denied, or implicit default-deny).
 
+In the log line `principal` and `reason` are quoted and escaped, so a certificate
+CN with a line break or `key=value` text cannot forge a line or a field
+*(unreleased)*:
+
+```plain
+WARN radius_server::mgmt: mgmt access DENIED action="radius:GetStatus" resource="arn:usgradius:mgmt:::status" principal="usg-radius-bff" reason="implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)"
+```
+
 ## Verify
 
 1. With no `mgmt` block, the server logs `management API is UNAUTHENTICATED …`.

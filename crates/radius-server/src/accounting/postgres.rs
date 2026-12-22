@@ -366,7 +366,7 @@ fn decode_session(row: &PgRow) -> Option<Session> {
     session_from_row(row)
         .map_err(|e| {
             tracing::warn!(
-                error = %LogEscaped(&e.to_string()),
+                error = ?LogEscaped(&e.to_string()),
                 "skipping an accounting session row that does not decode"
             );
         })

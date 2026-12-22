@@ -396,7 +396,7 @@ For existing user databases:
 2. Verify server loaded config:
 
    ```plain
-   Server output should show: "Added user: alice"
+   Server output should show: Added user username="alice"
    ```
 
 ### Case Sensitivity Issues

@@ -296,7 +296,7 @@ fn users_handler(users: &[User]) -> SimpleAuthHandler {
     let mut handler = SimpleAuthHandler::new();
     for user in users {
         handler.add_user(&user.username, user.password.expose());
-        info!(username = %LogEscaped(&user.username), "Added user");
+        info!(username = ?LogEscaped(&user.username), "Added user");
     }
     handler
 }
@@ -778,5 +778,20 @@ mod tests {
                 "describe_accounting output must not contain the password"
             );
         }
+    }
+
+    /// CWE-117: a configured username stays inside one quoted field.
+    #[test]
+    fn added_user_log_quotes_username() {
+        use crate::log_escape::test_support::{
+            assert_hostile_field_contained, capture_logs, hostile_value,
+        };
+        let users = [User {
+            username: hostile_value("u"),
+            password: sentinel("user").into(),
+            attributes: Default::default(),
+        }];
+        let (_, log) = capture_logs(|| users_handler(&users));
+        assert_hostile_field_contained(&log, "Added user", "username");
     }
 }

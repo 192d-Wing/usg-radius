@@ -53,8 +53,8 @@ USG RADIUS Server v0.1.0
 Based on RFC 2865 (RADIUS)
 
 Loaded configuration from: config.json
-Added user: alice
-Added user: bob
+Added user username="alice"
+Added user username="bob"
 RADIUS server listening on 0.0.0.0:1812
 
 Server started successfully!

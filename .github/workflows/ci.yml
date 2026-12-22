@@ -190,8 +190,9 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run clippy (no default features)
-        # The non-`tls` build (no EAP-TLS/TEAP, no RadSec) must stay lint-clean.
-        run: cargo clippy -p radius-server --no-default-features -- -D warnings
+        # The non-`tls` build (no EAP-TLS/TEAP, no RadSec) and its tests must
+        # stay lint-clean.
+        run: cargo clippy -p radius-server --no-default-features --all-targets -- -D warnings
 
   bench:
     name: Benchmarks
