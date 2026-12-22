@@ -228,7 +228,7 @@ impl AccessPolicy {
                     if s.condition
                         .iter()
                         .filter(on_identity)
-                        .any(|c| c.is_negative())
+                        .any(ConditionEntry::is_negative)
                         && !s.condition.iter().any(|c| {
                             !c.is_negative()
                                 && (c.key.starts_with("identity:") || c.key.starts_with("tls:"))
