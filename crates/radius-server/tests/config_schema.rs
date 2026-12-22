@@ -1007,11 +1007,109 @@ fn drift_is_reported_at_every_block_and_property() {
 /// the keywords `config.schema.json` uses; another one is a problem too, so
 /// that it is not skipped unseen. `format` is not checked.
 fn schema_problems(root: &Value, node: &Value, value: &Value, path: &str) -> Vec<String> {
+    let Some(keywords) = node.as_object() else {
+        // `false` allows nothing.
+        return if node == false {
+            vec![format!("{path}: not allowed")]
+        } else {
+            Vec::new()
+        };
+    };
     let mut problems = Vec::new();
-    let mut fail = |what: &str| problems.push(format!("{path}: {what}"));
     let mut below = Vec::new();
+    for (keyword, rule) in keywords {
+        if let Some(nested) = nested_problems(root, keywords, keyword, value, path) {
+            below.extend(nested);
+        } else if !keyword_holds(root, keyword, rule, value, path) {
+            problems.push(format!("{path}: {keyword}"));
+        }
+    }
+    problems.extend(below);
+    problems
+}
+
+/// The problems below a keyword that applies other schemas to `value` or its
+/// members; `None` for any other keyword.
+fn nested_problems(
+    root: &Value,
+    keywords: &serde_json::Map<String, Value>,
+    keyword: &str,
+    value: &Value,
+    path: &str,
+) -> Option<Vec<String>> {
+    let rule = &keywords[keyword];
+    let members = || value.as_object().into_iter().flatten();
+    let member_problems = |rule: &Value, name: &str, member: &Value| {
+        schema_problems(root, rule, member, &format!("{path}.{name}"))
+    };
+    let problems = match keyword {
+        "$ref" => {
+            let target = rule.as_str().unwrap().strip_prefix('#').unwrap();
+            schema_problems(root, root.pointer(target).unwrap(), value, path)
+        }
+        "if" => {
+            let holds = schema_problems(root, rule, value, path).is_empty();
+            keywords
+                .get(if holds { "then" } else { "else" })
+                .map(|branch| schema_problems(root, branch, value, path))
+                .unwrap_or_default()
+        }
+        "items" => {
+            let items = value.as_array().into_iter().flatten().enumerate();
+            items
+                .flat_map(|(i, item)| schema_problems(root, rule, item, &format!("{path}[{i}]")))
+                .collect()
+        }
+        "properties" => members()
+            .filter_map(|(name, member)| Some((rule.get(name)?, name, member)))
+            .flat_map(|(rule, name, member)| member_problems(rule, name, member))
+            .collect(),
+        "additionalProperties" => {
+            let comments = keywords.contains_key("patternProperties");
+            let listed = |name: &str| {
+                let properties = keywords.get("properties");
+                properties.is_some_and(|p| p.get(name).is_some())
+            };
+            members()
+                .filter(|(name, _)| !listed(name) && !(comments && name.starts_with('_')))
+                .flat_map(|(name, member)| member_problems(rule, name, member))
+                .collect()
+        }
+        _ => return None,
+    };
+    Some(problems)
+}
+
+/// Whether `value` satisfies a keyword that [`nested_problems`] leaves.
+fn keyword_holds(root: &Value, keyword: &str, rule: &Value, value: &Value, path: &str) -> bool {
     let valid = |node: &Value| schema_problems(root, node, value, path).is_empty();
-    let has_type = |t: &str| match t {
+    match keyword {
+        "type" => match rule {
+            Value::Array(types) => types.iter().any(|t| has_type(value, t)),
+            _ => has_type(value, rule),
+        },
+        "enum" => rule.as_array().unwrap().contains(value),
+        "const" => rule == value,
+        "anyOf" => rule.as_array().unwrap().iter().any(valid),
+        "oneOf" => rule.as_array().unwrap().iter().filter(|n| valid(n)).count() == 1,
+        "minimum" => value.as_u64().is_none_or(|n| n >= rule.as_u64().unwrap()),
+        "maximum" => value.as_u64().is_none_or(|n| n <= rule.as_u64().unwrap()),
+        "minLength" => value
+            .as_str()
+            .is_none_or(|s| s.chars().count() as u64 >= rule.as_u64().unwrap()),
+        "required" => value.as_object().is_none_or(|o| {
+            let names = rule.as_array().unwrap();
+            names.iter().all(|n| o.contains_key(n.as_str().unwrap()))
+        }),
+        "patternProperties" => *rule == json!({"^_": {}}),
+        "$schema" | "$id" | "title" | "description" | "default" | "examples" | "definitions"
+        | "deprecated" | "format" | "then" | "else" => true,
+        _ => false,
+    }
+}
+
+fn has_type(value: &Value, name: &Value) -> bool {
+    match name.as_str().unwrap() {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
         "integer" => value.is_u64() || value.is_i64(),
@@ -1019,88 +1117,7 @@ fn schema_problems(root: &Value, node: &Value, value: &Value, path: &str) -> Vec
         "array" => value.is_array(),
         "object" => value.is_object(),
         _ => false,
-    };
-    let Some(keywords) = node.as_object() else {
-        // `false` allows nothing.
-        return if node == false {
-            vec![format!("{path}: not allowed")]
-        } else {
-            problems
-        };
-    };
-    for (keyword, rule) in keywords {
-        let ok = match keyword.as_str() {
-            "$ref" => {
-                let target = rule.as_str().unwrap().strip_prefix('#').unwrap();
-                below.extend(schema_problems(
-                    root,
-                    root.pointer(target).unwrap(),
-                    value,
-                    path,
-                ));
-                true
-            }
-            "type" => match rule {
-                Value::Array(types) => types.iter().any(|t| has_type(t.as_str().unwrap())),
-                _ => has_type(rule.as_str().unwrap()),
-            },
-            "enum" => rule.as_array().unwrap().contains(value),
-            "const" => rule == value,
-            "anyOf" => rule.as_array().unwrap().iter().any(valid),
-            "oneOf" => rule.as_array().unwrap().iter().filter(|n| valid(n)).count() == 1,
-            "if" => {
-                let branch = if valid(rule) { "then" } else { "else" };
-                if let Some(branch) = keywords.get(branch) {
-                    below.extend(schema_problems(root, branch, value, path));
-                }
-                true
-            }
-            "minimum" => value.as_u64().is_none_or(|n| n >= rule.as_u64().unwrap()),
-            "maximum" => value.as_u64().is_none_or(|n| n <= rule.as_u64().unwrap()),
-            "minLength" => value
-                .as_str()
-                .is_none_or(|s| s.chars().count() as u64 >= rule.as_u64().unwrap()),
-            "required" => value.as_object().is_none_or(|o| {
-                let names = rule.as_array().unwrap();
-                names.iter().all(|n| o.contains_key(n.as_str().unwrap()))
-            }),
-            "items" => {
-                for (i, item) in value.as_array().into_iter().flatten().enumerate() {
-                    below.extend(schema_problems(root, rule, item, &format!("{path}[{i}]")));
-                }
-                true
-            }
-            "properties" => {
-                for (name, member) in value.as_object().into_iter().flatten() {
-                    if let Some(rule) = rule.get(name) {
-                        let at = format!("{path}.{name}");
-                        below.extend(schema_problems(root, rule, member, &at));
-                    }
-                }
-                true
-            }
-            "patternProperties" => *rule == json!({"^_": {}}),
-            "additionalProperties" => {
-                for (name, member) in value.as_object().into_iter().flatten() {
-                    let listed = keywords.get("properties").and_then(|p| p.get(name));
-                    let comment = keywords.contains_key("patternProperties");
-                    if listed.is_none() && !(comment && name.starts_with('_')) {
-                        let at = format!("{path}.{name}");
-                        below.extend(schema_problems(root, rule, member, &at));
-                    }
-                }
-                true
-            }
-            "$schema" | "$id" | "title" | "description" | "default" | "examples"
-            | "definitions" | "deprecated" | "format" | "then" | "else" => true,
-            _ => false,
-        };
-        if !ok {
-            fail(keyword);
-        }
     }
-    problems.extend(below);
-    problems
 }
 
 /// The example the binary writes for a missing file has every key the schema
