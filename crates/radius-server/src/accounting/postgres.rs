@@ -3,13 +3,373 @@
 //! This module provides a PostgreSQL-based implementation of the AccountingHandler trait
 //! that stores accounting records and active sessions in a PostgreSQL database.
 
+use super::attrs::AcctFields;
 use super::{AccountingHandler, AccountingResult, Session};
+use crate::ldap_auth::LogEscaped;
 use crate::pg_transport::{self, AccountingDatabaseConfig, PgConnectError, PgTransportPool};
-use radius_proto::{AccountingError, AttributeType, Packet};
-use sqlx::{PgPool, Row};
+use radius_proto::{AccountingError, Packet};
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+
+/// Key of the transaction-scoped advisory lock `migrate` takes, so replicas
+/// (and the interop probe) starting together serialize their DDL instead of
+/// racing on `pg_type` unique violations. ASCII "usg_acct".
+const MIGRATE_LOCK_KEY: i64 = 0x7573_675f_6163_6374;
+
+// `nas_ip` / `framed_ip` are INET columns. Text is bound and cast with
+// `$n::inet` (there is no implicit text -> inet assignment for a bind
+// parameter typed text), and read back as text with `host(...)`.
+
+/// Start: insert, or re-open a session id seen before.
+const SQL_START_SESSION: &str = r#"
+    INSERT INTO radius_sessions (
+        session_id, username, nas_ip, framed_ip,
+        start_time, last_update, is_active
+    ) VALUES ($1, $2, $3::inet, $4::inet, $5, $6, true)
+    ON CONFLICT (session_id) DO UPDATE SET
+        username = EXCLUDED.username,
+        nas_ip = EXCLUDED.nas_ip,
+        framed_ip = EXCLUDED.framed_ip,
+        start_time = EXCLUDED.start_time,
+        last_update = EXCLUDED.last_update,
+        is_active = true,
+        stop_time = NULL
+"#;
+
+/// Stop: close the session with its final counters.
+const SQL_STOP_SESSION: &str = r#"
+    UPDATE radius_sessions
+    SET
+        is_active = false,
+        stop_time = $1,
+        last_update = $1,
+        session_time = COALESCE($2, session_time),
+        input_octets = COALESCE($3, input_octets),
+        output_octets = COALESCE($4, output_octets),
+        input_packets = COALESCE($5, input_packets),
+        output_packets = COALESCE($6, output_packets),
+        terminate_cause = $7,
+        framed_ip = COALESCE($9::inet, framed_ip),
+        updated_at = NOW()
+    WHERE session_id = $8
+"#;
+
+/// Interim-Update: refresh an active session's counters.
+const SQL_INTERIM_SESSION: &str = r#"
+    UPDATE radius_sessions
+    SET
+        last_update = $1,
+        session_time = COALESCE($2, session_time),
+        input_octets = COALESCE($3, input_octets),
+        output_octets = COALESCE($4, output_octets),
+        input_packets = COALESCE($5, input_packets),
+        output_packets = COALESCE($6, output_packets),
+        framed_ip = COALESCE($8::inet, framed_ip),
+        updated_at = NOW()
+    WHERE session_id = $7 AND is_active = true
+"#;
+
+/// Accounting-Off: close every active session of the NAS.
+const SQL_NAS_OFF: &str = r#"
+    UPDATE radius_sessions
+    SET
+        is_active = false,
+        stop_time = $1,
+        last_update = $1,
+        updated_at = NOW()
+    WHERE nas_ip = $2::inet AND is_active = true
+"#;
+
+/// One row per accounting event (the audit trail).
+const SQL_INSERT_EVENT: &str = r#"
+    INSERT INTO radius_accounting_events (
+        timestamp, event_type, session_id, username, nas_ip,
+        framed_ip, session_time, input_octets, output_octets,
+        input_packets, output_packets, terminate_cause
+    ) VALUES ($1, $2, $3, $4, $5::inet, $6::inet, $7, $8, $9, $10, $11, $12)
+"#;
+
+const SQL_ACTIVE_SESSIONS: &str = r#"
+    SELECT
+        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        start_time, last_update, input_octets, output_octets,
+        input_packets, output_packets, session_time, terminate_cause
+    FROM radius_sessions
+    WHERE is_active = true
+    ORDER BY start_time DESC
+"#;
+
+const SQL_GET_SESSION: &str = r#"
+    SELECT
+        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        start_time, last_update, input_octets, output_octets,
+        input_packets, output_packets, session_time, terminate_cause
+    FROM radius_sessions
+    WHERE session_id = $1
+"#;
+
+const SQL_NAS_USAGE: &str = r#"
+    SELECT
+        COALESCE(SUM(input_octets), 0) as total_input,
+        COALESCE(SUM(output_octets), 0) as total_output,
+        COALESCE(SUM(session_time), 0) as total_time,
+        COUNT(*) as session_count
+    FROM radius_sessions
+    WHERE nas_ip = $1::inet
+        AND start_time >= $2
+        AND start_time <= $3
+"#;
+
+const SQL_ACTIVE_BY_NAS: &str = r#"
+    SELECT
+        host(nas_ip) AS nas_ip,
+        COUNT(*) as session_count
+    FROM radius_sessions
+    WHERE is_active = true
+    GROUP BY radius_sessions.nas_ip
+    ORDER BY session_count DESC
+"#;
+
+const SQL_EXPORT_SESSIONS_ACTIVE: &str = r#"
+    SELECT
+        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        start_time, stop_time, session_time,
+        input_octets, output_octets, is_active
+    FROM radius_sessions
+    WHERE start_time >= $1
+        AND start_time <= $2
+        AND is_active = true
+    ORDER BY start_time DESC
+"#;
+
+const SQL_EXPORT_SESSIONS_ALL: &str = r#"
+    SELECT
+        session_id, username, host(nas_ip) AS nas_ip, host(framed_ip) AS framed_ip,
+        start_time, stop_time, session_time,
+        input_octets, output_octets, is_active
+    FROM radius_sessions
+    WHERE start_time >= $1
+        AND start_time <= $2
+    ORDER BY start_time DESC
+"#;
+
+/// Map a database failure at `stage` to a store error. The caller logs it
+/// escaped; it carries no record content beyond what PostgreSQL reports.
+fn store_error(stage: &'static str, e: sqlx::Error) -> AccountingError {
+    AccountingError::InvalidAttributeValue {
+        attribute: stage,
+        reason: e.to_string(),
+    }
+}
+
+/// A 32-bit RADIUS counter as PostgreSQL `INTEGER`, refused (never wrapped)
+/// when it does not fit.
+fn pg_i32(name: &'static str, value: u32) -> Result<i32, AccountingError> {
+    i32::try_from(value).map_err(|_| AccountingError::InvalidAttributeValue {
+        attribute: name,
+        reason: "out of range for the database column".to_string(),
+    })
+}
+
+/// A 64-bit counter as PostgreSQL `BIGINT`, refused (never wrapped) when it
+/// does not fit.
+fn pg_i64(name: &'static str, value: u64) -> Result<i64, AccountingError> {
+    i64::try_from(value).map_err(|_| AccountingError::InvalidAttributeValue {
+        attribute: name,
+        reason: "out of range for the database column".to_string(),
+    })
+}
+
+fn opt_i32(name: &'static str, value: Option<u32>) -> Result<Option<i32>, AccountingError> {
+    value.map(|v| pg_i32(name, v)).transpose()
+}
+
+fn opt_i64(name: &'static str, value: Option<u64>) -> Result<Option<i64>, AccountingError> {
+    value.map(|v| pg_i64(name, v)).transpose()
+}
+
+fn unix_now_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// RFC 2866 §2: the commit of an accounting event waits for its WAL flush,
+/// whatever the role, database or server default is.
+const SQL_SYNCHRONOUS_COMMIT: &str = "SET LOCAL synchronous_commit TO on";
+
+/// Upper bound on each statement of an accounting transaction, so a stalled
+/// store fails the record (no response, NAS retransmits) instead of holding
+/// the NAS's in-flight slots indefinitely.
+const SQL_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = '5s'";
+
+/// The Unix time before which retention deletes, or an error (logged by the
+/// retention task, which keeps running) when the clock reads before the
+/// epoch: a clock fault must not panic the task and stop retention silently.
+fn retention_cutoff(now: std::time::SystemTime, retention_days: u32) -> Result<i64, sqlx::Error> {
+    let since_epoch = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| sqlx::Error::Io(std::io::Error::other("system clock is before 1970")))?;
+    let now = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
+    Ok(now.saturating_sub(i64::from(retention_days) * 86_400))
+}
+
+/// How a U+0000 in a text value is stored: the six characters `\u0000`,
+/// the same text the file store writes for it (JSON escaping).
+const PG_NUL_ESCAPE: &str = "\\u0000";
+
+/// A NAS-supplied string as PostgreSQL `text` can hold it. RFC 2866 §5.5 /
+/// RFC 2865 §5.1 allow any octets in Acct-Session-Id and User-Name, and the
+/// server accepts U+0000 in valid UTF-8, but PostgreSQL rejects it in `text`
+/// (SQLSTATE 22021): every insert, and every retransmission, would fail and
+/// the record would never be answered. Replacing it makes the record
+/// storable and deterministic (the Start, Interim-Update and Stop of one
+/// session map to the same row). A value that already contains the literal
+/// text `\u0000` stores the same way; the event row keeps the NAS and time.
+fn pg_text(value: &str) -> String {
+    if value.contains('\0') {
+        value.replace('\0', PG_NUL_ESCAPE)
+    } else {
+        value.to_string()
+    }
+}
+
+/// One accounting event, converted losslessly to column types (text values
+/// through [`pg_text`]).
+struct EventRow {
+    timestamp: i64,
+    event_type: &'static str,
+    session_id: Option<String>,
+    username: Option<String>,
+    nas_ip: String,
+    framed_ip: Option<String>,
+    session_time: Option<i32>,
+    input_octets: Option<i64>,
+    output_octets: Option<i64>,
+    input_packets: Option<i64>,
+    output_packets: Option<i64>,
+    terminate_cause: Option<i32>,
+}
+
+impl EventRow {
+    fn new(
+        event_type: &'static str,
+        nas_ip: IpAddr,
+        fields: &AcctFields,
+    ) -> Result<Self, AccountingError> {
+        Ok(EventRow {
+            timestamp: unix_now_i64(),
+            event_type,
+            session_id: None,
+            username: None,
+            nas_ip: nas_ip.to_string(),
+            framed_ip: fields.framed_ip.map(|ip| ip.to_string()),
+            session_time: opt_i32("Acct-Session-Time", fields.session_time)?,
+            input_octets: opt_i64("Acct-Input-Octets", fields.input_octets)?,
+            output_octets: opt_i64("Acct-Output-Octets", fields.output_octets)?,
+            input_packets: opt_i64("Acct-Input-Packets", fields.input_packets)?,
+            output_packets: opt_i64("Acct-Output-Packets", fields.output_packets)?,
+            terminate_cause: opt_i32("Acct-Terminate-Cause", fields.terminate_cause)?,
+        })
+    }
+
+    /// Parse `packet` strictly and build a session event.
+    fn session(
+        event_type: &'static str,
+        session_id: &str,
+        username: &str,
+        nas_ip: IpAddr,
+        packet: &Packet,
+    ) -> Result<Self, AccountingError> {
+        let mut row = Self::new(event_type, nas_ip, &AcctFields::from_packet(packet)?)?;
+        row.session_id = Some(pg_text(session_id));
+        row.username = Some(pg_text(username));
+        Ok(row)
+    }
+
+    /// Parse `packet` strictly and build a NAS event (On / Off).
+    fn nas(
+        event_type: &'static str,
+        nas_ip: IpAddr,
+        packet: &Packet,
+    ) -> Result<Self, AccountingError> {
+        Self::new(event_type, nas_ip, &AcctFields::from_packet(packet)?)
+    }
+}
+
+/// Insert the event row on the event's transaction.
+async fn log_event(conn: &mut PgConnection, event: &EventRow) -> Result<(), AccountingError> {
+    sqlx::query(SQL_INSERT_EVENT)
+        .bind(event.timestamp)
+        .bind(event.event_type)
+        .bind(event.session_id.as_deref())
+        .bind(event.username.as_deref())
+        .bind(&event.nas_ip)
+        .bind(event.framed_ip.as_deref())
+        .bind(event.session_time)
+        .bind(event.input_octets)
+        .bind(event.output_octets)
+        .bind(event.input_packets)
+        .bind(event.output_packets)
+        .bind(event.terminate_cause)
+        .execute(conn)
+        .await
+        .map_err(|e| store_error("event_log", e))?;
+    Ok(())
+}
+
+/// Commit, then report success: only now may the server answer.
+async fn commit(tx: Transaction<'_, Postgres>) -> Result<AccountingResult, AccountingError> {
+    tx.commit()
+        .await
+        .map_err(|e| store_error("database_commit", e))?;
+    Ok(AccountingResult::Success)
+}
+
+/// A `Session` from a row of [`SQL_ACTIVE_SESSIONS`] / [`SQL_GET_SESSION`].
+fn session_from_row(row: &PgRow) -> Result<Session, sqlx::Error> {
+    let nas_ip: String = row.try_get("nas_ip")?;
+    let framed_ip: Option<String> = row.try_get("framed_ip")?;
+    let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+    Ok(Session {
+        session_id: row.try_get("session_id")?,
+        username: row.try_get("username")?,
+        nas_ip: nas_ip
+            .parse()
+            .map_err(|e: std::net::AddrParseError| sqlx::Error::Decode(Box::new(e)))?,
+        framed_ip: framed_ip.and_then(|s| s.parse().ok()),
+        start_time: to_u64(row.try_get("start_time")?),
+        last_update: to_u64(row.try_get("last_update")?),
+        input_octets: to_u64(row.try_get("input_octets")?),
+        output_octets: to_u64(row.try_get("output_octets")?),
+        input_packets: to_u64(row.try_get("input_packets")?),
+        output_packets: to_u64(row.try_get("output_packets")?),
+        session_time: row
+            .try_get::<Option<i32>, _>("session_time")?
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        terminate_cause: row
+            .try_get::<Option<i32>, _>("terminate_cause")?
+            .and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
+/// [`session_from_row`], logging (escaped) and skipping a row that does not
+/// decode instead of panicking.
+fn decode_session(row: &PgRow) -> Option<Session> {
+    session_from_row(row)
+        .map_err(|e| {
+            tracing::warn!(
+                error = %LogEscaped(&e.to_string()),
+                "skipping an accounting session row that does not decode"
+            );
+        })
+        .ok()
+}
 
 /// PostgreSQL accounting handler
 ///
@@ -78,7 +438,17 @@ impl PostgresAccountingHandler {
     /// This creates the necessary tables if they don't exist:
     /// - radius_sessions
     /// - radius_accounting_events
+    ///
+    /// Runs in one transaction behind a transaction-scoped advisory lock, so
+    /// replicas starting together serialize (PostgreSQL DDL is
+    /// transactional). The role must own its schema.
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
         // Create sessions table
         sqlx::query(
             r#"
@@ -102,7 +472,7 @@ impl PostgresAccountingHandler {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Create indexes for sessions table. Several statements in one string
@@ -116,7 +486,7 @@ impl PostgresAccountingHandler {
             CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON radius_sessions(start_time);
             "#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Create accounting events table for audit trail
@@ -140,7 +510,7 @@ impl PostgresAccountingHandler {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Create indexes for events table
@@ -152,10 +522,10 @@ impl PostgresAccountingHandler {
             CREATE INDEX IF NOT EXISTS idx_events_event_type ON radius_accounting_events(event_type);
             "#,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
-        Ok(())
+        tx.commit().await
     }
 
     /// Clean up old accounting data based on retention period
@@ -166,11 +536,7 @@ impl PostgresAccountingHandler {
     /// # Returns
     /// Tuple of (sessions_deleted, events_deleted)
     pub async fn cleanup_old_data(&self, retention_days: u32) -> Result<(u64, u64), sqlx::Error> {
-        let cutoff_timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            - (retention_days as i64 * 86400); // days to seconds
+        let cutoff_timestamp = retention_cutoff(std::time::SystemTime::now(), retention_days)?;
 
         // Delete old completed sessions (not active, older than retention period)
         let sessions_result = sqlx::query(
@@ -200,57 +566,45 @@ impl PostgresAccountingHandler {
         ))
     }
 
-    /// Log an accounting event to the events table
-    #[allow(clippy::too_many_arguments)]
-    async fn log_event(
-        &self,
-        event_type: &str,
-        session_id: Option<&str>,
-        username: Option<&str>,
-        nas_ip: IpAddr,
-        framed_ip: Option<IpAddr>,
-        session_time: Option<u32>,
-        input_octets: Option<u64>,
-        output_octets: Option<u64>,
-        input_packets: Option<u64>,
-        output_packets: Option<u64>,
-        terminate_cause: Option<u32>,
-    ) -> Result<(), sqlx::Error> {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-
-        sqlx::query(
-            r#"
-            INSERT INTO radius_accounting_events (
-                timestamp, event_type, session_id, username, nas_ip,
-                framed_ip, session_time, input_octets, output_octets,
-                input_packets, output_packets, terminate_cause
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            "#,
-        )
-        .bind(timestamp)
-        .bind(event_type)
-        .bind(session_id)
-        .bind(username)
-        .bind(nas_ip.to_string())
-        .bind(framed_ip.map(|ip| ip.to_string()))
-        .bind(session_time.map(|v| v as i32))
-        .bind(input_octets.map(|v| v as i64))
-        .bind(output_octets.map(|v| v as i64))
-        .bind(input_packets.map(|v| v as i64))
-        .bind(output_packets.map(|v| v as i64))
-        .bind(terminate_cause.map(|v| v as i32))
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+    /// Start a transaction for one accounting event.
+    ///
+    /// RFC 2866 §2: the Accounting-Response is sent only after the record
+    /// is durable, so the commit must not be acknowledged before it reaches
+    /// the WAL on disk. `SET LOCAL synchronous_commit TO on` holds whatever
+    /// the role, database or server default is.
+    ///
+    /// Store latency is bounded too: acquiring a connection by the pool's
+    /// `acquire_timeout_secs`, and each statement of the transaction by
+    /// [`SQL_STATEMENT_TIMEOUT`] (a lock held by another session, a stalled
+    /// primary). A statement that times out is an error, so the record is
+    /// not stored, nothing is answered and the NAS retransmits (RFC 2866
+    /// §2). A COMMIT cancelled after the WAL flush may still have landed;
+    /// the retransmission then records the event again (at-least-once, as
+    /// for any commit error).
+    // TODO(gap): `statement_timeout` is enforced by the server; a network
+    // path that black-holes an established connection is bounded only by
+    // TCP keepalive, not by a client-side deadline.
+    async fn begin_durable(&self) -> Result<Transaction<'_, Postgres>, AccountingError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| store_error("database_begin", e))?;
+        for setting in [SQL_SYNCHRONOUS_COMMIT, SQL_STATEMENT_TIMEOUT] {
+            sqlx::query(setting)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| store_error("database_begin", e))?;
+        }
+        Ok(tx)
     }
 
     /// Get total usage for a specific user within a time range
     ///
     /// Returns (total_input_octets, total_output_octets, total_session_time, session_count)
+    // TODO(gap): the reporting queries read `SUM(bigint)` (PostgreSQL type
+    // NUMERIC) as i64 and build CSV/JSON by escaping `"` only; not used by
+    // the binary, covered only by `#[ignore]`d live tests (ROADMAP).
     pub async fn get_user_usage(
         &self,
         username: &str,
@@ -299,24 +653,12 @@ impl PostgresAccountingHandler {
         let start_ts = start_timestamp.unwrap_or(0);
         let end_ts = end_timestamp.unwrap_or(i64::MAX);
 
-        let row = sqlx::query(
-            r#"
-            SELECT
-                COALESCE(SUM(input_octets), 0) as total_input,
-                COALESCE(SUM(output_octets), 0) as total_output,
-                COALESCE(SUM(session_time), 0) as total_time,
-                COUNT(*) as session_count
-            FROM radius_sessions
-            WHERE nas_ip = $1
-                AND start_time >= $2
-                AND start_time <= $3
-            "#,
-        )
-        .bind(nas_ip)
-        .bind(start_ts)
-        .bind(end_ts)
-        .fetch_one(&self.pool)
-        .await?;
+        let row = sqlx::query(SQL_NAS_USAGE)
+            .bind(nas_ip)
+            .bind(start_ts)
+            .bind(end_ts)
+            .fetch_one(&self.pool)
+            .await?;
 
         Ok((
             row.get("total_input"),
@@ -521,19 +863,7 @@ impl PostgresAccountingHandler {
     ///
     /// Returns a list of (nas_ip, session_count)
     pub async fn get_active_sessions_by_nas(&self) -> Result<Vec<(String, i64)>, sqlx::Error> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                nas_ip,
-                COUNT(*) as session_count
-            FROM radius_sessions
-            WHERE is_active = true
-            GROUP BY nas_ip
-            ORDER BY session_count DESC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(SQL_ACTIVE_BY_NAS).fetch_all(&self.pool).await?;
 
         Ok(rows
             .iter()
@@ -618,28 +948,9 @@ impl PostgresAccountingHandler {
         let end_ts = end_timestamp.unwrap_or(i64::MAX);
 
         let query = if active_only {
-            r#"
-            SELECT
-                session_id, username, nas_ip, framed_ip,
-                start_time, stop_time, session_time,
-                input_octets, output_octets, is_active
-            FROM radius_sessions
-            WHERE start_time >= $1
-                AND start_time <= $2
-                AND is_active = true
-            ORDER BY start_time DESC
-            "#
+            SQL_EXPORT_SESSIONS_ACTIVE
         } else {
-            r#"
-            SELECT
-                session_id, username, nas_ip, framed_ip,
-                start_time, stop_time, session_time,
-                input_octets, output_octets, is_active
-            FROM radius_sessions
-            WHERE start_time >= $1
-                AND start_time <= $2
-            ORDER BY start_time DESC
-            "#
+            SQL_EXPORT_SESSIONS_ALL
         };
 
         let rows = sqlx::query(query)
@@ -842,159 +1153,81 @@ impl PostgresAccountingHandler {
 
         Ok(json)
     }
+}
 
-    /// Extract accounting attributes from packet
-    #[allow(clippy::type_complexity)]
-    fn extract_accounting_attrs(
-        packet: &Packet,
-    ) -> (
-        Option<u32>,
-        Option<u64>,
-        Option<u64>,
-        Option<u64>,
-        Option<u64>,
-        Option<u32>,
-    ) {
-        let session_time = packet
-            .find_attribute(AttributeType::AcctSessionTime as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
+impl PostgresAccountingHandler {
+    /// RFC 2866 §2, one transaction per event: the session statement and
+    /// the event row commit together or not at all (a failure drops `tx`,
+    /// which rolls back).
+    async fn record_start(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+        let mut tx = self.begin_durable().await?;
+        sqlx::query(SQL_START_SESSION)
+            .bind(event.session_id.as_deref())
+            .bind(event.username.as_deref())
+            .bind(&event.nas_ip)
+            .bind(event.framed_ip.as_deref())
+            .bind(event.timestamp)
+            .bind(event.timestamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| store_error("database_insert", e))?;
+        log_event(&mut tx, &event).await?;
+        commit(tx).await
+    }
 
-        // Extract input octets with 64-bit support (RFC 2869)
-        let input_octets_low = packet
-            .find_attribute(AttributeType::AcctInputOctets as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
+    async fn record_stop(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+        let mut tx = self.begin_durable().await?;
+        sqlx::query(SQL_STOP_SESSION)
+            .bind(event.timestamp)
+            .bind(event.session_time)
+            .bind(event.input_octets)
+            .bind(event.output_octets)
+            .bind(event.input_packets)
+            .bind(event.output_packets)
+            .bind(event.terminate_cause)
+            .bind(event.session_id.as_deref())
+            .bind(event.framed_ip.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| store_error("database_update", e))?;
+        log_event(&mut tx, &event).await?;
+        commit(tx).await
+    }
 
-        let input_octets_high = packet
-            .find_attribute(AttributeType::AcctInputGigawords as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
+    async fn record_interim(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+        let mut tx = self.begin_durable().await?;
+        sqlx::query(SQL_INTERIM_SESSION)
+            .bind(event.timestamp)
+            .bind(event.session_time)
+            .bind(event.input_octets)
+            .bind(event.output_octets)
+            .bind(event.input_packets)
+            .bind(event.output_packets)
+            .bind(event.session_id.as_deref())
+            .bind(event.framed_ip.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| store_error("database_update", e))?;
+        log_event(&mut tx, &event).await?;
+        commit(tx).await
+    }
 
-        let input_octets = input_octets_low.map(|low| {
-            let high = input_octets_high.unwrap_or(0) as u64;
-            (high << 32) | (low as u64)
-        });
+    async fn record_on(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+        let mut tx = self.begin_durable().await?;
+        log_event(&mut tx, &event).await?;
+        commit(tx).await
+    }
 
-        // Extract output octets with 64-bit support (RFC 2869)
-        let output_octets_low = packet
-            .find_attribute(AttributeType::AcctOutputOctets as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
-
-        let output_octets_high = packet
-            .find_attribute(AttributeType::AcctOutputGigawords as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
-
-        let output_octets = output_octets_low.map(|low| {
-            let high = output_octets_high.unwrap_or(0) as u64;
-            (high << 32) | (low as u64)
-        });
-
-        let input_packets = packet
-            .find_attribute(AttributeType::AcctInputPackets as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]) as u64)
-                } else {
-                    None
-                }
-            });
-
-        let output_packets = packet
-            .find_attribute(AttributeType::AcctOutputPackets as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]) as u64)
-                } else {
-                    None
-                }
-            });
-
-        let terminate_cause = packet
-            .find_attribute(AttributeType::AcctTerminateCause as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(u32::from_be_bytes([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
-
-        (
-            session_time,
-            input_octets,
-            output_octets,
-            input_packets,
-            output_packets,
-            terminate_cause,
-        )
+    async fn record_off(&self, event: EventRow) -> Result<AccountingResult, AccountingError> {
+        let mut tx = self.begin_durable().await?;
+        sqlx::query(SQL_NAS_OFF)
+            .bind(event.timestamp)
+            .bind(&event.nas_ip)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| store_error("database_update", e))?;
+        log_event(&mut tx, &event).await?;
+        commit(tx).await
     }
 }
 
@@ -1006,83 +1239,8 @@ impl AccountingHandler for PostgresAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let session_id = session_id.to_string();
-        let username = username.to_string();
-
-        // Extract framed IP if present
-        let framed_ip = packet
-            .find_attribute(AttributeType::FramedIpAddress as u8)
-            .and_then(|attr| {
-                if attr.value.len() >= 4 {
-                    Some(IpAddr::from([
-                        attr.value[0],
-                        attr.value[1],
-                        attr.value[2],
-                        attr.value[3],
-                    ]))
-                } else {
-                    None
-                }
-            });
-
-        Box::pin(async move {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-
-            // Insert new session
-            sqlx::query(
-                r#"
-                INSERT INTO radius_sessions (
-                    session_id, username, nas_ip, framed_ip,
-                    start_time, last_update, is_active
-                ) VALUES ($1, $2, $3, $4, $5, $6, true)
-                ON CONFLICT (session_id) DO UPDATE SET
-                    username = EXCLUDED.username,
-                    nas_ip = EXCLUDED.nas_ip,
-                    framed_ip = EXCLUDED.framed_ip,
-                    start_time = EXCLUDED.start_time,
-                    last_update = EXCLUDED.last_update,
-                    is_active = true,
-                    stop_time = NULL
-                "#,
-            )
-            .bind(&session_id)
-            .bind(&username)
-            .bind(nas_ip.to_string())
-            .bind(framed_ip.map(|ip| ip.to_string()))
-            .bind(timestamp)
-            .bind(timestamp)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "database_insert",
-                reason: e.to_string(),
-            })?;
-
-            // Log event
-            self.log_event(
-                "start",
-                Some(&session_id),
-                Some(&username),
-                nas_ip,
-                framed_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "event_log",
-                reason: e.to_string(),
-            })?;
-
-            Ok(AccountingResult::Success)
-        })
+        let event = EventRow::session("start", session_id, username, nas_ip, packet);
+        Box::pin(async move { self.record_start(event?).await })
     }
 
     fn handle_stop(
@@ -1092,80 +1250,8 @@ impl AccountingHandler for PostgresAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let session_id = session_id.to_string();
-        let username = username.to_string();
-        let packet = packet.clone();
-
-        Box::pin(async move {
-            let (
-                session_time,
-                input_octets,
-                output_octets,
-                input_packets,
-                output_packets,
-                terminate_cause,
-            ) = Self::extract_accounting_attrs(&packet);
-
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-
-            // Update session as stopped
-            sqlx::query(
-                r#"
-                UPDATE radius_sessions
-                SET
-                    is_active = false,
-                    stop_time = $1,
-                    last_update = $1,
-                    session_time = COALESCE($2, session_time),
-                    input_octets = COALESCE($3, input_octets),
-                    output_octets = COALESCE($4, output_octets),
-                    input_packets = COALESCE($5, input_packets),
-                    output_packets = COALESCE($6, output_packets),
-                    terminate_cause = $7,
-                    updated_at = NOW()
-                WHERE session_id = $8
-                "#,
-            )
-            .bind(timestamp)
-            .bind(session_time.map(|v| v as i32))
-            .bind(input_octets.map(|v| v as i64))
-            .bind(output_octets.map(|v| v as i64))
-            .bind(input_packets.map(|v| v as i64))
-            .bind(output_packets.map(|v| v as i64))
-            .bind(terminate_cause.map(|v| v as i32))
-            .bind(&session_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "database_update",
-                reason: e.to_string(),
-            })?;
-
-            // Log event
-            self.log_event(
-                "stop",
-                Some(&session_id),
-                Some(&username),
-                nas_ip,
-                None,
-                session_time,
-                input_octets,
-                output_octets,
-                input_packets,
-                output_packets,
-                terminate_cause,
-            )
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "event_log",
-                reason: e.to_string(),
-            })?;
-
-            Ok(AccountingResult::Success)
-        })
+        let event = EventRow::session("stop", session_id, username, nas_ip, packet);
+        Box::pin(async move { self.record_stop(event?).await })
     }
 
     fn handle_interim_update(
@@ -1175,200 +1261,35 @@ impl AccountingHandler for PostgresAccountingHandler {
         nas_ip: IpAddr,
         packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        let session_id = session_id.to_string();
-        let username = username.to_string();
-        let packet = packet.clone();
-
-        Box::pin(async move {
-            let (session_time, input_octets, output_octets, input_packets, output_packets, _) =
-                Self::extract_accounting_attrs(&packet);
-
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-
-            // Update session with interim data
-            sqlx::query(
-                r#"
-                UPDATE radius_sessions
-                SET
-                    last_update = $1,
-                    session_time = COALESCE($2, session_time),
-                    input_octets = COALESCE($3, input_octets),
-                    output_octets = COALESCE($4, output_octets),
-                    input_packets = COALESCE($5, input_packets),
-                    output_packets = COALESCE($6, output_packets),
-                    updated_at = NOW()
-                WHERE session_id = $7 AND is_active = true
-                "#,
-            )
-            .bind(timestamp)
-            .bind(session_time.map(|v| v as i32))
-            .bind(input_octets.map(|v| v as i64))
-            .bind(output_octets.map(|v| v as i64))
-            .bind(input_packets.map(|v| v as i64))
-            .bind(output_packets.map(|v| v as i64))
-            .bind(&session_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "database_update",
-                reason: e.to_string(),
-            })?;
-
-            // Log event
-            self.log_event(
-                "interim_update",
-                Some(&session_id),
-                Some(&username),
-                nas_ip,
-                None,
-                session_time,
-                input_octets,
-                output_octets,
-                input_packets,
-                output_packets,
-                None,
-            )
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "event_log",
-                reason: e.to_string(),
-            })?;
-
-            Ok(AccountingResult::Success)
-        })
+        let event = EventRow::session("interim_update", session_id, username, nas_ip, packet);
+        Box::pin(async move { self.record_interim(event?).await })
     }
 
     fn handle_accounting_on(
         &self,
         nas_ip: IpAddr,
-        _packet: &Packet,
+        packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        Box::pin(async move {
-            // Log the accounting-on event
-            self.log_event(
-                "accounting_on",
-                None,
-                None,
-                nas_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "event_log",
-                reason: e.to_string(),
-            })?;
-
-            Ok(AccountingResult::Success)
-        })
+        let event = EventRow::nas("accounting_on", nas_ip, packet);
+        Box::pin(async move { self.record_on(event?).await })
     }
 
     fn handle_accounting_off(
         &self,
         nas_ip: IpAddr,
-        _packet: &Packet,
+        packet: &Packet,
     ) -> Pin<Box<dyn Future<Output = Result<AccountingResult, AccountingError>> + Send + '_>> {
-        Box::pin(async move {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-
-            // Mark all active sessions from this NAS as stopped
-            sqlx::query(
-                r#"
-                UPDATE radius_sessions
-                SET
-                    is_active = false,
-                    stop_time = $1,
-                    last_update = $1,
-                    updated_at = NOW()
-                WHERE nas_ip = $2 AND is_active = true
-                "#,
-            )
-            .bind(timestamp)
-            .bind(nas_ip.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "database_update",
-                reason: e.to_string(),
-            })?;
-
-            // Log the accounting-off event
-            self.log_event(
-                "accounting_off",
-                None,
-                None,
-                nas_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| AccountingError::InvalidAttributeValue {
-                attribute: "event_log",
-                reason: e.to_string(),
-            })?;
-
-            Ok(AccountingResult::Success)
-        })
+        let event = EventRow::nas("accounting_off", nas_ip, packet);
+        Box::pin(async move { self.record_off(event?).await })
     }
 
     fn get_active_sessions(&self) -> Pin<Box<dyn Future<Output = Vec<Session>> + Send + '_>> {
         Box::pin(async move {
-            let rows = sqlx::query(
-                r#"
-                SELECT
-                    session_id, username, nas_ip, framed_ip,
-                    start_time, last_update, input_octets, output_octets,
-                    input_packets, output_packets, session_time, terminate_cause
-                FROM radius_sessions
-                WHERE is_active = true
-                ORDER BY start_time DESC
-                "#,
-            )
-            .fetch_all(&self.pool)
-            .await
-            .unwrap_or_default();
-
-            rows.into_iter()
-                .filter_map(|row| {
-                    let nas_ip_str: String = row.get("nas_ip");
-                    let nas_ip = nas_ip_str.parse::<IpAddr>().ok()?;
-                    let framed_ip: Option<String> = row.get("framed_ip");
-                    let framed_ip = framed_ip.and_then(|s| s.parse::<IpAddr>().ok());
-
-                    Some(Session {
-                        session_id: row.get("session_id"),
-                        username: row.get("username"),
-                        nas_ip,
-                        framed_ip,
-                        start_time: row.get::<i64, _>("start_time") as u64,
-                        last_update: row.get::<i64, _>("last_update") as u64,
-                        input_octets: row.get::<i64, _>("input_octets") as u64,
-                        output_octets: row.get::<i64, _>("output_octets") as u64,
-                        input_packets: row.get::<i64, _>("input_packets") as u64,
-                        output_packets: row.get::<i64, _>("output_packets") as u64,
-                        session_time: row.get::<Option<i32>, _>("session_time").unwrap_or(0) as u32,
-                        terminate_cause: row
-                            .get::<Option<i32>, _>("terminate_cause")
-                            .map(|v| v as u32),
-                    })
-                })
-                .collect()
+            let rows = sqlx::query(SQL_ACTIVE_SESSIONS)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+            rows.iter().filter_map(decode_session).collect()
         })
     }
 
@@ -1378,43 +1299,13 @@ impl AccountingHandler for PostgresAccountingHandler {
     ) -> Pin<Box<dyn Future<Output = Option<Session>> + Send + '_>> {
         let session_id = session_id.to_string();
         Box::pin(async move {
-            let row = sqlx::query(
-                r#"
-                SELECT
-                    session_id, username, nas_ip, framed_ip,
-                    start_time, last_update, input_octets, output_octets,
-                    input_packets, output_packets, session_time, terminate_cause
-                FROM radius_sessions
-                WHERE session_id = $1
-                "#,
-            )
-            .bind(&session_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten()?;
-
-            let nas_ip_str: String = row.get("nas_ip");
-            let nas_ip = nas_ip_str.parse::<IpAddr>().ok()?;
-            let framed_ip: Option<String> = row.get("framed_ip");
-            let framed_ip = framed_ip.and_then(|s| s.parse::<IpAddr>().ok());
-
-            Some(Session {
-                session_id: row.get("session_id"),
-                username: row.get("username"),
-                nas_ip,
-                framed_ip,
-                start_time: row.get::<i64, _>("start_time") as u64,
-                last_update: row.get::<i64, _>("last_update") as u64,
-                input_octets: row.get::<i64, _>("input_octets") as u64,
-                output_octets: row.get::<i64, _>("output_octets") as u64,
-                input_packets: row.get::<i64, _>("input_packets") as u64,
-                output_packets: row.get::<i64, _>("output_packets") as u64,
-                session_time: row.get::<Option<i32>, _>("session_time").unwrap_or(0) as u32,
-                terminate_cause: row
-                    .get::<Option<i32>, _>("terminate_cause")
-                    .map(|v| v as u32),
-            })
+            let row = sqlx::query(SQL_GET_SESSION)
+                .bind(&session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()?;
+            decode_session(&row)
         })
     }
 }
@@ -1487,7 +1378,7 @@ mod tests {
                 INSERT INTO radius_sessions (
                     session_id, username, nas_ip, start_time, last_update,
                     input_octets, output_octets, session_time, is_active
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9)
                 "#,
             )
             .bind(format!("session_user1_{}", i))
@@ -1511,7 +1402,7 @@ mod tests {
                 INSERT INTO radius_sessions (
                     session_id, username, nas_ip, start_time, last_update,
                     input_octets, output_octets, session_time, is_active
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9)
                 "#,
             )
             .bind(format!("session_user2_{}", i))
@@ -1667,7 +1558,7 @@ mod tests {
             INSERT INTO radius_sessions (
                 session_id, username, nas_ip, start_time, last_update,
                 stop_time, is_active
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7)
             "#,
         )
         .bind("old_session")
@@ -1688,7 +1579,7 @@ mod tests {
             INSERT INTO radius_sessions (
                 session_id, username, nas_ip, start_time, last_update,
                 stop_time, is_active
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7)
             "#,
         )
         .bind("recent_session")
@@ -1707,7 +1598,7 @@ mod tests {
             r#"
             INSERT INTO radius_accounting_events (
                 timestamp, event_type, session_id, username, nas_ip
-            ) VALUES ($1, $2, $3, $4, $5)
+            ) VALUES ($1, $2, $3, $4, $5::inet)
             "#,
         )
         .bind(old_time)
@@ -1778,7 +1669,7 @@ mod tests {
                 INSERT INTO radius_sessions (
                     session_id, username, nas_ip, start_time, last_update,
                     input_octets, output_octets, session_time, is_active
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9)
                 "#,
             )
             .bind(format!("export_session_{}", i))
@@ -1844,7 +1735,7 @@ mod tests {
             INSERT INTO radius_sessions (
                 session_id, username, nas_ip, start_time, last_update,
                 input_octets, output_octets, session_time, is_active
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind("active_session")
@@ -1865,7 +1756,7 @@ mod tests {
             INSERT INTO radius_sessions (
                 session_id, username, nas_ip, start_time, last_update, stop_time,
                 input_octets, output_octets, session_time, is_active
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9, $10)
             "#,
         )
         .bind("completed_session")
@@ -1938,7 +1829,7 @@ mod tests {
                     INSERT INTO radius_sessions (
                         session_id, username, nas_ip, start_time, last_update,
                         input_octets, output_octets, session_time, is_active
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    ) VALUES ($1, $2, $3::inet, $4, $5, $6, $7, $8, $9)
                     "#,
                 )
                 .bind(format!("report_session_{}_{}", user_id, session_id))
@@ -2112,5 +2003,233 @@ mod tests {
         let handler = PostgresAccountingHandler::new(pool);
         assert!(handler.last_negotiated().is_none());
         handler.close().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Accounting persistence (plan §8.2): SQL shape and conversions, no
+    // database needed.
+    // ---------------------------------------------------------------------
+
+    /// Every statement that binds `nas_ip` / `framed_ip` casts the text
+    /// parameter to INET, and every SELECT of them reads text via `host()`.
+    #[test]
+    fn inet_columns_are_cast_on_bind_and_read() {
+        for (name, sql) in [
+            ("start", SQL_START_SESSION),
+            ("event", SQL_INSERT_EVENT),
+            ("off", SQL_NAS_OFF),
+            ("nas_usage", SQL_NAS_USAGE),
+            ("stop", SQL_STOP_SESSION),
+            ("interim", SQL_INTERIM_SESSION),
+        ] {
+            assert!(sql.contains("::inet"), "{name}: {sql}");
+        }
+        assert_eq!(SQL_START_SESSION.matches("::inet").count(), 2);
+        assert_eq!(SQL_INSERT_EVENT.matches("::inet").count(), 2);
+        for (name, sql) in [
+            ("active", SQL_ACTIVE_SESSIONS),
+            ("get", SQL_GET_SESSION),
+            ("export_active", SQL_EXPORT_SESSIONS_ACTIVE),
+            ("export_all", SQL_EXPORT_SESSIONS_ALL),
+        ] {
+            assert!(sql.contains("host(nas_ip) AS nas_ip"), "{name}");
+            assert!(sql.contains("host(framed_ip) AS framed_ip"), "{name}");
+        }
+        assert!(SQL_ACTIVE_BY_NAS.contains("host(nas_ip) AS nas_ip"));
+    }
+
+    #[test]
+    fn pg_int_conversions_are_lossless() {
+        assert!(pg_i32("Acct-Session-Time", u32::MAX).is_err());
+        assert_eq!(
+            pg_i32("Acct-Session-Time", i32::MAX as u32).unwrap(),
+            i32::MAX
+        );
+        assert!(pg_i64("Acct-Input-Octets", u64::MAX).is_err());
+        assert_eq!(
+            pg_i64("Acct-Input-Octets", 4_294_968_296).unwrap(),
+            4_294_968_296
+        );
+        match pg_i32("Acct-Terminate-Cause", u32::MAX) {
+            Err(AccountingError::InvalidAttributeValue { attribute, reason }) => {
+                assert_eq!(attribute, "Acct-Terminate-Cause");
+                assert!(!reason.contains("4294967295"), "{reason}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // An event whose session time does not fit INTEGER is refused, not
+        // wrapped to a negative number.
+        let fields = AcctFields {
+            session_time: Some(u32::MAX),
+            ..AcctFields::default()
+        };
+        assert!(EventRow::new("stop", "192.0.2.1".parse().unwrap(), &fields).is_err());
+    }
+
+    /// PostgreSQL `text` cannot hold U+0000 (SQLSTATE 22021): a NUL in
+    /// User-Name or Acct-Session-Id is stored as the text `\u0000`, the same
+    /// text the file store writes, so the record is storable and every event
+    /// of the session maps to the same row.
+    #[test]
+    fn event_row_escapes_nul_in_text_columns() {
+        let packet = Packet::new(Code::AccountingRequest, 1, [0u8; 16]);
+        let nas: IpAddr = "192.0.2.1".parse().unwrap();
+        let username = ["alice", "\0", "x\0"].concat();
+        let session_id = ["\0", "sess", "\0\0"].concat();
+        let row = EventRow::session("start", &session_id, &username, nas, &packet).unwrap();
+        assert_eq!(row.username.as_deref(), Some(r"alice\u0000x\u0000"));
+        assert_eq!(row.session_id.as_deref(), Some(r"\u0000sess\u0000\u0000"));
+        for value in [&row.username, &row.session_id] {
+            assert!(!value.as_deref().unwrap().contains('\0'));
+        }
+        let again = EventRow::session("stop", &session_id, &username, nas, &packet).unwrap();
+        assert_eq!(again.session_id, row.session_id, "deterministic");
+
+        // Values without NUL are unchanged, backslashes included.
+        let plain = EventRow::session("start", "s-1", r"DOMAIN\bob", nas, &packet).unwrap();
+        assert_eq!(plain.username.as_deref(), Some(r"DOMAIN\bob"));
+        assert_eq!(plain.session_id.as_deref(), Some("s-1"));
+    }
+
+    /// A clock before the epoch is an error, not a panic (SEC-007).
+    #[test]
+    fn retention_cutoff_handles_clock_fault() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = UNIX_EPOCH + Duration::from_secs(10 * 86_400);
+        assert_eq!(retention_cutoff(now, 3).unwrap(), 7 * 86_400);
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+        assert!(retention_cutoff(before_epoch, 3).is_err());
+    }
+
+    /// Every accounting transaction is durable and time-bounded; both
+    /// settings are transaction-local (SEC-002).
+    #[test]
+    fn durable_transaction_settings_are_local() {
+        for setting in [SQL_SYNCHRONOUS_COMMIT, SQL_STATEMENT_TIMEOUT] {
+            assert!(setting.starts_with("SET LOCAL "), "{setting}");
+        }
+        assert!(SQL_STATEMENT_TIMEOUT.contains("statement_timeout"));
+    }
+
+    #[test]
+    fn store_error_names_stage_only() {
+        let e = store_error("event_log", sqlx::Error::PoolTimedOut);
+        match &e {
+            AccountingError::InvalidAttributeValue { attribute, .. } => {
+                assert_eq!(*attribute, "event_log")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            e.to_string()
+                .starts_with("Invalid attribute value for event_log: ")
+        );
+    }
+
+    #[test]
+    fn migrate_lock_key_is_usg_acct() {
+        assert_eq!(MIGRATE_LOCK_KEY.to_be_bytes(), *b"usg_acct");
+    }
+
+    /// Start, Interim-Update and Stop through the handler; the session row
+    /// and events read back with `host()` (the INET bind/read fix).
+    #[tokio::test]
+    #[ignore] // Requires running PostgreSQL instance
+    async fn start_interim_stop_round_trip_reads_inet() {
+        use radius_proto::{Attribute, AttributeType};
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
+            .await
+            .expect("Failed to connect to database");
+        handler.migrate().await.expect("Failed to run migrations");
+        let session = ["rt-", &std::process::id().to_string()].concat();
+        let nas: IpAddr = "192.0.2.40".parse().unwrap();
+        let mut packet = create_test_packet();
+        for (kind, value) in [
+            (AttributeType::FramedIpAddress, vec![192, 0, 2, 10]),
+            (AttributeType::AcctSessionTime, vec![0, 0, 0, 30]),
+            (AttributeType::AcctInputOctets, vec![0, 0, 0x03, 0xE8]),
+            (AttributeType::AcctInputGigawords, vec![0, 0, 0, 1]),
+            (AttributeType::AcctTerminateCause, vec![0, 0, 0, 1]),
+        ] {
+            packet.add_attribute(Attribute::new(kind as u8, value).unwrap());
+        }
+        let start = handler
+            .handle_start(&session, "rt-user", nas, &packet)
+            .await;
+        assert!(start.is_ok());
+        let live = handler.get_session(&session).await.expect("session row");
+        assert_eq!(live.nas_ip, nas);
+        assert_eq!(live.framed_ip, Some("192.0.2.10".parse().unwrap()));
+        let interim = handler
+            .handle_interim_update(&session, "rt-user", nas, &packet)
+            .await;
+        assert!(interim.is_ok());
+        let stop = handler.handle_stop(&session, "rt-user", nas, &packet).await;
+        assert!(stop.is_ok());
+        let row = sqlx::query(
+            "SELECT host(nas_ip) AS nas_ip, input_octets, is_active FROM radius_sessions \
+             WHERE session_id = $1",
+        )
+        .bind(&session)
+        .fetch_one(&handler.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("nas_ip"), "192.0.2.40");
+        assert_eq!(row.get::<i64, _>("input_octets"), 4_294_968_296);
+        assert!(!row.get::<bool, _>("is_active"));
+        let events: Vec<String> = sqlx::query(
+            "SELECT event_type FROM radius_accounting_events WHERE session_id = $1 ORDER BY id",
+        )
+        .bind(&session)
+        .fetch_all(&handler.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get("event_type"))
+        .collect();
+        assert_eq!(events, ["start", "interim_update", "stop"]);
+    }
+
+    /// One transaction per event: a refused event insert (CHECK on the
+    /// events table, the second statement) rolls back the session upsert.
+    #[tokio::test]
+    #[ignore] // Requires running PostgreSQL instance (the role owns the tables)
+    async fn refused_event_insert_rolls_back_session_row() {
+        let handler = PostgresAccountingHandler::connect(&pg_transport::test_db_config_from_env())
+            .await
+            .expect("Failed to connect to database");
+        handler.migrate().await.expect("Failed to run migrations");
+        let user = ["rb-user-", &std::process::id().to_string()].concat();
+        let constraint = "usg_test_refuse_user";
+        let add = format!(
+            "ALTER TABLE radius_accounting_events ADD CONSTRAINT {constraint} \
+             CHECK (username IS DISTINCT FROM '{user}')"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(add))
+            .execute(&handler.pool)
+            .await
+            .unwrap();
+        let result = handler
+            .handle_start(
+                &user,
+                &user,
+                "192.0.2.40".parse().unwrap(),
+                &create_test_packet(),
+            )
+            .await;
+        let drop = format!("ALTER TABLE radius_accounting_events DROP CONSTRAINT {constraint}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
+            .execute(&handler.pool)
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        let sessions: i64 =
+            sqlx::query("SELECT COUNT(*) AS n FROM radius_sessions WHERE username = $1")
+                .bind(&user)
+                .fetch_one(&handler.pool)
+                .await
+                .unwrap()
+                .get("n");
+        assert_eq!(sessions, 0, "the session upsert was rolled back");
     }
 }

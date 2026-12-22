@@ -65,11 +65,24 @@ deploy/
      `radius-backend-ca` Secret (mounted at `/etc/radius-backend-ca`, so
      `ca_path` is e.g. `/etc/radius-backend-ca/pg-ca.pem`) and, for PostgreSQL,
      set `connection.socket_dir` to `/run/usg-radius/pg` (created 0700 by the
-     `pg-socket-dir` initContainer). PostgreSQL users must store
-     `$pbkdf2-sha512$...` PHC hashes (`examples/postgres-schema.sql`).
+     `private-dirs` initContainer, formerly `pg-socket-dir`). PostgreSQL users
+     must store `$pbkdf2-sha512$...` PHC hashes (`examples/postgres-schema.sql`).
+   - Accounting: the base sets `accounting_backend: "file"`, writing
+     `/var/log/radius/accounting/accounting.jsonl` on the pod's `logs` emptyDir
+     (0700 directory made by `private-dirs`, file mode 0600). The file is per
+     pod and lost with the pod; the volume has a 2 GiB `sizeLimit` and nothing
+     rotates the file in the pod, so ship it off the pod and rotate it
+     externally (e.g. `logrotate` with `copytruncate`). With more than one
+     replica use `accounting_backend: "postgres"` with an `accounting_database`
+     block (`connection.socket_dir` `/run/usg-radius/pg`, `ca_path` under
+     `/etc/radius-backend-ca`, password `${DB_ACCT_PASSWORD}`, a role that owns
+     its schema) and, optionally, `accounting_retention_days`; see
+     `docs/docs/backends/POSTGRES_INTEGRATION.md`. An Accounting-Response is
+     sent only after the record is written.
    - The base runs plain UDP (`"transport": "udp-insecure"`) so it starts
      without certificates. Use RadSec (`"transport": "radsec"`, a certificate
-     Secret and a 2083/TCP Service) in production; see
+     Secret and a 2083/TCP Service) in production, for accounting too (an
+     unrecorded request closes the connection so the NAS resends it); see
      `docs/docs/deployment/DEPLOYMENT.md`.
 
    Check the result before applying, e.g.

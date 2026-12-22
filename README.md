@@ -9,7 +9,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **RFC 2865 Compliant**: Full implementation of the RADIUS authentication protocol
 - **RFC 2866 Accounting**: Complete accounting protocol support with session tracking
 - **Authentication**: Support for Access-Request, Access-Accept, Access-Reject, and Access-Challenge
-- **Accounting**: Accounting-Request and Accounting-Response on a dedicated 1813/udp socket (`accounting_port`, RFC 2866 §2) with full session lifecycle
+- **Accounting**: Accounting-Request and Accounting-Response on a dedicated 1813/udp socket (`accounting_port`, RFC 2866 §2) with full session lifecycle; `accounting_backend` records it in memory, in a JSON Lines file or in PostgreSQL, and the Accounting-Response is sent only after the durable write *(unreleased)*
 - **EAP Support**: EAP-TLS (RFC 5216) and EAP-TEAP (RFC 7170) over EAP-Message (Type 79) for 802.1X, with fragmentation, MSK/EMSK derivation and Access-Challenge multi-round flows
 - **CHAP and PAP**: CHAP-Password (RFC 2865 §5.3) and User-Password authentication
 - **Authentication Backends**: `auth_backend` selects one credential store: the in-memory `users` list, an LDAP directory (RFC 4511 / 4513 / 4515, `ldaps://` or StartTLS on TLS 1.3 with ML-KEM-1024) or PostgreSQL 18+ (PBKDF2-HMAC-SHA-512 verifiers, TLS 1.3 with ML-KEM-1024). LDAP and PostgreSQL serve PAP only; CHAP gets Access-Reject and EAP is refused with either (EAP needs `users`). No chaining, fail closed, connect-or-fail at startup
@@ -20,16 +20,18 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **Packet Authentication**: Request/Response Authenticator validation
 - **Strict Validation**: RFC 2865 attribute validation with strict/lenient modes
 
-### Accounting Features (v0.4.0)
+### Accounting Features (v0.4.0; persistence in the binary unreleased)
 
 - **Session Lifecycle Management**: Start, interim-update, and stop session tracking
-- **PostgreSQL Backend**: Async accounting store with connection pooling (library API; the binary keeps accounting in memory until accounting persistence ships, see the roadmap), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
+- **Store selection**: `accounting_backend` = `memory` (default, not durable), `file` (JSON Lines, mode 0600, safe open and escaped fields, per pod) or `postgres`; unused accounting keys are refused at load
+- **Durable before acknowledged**: Accounting-Response only after `sync_data` (file) or a committed transaction with `synchronous_commit = on` (PostgreSQL); no response on a failure, so the NAS retransmits (RFC 2866 §2); retransmissions answered from the request cache
+- **PostgreSQL Backend**: Async accounting store with connection pooling, one transaction per event, schema migration at startup and retention (`accounting_retention_days`), connecting over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
 - **Comprehensive Attributes**: All RFC 2866 accounting attributes including gigaword counters
-- **Data Export**: CSV and JSON export functionality with automatic unit conversion
+- **Data Export** (library API, not reachable from the binary): CSV and JSON export functionality with automatic unit conversion
   - User usage aggregation (bandwidth and session statistics)
   - Detailed session export (active and completed)
   - JSON reports with summary statistics and top users
-- **Query Operations**: Session lookup, user history, active sessions, statistics
+- **Query Operations** (library API): Session lookup, user history, active sessions, statistics
 - **Trait-based Design**: Extensible AccountingHandler trait for custom backends
 
 ### Security Features
@@ -53,7 +55,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 ## Supported RFCs
 
 - **RFC 2865**: Remote Authentication Dial In User Service (RADIUS) - PAP, CHAP, Access-Challenge, strict attribute validation
-- **RFC 2866**: RADIUS Accounting - Accounting-Request/Response on a dedicated socket; the binary keeps sessions in memory (file and PostgreSQL stores are library API)
+- **RFC 2866**: RADIUS Accounting - Accounting-Request/Response on a dedicated socket; file or PostgreSQL persistence with the Accounting-Response only after the durable write *(unreleased)*; limitations (Acct-Delay-Time ignored, NAS identified by source address) in [RFC-COMPLIANCE.md](docs/docs/protocol/RFC-COMPLIANCE.md)
 - **RFC 2548**: Microsoft Vendor-Specific Attributes - MS-MPPE-Send-Key / MS-MPPE-Recv-Key on EAP Access-Accepts (WPA-Enterprise key delivery)
 - **RFC 2868**: Tunnel Attributes - Tunnel-Password codec and proxy re-encryption
 - **RFC 2869**: RADIUS Extensions - Message-Authenticator, Gigaword counters
@@ -174,6 +176,7 @@ A complete JSON Schema is provided in [`config.schema.json`](config.schema.json)
 - `listen_address`: IP address to bind to (default: "::", dual-stack)
 - `listen_port`: UDP authentication port (default: 1812)
 - `accounting_port`: UDP accounting port (default: 1813); `"shared"` accepts accounting on the authentication socket, `"disabled"` turns UDP accounting off
+- `accounting_backend`: `memory` (default), `file` (with `accounting_log_path`) or `postgres` (with `accounting_database`, optional `accounting_retention_days`)
 - `secret`: Default shared secret for clients
 
 **Security & Logging:**

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::time;
 use tracing::debug;
 
-/// Process-wide count of retransmitted Access-Requests answered with the
-/// cached reply (exported as `radius_retransmissions_replayed_total`).
+/// Process-wide count of retransmitted Access-Requests and
+/// Accounting-Requests answered with the cached reply (exported as
+/// `radius_retransmissions_replayed_total`).
 pub static RETRANSMISSIONS_REPLAYED: AtomicU64 = AtomicU64::new(0);
 
 /// Request fingerprint for deduplication
@@ -60,7 +61,7 @@ struct CacheEntry {
     /// [`request_digest`] of the request: a later packet under the same
     /// fingerprint is a retransmission only if it is byte-identical and
     /// arrived under the same shared secret.
-    request_digest: [u8; 32],
+    request_digest: [u8; DIGEST_LEN],
     /// Address the request came from and its reply went to. A cached reply
     /// is only ever sent there again.
     source: SocketAddr,
@@ -115,18 +116,35 @@ impl std::fmt::Debug for Admission {
     }
 }
 
-/// Identity of a retransmission: SHA-256 over the shared secret in force
-/// for the transport (length-prefixed) and the request's bytes. A cached
-/// reply's Response Authenticator, Message-Authenticator and MS-MPPE keys
-/// are bound to that secret, so the same bytes arriving under another
-/// secret (UDP vs. RadSec from one address) never match.
-pub fn request_digest(secret: &[u8], request: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
+/// Length of a [`request_digest`] (SHA-384).
+pub const DIGEST_LEN: usize = 48;
+
+/// Identity of a retransmission: SHA-384 (CNSA 2.0) over the shared secret
+/// in force for the transport (length-prefixed) and the request's bytes. A
+/// cached reply's Response Authenticator, Message-Authenticator and MS-MPPE
+/// keys are bound to that secret, so the same bytes arriving under another
+/// secret (UDP vs. RadSec from one address) never match. In memory only:
+/// never on the wire, and the secret itself is not retained.
+pub fn request_digest(secret: &[u8], request: &[u8]) -> [u8; DIGEST_LEN] {
+    use sha2::{Digest, Sha384};
+    let mut h = Sha384::new();
     h.update((secret.len() as u64).to_be_bytes());
     h.update(secret);
     h.update(request);
     h.finalize().into()
+}
+
+/// Constant-time equality of two digests: the digest is keyed by the shared
+/// secret, so the comparison time must not depend on where they differ.
+/// `black_box` keeps the optimiser from turning the loop into an early-exit
+/// compare (CWE-208), as in `radius_proto::auth::constant_time_eq`; it is a
+/// best-effort hint, the barrier `std` offers.
+fn digest_eq(a: &[u8; DIGEST_LEN], b: &[u8; DIGEST_LEN]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Request cache for duplicate detection
@@ -259,7 +277,7 @@ impl RequestCache {
         &self,
         fingerprint: RequestFingerprint,
         source: SocketAddr,
-        digest: [u8; 32],
+        digest: [u8; DIGEST_LEN],
     ) -> Admission {
         use dashmap::mapref::entry::Entry;
 
@@ -293,7 +311,7 @@ impl RequestCache {
                 if now.duration_since(entry.inserted_at) > self.ttl {
                     slot.insert(fresh);
                     Admission::New
-                } else if entry.request_digest != digest {
+                } else if !digest_eq(&entry.request_digest, &digest) {
                     Admission::Conflict
                 } else if entry.source != source || entry.replays >= MAX_REPLAYS_PER_REQUEST {
                     Admission::InProgress
@@ -316,12 +334,45 @@ impl RequestCache {
     /// evicted or been replaced by different content. The cache holds at
     /// most `max_entries` replies, each at most one RADIUS packet (4096
     /// octets).
-    pub fn store_reply(&self, fingerprint: &RequestFingerprint, digest: &[u8; 32], reply: &[u8]) {
+    pub fn store_reply(
+        &self,
+        fingerprint: &RequestFingerprint,
+        digest: &[u8; DIGEST_LEN],
+        reply: &[u8],
+    ) {
         if let Some(mut entry) = self.cache.get_mut(fingerprint)
-            && entry.request_digest == *digest
+            && digest_eq(&entry.request_digest, digest)
         {
             entry.reply = Some(Arc::from(reply));
         }
+    }
+
+    /// Forget the request admitted under `fingerprint` with `digest` when it
+    /// got no reply, so that its next byte-identical retransmission is
+    /// processed again instead of being dropped as in progress (RFC 5080
+    /// §2.2.2; RFC 2866 §2: an Accounting-Request whose record could not be
+    /// stored gets no response, and the NAS retransmits it). An answered
+    /// entry, and an entry for other content under the same fingerprint, are
+    /// never removed.
+    pub fn release(&self, fingerprint: &RequestFingerprint, digest: &[u8; DIGEST_LEN]) {
+        self.cache.remove_if(fingerprint, |_, e| {
+            e.reply.is_none() && digest_eq(&e.request_digest, digest)
+        });
+    }
+
+    /// Forget every request that came from `source` (answered or not).
+    ///
+    /// RFC 6613 §2.6.1: when a RADIUS-over-TCP connection is broken or
+    /// closed, the responses cached for it MUST be discarded; the RadSec
+    /// listener calls this with the connection's peer address when the
+    /// connection ends. A NAS that resends on a new connection is then
+    /// processed again (at-least-once for accounting) instead of being
+    /// dropped as a duplicate or answered from the old connection's cache.
+    /// Returns the number of entries removed.
+    pub fn purge_source(&self, source: SocketAddr) -> usize {
+        let before = self.cache.len();
+        self.cache.retain(|_, e| e.source != source);
+        before.saturating_sub(self.cache.len())
     }
 
     /// Get the number of entries in the cache
@@ -500,7 +551,7 @@ mod tests {
         "192.0.2.1:40000".parse().unwrap()
     }
 
-    fn digest(request: &[u8]) -> [u8; 32] {
+    fn digest(request: &[u8]) -> [u8; DIGEST_LEN] {
         request_digest(b"client-secret", request)
     }
 
@@ -619,6 +670,72 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    /// An unanswered entry is released, so the next byte-identical copy is
+    /// processed again (RFC 2866 §2 with RFC 5080 §2.2.2).
+    #[test]
+    fn release_removes_unanswered_entry() {
+        let cache = RequestCache::new_no_background(Duration::from_secs(60), 100);
+        let request = digest(b"acct");
+        assert_eq!(cache.admit(fp(9), nas(), request), Admission::New);
+        cache.release(&fp(9), &request);
+        assert_eq!(cache.admit(fp(9), nas(), request), Admission::New);
+    }
+
+    #[test]
+    fn release_keeps_answered_entry() {
+        let cache = RequestCache::new_no_background(Duration::from_secs(60), 100);
+        let request = digest(b"acct");
+        assert_eq!(cache.admit(fp(10), nas(), request), Admission::New);
+        cache.store_reply(&fp(10), &request, b"accounting-response");
+        cache.release(&fp(10), &request);
+        assert_eq!(
+            cache.admit(fp(10), nas(), request),
+            Admission::Replay(Arc::from(&b"accounting-response"[..]))
+        );
+    }
+
+    #[test]
+    fn release_ignores_other_digest() {
+        let cache = RequestCache::new_no_background(Duration::from_secs(60), 100);
+        let request = digest(b"original");
+        assert_eq!(cache.admit(fp(11), nas(), request), Admission::New);
+        cache.release(&fp(11), &digest(b"other"));
+        assert_eq!(cache.admit(fp(11), nas(), request), Admission::InProgress);
+    }
+
+    /// RFC 6613 §2.6.1: a closed connection's cached replies are discarded;
+    /// entries from other addresses (same IP, another port) are kept.
+    #[test]
+    fn purge_source_removes_only_that_address() {
+        let cache = RequestCache::new_no_background(Duration::from_secs(60), 100);
+        let other: SocketAddr = "192.0.2.1:40001".parse().unwrap();
+        let answered = digest(b"answered");
+        let pending = digest(b"pending");
+        let kept = digest(b"kept");
+        assert_eq!(cache.admit(fp(20), nas(), answered), Admission::New);
+        cache.store_reply(&fp(20), &answered, b"accounting-response");
+        assert_eq!(cache.admit(fp(21), nas(), pending), Admission::New);
+        assert_eq!(cache.admit(fp(22), other, kept), Admission::New);
+
+        assert_eq!(cache.purge_source(nas()), 2);
+        assert_eq!(cache.len(), 1);
+        // The answered request is processed again, not replayed.
+        assert_eq!(cache.admit(fp(20), nas(), answered), Admission::New);
+        assert_eq!(cache.admit(fp(22), other, kept), Admission::InProgress);
+        assert_eq!(cache.purge_source(nas()), 1);
+    }
+
+    #[test]
+    fn request_digest_is_48_octets_and_secret_bound() {
+        let a = request_digest(b"secret-a", b"packet");
+        assert_eq!(a.len(), 48);
+        assert_ne!(a, request_digest(b"secret-b", b"packet"));
+        assert_ne!(a, request_digest(b"secret-a", b"packet2"));
+        assert_eq!(a, request_digest(b"secret-a", b"packet"));
+        assert!(digest_eq(&a, &a.clone()));
+        assert!(!digest_eq(&a, &request_digest(b"secret-b", b"packet")));
+    }
+
     /// Debug output never contains a cached reply's bytes.
     #[test]
     fn debug_output_shows_reply_length_only() {
@@ -627,7 +744,7 @@ mod tests {
         assert_eq!(shown, format!("Replay(<{} octets>)", reply.len()));
         let entry = CacheEntry {
             inserted_at: Instant::now(),
-            request_digest: [0; 32],
+            request_digest: [0; DIGEST_LEN],
             source: nas(),
             reply: Some(reply),
             replays: 0,

@@ -407,6 +407,10 @@ async fn main() {
             radius_server::backends::describe(&config)
         );
         println!(
+            "  Accounting backend: {}",
+            radius_server::backends::describe_accounting(&config)
+        );
+        println!(
             "  Log level: {}",
             config.log_level.as_deref().unwrap_or("info")
         );
@@ -490,15 +494,37 @@ async fn main() {
     // path (enforcement) and the management API (live editing).
     let (policy, policy_file) = load_policy();
 
-    // Shared in-memory accounting session store. The request path records
-    // Start/Interim/Stop into it; the management API reads the same store for its
-    // live-session view (`GET /api/v1/sessions`).
-    let accounting = Arc::new(radius_server::SimpleAccountingHandler::new());
+    // The durable accounting store `accounting_backend` selects (memory, file
+    // or PostgreSQL), composed with the in-memory live view the management
+    // API reads (`GET /api/v1/sessions`). RFC 2866 §2: an Accounting-Response
+    // is sent only after the store recorded the event. Connect-or-fail, like
+    // the authentication backend.
+    let built_accounting = match radius_server::backends::build_accounting(&config).await {
+        Ok(built) => built,
+        Err(e) => {
+            error!("Accounting backend could not be started: {e}");
+            process::exit(1);
+        }
+    };
+    info!(
+        "Accounting backend: {}",
+        radius_server::backends::describe_accounting(&config)
+    );
+    let accounting = Arc::clone(&built_accounting.handler);
+
+    // NIST SP 800-53 AU-11: delete PostgreSQL accounting data older than
+    // `accounting_retention_days`, at startup and then hourly.
+    if let (Some(pg), Some(days)) = (
+        built_accounting.postgres.clone(),
+        config.accounting_retention_days,
+    ) {
+        radius_server::accounting::retention::spawn(pg, days);
+    }
 
     // Reap sessions that never received a Stop (and went silent past the timeout)
     // so the live-session view doesn't accumulate stale entries.
     {
-        let acct = Arc::clone(&accounting);
+        let acct = Arc::clone(&built_accounting.live);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {

@@ -33,6 +33,7 @@ canonical guide, [`deploy/README.md`](../../../deploy/README.md), and the overla
 ```
 
 - **No shared state.** Pods do not exchange EAP, accounting, dedup, or rate-limit state.
+  Durable accounting shared by all pods needs PostgreSQL (see [Accounting](#accounting)).
 - **Scale = replicas.** Add capacity by increasing the Deployment's replica count.
 - **Availability = anycast.** Every Ready node advertises the same VIP; the router ECMPs
   traffic across them, and unhealthy nodes withdraw their route automatically.
@@ -47,8 +48,36 @@ number of pods running and reschedules them on node or pod failure.
   upstream router's ECMP fan-out and per-flow hashing.
 - **Rolling updates**: standard Kubernetes rolling updates apply. Because pods are
   stateless, a pod can be drained, replaced, or rescheduled with no session hand-off.
-- **No backend dependency**: there is nothing to provision, secure, or fail over beyond
-  the pods themselves.
+- **No backend dependency** with the in-memory `users` backend and `memory` or `file`
+  accounting: there is nothing to provision, secure, or fail over beyond the pods
+  themselves. An LDAP or PostgreSQL backend, or PostgreSQL accounting, adds that
+  service's own availability.
+
+## Accounting
+
+*(unreleased)* Each replica records the Accounting-Requests that reach it, and ECMP sends
+a NAS's packets to whichever pod its flow hashes to:
+
+- **`file`** (the base): every pod writes its own file on its `logs` emptyDir. The
+  records of one session can be spread across pods, and a pod's records are lost when
+  the pod is deleted, rescheduled or evicted (the volume has a 2 GiB `sizeLimit`). Ship
+  each pod's file to central storage before it is lost, or use PostgreSQL.
+- **`postgres`** (recommended with more than one replica): every pod writes to the same
+  database, one transaction per event, and answers only after the commit. Every replica
+  runs the retention task (`accounting_retention_days`) at startup and hourly; the
+  DELETEs are idempotent, so replicas do not conflict, and `migrate()` takes an advisory
+  lock, so replicas starting together do not race. The database becomes a dependency:
+  while it is down, accounting gets no Accounting-Response and NASes retransmit or fail
+  over. Authentication continues, but each waiting accounting request holds one of its
+  NAS's in-flight slots (`max_concurrent_connections`, UDP) for up to the pool's
+  `acquire_timeout_secs`, which Access-Requests from that NAS share.
+- **`memory`**: nothing durable; `GET /api/v1/sessions` shows only the sessions of the
+  pod that answers it.
+
+A retransmission that ECMP sends to another pod (after a rehash or a pod replacement) is
+not in that pod's request cache, so it is recorded a second time; accounting is
+at-least-once. Prefer RadSec for accounting: a record that cannot be stored closes the
+connection, so the NAS resends it.
 
 ## Cilium BGP L3 Anycast VIP
 
@@ -114,6 +143,8 @@ the `observability` feature).
 | One node drains/fails | That node stops advertising the VIP; the router ECMPs remaining nodes. |
 | Rolling update | Pods are replaced one at a time; readiness gates route advertisement, so no traffic lands on not-yet-ready pods. |
 | In-flight multi-round EAP on a failed pod | The exchange restarts on a healthy pod (no shared session state). Keep replica churn low during active EAP. |
+| Pod with `file` accounting deleted or evicted | Its accounting file is lost with its `logs` emptyDir. Records already shipped off the pod are kept. |
+| PostgreSQL accounting database down | Accounting-Requests get no Accounting-Response (logged and counted in `radius_accounting_records_not_stored_total`); NASes retransmit or fail over. Authentication continues; waiting accounting requests share the NAS's in-flight slots with its Access-Requests (up to `acquire_timeout_secs` each). |
 
 ## See Also
 

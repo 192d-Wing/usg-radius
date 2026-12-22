@@ -2174,7 +2174,7 @@ async fn test_file_accounting_handler() {
     // Verify interim update event
     let interim_json: serde_json::Value =
         serde_json::from_str(lines[1]).expect("Failed to parse interim event");
-    assert_eq!(interim_json["event"], "interimupdate");
+    assert_eq!(interim_json["event"], "interim_update");
     assert_eq!(interim_json["session_id"], "file-session-123");
     assert_eq!(interim_json["session_time"], 30);
     assert_eq!(interim_json["input_octets"], 1280);

@@ -22,6 +22,26 @@ Rules, all enforced when the configuration loads (`usg-radius --validate` and at
 - **Connect or fail.** The server connects to the directory (TLS handshake and service Bind) or the database at startup and exits 1 if it cannot; Kubernetes retries with backoff.
 
 
+## Accounting Store (`accounting_backend`)
+
+Accounting is selected separately from authentication *(unreleased)*. `accounting_backend` picks exactly one store; the server answers an Accounting-Request only after the store has durably recorded it (RFC 2866 §2), and sends **no** Accounting-Response when it could not, so the NAS retransmits.
+
+| `accounting_backend` | Needs | Durability | Use |
+|----------------------|-------|------------|-----|
+| `"memory"` (default) | nothing | none: answered without storage, lost on restart | development; the live view `GET /api/v1/sessions` only |
+| `"file"` | `accounting_log_path` (absolute; parent directory must exist) | one JSON Lines record per event, `sync_data` before the answer; per pod | one replica, or with the file shipped off the pod |
+| `"postgres"` | `accounting_database` block | one transaction per event with `synchronous_commit = on`; shared by all replicas | several replicas, retention, reporting |
+
+- A key of a store that is not selected is refused at load (`accounting_log_path` without `file`, `accounting_database` without `postgres`), as for `auth_backend`.
+- `accounting_retention_days` (≥ 1) is accepted only with `postgres`; rotate a file with an external tool such as `logrotate` with `copytruncate`.
+- Connect or fail: an unusable file or database stops the start with `Accounting backend could not be started: …`.
+- The file is created mode 0600 and refused if it is a symlink, a hard link, not a regular file, readable or writable by group or others, the audit log under another name, or in a directory writable by group or others without the sticky bit. String fields are escaped so a User-Name cannot add a line.
+- Accounting is at-least-once: a record whose write or commit reached storage but reported an error is written again when the NAS retransmits.
+- Prefer RadSec: over RadSec a record that could not be stored also closes the connection, so the NAS resends it on a new connection.
+
+Details: [Server Configuration](../configuration/server.md#accounting_backend), [PostgreSQL Integration: Accounting Store](POSTGRES_INTEGRATION.md#accounting-store) and RFC 2866 in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
+
+
 ## Available Backends
 
 1. **[File-Based](#file-based-authentication)** - Simple JSON configuration

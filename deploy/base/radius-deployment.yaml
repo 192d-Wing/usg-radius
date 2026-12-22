@@ -10,7 +10,8 @@ metadata:
 spec:
   # Scaling and availability are handled by Kubernetes: multiple replicas spread
   # across nodes, each advertised as an anycast endpoint by Cilium BGP. The server
-  # is stateless (no Redis/shared state).
+  # keeps no shared state (no Redis); the base's accounting file is per pod, so
+  # select accounting_backend "postgres" for one durable record across replicas.
   replicas: 3
   selector:
     matchLabels:
@@ -47,16 +48,27 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        # The PostgreSQL TLS bridge (postgres.connection.socket_dir) refuses a
-        # directory that group or others can write to, and a bare emptyDir is 0777
-        # without the sticky bit. This creates /run/usg-radius/pg as UID 999, mode
-        # 0700, in the in-memory `run` volume; unused by the users and ldap backends.
+        # The PostgreSQL TLS bridge (postgres.connection.socket_dir and
+        # accounting_database.connection.socket_dir) and the accounting file store
+        # (the parent of accounting_log_path) refuse a directory that group or
+        # others can write to, and a bare emptyDir is 0777 without the sticky bit.
+        # This creates, as UID 999 with mode 0700 (2700 with fsGroup's setgid):
+        #   /run/usg-radius/pg          in the in-memory `run` volume (unused by
+        #                               the users/ldap and memory/file backends)
+        #   /var/log/radius/accounting  in the per-pod `logs` volume (used by
+        #                               accounting_backend "file")
         # Same image as the server (busybox mkdir from the Alpine runtime), so the
         # overlay's kustomize `images:` entry retags both.
-        - name: pg-socket-dir
+        - name: private-dirs
           image: usg-radius-server:latest
           imagePullPolicy: IfNotPresent
-          command: ["/bin/mkdir", "-p", "-m", "0700", "/run/usg-radius/pg"]
+          command:
+            - /bin/mkdir
+            - -p
+            - -m
+            - "0700"
+            - /run/usg-radius/pg
+            - /var/log/radius/accounting
           resources:
             requests:
               cpu: 10m
@@ -75,6 +87,8 @@ spec:
           volumeMounts:
             - name: run
               mountPath: /run/usg-radius
+            - name: logs
+              mountPath: /var/log/radius
       containers:
         - name: usg-radius-server
           # Override the registry/tag in the overlay (kustomize images:).
@@ -139,9 +153,13 @@ spec:
             - name: config
               mountPath: /etc/radius
               readOnly: true
+            # Audit log, and the accounting file in /var/log/radius/accounting
+            # (made by private-dirs). Per pod: lost with the pod.
             - name: logs
               mountPath: /var/log/radius
-            # postgres.connection.socket_dir = /run/usg-radius/pg (made by pg-socket-dir).
+            # postgres.connection.socket_dir and
+            # accounting_database.connection.socket_dir = /run/usg-radius/pg
+            # (made by private-dirs; each pool gets its own random 0700 subdirectory).
             - name: run
               mountPath: /run/usg-radius
             # CA bundle(s) for ldap.ca_path / postgres.connection.ca_path. Not nested
@@ -156,8 +174,18 @@ spec:
             items:
               - key: config.json
                 path: config.json
+        # Audit log and the accounting file store (accounting_log_path). Per
+        # pod and not rotated in-pod. The cap keeps one pod from filling the
+        # node's ephemeral storage (DiskPressure for its neighbours): about
+        # 300 B per accounting event, ~0.9 GB/day at 10k sessions with
+        # 5-minute interims. Past it the kubelet evicts the pod and the
+        # emptyDir, with its records, goes with it, as on any pod deletion.
+        # Ship the file off the pod (sidecar or log agent) and rotate it, or
+        # use the postgres overlay for durable accounting; size the cap to
+        # the shipping interval.
         - name: logs
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 2Gi
         - name: run
           emptyDir:
             medium: Memory

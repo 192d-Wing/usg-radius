@@ -23,10 +23,10 @@ check() { # check <description> <command...>
     if "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
 }
 
-hex() { printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n'; }
-unhex() { printf '%b' "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
-attr() { printf '%02x%02x%s' "$1" $((${#2} / 2 + 2)) "$2"; } # attr <type> <hex value>
-random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+# hex, unhex, attr, random_hex, send_twice, find_attr, response_auth_ok,
+# same_reply, code_is (rawnas.sh, installed next to this script).
+# shellcheck source=rawnas.sh
+. "$(dirname "$0")/rawnas.sh"
 
 # access_request <id> <request authenticator hex> <attributes hex>: an
 # Access-Request whose last attribute is a Message-Authenticator (RFC 3579
@@ -34,45 +34,13 @@ random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 # line, visible in the process list: acceptable only for this throwaway
 # interop secret, never a pattern for a real one.
 access_request() {
-    local attrs="$3$(attr 80 00000000000000000000000000000000)"
+    local attrs
+    attrs="$3$(attr 80 00000000000000000000000000000000)"
     local pkt
     pkt=$(printf '01%02x%04x%s%s' "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
     local mac
     mac=$(unhex "$pkt" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
     printf '%s%s' "${pkt:0:$((${#pkt} - 32))}" "$mac"
-}
-
-# send_twice <packet hex> <name>: send the packet twice over one socket and
-# store each reply's hex in $WORK/<name>.1 and $WORK/<name>.2 (empty when
-# no reply came within 3 s).
-send_twice() {
-    unhex "$1" >"$WORK/$2.req"
-    exec 3<>"/dev/udp/$SERVER/1812"
-    for n in 1 2; do
-        dd if="$WORK/$2.req" bs=4096 count=1 status=none >&3
-        timeout 3 dd bs=4096 count=1 status=none <&3 | od -An -tx1 -v | tr -d ' \n' >"$WORK/$2.$n"
-    done
-    exec 3<&-
-}
-
-# find_attr <reply hex> <type hex>: value of the first such attribute.
-find_attr() {
-    local r=$1 i=40 t l
-    while [ "$i" -lt "${#r}" ]; do
-        t=${r:$i:2}; l=$((16#${r:$((i + 2)):2}))
-        if [ "$t" = "$2" ]; then printf '%s' "${r:$((i + 4)):$((l * 2 - 4))}"; return 0; fi
-        i=$((i + l * 2))
-    done
-    return 1
-}
-
-# response_auth_ok <reply hex> <request authenticator hex>: RFC 2865 §3
-# Response Authenticator = MD5(Code+ID+Length+RequestAuth+Attributes+Secret).
-response_auth_ok() {
-    local r=$1
-    local want
-    want=$({ unhex "${r:0:8}$2${r:40}"; printf '%s' "$SECRET"; } | openssl dgst -md5 | awk '{print $NF}')
-    [ "${r:8:32}" = "$want" ]
 }
 
 # message_auth_ok <reply hex> <request authenticator hex>: RFC 3579 §3.2 /
@@ -96,9 +64,6 @@ message_auth_ok() {
     want=$(unhex "$zeroed" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
     [ "$mac" = "$want" ]
 }
-
-same_reply() { [ -s "$WORK/$1.1" ] && cmp -s "$WORK/$1.1" "$WORK/$1.2"; }
-code_is() { [ "$(head -c 2 "$WORK/$1.1")" = "$2" ]; }
 
 common=$(attr 1 "$(hex "$USER_NAME")")$(attr 32 "$(hex "$NAS_ID")")
 

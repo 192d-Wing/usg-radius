@@ -153,15 +153,21 @@
       "default": null,
       "examples": ["/var/log/radius/audit.log", "/var/log/usg-radius/audit.json"]
     },
+    "accounting_backend": {
+      "type": "string",
+      "description": "The one durable accounting store (RFC 2866 section 2): 'memory' (per-pod live view only, not durable), 'file' (accounting_log_path) or 'postgres' (accounting_database). An Accounting-Response is sent only after the selected store has recorded the event; on a write failure no response is sent and the NAS retransmits. A store key that is set but not selected is refused at load",
+      "enum": ["memory", "file", "postgres"],
+      "default": "memory"
+    },
     "accounting_log_path": {
       "type": ["string", "null"],
-      "description": "Path to a JSON Lines accounting log (one record per line). Leave null to disable file-based accounting",
+      "description": "JSON Lines accounting file (one record per line), read only when accounting_backend is 'file' (refused otherwise). Absolute path; the parent directory must exist and must not be writable by group or others without the sticky bit (0700 recommended). The file is created with mode 0600; a symlink, a non-regular file, a hard-linked file or a file with group/other permission bits is refused at startup",
       "default": null,
-      "examples": ["/var/log/radius/accounting.jsonl"]
+      "examples": ["/var/log/radius/accounting/accounting.jsonl"]
     },
     "accounting_database": {
       "type": "object",
-      "description": "PostgreSQL database for accounting storage (optional). Replaces the removed accounting_database_url key, which is refused at load",
+      "description": "PostgreSQL database for accounting storage, read only when accounting_backend is 'postgres' (refused otherwise). The schema is migrated at startup; the role must own its schema. Replaces the removed accounting_database_url key, which is refused at load",
       "required": ["connection"],
       "properties": {
         "connection": {
@@ -185,9 +191,9 @@
     },
     "accounting_retention_days": {
       "type": ["integer", "null"],
-      "description": "Accounting retention in days; older records are deleted (file-based and database accounting). Leave null to keep records indefinitely",
+      "description": "Accounting retention in days, postgres only (accounting_backend 'postgres'): completed sessions and events older than this are deleted at startup and then hourly. Refused with 'file' and 'memory'; use external rotation for file (for example logrotate with copytruncate). Leave null to keep records indefinitely",
       "default": null,
-      "minimum": 0,
+      "minimum": 1,
       "maximum": 4294967295,
       "examples": [90, 365]
     },

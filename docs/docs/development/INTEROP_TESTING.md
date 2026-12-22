@@ -1,4 +1,4 @@
-# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test, PostgreSQL TLS against PostgreSQL 18, authentication backends against OpenLDAP and PostgreSQL 18
+# Interoperability test: proxy, EAP-TLS and EAP-TEAP against FreeRADIUS and eapol_test, PostgreSQL TLS against PostgreSQL 18, authentication and accounting backends against OpenLDAP and PostgreSQL 18
 
 Everything in `crates/radius-server/src/proxy` and `radius_proto::mppe` is
 unit-tested against this codebase's own encoder and decoder. This test closes
@@ -21,8 +21,10 @@ asserts outcomes those implementations compute on their own.
 - **PostgreSQL 18.7** (`postgres:18-trixie`, OpenSSL 3.5.10) for scenario 18:
   radius-server's PostgreSQL TLS bridge (TLS 1.3, ML-KEM-1024,
   `TLS_AES_256_GCM_SHA384`, SCRAM-SHA-256) as seen by the server's own
-  `pg_stat_ssl` and connection log; and, in scenarios 26–28, as the user store
-  of the `usg-radius` binary with `auth_backend = "postgres"`.
+  `pg_stat_ssl` and connection log; in scenarios 26–28, as the user store
+  of the `usg-radius` binary with `auth_backend = "postgres"`; and, in
+  scenarios 28c and 29, as its accounting store with
+  `accounting_backend = "postgres"` (role `radius_acct`).
 - **OpenLDAP 2.6** (Alpine 3.22, OpenSSL 3.5) for scenarios 25, 27a and 28a:
   the `usg-radius` binary with `auth_backend = "ldap"` over `ldaps://`, as
   seen by slapd's own stats log.
@@ -77,7 +79,7 @@ tail of each eapol_test / radclient log and the three servers' logs.
 | `INTEROP_PROJECT=name` | compose project name (default `usg-radius-interop-<path hash>-<pid>`, unique per run) |
 | `INTEROP_NET=10.77.5` | the /24 for the compose network (default: the first free `10.77.N`) |
 | `INTEROP_REGEN_CERTS=1` | regenerate the certificates of a reused `INTEROP_PROJECT` |
-| `INTEROP_SUITE=backends` | run only scenarios 25–28 (the binary's LDAP and PostgreSQL authentication backends) |
+| `INTEROP_SUITE=backends` | run only scenarios 25–30 (the binary's LDAP and PostgreSQL authentication backends and its PostgreSQL and file accounting stores) |
 | `INTEROP_SUITE=pg` | run only scenario 18 (PostgreSQL TLS): builds only the `postgres` and usg-radius images and starts no FreeRADIUS, eapol_test or RADIUS server. The default, `all`, runs every scenario |
 
 ### Concurrent runs
@@ -165,8 +167,8 @@ image build (default 2).
 
 ## What is checked
 
-194 assertions inside the `nas` container across scenarios 1–17 and 19–24
-(101 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
+195 assertions inside the `nas` container across scenarios 1–17 and 19–24
+(102 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
 19–23; 38 in scenario 24), plus 39
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
@@ -179,13 +181,19 @@ ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 27 radclient assertions in the `nas` container (`backend-tests.sh up`), 13
 host-side checks of the directory's, the database's and the servers' logs,
 9 startup-refusal checks against classical-only peers and 4 outage
-assertions (`backend-tests.sh outage`): 326 in all.
+assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
+and 30 add 46: 23 in the `nas` container (`backend-tests.sh up`,
+`acct-refused`, `acct-recovered` and `outage`) and 23 host-side checks of the
+PostgreSQL rows, the accounting file, the servers' logs and the not-stored
+metric: 373 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
 with scenarios 3a–3b and 317/0 with the TLS alert assertions (scenarios 4,
 13, 20, 23a–23c and 24b), and 326/0 on 2026-12-22 on the tree that merges
-both, after the final review fix.
+both, after the final review fix. On the accounting branch: 342/0 with
+scenarios 28c, 29 and 30, and 373/0 on 2026-12-22 on the tree merged with all
+of the above.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -410,6 +418,10 @@ attribute dump of the reply (`Message-Authenticator = 0x...` after the
   reply carries a Message-Authenticator (§4.2).
 - Accounting-Request (Start) to usg-home on 1813 → `Received
   Accounting-Response` from the dedicated accounting socket (RFC 2866 §2).
+- Accounting-Request (Stop) for a session usg-home never saw → `Received
+  Accounting-Response`: with `accounting_backend` `memory` the live session
+  view's "unknown session" no longer suppresses the response (before the
+  accounting persistence change it got no answer).
 - Status-Server signed with the wrong secret → `No reply`: silent discard
   (§4.1).
 - Access-Request to the accounting port → `No reply` (RFC 2865 §3 discard of
@@ -843,16 +855,91 @@ usable key share (27b).
 
 Scenario 28 (`backend-tests.sh outage`, 4 assertions): `run.sh` stops `ldap`
 and `postgres`; a correct password to usg-home-ldap (28a) and usg-home-pg (28b)
-then gets Access-Reject, not silence and not an Accept.
+then gets Access-Reject, not silence and not an Accept. The same mode also runs the accounting check 28c (below).
 
 Not exercised here: StartTLS against a real directory, Active Directory,
-the PBKDF2 concurrency limit, timing
-equalization, and accounting through PostgreSQL (not wired into the binary).
+the PBKDF2 concurrency limit and timing equalization.
 The fixes after this run that bounded backend integer ranges and widened the
 `CHANGE_ME` refusal were covered by unit tests; the fixture values stay
 inside the new ranges.
 
-`INTEROP_SUITE=backends tests/interop/run.sh` runs these scenarios alone.
+`INTEROP_SUITE=backends tests/interop/run.sh` runs these scenarios, and 29
+and 30 below, alone.
+
+### 28c, 29, 30 — The binary's accounting stores (RFC 2866 §2) against PostgreSQL 18 and a file
+
+`usg-home-pg` also runs `accounting_backend = "postgres"` against scenario
+18's `postgres` as role `radius_acct` (its own schema, `${PG_ACCT_PASSWORD}`,
+`accounting_retention_days: 1`), and `usg-home-ldap` runs
+`accounting_backend = "file"` with
+`/var/log/radius/accounting/accounting.jsonl` on a 0700 tmpfs owned by its
+UID 65534. Both are reached over UDP from the `nas` container. Two
+independent clients check the replies: radclient, which verifies the
+Accounting-Response's Response Authenticator before it prints `Received`, and
+a raw NAS in bash (`eapol_test/rawnas.sh`) that builds the Accounting-Request
+with its own RFC 2866 §3 Request Authenticator over the exact octets, sends
+each packet twice from one socket, checks code 5, verifies the Response
+Authenticator itself and compares the two replies byte for byte.
+
+In the `nas` container (23 assertions):
+
+- **29a–c**: radclient Start, Interim-Update and Stop to usg-home-pg, each
+  answered.
+- **29d**: a raw Start sent twice: Accounting-Response, Response
+  Authenticator verifies, and the retransmission gets the identical bytes
+  (replayed from the cache).
+- **29p**: a raw Start whose User-Name contains a NUL octet: answered,
+  verified and replayed (PostgreSQL text cannot hold NUL; see 29q).
+- **30a**: Start, Interim-Update and Stop to usg-home-ldap from the raw NAS,
+  with the User-Name `acct-file` LF `{"event":"forged"}` U+2028 `x`, each sent
+  twice: answered, verified and replayed (9 assertions).
+- **29j** (`acct-refused`): with a CHECK constraint that makes
+  `radius_acct.radius_accounting_events` refuse `acct-fail-user`, a raw Start
+  and its retransmission get **no** reply.
+- **29n** (`acct-recovered`): after the CHECK is dropped, a new Start is
+  answered.
+- **28c** (`outage`, with `postgres` stopped): an Accounting-Request gets no
+  Accounting-Response, radclient reports no reply, and usg-home-pg still
+  answers Status-Server.
+
+Host-side in `run.sh` (23 checks), with `psql` over the database's local
+socket and from the servers' own logs:
+
+- **29e**: the `radius_sessions` row of acct-pg-1 is stopped, with `nas_ip`
+  and `framed_ip` stored as `INET` (read with `host()`), gigawords combined
+  (`4294968296`) and terminate cause 1.
+- **29f**: its `radius_accounting_events` rows are `start`,
+  `interim_update`, `stop` in order, each with the NAS's address.
+- **29g**: the retransmitted Start of 29d left one event row.
+- **29q**: the NUL in 29p's User-Name is stored as the text `\u0000`, with one
+  event.
+- **29h**: PostgreSQL authorized `radius_acct` from usg-home-pg over TLS 1.3 /
+  `TLS_AES_256_GCM_SHA384`.
+- **29i**: usg-home-pg's log holds no accounting database password.
+- **29o** (2 checks): retention ran at startup (`accounting retention:
+  deleted`), and no run failed.
+- **30b** (3 checks): the file has exactly three lines (the retransmissions
+  were replayed, not written), in the order start, interim update, stop, and
+  the stop line records `input_octets` `4294968296`.
+- **30c** (4 checks): no line starts with the forged record, the line feed is
+  stored as a JSON escape inside the string, U+2028 is stored as a `\u` escape,
+  and the file holds no raw U+2028 octets.
+- **30d**: the file is mode `600`, owned by UID 65534.
+- **30e**: usg-home-ldap logged `Accounting backend: file` at startup.
+- **30f**: usg-home-ldap's log has no line forged by the User-Name (CWE-117).
+- **29k**: the refused request of 29j left neither a session row nor an event
+  row (the session upsert rolled back with the event insert).
+- **29l** (2 checks): usg-home-pg logged `accounting record not stored; no
+  Accounting-Response` for both copies of request 211, and did not drop the
+  retransmission as a duplicate (the cache entry was released).
+- **29m**: `radius_accounting_records_not_stored_total` is at least 2.
+- **29n**: after recovery, one active session and one start event for
+  acct-fail-user.
+
+Not exercised here: RadSec accounting (the close on an unrecorded request and
+the cache purge on close are covered by unit tests in `radsec.rs`), Accounting-On
+and Accounting-Off, the file store's failure path (`/dev/full`, a Linux unit
+test), and the PostgreSQL reporting queries.
 
 ### Server fixes this test drove out
 

@@ -73,6 +73,10 @@ pub static RADSEC_CLOSED_IDLE: AtomicU64 = AtomicU64::new(0);
 /// server-originated CoA/Disconnect) did not complete within the write
 /// timeout: the peer stopped reading.
 pub static RADSEC_CLOSED_WRITE_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+/// RadSec connections closed because an Accounting-Request's record could
+/// not be stored (no Accounting-Response): RFC 6613 §2.6.1 lets the NAS
+/// resend it only on a new connection.
+pub static RADSEC_CLOSED_ACCOUNTING_NOT_STORED: AtomicU64 = AtomicU64::new(0);
 /// Inline sweeps run because an insert found the bucket map at its cap.
 pub static RATE_LIMIT_INLINE_SWEEPS: AtomicU64 = AtomicU64::new(0);
 /// Number of tracked sources as of the last sweep (gauge).

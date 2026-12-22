@@ -81,11 +81,13 @@ pub use access::{
     AccessContext, AccessDecision, AccessPolicy, ConditionEntry, ConditionOp,
     Effect as AccessEffect, Statement as AccessStatement,
 };
+pub use accounting::durable::DurableAccounting;
 pub use accounting::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
 pub use audit::{AuditEntry, AuditEventType, AuditLogger};
 pub use cache::{Admission, RequestCache, RequestFingerprint};
 pub use config::{
-    AccountingPort, AccountingPortMode, AuthBackend, Client, Config, ConfigError, User,
+    AccountingBackend, AccountingPort, AccountingPortMode, AuthBackend, Client, Config,
+    ConfigError, User,
 };
 pub use eap_auth::EapAuthHandler;
 pub use ldap_auth::{BindPassword, LdapAuthHandler, LdapConfig, LdapError};

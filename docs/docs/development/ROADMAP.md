@@ -19,7 +19,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
-- ⚠️ Accounting is kept in memory per pod: file and PostgreSQL accounting, exports and retention are library API (part 2 below)
+- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; event times ignore Acct-Delay-Time; the NAS is identified by source address and PostgreSQL sessions by Acct-Session-Id alone; Accounting-On closes no sessions; exports remain library API
 - ⚠️ The proxy forwards NAS Identifiers unchanged on its upstream hop (UDP socket or RadSec connection), so two NASes using the same Identifier at the same time collide at a home server that deduplicates on Identifier (RFC 6613 §2.6); the proxy runs only under the `udp-insecure` NAS listener
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), single-label rules are accepted, and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
@@ -42,7 +42,7 @@ replaced by structured `connection` blocks, and PostgreSQL ≥ 18 with OpenSSL
 ≥ 3.5 is required. Follow-ups: SCRAM channel binding, revocation checking of
 the database certificate, an upstream sqlx hook for an injected rustls
 `ClientConfig` (which would retire the bridge), TLS client-certificate
-authentication, and wiring the PostgreSQL handlers into the binary (authentication done, see below; accounting is part 2).
+authentication, and wiring the PostgreSQL handlers into the binary (authentication and accounting done, see below).
 Also closed (unreleased): EAP-TLS binds the User-Name to the client
 certificate's SubjectAltName (rfc822Name, UPN, dNSName; RFC 5216 §5.2), with
 the Subject CN used only for certificates without such a SAN, fail closed on
@@ -129,6 +129,17 @@ gained the PostgreSQL socket-directory initContainer and the optional backend
 CA mount, ships no users and does not start until its placeholder secrets are
 replaced. Interop scenarios 25–28 against OpenLDAP 2.6 and PostgreSQL 18.
 
+Also closed (unreleased): **accounting persistence (part 2)**. `accounting_backend`
+selects `memory`, a per-pod JSON Lines file or PostgreSQL; the
+Accounting-Response is sent only after the durable write (RFC 2866 §2), and a
+record that could not be stored gets no response, a log line and a counter,
+while its cache entry is released so the retransmission is processed again;
+over RadSec the connection is closed so the NAS resends on a new one.
+Byte-identical retransmissions get the cached Accounting-Response (SHA-384
+digest). PostgreSQL retention runs at startup and hourly. Interop scenarios
+28c, 29 and 30 (373 checks in all). Limitations are listed under RFC 2866 in
+[RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
+
 Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
 `suffix` and `regex` rules compare realms ASCII case-insensitively (RFC 7542
 §3 MAY for all-ASCII realms, folding per RFC 4343 §3); realms that are not
@@ -161,40 +172,79 @@ Interop scenarios 3a–3b. Follow-ups:
 - Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
   without Unicode case folding
 
-**Part 2: accounting persistence** (designed, not built):
+**Part 2: accounting persistence** (done, unreleased):
 
-- [ ] `accounting_backend: "memory" | "file" | "postgres"` (default `memory`);
+- [x] `accounting_backend: "memory" | "file" | "postgres"` (default `memory`);
   `file` requires `accounting_log_path`, `postgres` requires
   `accounting_database`, and a key that is set but not selected is refused, as
   for `auth_backend`
-- [ ] `accounting_retention_days` (≥ 1) accepted only with `postgres` and
+- [x] `accounting_retention_days` (≥ 1) accepted only with `postgres` and
   enforced by a task that runs `cleanup_old_data` at startup and hourly
   (errors logged, the task keeps going; idempotent across replicas); refused
-  with `file` and `memory`, pointing at external rotation. Today the key is
+  with `file` and `memory`, pointing at external rotation. The key used to be
   silently ignored, so this is a breaking change
-- [ ] RFC 2866 §2: send the Accounting-Response only after the record is
+- [x] RFC 2866 §2: send the Accounting-Response only after the record is
   durably written (`sync_data()` for the file store; one transaction per
   event for PostgreSQL, with `synchronous_commit = on` documented). On a write
   failure send **no** response, log it and count it, so the NAS retransmits
-- [ ] Request cache: release the entry of an Accounting-Request that got no
+  (`synchronous_commit` is enforced with `SET LOCAL` in every accounting
+  transaction, with a 5 s `statement_timeout`)
+- [x] Request cache: release the entry of an Accounting-Request that got no
   response, so a byte-identical retransmission is processed again instead of
   being dropped as in progress; cache and replay the Accounting-Response for
   retransmissions (closes "Accounting-Request retransmissions are still
   dropped" and prevents duplicate rows)
-- [ ] A composite handler that writes the durable store first and then the
+- [x] A composite handler that writes the durable store first and then the
   in-memory live session view (`/api/v1/sessions`), whose duplicate-session
   and unknown-session errors stop suppressing the response (today a Stop for
-  an unknown session gets no answer)
-- [ ] Fix the suspected latent PostgreSQL accounting bug: `nas_ip` and
-  `framed_ip` are bound as `TEXT` into `INET` columns (no assignment cast),
-  and `get_active_sessions` reads `INET` as `String`; use `$n::inet` and
-  `host(...)`. The live tests that would show it are `#[ignore]`d
-- [ ] Deploy: `accounting_backend` in the base Secret; file accounting on the
+  an unknown session used to get no answer)
+- [x] Fix the latent PostgreSQL accounting bug: `nas_ip` and
+  `framed_ip` were bound as `TEXT` into `INET` columns (no assignment cast),
+  and `get_active_sessions` read `INET` as `String`; use `$n::inet` and
+  `host(...)`; shown live by interop 29e and 29f (the `#[ignore]`d live tests
+  are fixed too but not run in CI)
+- [x] Deploy: `accounting_backend` in the base Secret; file accounting on the
   `logs` volume (per pod, lost with the pod; PostgreSQL recommended for
-  several replicas); PostgreSQL reuses the part 1 socket directory and CA mount
-- [ ] Interop: Start / Interim / Stop rows checked in PostgreSQL, a refused
+  several replicas); PostgreSQL reuses the part 1 socket directory and CA mount.
+  The initContainer is renamed `private-dirs` and the `logs` emptyDir has a
+  2 GiB `sizeLimit`
+- [x] Interop: Start / Interim / Stop rows checked in PostgreSQL, a refused
   insert that gets no Accounting-Response and leaves no row, and a file store
   line per event
+
+**Accounting follow-ups** (accepted gaps of part 2):
+
+- [ ] Accounting-On closes the NAS's stale sessions, as Accounting-Off does
+  (RFC 2866 §5.1; a NAS that reboots without Accounting-Off leaves its
+  sessions active)
+- [ ] Identify the NAS by NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier
+  when present (falling back to the source address), and key
+  `radius_sessions` on (NAS, Acct-Session-Id) with `AND nas_ip = …` on Stop
+  and Interim-Update, so a proxy or aggregating peer, or a colliding
+  Acct-Session-Id, cannot close or rewrite another NAS's session
+- [ ] Acct-Delay-Time: store it, record `event_time = arrival - delay`, and
+  never let a Start re-open a session already stopped after that time
+  (RFC 2866 §5.2); optionally refuse an Event-Timestamp (RFC 2869 §5.3)
+  outside a window to bound replay after the cache TTL
+- [ ] Record Calling-Station-Id and Called-Station-Id in both stores (an
+  additive JSON Lines key; `ADD COLUMN IF NOT EXISTS` in `migrate()`)
+- [ ] Owner check on the accounting file's parent directory (refuse a
+  directory owned by another UID even with the sticky bit)
+- [ ] Document and support a separate retention / migration role (or
+  `pg_cron`) so the ingest role needs only INSERT and UPDATE (NIST SP 800-53
+  AU-9); supervise the retention task's handle
+- [ ] Client-side timeout around the store call (a black-holed PostgreSQL
+  connection, a hung `sync_data`), without leaving a stored record unanswered
+  more often than today's at-least-once semantics
+- [ ] Reporting queries: read `SUM(bigint)` (NUMERIC) correctly and escape
+  CSV/JSON fully (`TODO(gap)` above `get_user_usage`); expose exports through
+  the management API; run the `#[ignore]`d PostgreSQL live tests in CI
+- [ ] Optional: answer or close consistently over RadSec for Accounting-Requests
+  refused at validation (missing Acct-Status-Type, Acct-Session-Id or
+  User-Name), and store a record without an invalid integer attribute instead
+  of refusing it (RFC 6929 §2.8)
+- [ ] Optional: reopen the accounting file on SIGHUP for rename-based rotation;
+  an HMAC-SHA-384 chain over file records for tamper evidence
 
 **Authentication backend follow-ups**:
 
@@ -559,7 +609,7 @@ Interop scenarios 3a–3b. Follow-ups:
   - ✅ FileAccountingHandler implementation
   - ✅ Async file I/O with Tokio
   - ✅ JSON Lines format (one record per line)
-  - ✅ Auto-creates parent directories
+  - ✅ Auto-creates parent directories (until the unreleased accounting persistence change: the parent must now exist and must not be writable by group or others without the sticky bit)
   - ✅ Captures all event types and attributes
 - ✅ Database accounting backends
   - ✅ PostgreSQL backend

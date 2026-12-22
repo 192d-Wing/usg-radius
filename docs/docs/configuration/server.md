@@ -326,9 +326,14 @@ Request deduplication cache time-to-live in seconds.
 ```
 
 Prevents replay attacks by caching request authenticators. Within the TTL a
-byte-identical retransmission of a locally answered Access-Request (a NAS that
-lost the reply), from the same address and port, gets the cached reply again,
-unchanged (RFC 5080 §2.2.2); other duplicates are dropped. Keep the TTL longer than your NASes' retransmission
+byte-identical retransmission of a locally answered Access-Request or
+*(unreleased)* Accounting-Request (a NAS that lost the reply), from the same
+address and port, gets the cached reply again, unchanged (RFC 5080 §2.2.2), and
+an Accounting-Request is not recorded a second time; other duplicates are
+dropped. An Accounting-Request that got no response (its record could not be
+stored) is removed from the cache, so its retransmission is processed again.
+After the TTL a copy is new again: an accounting replay is then recorded
+again. Keep the TTL longer than your NASes' retransmission
 schedule.
 
 ### request_cache_max_entries
@@ -592,6 +597,82 @@ There is no chaining: a backend error is an Access-Reject, never a fallback to a
 | Any `eap` block with `ldap` | With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP (EAP-TLS does not query the directory), so LDAP authorization would be silently absent |
 | Any `eap` block with `postgres` | EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted (EAP-TEAP Basic-Password-Auth would also need a stored cleartext password) |
 | `postgres.password_hash` other than `"pbkdf2"` | Only PBKDF2-HMAC-SHA-512 verifiers are accepted |
+
+### accounting_backend
+
+*(unreleased)* Selects the one store that records accounting. An
+Accounting-Response is sent only after the store has recorded the request
+(RFC 2866 §2); when it cannot, the server sends **no** response, logs
+`accounting record not stored; no Accounting-Response (RFC 2866 §2)`,
+increments `radius_accounting_records_not_stored_total` and lets the NAS
+retransmit. Over RadSec it also closes the connection, so the NAS resends on a
+new one.
+
+- **Type**: `"memory"` | `"file"` | `"postgres"`
+- **Default**: `"memory"`
+
+| Value | Needs | Records |
+|-------|-------|---------|
+| `"memory"` | nothing | Nothing durable: the live session view only (`GET /api/v1/sessions`), per pod, lost on restart. Every valid request is answered |
+| `"file"` | `accounting_log_path` | One JSON Lines record per event, flushed with `sync_data` before the answer. Per pod |
+| `"postgres"` | `accounting_database` ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store)) | One transaction per event, `synchronous_commit = on`, 5 s statement timeout; `migrate()` at startup |
+
+At startup the server opens the file or connects to the database and exits 1
+if it cannot (`Accounting backend could not be started: …`). The startup log
+and `usg-radius --validate` print `Accounting backend: …` without credentials.
+
+**accounting_log_path** (`file` only): absolute path of the JSON Lines file.
+The parent directory must already exist (it is not created) and must not be
+writable by group or others unless the sticky bit is set; `0700` owned by the
+server's user is recommended. The file is created with mode `0600`. Refused at
+startup: a symlink, a non-regular file, a hard link, an existing file with any
+group or other permission bit (`run chmod 600`), and the `audit_log_path` file
+under another name. Each line holds `timestamp`, `event` (`start`,
+`interim_update`, `stop`, `accounting_on`, `accounting_off`), `session_id`,
+`username`, `nas_ip`, `framed_ip` and the counters; control characters,
+U+2028 and U+2029 are escaped, so a value cannot add a line. The server never
+rotates or truncates the file: rotate it externally, for example with
+`logrotate` and `copytruncate`.
+
+**accounting_database** (`postgres` only): see
+[PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store-options-accounting_database).
+
+**accounting_retention_days** (`postgres` only): integer ≥ 1. Stopped sessions
+and events older than this are deleted at startup and then hourly. Unset means
+nothing is deleted.
+
+```json
+{
+  "accounting_backend": "file",
+  "accounting_log_path": "/var/log/radius/accounting/accounting.jsonl"
+}
+```
+
+**Refused at load** (message names the key, never a value):
+
+| Configuration | Message starts with |
+|---------------|---------------------|
+| `file` without `accounting_log_path` | `accounting_backend is "file" but accounting_log_path is not set` |
+| `postgres` without `accounting_database` | `accounting_backend is "postgres" but no accounting_database block is configured` |
+| `accounting_log_path` with another backend | `accounting_log_path is set but accounting_backend is "…"` |
+| `accounting_database` with another backend | `an accounting_database block is set but accounting_backend is "…"` |
+| `accounting_retention_days` with `file` or `memory` | `accounting_retention_days is enforced only with accounting_backend = "postgres"` |
+| `accounting_retention_days` of 0 | `accounting_retention_days must be at least 1` |
+| A relative path or one without a file name | `accounting_log_path must be an absolute path to a file` |
+| The same string as `audit_log_path` | `accounting_log_path must differ from audit_log_path` |
+| `file` on a non-Unix platform | `accounting_backend = "file" needs a Unix platform (O_NOFOLLOW)` |
+
+!!! warning "Breaking change"
+    `accounting_log_path`, `accounting_database` and
+    `accounting_retention_days` used to be parsed and ignored. A configuration
+    that sets one of them without selecting the matching `accounting_backend`
+    no longer loads, and `accounting_retention_days` is refused with `file`.
+
+Accounting is at-least-once: a record whose write or commit reached storage
+but reported an error is recorded again when the NAS retransmits. Limitations
+(Acct-Delay-Time ignored, NAS identified by source address, sessions keyed by
+Acct-Session-Id) are listed under RFC 2866 in
+[RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ## EAP Settings
 

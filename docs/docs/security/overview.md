@@ -677,7 +677,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends-
 
 ## PostgreSQL Backend
 
-The PostgreSQL authentication handler (`PostgresAuthHandler`) is selected with `auth_backend = "postgres"` *(unreleased in the binary)*; the accounting store (`PostgresAccountingHandler`) is still library API (the binary validates `accounting_database` but does not read it). Every connection they open goes through an in-process TLS bridge, because sqlx cannot be given a TLS configuration (unreleased):
+The PostgreSQL authentication handler (`PostgresAuthHandler`) is selected with `auth_backend = "postgres"` *(unreleased in the binary)*; the accounting store (`PostgresAccountingHandler`) with `accounting_backend = "postgres"` *(unreleased)*; see [Accounting](#accounting). Every connection they open goes through an in-process TLS bridge, because sqlx cannot be given a TLS configuration (unreleased):
 
 - ✅ **Transport**: radius-server sends the PostgreSQL `SSLRequest` and runs the TLS handshake itself with the RadSec/LDAP profile through `usg-fips-tls` (rustls + aws-lc-rs): TLS 1.3, `TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only, resumption and 0-RTT off, ALPN `postgresql`. The negotiated parameters are re-checked with `enforce_fips_parameters` before any PostgreSQL byte is relayed. sqlx is compiled without TLS and reaches the bridge over a private Unix socket.
 - ✅ **Server authentication**: the certificate must chain to the `ca_path` bundle (required; no OS or public roots) and match `host` in a subjectAltName (RFC 9525).
@@ -697,6 +697,21 @@ The PostgreSQL authentication handler (`PostgresAuthHandler`) is selected with `
 
 See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#4-authentication-backends--partial) ("PostgreSQL transport and credential handling", "PostgreSQL limitations").
 
+## Accounting
+
+*(unreleased)* `accounting_backend` selects `memory` (default, not durable), `file` or `postgres`. With `file` or `postgres`:
+
+- ✅ **Fail closed (RFC 2866 §2)**: the Accounting-Response is sent only after the record is durably written (`sync_data` for the file, a committed transaction with `synchronous_commit = on` for PostgreSQL). On any failure no response is sent, an error is logged with escaped values and `radius_accounting_records_not_stored_total` increases; the NAS retransmits and the retransmission is processed again. Over RadSec the connection is closed (`radius_radsec_connections_closed_total{reason="accounting_not_stored"}`) so the NAS resends on a new one (RFC 6613 §2.6.1).
+- ✅ **Authenticated before anything is written**: the Accounting-Request's Request Authenticator (RFC 2866 §3) is verified in constant time before the request cache and the store; a failure is silently discarded and nothing is cached or written.
+- ✅ **Replay of answered requests**: a byte-identical retransmission from the same address and port within `request_cache_ttl` gets the cached Accounting-Response and is not recorded again. The cache key includes a SHA-384 digest over the shared secret and the whole request, compared in constant time, so a reply is never replayed under another secret.
+- ✅ **File store hardening** (CWE-59, CWE-367, CWE-379, CWE-93, CWE-117): the file is created 0600 and opened with `O_NOFOLLOW`; a symlink, non-regular file, hard link, file with group or other bits, unsafe parent directory or the audit log under another name is refused at startup. Every string field is escaped, so a User-Name or Acct-Session-Id cannot forge or split a record (interop 30c, 30f).
+- ✅ **SQL**: static statements with bound parameters only; one transaction per event; the accounting role is separate from the authentication role and its password is held in `Zeroizing` memory and never logged (interop 29i).
+- ⚠️ **No replay protection beyond the cache** (RFC 2866): over UDP, a captured request replayed after the TTL is recorded again (a replayed Start re-opens a closed PostgreSQL session; a replayed Accounting-Off closes the NAS's sessions). Use RadSec.
+- ⚠️ **Session ownership**: PostgreSQL sessions are keyed by Acct-Session-Id alone and the NAS by source address, so an authenticated NAS (and every RadSec peer, which all share `"radsec"`) can rewrite or close another NAS's session row; the events table keeps the true source address. One client entry per NAS limits this.
+- ⚠️ **Record integrity (AU-9)**: the PostgreSQL role owns the schema and can delete records; run retention from a separate role where that matters (see [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#accounting-store)). The file is not tamper-evident against the server's own UID, and the parent directory's owner is not checked.
+- ⚠️ **Availability**: a hung `sync_data` or a black-holed database connection has no client-side timeout (PostgreSQL statements are bounded at 5 s and pool acquisition by `acquire_timeout_secs`); waiting accounting requests share a NAS's UDP in-flight slots with its Access-Requests. On Kubernetes the accounting file is per pod, capped by the `logs` volume's `sizeLimit` and lost with the pod.
+- ⚠️ Status-Server is still answered while the accounting store fails (deliberate; authentication still works).
+
 ## Future Enhancements
 
 Remaining security work:
@@ -706,7 +721,8 @@ Remaining security work:
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, non-blocking CRL/OCSP fetches (off the handshake path, inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
 5. **LDAP**: authorization (group or entry lookup) for EAP-TLS identities, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
-6. **PostgreSQL**: accounting persistence in the binary, checking EAP-TLS certificate identities against the `users` table, a FIPS build (aws-lc-rs `fips`) so that PBKDF2 and TLS run in the validated module, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
+6. **PostgreSQL**: checking EAP-TLS certificate identities against the `users` table, a FIPS build (aws-lc-rs `fips`) so that PBKDF2 and TLS run in the validated module, check the database certificate for revocation, SCRAM channel binding (needs sqlx support), TLS client-certificate authentication as an alternative to SCRAM-SHA-256, and an upstream sqlx hook for an injected rustls `ClientConfig` so the bridge can be removed
+7. **Accounting**: NAS identity from NAS-IP-Address / NAS-Identifier and sessions keyed per NAS, Acct-Delay-Time-aware event times, Accounting-On closing stale sessions, an Event-Timestamp freshness window, an ingest-only PostgreSQL role with retention by a separate role, an owner check on the accounting file's parent, client-side store timeouts, and tamper-evident (HMAC-SHA-384 chained) file records
 
 ## Security Checklist
 
@@ -716,6 +732,7 @@ Before deploying to production:
 - [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
 - [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
 - [ ] `auth_backend` set explicitly; `usg-radius --validate` shows the intended backend and no unexpected warning; no `CHANGE_ME` value left
+- [ ] `accounting_backend` set explicitly: `postgres` with more than one replica, or `file` shipped off the pod and rotated externally; no `memory` where accounting records are required
 - [ ] PostgreSQL users provisioned as `$pbkdf2-sha512$i=210000,l=64$…` verifiers with 16-octet random salts
 - [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
 - [ ] EAP-TLS with `eap.tls.require_client_cert: true`, `ca_path` holding only CAs trusted for every user, and client certificates whose SAN (or, without a SAN, CN) equals the User-Name the NAS sends

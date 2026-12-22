@@ -1,4 +1,5 @@
-//! Credential backend selection for the server binary (`auth_backend`).
+//! Credential backend selection for the server binary (`auth_backend`), and
+//! the durable accounting store (`accounting_backend`).
 //!
 //! Builds the one [`AuthHandler`] the configuration selects: the in-memory
 //! `users` list, the LDAP directory or the PostgreSQL database. There is no
@@ -12,8 +13,13 @@
 //! unreachable or misconfigured backend stops the process with its reason
 //! instead of rejecting every request.
 
-use crate::config::{AuthBackend, Config, User};
+use crate::accounting::durable::DurableAccounting;
+use crate::accounting::file::FileAccountingHandler;
+use crate::accounting::postgres::PostgresAccountingHandler;
+use crate::accounting::{AccountingHandler, SimpleAccountingHandler};
+use crate::config::{AccountingBackend, AuthBackend, Config, User};
 use crate::ldap_auth::{LdapAuthHandler, LdapConfig, LdapError, LogEscaped};
+use crate::pg_transport::{AccountingDatabaseConfig, PgConnectError};
 use crate::postgres_auth::{PostgresAuthHandler, PostgresConfig, PostgresError};
 use crate::server::{AuthHandler, SimpleAuthHandler};
 use std::sync::Arc;
@@ -33,6 +39,142 @@ pub enum BackendInitError {
     /// this; reachable only with a configuration built in code).
     #[error("{0}")]
     Missing(&'static str),
+    /// The accounting file could not be opened or failed its checks.
+    #[error("accounting_backend file: {0}")]
+    AccountingFile(std::io::Error),
+    /// The accounting database could not be reached or authenticated to.
+    #[error("accounting_backend postgres: {0}")]
+    AccountingPostgres(PgConnectError),
+    /// The accounting schema could not be created (the text is escaped).
+    #[error("accounting_backend postgres: schema migration failed: {0}")]
+    AccountingMigrate(String),
+}
+
+/// The accounting handler the binary installs, and its parts.
+pub struct BuiltAccounting {
+    /// Store first, then live view: install this with
+    /// `ServerConfig::with_accounting_handler` and the management API.
+    pub handler: Arc<DurableAccounting>,
+    /// The per-pod live view (`/api/v1/sessions`), for the stale-session
+    /// reaper.
+    pub live: Arc<SimpleAccountingHandler>,
+    /// The PostgreSQL store, when selected, for the retention task.
+    pub postgres: Option<Arc<PostgresAccountingHandler>>,
+}
+
+/// Build the accounting handler `config.accounting_backend` selects.
+///
+/// Connect-or-fail, like [`build_auth_handler`]: the file is opened (and
+/// checked) and the database reached, authenticated to and migrated before
+/// the server starts, so a store that cannot record stops the process with
+/// its reason instead of leaving every NAS without an Accounting-Response.
+///
+/// # Errors
+/// [`BackendInitError`] when the store's key is missing, the file is
+/// refused, or the database cannot be reached or migrated.
+pub async fn build_accounting(config: &Config) -> Result<BuiltAccounting, BackendInitError> {
+    let live = Arc::new(SimpleAccountingHandler::new());
+    let (store, postgres): (Option<Arc<dyn AccountingHandler>>, _) = match config.accounting_backend
+    {
+        AccountingBackend::Memory => (None, None),
+        AccountingBackend::File => (Some(file_store(config).await?), None),
+        AccountingBackend::Postgres => {
+            let pg = postgres_store(config).await?;
+            (Some(pg.clone() as Arc<dyn AccountingHandler>), Some(pg))
+        }
+    };
+    Ok(BuiltAccounting {
+        handler: Arc::new(DurableAccounting::new(Arc::clone(&live), store)),
+        live,
+        postgres,
+    })
+}
+
+async fn file_store(config: &Config) -> Result<Arc<dyn AccountingHandler>, BackendInitError> {
+    let path = config
+        .accounting_log_path
+        .as_deref()
+        .ok_or(BackendInitError::Missing(
+            "accounting_backend is \"file\" but accounting_log_path is not set",
+        ))?;
+    let handler = FileAccountingHandler::new(path.into())
+        .await
+        .map_err(BackendInitError::AccountingFile)?;
+    #[cfg(unix)]
+    if let Some(audit) = config.audit_log_path.as_deref()
+        && same_file(handler.path(), std::path::Path::new(audit))
+    {
+        // CWE-41: `Config::validate` compares the strings; an alias (`//`,
+        // `.`, a symlinked directory) is caught here, by device and inode
+        // once both exist, so accounting and audit records never share a
+        // file (AU-9).
+        return Err(BackendInitError::AccountingFile(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "accounting_log_path {}: is the same file as audit_log_path",
+                LogEscaped(&handler.path().to_string_lossy())
+            ),
+        )));
+    }
+    Ok(Arc::new(handler))
+}
+
+/// Whether `accounting` (canonical, already open) and `audit` name the same
+/// file: the same device and inode when the audit file exists (it is opened
+/// before the accounting store), else the same canonical path.
+#[cfg(unix)]
+fn same_file(accounting: &std::path::Path, audit: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(accounting), std::fs::metadata(audit)) {
+        return (a.dev(), a.ino()) == (b.dev(), b.ino());
+    }
+    match (audit.parent(), audit.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name) == accounting)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Connect through the TLS bridge (`connect` only, never a caller-built
+/// pool), then create the schema.
+async fn postgres_store(
+    config: &Config,
+) -> Result<Arc<PostgresAccountingHandler>, BackendInitError> {
+    let db = config
+        .accounting_database
+        .as_ref()
+        .ok_or(BackendInitError::Missing(
+            "accounting_backend is \"postgres\" but no accounting_database block is configured",
+        ))?;
+    let handler = PostgresAccountingHandler::connect(db)
+        .await
+        .map_err(BackendInitError::AccountingPostgres)?;
+    handler
+        .migrate()
+        .await
+        .map_err(|e| BackendInitError::AccountingMigrate(LogEscaped(&e.to_string()).to_string()))?;
+    Ok(Arc::new(handler))
+}
+
+/// One line naming the accounting store and its non-secret location, for
+/// the startup log and `--validate`. Never contains a password.
+pub fn describe_accounting(config: &Config) -> String {
+    match config.accounting_backend {
+        AccountingBackend::Memory => "memory (per pod, not durable)".to_string(),
+        AccountingBackend::File => format!(
+            "file ({})",
+            LogEscaped(config.accounting_log_path.as_deref().unwrap_or("<unset>"))
+        ),
+        AccountingBackend::Postgres => config.accounting_database.as_ref().map_or_else(
+            || "postgres (no accounting_database block)".to_string(),
+            describe_accounting_db,
+        ),
+    }
+}
+
+fn describe_accounting_db(db: &AccountingDatabaseConfig) -> String {
+    describe_connection("postgres", &db.connection)
 }
 
 /// Build the authentication handler `config.auth_backend` selects.
@@ -87,9 +229,12 @@ fn describe_ldap(ldap: &LdapConfig) -> String {
 }
 
 fn describe_postgres(pg: &PostgresConfig) -> String {
-    let conn = &pg.connection;
+    describe_connection("postgres", &pg.connection)
+}
+
+fn describe_connection(label: &str, conn: &crate::pg_transport::PgConnectionConfig) -> String {
     format!(
-        "postgres (host {}, port {}, database {}, {})",
+        "{label} (host {}, port {}, database {}, {})",
         LogEscaped(&conn.host),
         conn.port,
         LogEscaped(&conn.database),
@@ -177,8 +322,16 @@ mod tests {
     }
 
     fn assert_error_hides(err: &BackendInitError, secret: &str) {
-        assert!(!err.to_string().contains(secret), "{err}");
-        assert!(!format!("{err:?}").contains(secret), "{err:?}");
+        // Fixed messages: the error is never formatted into the panic
+        // message (CodeQL rust/cleartext-logging).
+        assert!(
+            !err.to_string().contains(secret),
+            "error Display must not echo the password"
+        );
+        assert!(
+            !format!("{err:?}").contains(secret),
+            "error Debug must not echo the password"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -210,9 +363,12 @@ mod tests {
         };
         assert!(
             matches!(err, BackendInitError::Ldap(LdapError::Connection(_))),
-            "{err:?}"
+            "expected an LDAP Connection error"
         );
-        assert!(err.to_string().starts_with("auth_backend ldap: "), "{err}");
+        assert!(
+            err.to_string().starts_with("auth_backend ldap: "),
+            "error must name auth_backend ldap"
+        );
         assert_error_hides(&err, &pw);
     }
 
@@ -243,7 +399,7 @@ mod tests {
         };
         assert!(
             matches!(err, BackendInitError::Ldap(LdapError::Bind(_))),
-            "{err:?}"
+            "expected an LDAP Bind error"
         );
         assert_error_hides(&err, &wrong);
     }
@@ -260,11 +416,11 @@ mod tests {
                 err,
                 BackendInitError::Postgres(PostgresError::Connection(_))
             ),
-            "{err:?}"
+            "expected a PostgreSQL Connection error"
         );
         assert!(
             err.to_string().starts_with("auth_backend postgres: "),
-            "{err}"
+            "error must name auth_backend postgres"
         );
         assert_error_hides(&err, &pw);
     }
@@ -278,7 +434,7 @@ mod tests {
             };
             match build_auth_handler(&config).await {
                 Err(BackendInitError::Missing(msg)) => assert!(msg.contains(backend.as_str())),
-                Err(e) => panic!("expected Missing, got {e}"),
+                Err(_) => panic!("expected Missing, got another error"),
                 Ok(_) => panic!("expected Missing, got a handler"),
             }
         }
@@ -305,6 +461,185 @@ mod tests {
         assert_eq!(users, "users (1 configured)");
         for line in [ldap, pg, users] {
             assert!(!line.contains(&pw), "{line}");
+        }
+    }
+
+    // --- accounting_backend ---
+
+    fn file_backend(path: &std::path::Path) -> Config {
+        Config {
+            accounting_backend: AccountingBackend::File,
+            accounting_log_path: Some(path.to_string_lossy().into_owned()),
+            ..Config::default()
+        }
+    }
+
+    fn accounting_postgres(port: u16, password: &str) -> Config {
+        Config {
+            accounting_backend: AccountingBackend::Postgres,
+            accounting_database: Some(AccountingDatabaseConfig {
+                connection: PgConnectionConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    password: password.into(),
+                    allow_cleartext: true,
+                    connect_timeout_secs: 1,
+                    ..PgConnectionConfig::default()
+                },
+                max_connections: 2,
+                acquire_timeout_secs: 2,
+            }),
+            ..Config::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn build_memory_accounting_has_no_store() {
+        let built = build_accounting(&Config::default()).await.unwrap();
+        assert!(!built.handler.has_store());
+        assert!(built.postgres.is_none());
+        assert!(Arc::ptr_eq(built.handler.live(), &built.live));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_file_accounting_opens_0600_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = private_dir();
+        let path = dir.path().join("accounting.jsonl");
+        let built = build_accounting(&file_backend(&path)).await.unwrap();
+        assert!(built.handler.has_store());
+        assert!(built.postgres.is_none());
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_file_accounting_refuses_symlink() {
+        let dir = private_dir();
+        let target = dir.path().join("elsewhere");
+        let link = dir.path().join("accounting.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = match build_accounting(&file_backend(&link)).await {
+            Err(e) => e,
+            Ok(_) => panic!("a symlinked accounting file must fail startup"),
+        };
+        assert!(
+            matches!(err, BackendInitError::AccountingFile(_)),
+            "expected an AccountingFile error"
+        );
+        assert!(
+            err.to_string().starts_with("accounting_backend file: "),
+            "error must name accounting_backend file"
+        );
+        assert!(!target.exists());
+    }
+
+    /// QA-002 / CWE-41: an `accounting_log_path` that aliases the audit log
+    /// (`//`, `.`, a symlinked directory) passes the string comparison in
+    /// `Config::validate` and is refused at startup by device and inode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_file_accounting_refuses_audit_log_alias() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let audit = dir.path().join("audit.log");
+        std::fs::write(&audit, "").unwrap();
+        std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let base = dir.path().to_string_lossy().into_owned();
+        let aliases = [
+            format!("{base}//audit.log"),
+            format!("{base}/./audit.log"),
+            link.join("audit.log").to_string_lossy().into_owned(),
+        ];
+        for alias in &aliases {
+            let mut config = file_backend(std::path::Path::new(alias));
+            config.audit_log_path = Some(audit.to_string_lossy().into_owned());
+            let err = match build_accounting(&config).await {
+                Err(e) => e,
+                Ok(_) => panic!("an accounting path aliasing the audit log must fail startup"),
+            };
+            assert!(
+                err.to_string()
+                    .contains("is the same file as audit_log_path"),
+                "expected the audit-alias refusal"
+            );
+        }
+        // Not yet existing audit file: caught by the canonical path.
+        let fresh = dir.path().join("fresh.log");
+        let mut config = file_backend(&link.join("fresh.log"));
+        config.audit_log_path = Some(fresh.to_string_lossy().into_owned());
+        assert!(build_accounting(&config).await.is_err());
+
+        // A distinct file next to the audit log is accepted.
+        let mut config = file_backend(&dir.path().join("accounting.jsonl"));
+        config.audit_log_path = Some(audit.to_string_lossy().into_owned());
+        assert!(build_accounting(&config).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_postgres_accounting_fails_without_server() {
+        let pw = sentinel("acct-db");
+        let err = match build_accounting(&accounting_postgres(closed_port(), &pw)).await {
+            Err(e) => e,
+            Ok(_) => panic!("an unreachable accounting database must fail startup"),
+        };
+        assert!(
+            matches!(err, BackendInitError::AccountingPostgres(_)),
+            "expected an AccountingPostgres error"
+        );
+        assert!(
+            err.to_string().starts_with("accounting_backend postgres: "),
+            "error must name accounting_backend postgres"
+        );
+        assert_error_hides(&err, &pw);
+    }
+
+    #[tokio::test]
+    async fn a_missing_accounting_key_is_an_error_not_memory() {
+        for backend in [AccountingBackend::File, AccountingBackend::Postgres] {
+            let config = Config {
+                accounting_backend: backend,
+                ..Config::default()
+            };
+            match build_accounting(&config).await {
+                Err(BackendInitError::Missing(msg)) => assert!(msg.contains(backend.as_str())),
+                Err(_) => panic!("expected Missing, got another error"),
+                Ok(_) => panic!("expected Missing, got a handler"),
+            }
+        }
+    }
+
+    #[test]
+    fn describe_accounting_contains_no_secret() {
+        let pw = sentinel("describe-acct");
+        let memory = describe_accounting(&Config::default());
+        assert_eq!(memory, "memory (per pod, not durable)");
+        let file = describe_accounting(&file_backend(std::path::Path::new(
+            "/var/log/radius/accounting/accounting.jsonl",
+        )));
+        assert_eq!(file, "file (/var/log/radius/accounting/accounting.jsonl)");
+        let pg = describe_accounting(&accounting_postgres(5432, &pw));
+        assert_eq!(
+            pg,
+            "postgres (host 127.0.0.1, port 5432, database radius, cleartext (allow_cleartext))"
+        );
+        for line in [memory, file, pg] {
+            assert!(
+                !line.contains(&pw),
+                "describe_accounting output must not contain the password"
+            );
         }
     }
 }
