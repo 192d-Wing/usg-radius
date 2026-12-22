@@ -493,7 +493,7 @@ The proxy respects the main server's client authorization:
 **Solutions**:
 
 1. Check realm match patterns; rules are tried in order and the first match wins
-2. Verify realm extraction (check logs for extracted realm)
+2. Verify realm extraction: the `Routing request` debug line shows `realm="..."`, and `realm=""` when the User-Name has no realm
 3. Test regex patterns independently, anchored (`^...$`) and case-insensitively, as the proxy compiles them
 4. Check default_realm setting
 5. A realm with non-ASCII characters (a U-label), a control character or a space matches no rule; the debug log records only its length. Configure and send IDN realms as A-labels (`xn--...`)

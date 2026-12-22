@@ -151,6 +151,7 @@ impl HealthCheckStats {
     /// has since been replaced never count against the current one (RFC 3539
     /// §3.4). The per-server `consecutive_failures` is recorded separately
     /// and keeps driving the pool's Up/Down decision.
+    #[cfg(feature = "tls")]
     fn record_watchdog_miss(&self, generation: u64) -> u64 {
         let mut misses = self
             .watchdog_misses

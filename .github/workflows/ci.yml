@@ -113,6 +113,10 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      - name: Run clippy (no default features)
+        # The non-`tls` build (no EAP-TLS/TEAP, no RadSec) must stay lint-clean.
+        run: cargo clippy -p radius-server --no-default-features -- -D warnings
+
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest

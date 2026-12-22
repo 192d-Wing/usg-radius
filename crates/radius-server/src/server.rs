@@ -5,7 +5,7 @@ use crate::cache::{
     Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
 };
 use crate::config::{AccountingPort, AccountingPortMode, Config};
-use crate::ldap_auth::LogEscaped;
+use crate::log_escape::LogEscaped;
 use crate::proxy::ProxyConfig;
 use crate::proxy::handler::ProxyHandler;
 use crate::proxy::pool::HomeServerPool;
@@ -60,6 +60,13 @@ pub(crate) enum PortRole {
     /// UDP accounting socket (`accounting_port`).
     Accounting,
     /// RadSec connection: every code on one stream (RFC 6614 §2.5).
+    #[cfg_attr(
+        not(feature = "tls"),
+        allow(
+            dead_code,
+            reason = "constructed by the RadSec listener (tls) and by tests"
+        )
+    )]
     Any,
 }
 
@@ -788,6 +795,17 @@ fn caches_reply(code: Code) -> bool {
     matches!(code, Code::AccessRequest | Code::AccountingRequest)
 }
 
+/// Log a UDP request that failed in the pipeline. The error text can carry
+/// peer data (a `ServerError::Validation` embeds the NAS-Identifier the peer
+/// sent), so it is escaped (CWE-117).
+fn log_request_error(addr: SocketAddr, e: &ServerError) {
+    debug!(
+        "Error handling request from {}: {}",
+        addr,
+        LogEscaped(&e.to_string())
+    );
+}
+
 /// The session an Accounting Start / Stop / Interim-Update is about.
 struct SessionIdentity {
     session_id: String,
@@ -1330,7 +1348,7 @@ impl RadiusServer {
 
             tokio::spawn(async move {
                 if let Err(e) = Self::handle_request(data, addr, role, config, socket).await {
-                    debug!("Error handling request from {}: {}", addr, e);
+                    log_request_error(addr, &e);
                 }
             });
         }
@@ -1827,7 +1845,7 @@ impl RadiusServer {
             .ok_or(ServerError::AuthFailed)?;
 
         info!(
-            username = %username,
+            username = ?LogEscaped(&username),
             client_ip = %source_ip,
             request_id = request.identifier,
             "Authentication request received"
@@ -1867,7 +1885,7 @@ impl RadiusServer {
                             client_ip = %source_ip,
                             request_id = request.identifier,
                             expected = %expected_nas_id,
-                            actual = %actual_nas_id,
+                            actual = ?LogEscaped(actual_nas_id),
                             "NAS-Identifier mismatch"
                         );
                         return Err(ServerError::Validation(format!(
@@ -1918,14 +1936,14 @@ impl RadiusServer {
         {
             // CHAP authentication - always returns Accept or Reject (no challenge)
             debug!(
-                username = %username,
+                username = ?LogEscaped(&username),
                 "Using CHAP authentication"
             );
 
             // Parse CHAP-Password attribute (17 bytes: 1 byte ident + 16 bytes response)
             let chap_response =
                 ChapResponse::from_bytes(&chap_password_attr.value).map_err(|e| {
-                    warn!(username = %username, error = %e, "Invalid CHAP-Password attribute");
+                    warn!(username = ?LogEscaped(&username), error = %e, "Invalid CHAP-Password attribute");
                     ServerError::AuthFailed
                 })?;
 
@@ -1951,7 +1969,7 @@ impl RadiusServer {
             // Use new authenticate_request method which has access to full packet
             // This enables EAP and other protocol-specific authentication
             debug!(
-                username = %username,
+                username = ?LogEscaped(&username),
                 "Using authenticate_request for flexible authentication"
             );
 
@@ -2010,7 +2028,7 @@ impl RadiusServer {
                         Ok(attrs) => attrs,
                         Err(e) => {
                             error!(
-                                username = %username,
+                                username = ?LogEscaped(&username),
                                 error = %e,
                                 "Failed to encode MS-MPPE keys for Access-Accept"
                             );
@@ -2035,7 +2053,7 @@ impl RadiusServer {
                             Ok(attr) => Some(attr),
                             Err(_) => {
                                 error!(
-                                    username = %username,
+                                    username = ?LogEscaped(&username),
                                     "Failed to encode the authorized identity as User-Name for Access-Accept"
                                 );
                                 config
@@ -2062,7 +2080,7 @@ impl RadiusServer {
                     Ok(attrs) => attrs,
                     Err(e) => {
                         error!(
-                            username = %LogEscaped(auth_user),
+                            username = ?LogEscaped(auth_user),
                             error = %e,
                             "Access-Reject sent: authorization attributes unavailable"
                         );
@@ -2078,15 +2096,15 @@ impl RadiusServer {
 
                 if let Some(peer_id) = authorized_identity.as_deref() {
                     info!(
-                        username = %username,
-                        authorized_identity = %LogEscaped(peer_id),
+                        username = ?LogEscaped(&username),
+                        authorized_identity = ?LogEscaped(peer_id),
                         client_ip = %source_ip,
                         request_id = request.identifier,
                         "Authentication successful"
                     );
                 } else {
                     info!(
-                        username = %username,
+                        username = ?LogEscaped(&username),
                         client_ip = %source_ip,
                         request_id = request.identifier,
                         "Authentication successful"
@@ -2152,7 +2170,7 @@ impl RadiusServer {
                         match decision.effect {
                             crate::policy::Effect::Reject => {
                                 warn!(
-                                    username = %LogEscaped(auth_user),
+                                    username = ?LogEscaped(auth_user),
                                     reason = %decision.reason,
                                     "Authorization policy denied access"
                                 );
@@ -2267,7 +2285,7 @@ impl RadiusServer {
                 attributes,
             } => {
                 info!(
-                    username = %username,
+                    username = ?LogEscaped(&username),
                     client_ip = %source_ip,
                     request_id = request.identifier,
                     "Sending Access-Challenge"
@@ -2318,7 +2336,7 @@ impl RadiusServer {
             }
             AuthResult::Discard => {
                 debug!(
-                    username = %username,
+                    username = ?LogEscaped(&username),
                     client_ip = %source_ip,
                     request_id = request.identifier,
                     "Request silently discarded by the authentication handler"
@@ -2327,7 +2345,7 @@ impl RadiusServer {
             }
             AuthResult::Reject => {
                 warn!(
-                    username = %username,
+                    username = ?LogEscaped(&username),
                     client_ip = %source_ip,
                     request_id = request.identifier,
                     "Authentication failed"
@@ -2548,8 +2566,8 @@ impl RadiusServer {
             ServerError::Validation("Missing User-Name attribute".to_string())
         })?;
         info!(
-            username = %LogEscaped(&username),
-            session_id = %LogEscaped(&session_id),
+            username = ?LogEscaped(&username),
+            session_id = ?LogEscaped(&session_id),
             client_ip = %source_ip,
             request_id = request.identifier,
             status_type = ?status_type,
@@ -2610,7 +2628,7 @@ impl RadiusServer {
             client_ip = %source_ip,
             request_id = request.identifier,
             status_type = ?status_type,
-            reason = %LogEscaped(reason),
+            reason = ?LogEscaped(reason),
             "{}",
             ACCOUNTING_NOT_STORED_MESSAGE
         );
@@ -5752,5 +5770,349 @@ mod tests {
         }
         assert_eq!(store.calls(), 0);
         assert!(cfg.request_cache.is_empty(), "every entry released");
+    }
+
+    // --- CWE-117: peer strings on the Access-Request path are logged escaped ---
+
+    mod log_escape_sites {
+        use super::*;
+        use crate::log_escape::test_support::{
+            LogCapture, assert_escaped_on, assert_field_escaped_on, forged_value,
+        };
+
+        const REQUEST_RECEIVED: &str = "Authentication request received";
+        const USERNAME: &str = "username";
+        const FLEXIBLE_AUTH: &str = "Using authenticate_request for flexible authentication";
+        const EXPECTED_NAS: &str = "expected-nas";
+
+        /// An Access-Request from `NAS` with `attrs`, a random Request
+        /// Authenticator and no Message-Authenticator (PAP/CHAP, lenient config).
+        fn request_bytes(id: u8, attrs: Vec<Attribute>) -> (Vec<u8>, [u8; 16]) {
+            let request_auth = generate_request_authenticator();
+            let mut p = Packet::new(Code::AccessRequest, id, request_auth);
+            for a in attrs {
+                p.add_attribute(a);
+            }
+            (p.encode().unwrap(), request_auth)
+        }
+
+        fn string_attr(t: AttributeType, value: &str) -> Attribute {
+            Attribute::string(t as u8, value).unwrap()
+        }
+
+        fn config_with(
+            handler: SimpleAuthHandler,
+            clients: Vec<crate::config::Client>,
+        ) -> Arc<ServerConfig> {
+            let config = Config {
+                strict_rfc_compliance: false,
+                clients,
+                ..Config::default()
+            };
+            Arc::new(ServerConfig::from_config(config, Arc::new(handler)).unwrap())
+        }
+
+        /// server.rs `Authentication request received`, `Authentication
+        /// failed` and `Authentication successful`: a User-Name with a line
+        /// break stays on its record.
+        #[tokio::test]
+        async fn auth_request_logs_escape_username() {
+            let secret = random_secret();
+            let username = forged_value("u");
+            let password = random_secret_hex();
+            for (outcome, sent) in [
+                ("Authentication successful", password.clone()),
+                ("Authentication failed", random_secret_hex()),
+            ] {
+                let mut handler = SimpleAuthHandler::new();
+                handler.add_user(username.clone(), password.clone());
+                let cfg = config_with(handler, Vec::new());
+                let capture = LogCapture::start();
+                let request_auth = generate_request_authenticator();
+                let mut p = Packet::new(Code::AccessRequest, 1, request_auth);
+                p.add_attribute(string_attr(AttributeType::UserName, &username));
+                p.add_attribute(string_attr(AttributeType::NasIdentifier, EXPECTED_NAS));
+                p.add_attribute(
+                    Attribute::new(
+                        AttributeType::UserPassword as u8,
+                        radius_proto::auth::encrypt_user_password(&sent, &secret, &request_auth),
+                    )
+                    .unwrap(),
+                );
+                let reply = process_as(&p.encode().unwrap(), &secret, PortRole::Auth, &cfg).await;
+                assert!(matches!(reply, Ok(Some(_))), "a reply is sent");
+                let log = capture.text();
+                assert_field_escaped_on(&log, REQUEST_RECEIVED, USERNAME);
+                assert_field_escaped_on(&log, FLEXIBLE_AUTH, USERNAME);
+                assert_field_escaped_on(&log, outcome, USERNAME);
+            }
+        }
+
+        /// server.rs `Using CHAP authentication` and `Invalid
+        /// CHAP-Password attribute`.
+        #[tokio::test]
+        async fn chap_invalid_logs_escape_username() {
+            let secret = random_secret();
+            let cfg = config_with(SimpleAuthHandler::new(), Vec::new());
+            let capture = LogCapture::start();
+            let (data, _) = request_bytes(
+                2,
+                vec![
+                    string_attr(AttributeType::UserName, &forged_value("c")),
+                    string_attr(AttributeType::NasIdentifier, EXPECTED_NAS),
+                    // RFC 2865 §5.3: CHAP-Password is 17 octets; 5 is malformed.
+                    Attribute::new(AttributeType::ChapPassword as u8, vec![1, 2, 3, 4, 5]).unwrap(),
+                ],
+            );
+            let _ = process_as(&data, &secret, PortRole::Auth, &cfg).await;
+            let log = capture.text();
+            assert_field_escaped_on(&log, "Using CHAP authentication", USERNAME);
+            assert_field_escaped_on(&log, "Invalid CHAP-Password attribute", USERNAME);
+        }
+
+        /// server.rs `NAS-Identifier mismatch` and the UDP listener's
+        /// `Error handling request` line (`log_request_error`), whose
+        /// `ServerError::Validation` text embeds the peer's NAS-Identifier.
+        #[tokio::test]
+        async fn nas_identifier_mismatch_logs_escape_actual() {
+            let secret_hex = random_secret_hex();
+            let client = crate::config::Client {
+                address: "10.0.0.1/32".to_string(),
+                secret: secret_hex.clone(),
+                name: Some("nas".to_string()),
+                enabled: true,
+                nas_identifier: Some(EXPECTED_NAS.to_string()),
+            };
+            let cfg = config_with(SimpleAuthHandler::new(), vec![client]);
+            let capture = LogCapture::start();
+            let (data, _) = request_bytes(
+                3,
+                vec![
+                    string_attr(AttributeType::UserName, "nas-user"),
+                    string_attr(AttributeType::NasIdentifier, &forged_value("n")),
+                    // Never decrypted: the NAS-Identifier check rejects first.
+                    Attribute::new(AttributeType::UserPassword as u8, vec![0u8; 16]).unwrap(),
+                ],
+            );
+            let result = process_as(&data, secret_hex.as_bytes(), PortRole::Auth, &cfg).await;
+            let Err(err) = result else {
+                panic!("a NAS-Identifier mismatch is an error");
+            };
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "a validation error"
+            );
+            log_request_error(NAS.parse().unwrap(), &err);
+            let log = capture.text();
+            // The warn line (field `actual`), not the prose error line below.
+            assert_field_escaped_on(&log, "NAS-Identifier mismatch client_ip=", "actual");
+            assert_escaped_on(&log, "Error handling request from");
+        }
+
+        /// A handler whose answer to every request is fixed.
+        struct FixedResult(AuthResult);
+
+        impl AuthHandler for FixedResult {
+            fn authenticate(&self, _username: &str, _password: &str) -> bool {
+                false
+            }
+
+            fn authenticate_request_from(
+                &self,
+                _request: &Packet,
+                _secret: &[u8],
+                _client: IpAddr,
+            ) -> AuthResult {
+                self.0.clone()
+            }
+        }
+
+        fn accept(msk: Option<Vec<u8>>, authorized_identity: Option<String>) -> AuthResult {
+            AuthResult::Accept {
+                attributes: Vec::new(),
+                msk,
+                authorized_identity,
+            }
+        }
+
+        /// The log of one Access-Request with a forged User-Name that the
+        /// handler answers with `result`.
+        async fn log_for_result(result: AuthResult) -> String {
+            log_for_handler(Arc::new(FixedResult(result)), None).await
+        }
+
+        /// As [`log_for_result`], for any handler and an optional policy.
+        async fn log_for_handler(
+            handler: Arc<dyn AuthHandler>,
+            policy: Option<crate::policy::PolicyConfig>,
+        ) -> String {
+            let config = Config {
+                strict_rfc_compliance: false,
+                ..Config::default()
+            };
+            let mut cfg = ServerConfig::from_config(config, handler).unwrap();
+            if let Some(policy) = policy {
+                cfg = cfg.with_policy(Arc::new(std::sync::RwLock::new(policy)));
+            }
+            let cfg = Arc::new(cfg);
+            let (data, _) = request_bytes(
+                4,
+                vec![
+                    string_attr(AttributeType::UserName, &forged_value("r")),
+                    string_attr(AttributeType::NasIdentifier, EXPECTED_NAS),
+                    // Never decrypted: the handler ignores the request.
+                    Attribute::new(AttributeType::UserPassword as u8, vec![0u8; 16]).unwrap(),
+                ],
+            );
+            let capture = LogCapture::start();
+            let _ = process_as(&data, &random_secret(), PortRole::Auth, &cfg).await;
+            capture.text()
+        }
+
+        /// server.rs `Failed to encode MS-MPPE keys`: an MSK shorter than
+        /// the 64 octets RFC 3748 §7.10 requires.
+        #[tokio::test]
+        async fn mppe_failure_log_escapes_username() {
+            let log = log_for_result(accept(Some(random_secret()), None)).await;
+            assert_field_escaped_on(
+                &log,
+                "Failed to encode MS-MPPE keys for Access-Accept",
+                USERNAME,
+            );
+        }
+
+        /// server.rs `Failed to encode the authorized identity`: an identity
+        /// longer than the 253 octets RFC 2865 §5 allows.
+        #[tokio::test]
+        async fn unencodable_identity_log_escapes_username() {
+            let log = log_for_result(accept(None, Some("i".repeat(254)))).await;
+            assert_field_escaped_on(&log, "Failed to encode the authorized identity", USERNAME);
+        }
+
+        /// server.rs `Authentication successful` with an authorized identity
+        /// (itself harmless here, so only the User-Name can satisfy the check).
+        #[tokio::test]
+        async fn authorized_identity_success_log_escapes_username() {
+            let log = log_for_result(accept(None, Some("inner".to_string()))).await;
+            // Quoted `?LogEscaped` field (fails if it returns to `%`).
+            assert!(
+                log.contains(r#"authorized_identity="inner""#),
+                "the identity branch, quoted"
+            );
+            assert_field_escaped_on(&log, "Authentication successful", USERNAME);
+        }
+
+        /// server.rs `Sending Access-Challenge`.
+        #[tokio::test]
+        async fn challenge_log_escapes_username() {
+            let log = log_for_result(AuthResult::Challenge {
+                message: None,
+                state: random_secret(),
+                attributes: Vec::new(),
+            })
+            .await;
+            assert_field_escaped_on(&log, "Sending Access-Challenge", USERNAME);
+        }
+
+        /// server.rs `Request silently discarded by the authentication handler`.
+        #[tokio::test]
+        async fn discard_log_escapes_username() {
+            let log = log_for_result(AuthResult::Discard).await;
+            assert_field_escaped_on(
+                &log,
+                "Request silently discarded by the authentication",
+                USERNAME,
+            );
+        }
+
+        /// Accepts every request; its authorization lookup always fails.
+        struct NoAttributes;
+
+        impl AuthHandler for NoAttributes {
+            fn authenticate(&self, _username: &str, _password: &str) -> bool {
+                false
+            }
+
+            fn authenticate_request_from(
+                &self,
+                _request: &Packet,
+                _secret: &[u8],
+                _client: IpAddr,
+            ) -> AuthResult {
+                accept(None, None)
+            }
+
+            fn try_accept_attributes(
+                &self,
+                _username: &str,
+            ) -> Result<Vec<Attribute>, AttributeLookupError> {
+                Err(AttributeLookupError)
+            }
+        }
+
+        /// server.rs `Access-Reject sent: authorization attributes unavailable`.
+        #[tokio::test]
+        async fn attributes_unavailable_log_escapes_username() {
+            let log = log_for_handler(Arc::new(NoAttributes), None).await;
+            assert_field_escaped_on(&log, "authorization attributes unavailable", USERNAME);
+        }
+
+        /// server.rs `Authorization policy denied access`.
+        #[tokio::test]
+        async fn policy_deny_log_escapes_username() {
+            let policy = crate::policy::user_name_equals_policy(
+                &forged_value("r"),
+                crate::policy::Effect::Reject,
+            );
+            let log =
+                log_for_handler(Arc::new(FixedResult(accept(None, None))), Some(policy)).await;
+            assert_field_escaped_on(&log, "Authorization policy denied access", USERNAME);
+        }
+
+        /// server.rs `Processing accounting request`: User-Name and
+        /// Acct-Session-Id are both peer fields.
+        #[tokio::test]
+        async fn accounting_request_log_escapes_username_and_session_id() {
+            const PROCESSING: &str = "Processing accounting request";
+            let secret = random_secret();
+            let cfg = pipeline_config(AccountingPort::default());
+            let mut p = Packet::new(Code::AccountingRequest, 5, [0u8; 16]);
+            p.add_attribute(
+                Attribute::new(
+                    AttributeType::AcctStatusType as u8,
+                    (AcctStatusType::Start as u32).to_be_bytes().to_vec(),
+                )
+                .unwrap(),
+            );
+            p.add_attribute(string_attr(
+                AttributeType::AcctSessionId,
+                &forged_value("s"),
+            ));
+            p.add_attribute(string_attr(AttributeType::UserName, &forged_value("u")));
+            p.add_attribute(string_attr(AttributeType::NasIdentifier, EXPECTED_NAS));
+            p.authenticator = calculate_accounting_request_authenticator(&p, &secret);
+            let capture = LogCapture::start();
+            let _ = process_as(&p.encode().unwrap(), &secret, PortRole::Accounting, &cfg).await;
+            let log = capture.text();
+            assert_field_escaped_on(&log, PROCESSING, USERNAME);
+            assert_field_escaped_on(&log, PROCESSING, "session_id");
+        }
+
+        /// server.rs accounting not-stored line: `reason` is quoted.
+        #[test]
+        fn not_stored_log_escapes_reason() {
+            use crate::log_escape::test_support::capture_logs;
+            let packet = Packet::new(Code::AccountingRequest, 6, [0u8; 16]);
+            let reason = forged_value("store");
+            let (_, log) = capture_logs(|| {
+                RadiusServer::not_stored(
+                    &packet,
+                    NAS.parse::<SocketAddr>().unwrap().ip(),
+                    AcctStatusType::Start,
+                    &reason,
+                )
+            });
+            assert_field_escaped_on(&log, ACCOUNTING_NOT_STORED_MESSAGE, "reason");
+        }
     }
 }

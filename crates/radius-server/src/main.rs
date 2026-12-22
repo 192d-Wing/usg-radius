@@ -564,6 +564,9 @@ async fn main() {
     // Shared registry of live RadSec connections, for server-originated
     // CoA/Disconnect (RFC 5176): the RadSec listener registers connections, the
     // management API originates requests against them.
+    // Used only by the management API (observability) and the RadSec
+    // listener (tls).
+    #[cfg(any(feature = "observability", feature = "tls"))]
     let coa_registry = radius_server::coa::NasRegistry::new();
 
     #[cfg(feature = "observability")]
