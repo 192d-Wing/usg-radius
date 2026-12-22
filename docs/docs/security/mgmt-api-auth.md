@@ -66,7 +66,7 @@ policy *(unreleased)*:
 | `trust_forwarded_identity` | Policy | At startup |
 |---|---|---|
 | `true` | any | Warning: any caller that reaches the listener can set the headers |
-| `false` or left out | would grant **more** without an identity | **The server refuses to start** and names the statement |
+| `false` or left out | has a statement that opens up without an identity (below) | **The server refuses to start** and names the statement |
 | `false` or left out | has other `identity:*` conditions | Warning: the headers are ignored, so the policy sees no user, email or group |
 | `false` or left out | has no `identity:*` condition | Starts, no warning |
 
@@ -82,6 +82,10 @@ never matches and a negative one (`StringNotEquals`, `StringNotLike`) always hol
 
 To fix a refused policy, set `client_ca_path`, set `trust_forwarded_identity` to `true` if
 something in front of the listener authenticates every caller, or change the statement.
+Each statement is judged alone, so a `Deny` is refused even if no `Allow` could grant what
+it blocks. Conditions on `tls:*` keys are not checked: without `client_ca_path` a `Deny`
+that names a certificate blocks nothing, and the server does not warn about it.
+
 `SIGHUP` applies the same refusal: the server keeps the current policy and logs an error.
 The warnings are logged only at startup. `usg-radius --validate` does not read the access
 policy file, so it does not report any of this.

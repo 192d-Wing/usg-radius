@@ -1023,7 +1023,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy then sees no user, email or group: a request that only a group
   statement allows gets 403, and a `Deny` with `StringNotEquals` or
   `StringNotLike` on such a key blocks everyone. The server logs a warning at
-  startup in this case. **It refuses to start if the policy would grant more
+  startup in this case. **It refuses to start if a statement would open up
   without an identity**: a `Deny` that names a user or group would block
   nothing, and an `Allow` with `StringNotEquals` or `StringNotLike` would
   apply to everyone. The error names the statement. This also applies to a

@@ -197,9 +197,9 @@ impl AccessPolicy {
             .any(|c| c.key.starts_with("identity:"))
     }
 
-    /// Refuse a policy that grants more when no request carries a client
-    /// certificate or a forwarded identity (no `tls:*` and no `identity:*` key)
-    /// than its author wrote (CWE-636; NIST SP 800-53 SI-17):
+    /// Refuse a policy with an `identity:*` condition that opens up when no
+    /// request carries a client certificate or a forwarded identity (CWE-636;
+    /// NIST SP 800-53 SI-17):
     ///
     /// * a `Deny` with a positive `identity:*` condition never applies, so it
     ///   blocks nothing;
@@ -207,7 +207,10 @@ impl AccessPolicy {
     ///   group") applies to every caller, unless a positive condition on an
     ///   absent key keeps it from applying at all.
     ///
-    /// Statements that only become stricter are accepted. The error names the
+    /// Each statement is judged alone, so a `Deny` is refused even if no `Allow`
+    /// could grant what it blocks. Statements that only become stricter are
+    /// accepted. Conditions on `tls:*` keys alone are not checked: they depend
+    /// on `mgmt.tls.client_ca_path`, not on header trust. The error names the
     /// statement by `sid`, or by position when it has none.
     pub fn validate_without_identity(&self) -> Result<(), String> {
         for (i, s) in self.statements.iter().enumerate() {
@@ -606,8 +609,8 @@ mod tests {
         assert!(empty_action.validate().is_err());
     }
 
-    /// A policy is refused exactly when the absent identity makes it grant
-    /// more; the claim behind each refusal is checked with `evaluate`.
+    /// A policy is refused when the absent identity opens up one of its
+    /// statements; the claim behind each refusal is checked with `evaluate`.
     #[test]
     fn policies_that_open_up_without_identity_are_refused() {
         use ConditionOp::*;
