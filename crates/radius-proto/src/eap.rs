@@ -525,6 +525,10 @@ pub mod eap_tls {
     pub use super::tls_identity_verifier::{
         PeerIdentityCheck, TlsIdentityBindingVerifier, TlsIdentityRule,
     };
+    pub use super::tls_sessions::AcceptedSession;
+    use super::tls_sessions::{
+        ConversationSessions, EapSessionCache, ResumptionChecks, TEAP_RESUMES_TLS12,
+    };
 
     /// EAP-TLS flags (first byte of Type-Data)
     ///
@@ -1551,18 +1555,34 @@ pub mod eap_tls {
     /// (TLS 1.2 and 1.3 stateless tickets), and no NewSessionTicket, neither
     /// by default nor when the client asks for some (RFC 9149).
     ///
-    /// rustls calls no certificate verifier on a resumed session, so a
-    /// certificate revoked or expired since the full handshake would still
-    /// be accepted, and an identity reject could send no TLS alert (RFC 9190
-    /// §2.1.4). A full handshake every time re-checks the chain, validity,
-    /// revocation and identity; RFC 9190 §2.1.3 lets the server require one.
-    /// Without a PSK there is no 0-RTT either (RFC 8446 §4.2.10).
+    /// rustls calls no certificate verifier on a resumed session, so with an
+    /// ordinary session store a certificate revoked or expired since the full
+    /// handshake would still be accepted. This is the state of every EAP
+    /// configuration until [`enable_resumption`] gives a conversation a store
+    /// that re-checks. Without a PSK there is no 0-RTT either (RFC 8446
+    /// §4.2.10).
     #[cfg(feature = "tls")]
     fn disable_resumption(config: &mut rustls::ServerConfig) {
         config.session_storage = std::sync::Arc::new(rustls::server::NoServerSessionStorage {});
         config.ticketer = std::sync::Arc::new(NoTickets);
         config.send_tls13_tickets = 0;
         config.max_tls13_tickets = 0;
+    }
+
+    /// Let one conversation resume the sessions `sessions` allows, and
+    /// nothing else: no stateless tickets, one stateful TLS 1.3 ticket per
+    /// handshake whatever the client asks for, and no 0-RTT (RFC 9190
+    /// §2.1.2: one ticket is sufficient, `early_data` MUST NOT be sent).
+    #[cfg(feature = "tls")]
+    fn enable_resumption(
+        config: &mut rustls::ServerConfig,
+        sessions: std::sync::Arc<ConversationSessions>,
+    ) {
+        config.session_storage = sessions;
+        config.ticketer = std::sync::Arc::new(NoTickets);
+        config.send_tls13_tickets = 1;
+        config.max_tls13_tickets = 0;
+        config.max_early_data_size = 0;
     }
 
     /// A ticketer that issues and accepts no ticket. rustls's own is private.
@@ -1598,15 +1618,36 @@ pub mod eap_tls {
     /// configuration cannot be a clone with the verifier swapped; it is
     /// rebuilt from [`Self::base`] with the same CryptoProvider, protocol
     /// versions and certificate resolver. No file is read and no key is parsed
-    /// per conversation. Neither configuration resumes sessions.
+    /// per conversation.
     ///
-    /// EAP-TEAP uses [`Self::base`] unchanged: its identity is only known in
-    /// Phase 2.
+    /// EAP-TEAP uses the verifier of [`Self::base`] unchanged: its identity is
+    /// only known in Phase 2.
+    ///
+    /// The template also holds the TLS sessions its conversations may resume,
+    /// in one cache per EAP type; clones share them. [`Self::base`] itself
+    /// resumes nothing: resumption belongs to the conversations built by
+    /// [`EapTlsServer::with_identity_binding`] and
+    /// [`EapTeapServer::with_template`](super::eap_teap::EapTeapServer::with_template),
+    /// which re-check a session before using it.
     #[cfg(feature = "tls")]
     #[derive(Clone)]
     pub struct EapTlsConfigTemplate {
         base: std::sync::Arc<rustls::ServerConfig>,
         inner_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+        /// RFC 9427 §4: a session is never resumed across EAP types, so each
+        /// type has its own cache (RFC 9190 §5.11).
+        tls_sessions: std::sync::Arc<EapSessionCache>,
+        teap_sessions: std::sync::Arc<EapSessionCache>,
+    }
+
+    /// The conversation [`EapTlsConfigTemplate::conversation_sessions`] is
+    /// asked about.
+    #[cfg(feature = "tls")]
+    pub(crate) enum ResumptionScope {
+        /// EAP-TLS, binding the certificate to this outer identity.
+        EapTls(TlsIdentityRule),
+        /// EAP-TEAP Phase 1.
+        EapTeap { client_cert_required: bool },
     }
 
     #[cfg(feature = "tls")]
@@ -1661,7 +1702,75 @@ pub mod eap_tls {
             Ok(Self {
                 base: std::sync::Arc::new(base),
                 inner_verifier: client_verifier,
+                tls_sessions: std::sync::Arc::new(EapSessionCache::new()),
+                teap_sessions: std::sync::Arc::new(EapSessionCache::new()),
             })
+        }
+
+        /// The session store for one conversation, or `None` if it must not
+        /// resume. The one place that decides, for both EAP types, whether
+        /// this template resumes sessions.
+        pub(crate) fn conversation_sessions(
+            &self,
+            scope: ResumptionScope,
+        ) -> Option<std::sync::Arc<ConversationSessions>> {
+            let verifier = self.inner_verifier.clone();
+            let (cache, checks) = match scope {
+                ResumptionScope::EapTls(rule) => {
+                    // Without a client certificate there is nothing to
+                    // authorize a resumption with (RFC 9190 §5.7).
+                    verifier.as_ref()?;
+                    let checks = ResumptionChecks {
+                        verifier,
+                        rule: Some(rule),
+                        certless_ok: false,
+                        tls12_ok: true,
+                    };
+                    (&self.tls_sessions, checks)
+                }
+                ResumptionScope::EapTeap {
+                    client_cert_required,
+                } => {
+                    let mandatory = client_cert_required
+                        || verifier.as_ref().is_some_and(|v| v.client_auth_mandatory());
+                    let checks = ResumptionChecks {
+                        verifier,
+                        rule: None,
+                        certless_ok: !mandatory,
+                        tls12_ok: TEAP_RESUMES_TLS12,
+                    };
+                    (&self.teap_sessions, checks)
+                }
+            };
+            Some(std::sync::Arc::new(ConversationSessions::new(
+                std::sync::Arc::clone(cache),
+                checks,
+                std::sync::Arc::clone(&self.base.time_provider),
+            )))
+        }
+
+        /// Wipe the stored TLS sessions that are too old to be resumed. They
+        /// are refused anyway; call this from time to time so that their
+        /// secrets do not stay in memory.
+        pub fn purge_expired_sessions(&self) {
+            for cache in [&self.tls_sessions, &self.teap_sessions] {
+                cache.purge_expired(&*self.base.time_provider);
+            }
+        }
+
+        /// Number of stored sessions, EAP-TLS and EAP-TEAP.
+        #[cfg(test)]
+        pub(crate) fn session_counts(&self) -> (usize, usize) {
+            (self.tls_sessions.len(), self.teap_sessions.len())
+        }
+
+        /// Replace the clock.
+        #[cfg(test)]
+        pub(crate) fn set_time_provider(
+            &mut self,
+            time: std::sync::Arc<dyn rustls::time_provider::TimeProvider>,
+        ) {
+            std::sync::Arc::make_mut(&mut self.base).time_provider = time;
         }
 
         /// The configuration with the configured verifier alone: used as is
@@ -1682,7 +1791,8 @@ pub mod eap_tls {
         /// Pinned to rustls 0.23.46's `ServerConfig`: the provider, versions
         /// and certificate resolver go through the builder, and every other
         /// public field is copied below, except the resumption settings, which
-        /// are always off. `session_config_copies_template_fields`
+        /// are off until [`EapTlsServer`] adds the conversation's session
+        /// store. `session_config_copies_template_fields`
         /// fails when a rustls upgrade adds a field this does not carry over.
         pub(crate) fn session_config(
             &self,
@@ -1714,7 +1824,6 @@ pub mod eap_tls {
             config.cert_compressors = base.cert_compressors.clone();
             config.cert_compression_cache = Arc::clone(&base.cert_compression_cache);
             config.cert_decompressors = base.cert_decompressors.clone();
-            // Every conversation is a full handshake, so `verifier` always runs.
             disable_resumption(&mut config);
             Ok(Arc::new(config))
         }
@@ -1841,6 +1950,9 @@ pub mod eap_tls {
         /// The in-handshake identity binding of this conversation, the same
         /// object as the client verifier in `config`; `None` without one.
         binding_verifier: Option<std::sync::Arc<TlsIdentityBindingVerifier>>,
+        /// The session store in `config`; `None` when this conversation
+        /// neither resumes nor stores a session.
+        sessions: Option<std::sync::Arc<ConversationSessions>>,
         /// The TLS handshake failed: the connection is gone, and nothing
         /// (keys, commitment, Session-Id) can be produced any more.
         aborted: bool,
@@ -1857,11 +1969,25 @@ pub mod eap_tls {
         /// Session resumption is turned off whatever `config` says: its
         /// session store, ticketer and ticket counts are ignored, so every
         /// conversation is a full handshake that runs the certificate
-        /// verifier.
-        pub fn new(mut config: std::sync::Arc<rustls::ServerConfig>) -> Self {
+        /// verifier. rustls does not give a configuration's verifier back, so
+        /// a session could not be re-checked here. For resumption use an
+        /// [`EapTlsConfigTemplate`] with [`Self::with_identity_binding`].
+        pub fn new(config: std::sync::Arc<rustls::ServerConfig>) -> Self {
+            Self::with_sessions(config, None)
+        }
+
+        /// [`Self::new`], resuming what `sessions` allows if there is one.
+        pub(super) fn with_sessions(
+            mut config: std::sync::Arc<rustls::ServerConfig>,
+            sessions: Option<std::sync::Arc<ConversationSessions>>,
+        ) -> Self {
             // Copies the configuration (handles, no key material) when the
             // caller keeps it.
-            disable_resumption(std::sync::Arc::make_mut(&mut config));
+            let own = std::sync::Arc::make_mut(&mut config);
+            disable_resumption(own);
+            if let Some(sessions) = &sessions {
+                enable_resumption(own, std::sync::Arc::clone(sessions));
+            }
             EapTlsServer {
                 connection: None,
                 context: EapTlsContext::new(),
@@ -1871,6 +1997,7 @@ pub mod eap_tls {
                 allow_anonymous_identity: false,
                 authorized_identity: None,
                 binding_verifier: None,
+                sessions,
                 aborted: false,
                 fatal_alert: None,
             }
@@ -1882,6 +2009,12 @@ pub mod eap_tls {
         /// rule, and a mismatch ends the handshake with a fatal
         /// `access_denied` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4), which
         /// [`Self::take_fatal_alert`] returns.
+        ///
+        /// A session of an earlier EAP-TLS conversation of `template` is
+        /// resumed only after the template's verifier and `rule` have accepted
+        /// its certificate chain again; otherwise the handshake is a full one.
+        /// This conversation's own session can be resumed only after
+        /// [`Self::commit_resumption`].
         ///
         /// Without a client verifier in `template` this is
         /// [`Self::new`] over [`EapTlsConfigTemplate::base`]: no certificate
@@ -1902,11 +2035,12 @@ pub mod eap_tls {
             };
             let verifier = std::sync::Arc::new(TlsIdentityBindingVerifier::new(
                 inner,
-                rule,
+                rule.clone(),
                 client_cert_required,
             ));
             let config = template.session_config(verifier.clone())?;
-            let mut server = Self::new(config);
+            let sessions = template.conversation_sessions(ResumptionScope::EapTls(rule));
+            let mut server = Self::with_sessions(config, sessions);
             server.set_client_cert_required(client_cert_required);
             server.binding_verifier = Some(verifier);
             Ok(server)
@@ -2053,6 +2187,70 @@ pub mod eap_tls {
             self.context.msk = None;
             self.context.emsk = None;
             self.fatal_alert = queued.filter(|q| ends_with_alert(q));
+            // RFC 5246 §7.2, RFC 9427 §3: no session outlives a failure.
+            if let Some(sessions) = &self.sessions {
+                sessions.discard();
+            }
+        }
+
+        /// Whether the completed handshake resumed an earlier session.
+        pub fn is_resumed(&self) -> bool {
+            self.is_handshake_complete()
+                && self.connection.as_ref().and_then(|c| c.handshake_kind())
+                    == Some(rustls::HandshakeKind::Resumed)
+        }
+
+        /// A static code for the log if a known session the peer offered was
+        /// not resumed, or this conversation's own cannot be stored. Each
+        /// refusal is reported once.
+        pub fn resumption_refusal(&self) -> Option<&'static str> {
+            self.sessions.as_ref().and_then(|s| s.take_refusal())
+        }
+
+        /// Make this conversation's TLS session resumable. Call it when the
+        /// Access-Accept with the EAP-Success is about to be sent, and only
+        /// then: a session of a conversation that ends in EAP-Failure must
+        /// not be resumed (RFC 9427 §3). Does nothing if there is no session
+        /// to store. Without this call nothing is ever resumed.
+        pub fn commit_resumption(&self) {
+            if let Some(session) = self.take_accepted_session() {
+                session.commit();
+            }
+        }
+
+        /// The session [`Self::commit_resumption`] would store, for a caller
+        /// that releases the conversation before its final decision. At most
+        /// once per conversation.
+        pub fn take_accepted_session(&self) -> Option<AcceptedSession> {
+            self.accepted_session_for(None)
+        }
+
+        /// [`Self::take_accepted_session`]; an EAP-TEAP conversation names
+        /// its authenticated inner identity.
+        pub(super) fn accepted_session_for(
+            &self,
+            inner_identity: Option<String>,
+        ) -> Option<AcceptedSession> {
+            if !self.is_handshake_complete() {
+                return None;
+            }
+            let conn = self.connection.as_ref()?;
+            self.sessions.as_ref()?.take_accepted(
+                conn.handshake_kind(),
+                self.is_tls13(),
+                self.verified_peer_certificates(),
+                inner_identity,
+            )
+        }
+
+        /// The peer's certificate chain once the handshake has completed. On
+        /// a resumed TLS 1.2 handshake rustls reports the stored chain from
+        /// the ClientHello on, before the peer has proved anything.
+        fn verified_peer_certificates(&self) -> Option<&[pki_types::CertificateDer<'static>]> {
+            if !self.is_handshake_complete() {
+                return None;
+            }
+            self.connection.as_ref()?.peer_certificates()
         }
 
         /// Whether the TLS handshake failed. An aborted conversation has no
@@ -2369,15 +2567,14 @@ pub mod eap_tls {
         /// Get client certificate information (if mutual TLS)
         ///
         /// Returns the peer's certificate chain if client certificate
-        /// authentication was performed during the TLS handshake.
+        /// authentication was performed during the TLS handshake, or during the
+        /// full handshake of the session this one resumed.
         ///
         /// # Returns
         /// * `Some(Vec<Vec<u8>>)` - Client certificate chain (DER encoded)
         /// * `None` - No client certificate or handshake not complete
         pub fn get_peer_certificates(&self) -> Option<Vec<Vec<u8>>> {
-            self.connection
-                .as_ref()
-                .and_then(|conn| conn.peer_certificates())
+            self.verified_peer_certificates()
                 .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
         }
 
@@ -2431,10 +2628,10 @@ pub mod eap_tls {
         /// with [`Self::bind_anonymous_peer`] instead.
         ///
         /// Returns `Ok(NoMatch(NoPeerCertificate))` when the peer presented
-        /// no certificate. Only `Ok(Matched(_))` may lead to an accept;
+        /// no certificate or the handshake is not complete. Only `Ok(Matched(_))` may lead to an accept;
         /// callers reject on every other outcome, including `Err`.
         pub fn peer_identity(&self, identity: &str) -> Result<PeerIdentity, PeerIdentityError> {
-            let Some(certs) = self.connection.as_ref().and_then(|c| c.peer_certificates()) else {
+            let Some(certs) = self.verified_peer_certificates() else {
                 return Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate));
             };
             // The first certificate is the end-entity certificate.
@@ -2495,7 +2692,7 @@ pub mod eap_tls {
                 return Some(Ok(rule.check_without_certificate().outcome()));
             }
             let tls13 = self.is_tls13();
-            let certs = self.connection.as_ref().and_then(|c| c.peer_certificates());
+            let certs = self.verified_peer_certificates();
             if !rule.applies(self.client_cert_required, certs.is_some()) {
                 return None;
             }
@@ -5316,3 +5513,8 @@ pub mod peer_identity;
 /// RFC 9190 §2.1.4).
 #[cfg(feature = "tls")]
 pub mod tls_identity_verifier;
+
+/// TLS session resumption for EAP-TLS and EAP-TEAP that re-checks the client
+/// certificate before a session is resumed (RFC 9190 §5.7, RFC 9427 §4).
+#[cfg(feature = "tls")]
+mod tls_sessions;
