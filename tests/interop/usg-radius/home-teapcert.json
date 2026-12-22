@@ -1,5 +1,5 @@
 {
-  "_comment": "usg-radius as an EAP-TEAP home server whose Phase 1 tunnel requires a client certificate (scenarios 24a-24c). The certificate must identify the inner Basic-Password-Auth identity (the EAP-TLS SAN/CN matcher); anonymous outer identities (@usg.test, anonymous@usg.test) are allowed and authorized as the inner identity, which must lie in the outer realm (RFC 9930 2, 3.7, 4.2.6). Users: sanuser@usg.test (named by certs/client-usg-san.crt), otheruser@usg.test (a valid password the certificate does not name, 24b) and realmuser@other.test (outside the outer realm, 24c). EAP-TLS is off, so the eap.tls block is unused.",
+  "_comment": "usg-radius as an EAP-TEAP home server whose Phase 1 tunnel requires a client certificate (scenarios 24a-24c). The certificate must identify the inner Basic-Password-Auth identity (the EAP-TLS SAN/CN matcher); anonymous outer identities (@usg.test, anonymous@usg.test) are allowed and authorized as the inner identity, which must lie in the outer realm (RFC 9930 2, 3.7, 4.2.6). Users: sanuser@usg.test (named by certs/client-usg-san.crt), otheruser@usg.test (a valid password the certificate does not name, 24b) and realmuser@other.test (outside the outer realm, 24c). EAP-TLS is on for scenario 35e only: eap.tls_session_resumption is false, so a reauthentication is a full handshake.",
   "listen_address": "0.0.0.0",
   "listen_port": 1812,
   "accounting_port": 1813,
@@ -17,12 +17,14 @@
   "log_level": "debug",
   "strict_rfc_compliance": true,
   "eap": {
-    "enable_tls": false,
+    "enable_tls": true,
     "enable_teap": true,
+    "tls_session_resumption": false,
     "tls": {
       "cert_path": "/certs/usg-home-server.crt",
       "key_path": "/certs/usg-home-server.key",
-      "require_client_cert": false
+      "ca_path": "/certs/ca.crt",
+      "require_client_cert": true
     },
     "teap_tls": {
       "cert_path": "/certs/usg-home-server.crt",
