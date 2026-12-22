@@ -85,6 +85,9 @@ Follow-ups:
     that `sqlx` logs as received (`sqlx::postgres::notice`)
   - DEL, C1 controls, U+2028, U+2029 and bidirectional characters in the JSON
     audit record, which `serde_json` leaves as they are
+  - `mgmt access DENIED` and its audit record take the principal from the
+    `X-Auth-Request-User` header when there is no client certificate CN, even
+    with `trust_forwarded_identity` off; mark such a name as unverified
 - Deriving the client-certificate requirement from the rustls verifier
   instead of a caller-supplied flag (`configure_tls_with_server_config`
   always registers "optional")
