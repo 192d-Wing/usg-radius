@@ -826,12 +826,14 @@ PROXY=$PROXY NAS_PROXY_SECRET=$NAS_PROXY_SECRET proxy-tests.sh
 failures=$((failures + $?))
 
 # ---------------------------------------------------------------------------
-# No TLS session resumption (scenario 35). `eapol_test -r 1` authenticates,
-# then reauthenticates in the same process. wpa_supplicant keeps the TLS
-# session of an EAP-TLS conversation and offers it the second time if the
-# server made it resumable (TLS 1.3: a NewSessionTicket; TLS 1.2: a session ID
-# or ticket). It never offers one for EAP-TEAP. 35a is the control: with a
-# server that does resume, these patterns tell the two handshakes apart.
+# TLS session resumption (scenario 35). `eapol_test -r 1` authenticates, then
+# reauthenticates in the same process. wpa_supplicant keeps the TLS session of
+# an EAP-TLS conversation and offers it the second time if the server made it
+# resumable (TLS 1.3: a NewSessionTicket; TLS 1.2: a session ID or ticket). It
+# never offers one for EAP-TEAP, so 35d stays a full handshake. 35a is the
+# control against another server that resumes. That a revoked or expired
+# certificate is not resumed is covered by unit tests: this harness loads its
+# CRLs at start-up, and a restart would empty the session cache.
 PAT_REAUTH='eapol_test: Triggering EAP reauthentication'
 PAT_RESUMED='OpenSSL: Handshake finished - resumed=1'
 PAT_NOT_RESUMED='OpenSSL: Handshake finished - resumed=0'
@@ -851,14 +853,23 @@ split_reauth() { # split_reauth <log>
     _sr_log=$1
     awk -v p="$PAT_REAUTH" 'seen { print } index($0, p) { seen = 1 }' "$_sr_log" >"$_sr_log.reauth"
 }
-# The second handshake was a full one and no ticket was ever sent.
+# The second handshake was a full one.
 check_full_reauth() { # check_full_reauth <log>
     _cfr_log=$1
     split_reauth "$_cfr_log"
     check "the reauthentication was a full TLS handshake" grep -qF "$PAT_NOT_RESUMED" "$_cfr_log.reauth"
     check "no handshake was resumed" sh -c "! grep -qF '$PAT_RESUMED' '$_cfr_log'"
     check "the peer verified the server certificate again" grep -qF "$PAT_SERVER_CERT_VERIFIED" "$_cfr_log.reauth"
-    check "the server sent no NewSessionTicket" sh -c "! grep -qF '$PAT_TICKET' '$_cfr_log'"
+}
+# The second handshake resumed the session of the first, which was a full one.
+check_resumed_reauth() { # check_resumed_reauth <log>
+    _crr_log=$1
+    split_reauth "$_crr_log"
+    check "the first login was a full TLS handshake" grep -qF "$PAT_NOT_RESUMED" "$_crr_log"
+    check "the reauthentication resumed the TLS session" grep -qF "$PAT_RESUMED" "$_crr_log.reauth"
+    check "the reauthentication was not a full handshake" sh -c "! grep -qF '$PAT_NOT_RESUMED' '$_crr_log.reauth'"
+    check "no server certificate in the resumed handshake" \
+        sh -c "! grep -qF '$PAT_SERVER_CERT_VERIFIED' '$_crr_log.reauth'"
 }
 
 section "35a. Control: EAP-TLS reauthentication -> usg-radius proxy -> FreeRADIUS with its session cache on (resumed)"
@@ -875,7 +886,7 @@ check "control: no server certificate in the resumed handshake" \
     sh -c "! grep -qF '$PAT_SERVER_CERT_VERIFIED' '$LOG.reauth'"
 
 # ---------------------------------------------------------------------------
-section "35b. EAP-TLS reauthentication, TLS 1.3 -> usg-radius home server (full handshake, RFC 9190 2.1.3)"
+section "35b. EAP-TLS reauthentication, TLS 1.3 -> usg-radius home server (resumed, RFC 9190 2.1.3)"
 LOG=$LOGDIR/eap-tls-reauth-usg-home.log
 eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 1 -t 20 >"$LOG" 2>&1
@@ -883,11 +894,12 @@ rc=$?
 summarize_eapol "$LOG"
 check_reauth_succeeded "$LOG" "$rc"
 check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
-check_full_reauth "$LOG"
+check "the server sent a NewSessionTicket" grep -qF "$PAT_TICKET" "$LOG"
+check_resumed_reauth "$LOG"
 check "peer ACKed the RFC 9190 commitment of the reauthentication" grep -qF "$PAT_COMMITMENT_ACK" "$LOG.reauth"
 
 # ---------------------------------------------------------------------------
-section "35c. EAP-TLS reauthentication, TLS 1.2 with session tickets on at the peer -> usg-radius home server (full handshake)"
+section "35c. EAP-TLS reauthentication, TLS 1.2 -> usg-radius home server (resumed by session ID)"
 LOG=$LOGDIR/eap-tls-reauth-tls12-usg-home.log
 eapol_test -c /etc/eapol_test/eap-tls-usg-reauth-tls12.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 1 -t 20 >"$LOG" 2>&1
@@ -895,10 +907,12 @@ rc=$?
 summarize_eapol "$LOG"
 check_reauth_succeeded "$LOG" "$rc"
 check "TLS 1.2 negotiated" grep -q 'Using TLS version TLSv1.2' "$LOG"
-check_full_reauth "$LOG"
+check "the server sent no NewSessionTicket (TLS 1.2 resumes by session ID)" \
+    sh -c "! grep -qF '$PAT_TICKET' '$LOG'"
+check_resumed_reauth "$LOG"
 
 # ---------------------------------------------------------------------------
-section "35d. EAP-TEAP reauthentication, TLS 1.3 -> usg-radius home server (full Phase 1 handshake, no ticket)"
+section "35d. EAP-TEAP reauthentication, TLS 1.3 -> usg-radius home server (the peer offers no session: full Phase 1 handshake)"
 LOG=$LOGDIR/eap-teap-reauth-usg-home.log
 eapol_test -c /etc/eapol_test/eap-teap-usg.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 1 -t 20 >"$LOG" 2>&1
@@ -909,6 +923,16 @@ check_full_reauth "$LOG"
 check "peer completed Phase 2 again" grep -q 'EAP-TEAP: Authentication completed successfully' "$LOG.reauth"
 
 # ---------------------------------------------------------------------------
+section "35e. EAP-TLS reauthentication, TLS 1.3 -> usg-radius with eap.tls_session_resumption = false (full handshake, no ticket)"
+LOG=$LOGDIR/eap-tls-reauth-off-usg-home.log
+eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME_TEAPCERT" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 1 -t 20 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_reauth_succeeded "$LOG" "$rc"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check_full_reauth "$LOG"
+check "the server sent no NewSessionTicket" sh -c "! grep -qF '$PAT_TICKET' '$LOG'"
 
 # ---------------------------------------------------------------------------
 section "result"

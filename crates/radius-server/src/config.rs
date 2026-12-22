@@ -1,6 +1,6 @@
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -763,6 +763,53 @@ pub struct EapConfig {
     /// rate limits.
     #[serde(default = "default_eap_max_sessions")]
     pub max_sessions: usize,
+    /// Let peers resume a TLS session (EAP-TLS over TLS 1.3 and 1.2, EAP-TEAP
+    /// Phase 1 over TLS 1.3) after its certificate, identity and age were
+    /// checked again (RFC 9190 §5.7, RFC 9427 §4). Default true. `false`: a
+    /// full handshake every time, and no session is stored or offered.
+    #[serde(default = "default_eap_tls_session_resumption")]
+    pub tls_session_resumption: bool,
+}
+
+impl EapConfig {
+    /// The keys of the `eap` block in the configuration `json` that this
+    /// version does not know and so ignores.
+    fn unknown_keys(&self, json: &str) -> Vec<String> {
+        #[derive(Deserialize)]
+        struct Block {
+            eap: BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        // Every field is serialized, so these are all the known keys.
+        let (Ok(block), Ok(serde_json::Value::Object(known))) = (
+            serde_json::from_str::<Block>(json),
+            serde_json::to_value(self),
+        ) else {
+            return Vec::new();
+        };
+        let keys = block.eap.into_keys();
+        keys.filter(|key| !known.contains_key(key)).collect()
+    }
+}
+
+/// Name `eap.tls_session_resumption` if it is why `json` was refused.
+/// [`ParseErrorInfo`] carries only a position.
+fn eap_resumption_type_error(json: &str) -> Option<ConfigError> {
+    #[derive(Deserialize)]
+    struct Block {
+        eap: Switch,
+    }
+    #[derive(Deserialize)]
+    struct Switch {
+        tls_session_resumption: serde_json::Value,
+    }
+    let block: Block = serde_json::from_str(json).ok()?;
+    (!block.eap.tls_session_resumption.is_boolean()).then(|| {
+        ConfigError::Invalid("eap.tls_session_resumption must be true or false".to_string())
+    })
+}
+
+fn default_eap_tls_session_resumption() -> bool {
+    true
 }
 
 fn default_eap_session_idle_timeout_secs() -> u64 {
@@ -1118,11 +1165,25 @@ impl Config {
     /// `accounting_database.connection.password`. Expansion runs before
     /// `validate()`, so an expanded `CHANGE_ME` value is still refused.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        Self::from_file_with_unknown_eap_keys(path).map(|(config, _)| config)
+    }
+
+    /// [`Self::from_file`], and the names of the keys in the `eap` block that
+    /// this version ignores, for the caller to warn about. They are text from
+    /// the file: escape them before logging.
+    pub fn from_file_with_unknown_eap_keys<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, Vec<String>), ConfigError> {
         // The file may hold literal secrets: read it into one wiped buffer,
         // sized from the file length (and wiped if it is not UTF-8, too).
         let mut contents = Zeroizing::new(String::new());
         fs::File::open(path)?.read_to_string(&mut contents)?;
-        let mut config: Config = serde_json::from_str(&contents)?;
+        let mut config: Config = serde_json::from_str(&contents)
+            .map_err(|e| eap_resumption_type_error(&contents).unwrap_or_else(|| e.into()))?;
+        let unknown_eap_keys = match &config.eap {
+            Some(eap) => eap.unknown_keys(&contents),
+            None => Vec::new(),
+        };
 
         // Expand environment variables in secrets
         config.secret = expand_env_vars(config.secret.expose())?.into();
@@ -1158,7 +1219,7 @@ impl Config {
         }
 
         config.validate()?;
-        Ok(config)
+        Ok((config, unknown_eap_keys))
     }
 
     /// Write this configuration to `path` only if no file exists there

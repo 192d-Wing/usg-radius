@@ -362,6 +362,8 @@ host_check "usg-home admitted a peer by its rfc822Name SAN (matched_by=rfc822_na
     identity_matched_by "$home_log" rfc822_name
 host_check "usg-home admitted a peer by its UPN otherName SAN (matched_by=upn, scenario 21)" \
     identity_matched_by "$home_log" upn
+host_check "usg-home logged two resumed EAP-TLS logins (scenarios 35b and 35c)" \
+    test "$(grep -F 'continue_eap_tls: success' <<<"$home_log" | grep -c 'resumed=true')" -eq 2
 host_check "control: usg-home still admits CN-only certificates (matched_by=subject_cn, scenario 4)" \
     identity_matched_by "$home_log" subject_cn
 for cert_only in 'someone-else@usg.test' 'usg san test device' 'usg upn test device' 'upnuser@USG.test'; do

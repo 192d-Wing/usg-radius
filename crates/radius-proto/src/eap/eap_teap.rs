@@ -47,7 +47,10 @@
 //! ```
 
 use super::EapError;
-use super::eap_tls::{EapTlsPacket, EapTlsServer, LengthFlagPolicy, TlsFlags};
+use super::eap_tls::{
+    AcceptedSession, EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, LengthFlagPolicy,
+    ResumptionScope, TlsFlags,
+};
 use super::peer_identity::{NoMatchReason, PeerIdentity, PeerIdentityError};
 use crate::auth::constant_time_eq;
 use std::sync::Arc;
@@ -1181,8 +1184,11 @@ impl EapTeapServer {
     /// # let config = Arc::new(ServerConfig::builder().with_no_client_auth().with_single_cert(vec![], rustls::pki_types::PrivateKeyDer::Pkcs8(vec![].into())).unwrap());
     /// let server = EapTeapServer::new(config);
     /// ```
+    ///
+    /// Phase 1 never resumes a session, whatever `config` says
+    /// ([`EapTlsServer::new`]); see [`Self::with_template`].
     pub fn new(config: Arc<rustls::ServerConfig>) -> Self {
-        Self::build(config, None)
+        Self::build(EapTlsServer::new(config), None)
     }
 
     /// Create new TEAP server with inner method handler
@@ -1191,19 +1197,50 @@ impl EapTeapServer {
     ///
     /// * `config` - rustls ServerConfig for TLS tunnel
     /// * `inner_method` - Inner authentication method handler
+    ///
+    /// Phase 1 never resumes a session, as with [`Self::new`].
     pub fn with_inner_method(
         config: Arc<rustls::ServerConfig>,
         inner_method: Box<dyn InnerMethodHandler>,
     ) -> Self {
-        Self::build(config, Some(inner_method))
+        Self::build(EapTlsServer::new(config), Some(inner_method))
     }
 
+    /// Create a TEAP server from an [`EapTlsConfigTemplate`], whose earlier
+    /// EAP-TEAP sessions Phase 1 may resume over TLS 1.3 (RFC 9930 §3.5, RFC
+    /// 9427 §4) once the template's verifier has accepted the stored client
+    /// certificate chain again. An EAP-TLS session is never resumed.
+    ///
+    /// Phase 2 always runs, also after a resumption (allowed by RFC 9427
+    /// §5.1): the inner credentials may have changed. This conversation's own
+    /// session can be resumed only after [`Self::commit_resumption`].
+    ///
+    /// `client_cert_required` is recorded as with
+    /// [`Self::set_client_cert_required`].
+    pub fn with_template(
+        template: &EapTlsConfigTemplate,
+        inner_method: Box<dyn InnerMethodHandler>,
+        client_cert_required: bool,
+    ) -> Self {
+        let sessions = template.conversation_sessions(ResumptionScope::EapTeap {
+            client_cert_required,
+        });
+        let tls_server = EapTlsServer::with_sessions(Arc::clone(template.base()), sessions);
+        let mut server = Self::build(tls_server, Some(inner_method));
+        server.set_client_cert_required(client_cert_required);
+        server
+    }
+
+    /// `tls_server` fragments outbound messages the TEAP way: RFC 9930 §3.3
+    /// (RFC 7170 §3.7) puts L on the first fragment of a fragmented message
+    /// and on no other message (EAP-TLS sends L on every first packet).
     fn build(
-        config: Arc<rustls::ServerConfig>,
+        mut tls_server: EapTlsServer,
         inner_method: Option<Box<dyn InnerMethodHandler>>,
     ) -> Self {
+        tls_server.set_length_flag_policy(LengthFlagPolicy::FragmentedOnly);
         Self {
-            tls_server: Self::new_tls_server(config),
+            tls_server,
             phase: TeapPhase::Phase1TlsHandshake,
             inner_method,
             crypto_binding: None,
@@ -1257,15 +1294,6 @@ impl EapTeapServer {
         }
         self.identity_type_received = true;
         Ok(())
-    }
-
-    /// The Phase 1 TLS server, fragmenting outbound messages the TEAP way:
-    /// RFC 9930 §3.3 (RFC 7170 §3.7) puts L on the first fragment of a fragmented message
-    /// and on no other message (EAP-TLS sends L on every first packet).
-    fn new_tls_server(config: Arc<rustls::ServerConfig>) -> EapTlsServer {
-        let mut tls_server = EapTlsServer::new(config);
-        tls_server.set_length_flag_policy(LengthFlagPolicy::FragmentedOnly);
-        tls_server
     }
 
     /// Initialize TLS connection (Phase 1)
@@ -1392,6 +1420,35 @@ impl EapTeapServer {
     /// an identity decision, which EAP-TEAP makes in Phase 2.
     pub fn take_fatal_alert(&mut self) -> Option<Vec<u8>> {
         self.tls_server.take_fatal_alert()
+    }
+
+    /// Whether Phase 1 resumed an earlier session (see
+    /// [`EapTlsServer::is_resumed`]).
+    pub fn is_resumed(&self) -> bool {
+        self.tls_server.is_resumed()
+    }
+
+    /// Why a session was not resumed or stored (see
+    /// [`EapTlsServer::resumption_refusal`]).
+    pub fn resumption_refusal(&self) -> Option<&'static str> {
+        self.tls_server.resumption_refusal()
+    }
+
+    /// Make the Phase 1 session resumable: [`EapTlsServer::commit_resumption`]
+    /// for EAP-TEAP. Does nothing unless [`Self::is_authenticated`]: RFC 9427
+    /// §3 forbids resuming a session whose inner authentication failed, and
+    /// rustls has sent the ticket before Phase 2.
+    pub fn commit_resumption(&self) {
+        if let Some(session) = self.take_accepted_session() {
+            session.commit();
+        }
+    }
+
+    /// The session [`Self::commit_resumption`] would store (see
+    /// [`EapTlsServer::take_accepted_session`]).
+    pub fn take_accepted_session(&self) -> Option<AcceptedSession> {
+        let inner_identity = self.authenticated_identity()?;
+        self.tls_server.accepted_session_for(Some(inner_identity))
     }
 
     /// Pop the next queued outbound fragment, as a TEAP packet with the
@@ -5285,5 +5342,47 @@ mod tests {
         assert!(!server.allow_anonymous_identity());
         server.set_allow_anonymous_identity(true);
         assert!(server.allow_anonymous_identity());
+    }
+
+    // ===== TLS session resumption =====
+
+    /// The peer holds a ticket from Phase 1 on, but the session is stored
+    /// only once the conversation has authenticated (RFC 9427 §3).
+    #[test]
+    fn teap_commit_requires_authentication() {
+        use super::super::tls_identity_verifier::tests as tls;
+
+        let pki = tls::pki();
+        let template = tls::template(&pki);
+        let user = tls::mailbox("inner");
+        let cert = tls::client_cert(&pki, "device", vec![tls::email_san(&user)]);
+        let config = tls::client_config(&pki, cert, &[&rustls::version::TLS13], &[]);
+        let inner = BasicPasswordAuthHandler::new(user, wrong_password());
+        let mut server = EapTeapServer::with_template(&template, Box::new(inner), true);
+        assert!(server.client_cert_required());
+        let mut client = tls::client(config);
+        tls::handshake(&mut server.tls_server, &mut client).unwrap();
+        assert_eq!(client.tls13_tickets_received(), 1);
+
+        server.commit_resumption();
+        assert_eq!(template.session_counts(), (0, 0), "Phase 2 has not run");
+
+        // The state a successful Phase 2 leaves behind.
+        let seed: Vec<u8> = (0..40).map(|_| rand::random()).collect();
+        server.crypto_binding = Some(CryptoBinding::new(TeapHash::Sha384, &seed, &zero_imsk()));
+        server.crypto_binding_verified = true;
+        server.sent_result = Some(TeapResult::Success);
+        server.peer_result = Some(TeapResult::Success);
+        server.commit_resumption();
+        assert_eq!(template.session_counts(), (0, 0), "no inner identity");
+        let password = wrong_password();
+        let name = tls::mailbox("inner");
+        let mut inner = BasicPasswordAuthHandler::new(name.clone(), password.clone());
+        inner
+            .process_inner_request(&password_response(name.as_bytes(), password.as_bytes()))
+            .unwrap();
+        server.inner_method = Some(Box::new(inner));
+        server.commit_resumption();
+        assert_eq!(template.session_counts(), (0, 1), "in the EAP-TEAP cache");
     }
 }

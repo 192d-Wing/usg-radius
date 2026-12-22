@@ -489,3 +489,131 @@ fn mgmt_policy_that_opens_up_without_identity_stops_the_start() {
         assert!(!log.contains("Starting management API on"), "{log}");
     }
 }
+
+/// An `eap` block that validates, for the certificate files in `dir`, with
+/// these extra keys.
+fn eap_config(dir: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
+    let mut eap = serde_json::json!({
+        "enable_tls": true,
+        "tls": {"cert_path": dir.join("s.crt"), "key_path": dir.join("s.key")},
+    });
+    let block = eap.as_object_mut().unwrap();
+    block.extend(extra.as_object().unwrap().clone());
+    serde_json::json!({
+        "secret": runtime_secret("eap"), "transport": "udp-insecure",
+        "listen_address": "127.0.0.1", "accounting_port": "disabled", "eap": eap,
+    })
+}
+
+/// `eap.tls_session_resumption`: on unless `false`, and `--validate` reports
+/// the value in effect. A misspelled key is named in a warning, escaped and
+/// without its value, and leaves the default.
+#[test]
+fn eap_session_resumption_is_reported_by_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let value = runtime_secret("unknown-value");
+    let misspelled = "tls_sesion_resumption\nforged";
+    for (extra, on, unknown) in [
+        (serde_json::json!({}), true, false),
+        (
+            serde_json::json!({"tls_session_resumption": true}),
+            true,
+            false,
+        ),
+        (
+            serde_json::json!({"tls_session_resumption": false}),
+            false,
+            false,
+        ),
+        (serde_json::json!({ misspelled: value }), true, true),
+    ] {
+        std::fs::write(&path, eap_config(dir.path(), extra).to_string()).unwrap();
+        let (config, keys) = Config::from_file_with_unknown_eap_keys(&path).unwrap();
+        assert_eq!(config.eap.unwrap().tls_session_resumption, on);
+        assert_eq!(!keys.is_empty(), unknown);
+
+        let out = run_args(&[path.as_os_str(), std::ffi::OsStr::new("--validate")]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = format!(
+            "EAP TLS session resumption: {}\n",
+            if on { "on" } else { "off" }
+        );
+        assert!(text.contains(&line));
+        let warning = r#"unknown key "tls_sesion_resumption\nforged" in the eap block"#;
+        assert_eq!(text.contains(warning), unknown);
+        assert_eq!(text.contains("unknown key"), unknown);
+        assert!(!text.contains(&value), "the value is not shown");
+    }
+}
+
+/// Anything but a boolean is refused; the error names the key and does not
+/// quote the value.
+#[test]
+fn eap_session_resumption_of_another_type_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let text = runtime_secret("not-a-bool");
+    for bad in [
+        serde_json::json!(text),
+        serde_json::json!("false"),
+        serde_json::json!(0),
+        serde_json::Value::Null,
+    ] {
+        let extra = serde_json::json!({ "tls_session_resumption": bad });
+        std::fs::write(&path, eap_config(dir.path(), extra).to_string()).unwrap();
+        for args in [vec![], vec![std::ffi::OsStr::new("--validate")]] {
+            let out = run_args(&[vec![path.as_os_str()], args].concat());
+            assert_eq!(out.status.code(), Some(1));
+            let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+            let all = String::from_utf8_lossy(&all);
+            assert!(all.contains("eap.tls_session_resumption must be true or false"));
+            assert!(!all.contains(&text), "the value is not shown");
+        }
+    }
+}
+
+/// The startup log has the value in effect, and the unknown keys. The server
+/// then stops because its port is taken.
+#[cfg(feature = "tls")]
+#[test]
+fn eap_session_resumption_is_logged_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["radius.test".to_string()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    std::fs::write(dir.path().join("s.crt"), cert.pem()).unwrap();
+    std::fs::write(dir.path().join("s.key"), key.serialize_pem()).unwrap();
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let path = dir.path().join("config.json");
+    for (extra, on, unknown) in [
+        (serde_json::json!({ "resumption": false }), true, true),
+        (
+            serde_json::json!({"tls_session_resumption": false}),
+            false,
+            false,
+        ),
+    ] {
+        let mut config = eap_config(dir.path(), extra);
+        config["listen_port"] = taken.local_addr().unwrap().port().into();
+        std::fs::write(&path, config.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+            .arg(&path)
+            .env("RUST_LOG", "info")
+            .env("HEALTH_PORT", "0")
+            .env("METRICS_PORT", "0")
+            .env("MGMT_PORT", "0")
+            .output()
+            .expect("run usg-radius");
+        assert_eq!(out.status.code(), Some(1));
+        let log = String::from_utf8_lossy(&out.stdout);
+        let line = format!(
+            "EAP TLS session resumption: {}\n",
+            if on { "on" } else { "off" }
+        );
+        assert!(log.contains(&line));
+        let warning = r#"unknown key "resumption" in the eap block is ignored"#;
+        assert_eq!(log.contains(warning), unknown);
+    }
+}
