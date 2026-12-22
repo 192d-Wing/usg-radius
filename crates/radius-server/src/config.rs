@@ -357,13 +357,11 @@ pub struct Config {
     #[serde(default, skip_serializing)]
     pub accounting_database_url: Option<crate::pg_transport::LegacyDbUrl>,
 
-    /// Accounting retention in days (`accounting_backend = "postgres"` only,
-    /// at least 1). Completed sessions and events older than this are
-    /// deleted at startup and then hourly. Refused with `file` and `memory`:
-    /// rotate an accounting file with an external tool (logrotate with
-    /// `copytruncate`). Example: 90
-    #[serde(default)]
-    pub accounting_retention_days: Option<u32>,
+    /// Removed: retention runs in PostgreSQL. Kept only so an old
+    /// configuration fails to load with a migration message; never
+    /// serialised.
+    #[serde(default, skip_serializing)]
+    pub accounting_retention_days: Option<serde_json::Value>,
 
     /// Strict RFC 2865 compliance mode (default: true)
     /// When enabled, enforces strict validation of attribute values and types.
@@ -1287,6 +1285,17 @@ impl Config {
                     .to_string(),
             ));
         }
+        // Refused for every accounting_backend, so an operator cannot believe
+        // records are still deleted by the server (NIST SP 800-53 AU-9/AU-11).
+        if self.accounting_retention_days.is_some() {
+            return Err(ConfigError::Invalid(
+                "accounting_retention_days is no longer supported: retention runs in PostgreSQL \
+                 (set retention_days in radius_accounting_settings as the owner role and \
+                 schedule SELECT * FROM radius_accounting_purge() as the retention role, for \
+                 example with pg_cron); see docs/docs/backends/POSTGRES_INTEGRATION.md"
+                    .to_string(),
+            ));
+        }
         if let Some(pg) = &self.postgres {
             pg.validate()
                 .map_err(|e| ConfigError::Invalid(e.to_string()))?;
@@ -1468,7 +1477,6 @@ impl Config {
     /// never values.
     fn validate_accounting_backend(&self) -> Result<(), ConfigError> {
         self.validate_accounting_blocks()?;
-        self.validate_accounting_retention()?;
         self.validate_accounting_log_path()
     }
 
@@ -1502,29 +1510,6 @@ impl Config {
                 "an accounting_database block is set but accounting_backend is \"{selected}\": \
                  set accounting_backend = \"postgres\" or remove the accounting_database block"
             )));
-        }
-        Ok(())
-    }
-
-    /// Retention (NIST SP 800-53 AU-11) is enforced only by the PostgreSQL
-    /// store's retention task; an accounting file is rotated externally.
-    fn validate_accounting_retention(&self) -> Result<(), ConfigError> {
-        let Some(days) = self.accounting_retention_days else {
-            return Ok(());
-        };
-        let selected = self.accounting_backend;
-        if selected != AccountingBackend::Postgres {
-            return Err(ConfigError::Invalid(format!(
-                "accounting_retention_days is enforced only with accounting_backend = \
-                 \"postgres\" (accounting_backend is \"{selected}\"): rotate an accounting \
-                 file with an external tool (for example logrotate with copytruncate) and \
-                 remove accounting_retention_days"
-            )));
-        }
-        if days == 0 {
-            return Err(ConfigError::Invalid(
-                "accounting_retention_days must be at least 1".to_string(),
-            ));
         }
         Ok(())
     }
@@ -1684,7 +1669,7 @@ impl Config {
             // directory (the deploy's initContainer makes it). PostgreSQL
             // needs a reachable server, a CA bundle and `${VAR}` password
             // expansion, so a generated example would no longer load as-is;
-            // see config.example.json. Retention applies to PostgreSQL only.
+            // see config.example.json.
             accounting_backend: AccountingBackend::File,
             accounting_log_path: Some("/var/log/radius/accounting/accounting.jsonl".to_string()),
             accounting_database: None,
@@ -2119,6 +2104,7 @@ mod tests {
             connection: cleartext_pg(password),
             max_connections: 10,
             acquire_timeout_secs: 30,
+            allow_privileged_role: false,
         };
 
         let cases: Vec<(Config, &str)> = vec![
@@ -2617,6 +2603,7 @@ mod tests {
             connection: conn.clone(),
             max_connections: 10,
             acquire_timeout_secs: 30,
+            allow_privileged_role: false,
         };
         let pg = crate::postgres_auth::PostgresConfig::default();
         let conn_schema = &schema["definitions"]["pgConnection"];
@@ -3433,6 +3420,7 @@ mod tests {
                 connection: cleartext_pg(&pw),
                 max_connections: 10,
                 acquire_timeout_secs: 30,
+                allow_privileged_role: false,
             }),
             ..Config::default()
         };
@@ -3479,6 +3467,7 @@ mod tests {
                 connection: cleartext_pg(&format!("${{{acct_var}}}")),
                 max_connections: 10,
                 acquire_timeout_secs: 30,
+                allow_privileged_role: false,
             }),
             ..Config::default()
         };
@@ -3564,6 +3553,7 @@ mod tests {
                     connection: conn,
                     max_connections: 10,
                     acquire_timeout_secs: 30,
+                    allow_privileged_role: false,
                 }),
                 ..Config::default()
             };
@@ -3592,6 +3582,7 @@ mod tests {
                 connection: tls,
                 max_connections: 10,
                 acquire_timeout_secs: 30,
+                allow_privileged_role: false,
             }),
             ..Config::default()
         };
@@ -4568,6 +4559,7 @@ mod tests {
                         connection: cleartext_pg(&reference),
                         max_connections: 10,
                         acquire_timeout_secs: 30,
+                        allow_privileged_role: false,
                     }),
                     ..Config::default()
                 },
@@ -4749,6 +4741,7 @@ mod tests {
                 connection: cleartext_pg(&pg_sentinel()),
                 max_connections: 4,
                 acquire_timeout_secs: 3,
+                allow_privileged_role: false,
             }),
             ..Config::default()
         }
@@ -4850,45 +4843,54 @@ mod tests {
         }
     }
 
+    /// The removed key is refused with the migration message whatever the
+    /// backend and value; the value is not echoed.
     #[test]
-    fn accounting_retention_requires_postgres() {
-        for (backend, path) in [
-            (AccountingBackend::Memory, None),
-            (AccountingBackend::File, Some(ACCT_FILE)),
+    fn accounting_retention_days_is_refused_for_every_backend() {
+        let days = 7_654_321;
+        for (backend, path, database) in [
+            (AccountingBackend::Memory, None, false),
+            (AccountingBackend::File, Some(ACCT_FILE), false),
+            (AccountingBackend::Postgres, None, true),
         ] {
-            let mut config = acct_config(backend, path, false);
-            config.accounting_retention_days = Some(30);
+            let mut config = acct_config(backend, path, database);
+            config.accounting_retention_days = Some(serde_json::json!(days));
             let msg = acct_refusal(&config);
-            assert!(
-                msg.contains("accounting_retention_days"),
-                "unexpected refusal text"
-            );
-            assert!(msg.contains("logrotate"), "unexpected refusal text");
-            assert!(
-                msg.contains(&format!("\"{backend}\"")),
-                "unexpected refusal text"
-            );
+            for want in [
+                "accounting_retention_days is no longer supported",
+                "radius_accounting_purge()",
+                "POSTGRES_INTEGRATION.md",
+            ] {
+                assert!(msg.contains(want), "unexpected refusal text");
+            }
+            assert!(!msg.contains(&days.to_string()), "the value is echoed");
+            // Never written back out by `to_file`.
+            let out = serde_json::to_value(&config).unwrap();
+            assert!(out.get("accounting_retention_days").is_none());
+        }
+        // A value of another type reaches the same message; null is unset.
+        for (value, refused) in [("\"90\"", true), ("0", true), ("null", false)] {
+            let json = format!(r#"{{"secret":"s","accounting_retention_days":{value}}}"#);
+            let parsed: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.accounting_retention_days.is_some(), refused);
         }
     }
 
     #[test]
-    fn accounting_retention_zero_is_refused() {
-        let mut config = acct_config(AccountingBackend::Postgres, None, true);
-        config.accounting_retention_days = Some(0);
-        let msg = acct_refusal(&config);
-        assert!(
-            msg.contains("accounting_retention_days must be at least 1"),
-            "unexpected refusal text"
-        );
-    }
-
-    #[test]
-    fn accounting_retention_with_postgres_is_accepted() {
-        let mut config = acct_config(AccountingBackend::Postgres, None, true);
-        config.accounting_retention_days = Some(1);
-        assert!(config.validate().is_ok());
-        config.accounting_retention_days = Some(365);
-        assert!(config.validate().is_ok());
+    fn allow_privileged_role_defaults_to_false_and_round_trips() {
+        let config = acct_config(AccountingBackend::Postgres, None, true);
+        let mut json = serde_json::to_value(config.accounting_database).unwrap();
+        let key = "allow_privileged_role";
+        json.as_object_mut().unwrap().remove(key);
+        let parse = |json: &serde_json::Value| -> crate::pg_transport::AccountingDatabaseConfig {
+            serde_json::from_value(json.clone()).unwrap()
+        };
+        assert!(!parse(&json).allow_privileged_role);
+        json[key] = true.into();
+        let on = parse(&json);
+        assert!(on.allow_privileged_role);
+        let out = serde_json::to_value(&on).unwrap();
+        assert_eq!(out[key], true);
     }
 
     #[test]
@@ -4930,17 +4932,14 @@ mod tests {
     #[test]
     fn accounting_errors_never_echo_secrets() {
         let sentinel = pg_sentinel();
-        let mut retention_memory = acct_config(AccountingBackend::Memory, None, false);
-        retention_memory.accounting_retention_days = Some(7);
-        let mut retention_zero = acct_config(AccountingBackend::Postgres, None, true);
-        retention_zero.accounting_retention_days = Some(0);
+        let mut retention = acct_config(AccountingBackend::Postgres, None, true);
+        retention.accounting_retention_days = Some(serde_json::json!(7));
         let cases = [
             acct_config(AccountingBackend::Postgres, None, false),
             acct_config(AccountingBackend::Postgres, Some(ACCT_FILE), true),
             acct_config(AccountingBackend::Memory, None, true),
             acct_config(AccountingBackend::File, Some(ACCT_FILE), true),
-            retention_memory,
-            retention_zero,
+            retention,
         ];
         for config in &cases {
             let msg = acct_refusal(config);
@@ -4970,8 +4969,8 @@ mod tests {
         }
     }
 
-    /// `config.schema.json` mirrors the serde enum and its default, and
-    /// refuses a zero retention.
+    /// `config.schema.json` mirrors the serde enum and its default, no longer
+    /// has the removed retention key, and documents the opt-out as off.
     #[test]
     fn schema_matches_accounting_backend() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.schema.json");
@@ -4994,6 +4993,9 @@ mod tests {
             props["accounting_backend"]["default"],
             serde_json::to_value(AccountingBackend::default()).unwrap()
         );
-        assert_eq!(props["accounting_retention_days"]["minimum"], 1);
+        assert!(props.get("accounting_retention_days").is_none());
+        let opt_out = &props["accounting_database"]["properties"]["allow_privileged_role"];
+        assert_eq!(opt_out["type"], "boolean");
+        assert_eq!(opt_out["default"], false);
     }
 }

@@ -1,5 +1,5 @@
 {
-  "_comment": "usg-radius with auth_backend postgres (scenarios 26, 28b): PAP and CHAP from the nas container are verified against PHC pbkdf2-sha512 strings (i=210000) in the users table of the PostgreSQL 18 server (tests/interop/postgres), reached through the TLS bridge (TLS 1.3, ML-KEM-1024, TLS_AES_256_GCM_SHA384, SCRAM-SHA-256, certificate verified against pg-ca.crt and SAN pg.interop.test). attributes_query adds Filter-Id pg-users. socket_dir /run/usg-radius is a 0700 tmpfs owned by nobody, the user it runs as. Scenarios 28c and 29: accounting_backend postgres stores every Accounting-Request as role radius_acct (its own schema, migrated at startup) through a second pool on the same bridge, and answers only after the transaction committed (RFC 2866 2); accounting_retention_days 1 runs the retention task at startup.",
+  "_comment": "usg-radius with auth_backend postgres (scenarios 26, 28b): PAP and CHAP from the nas container are verified against PHC pbkdf2-sha512 strings (i=210000) in the users table of the PostgreSQL 18 server (tests/interop/postgres), reached through the TLS bridge (TLS 1.3, ML-KEM-1024, TLS_AES_256_GCM_SHA384, SCRAM-SHA-256, certificate verified against pg-ca.crt and SAN pg.interop.test). attributes_query adds Filter-Id pg-users. socket_dir /run/usg-radius is a 0700 tmpfs owned by nobody, the user it runs as. Scenarios 28c and 29: accounting_backend postgres stores every Accounting-Request as role radius_acct (append-only: the schema belongs to radius_acct_owner, tests/interop/postgres/init.sh) through a second pool on the same bridge, and answers only after the transaction committed (RFC 2866 2).",
   "listen_address": "0.0.0.0",
   "listen_port": 1812,
   "accounting_port": 1813,
@@ -14,7 +14,6 @@
   ],
   "auth_backend": "postgres",
   "accounting_backend": "postgres",
-  "accounting_retention_days": 1,
   "accounting_database": {
     "connection": {
       "host": "pg.interop.test",

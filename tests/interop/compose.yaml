@@ -26,8 +26,10 @@
 #   (accounting_backend file, /var/log/radius/accounting/accounting.jsonl).
 #   usg-ldap-classic 10.77.0.35 --[must fail at startup]--> ldap-classic 10.77.0.54:1636 (classical groups)
 #   usg-pg-classic   10.77.0.36 --[must fail at startup]--> postgres-classic 10.77.0.51:5432
+#   usg-pg-acct-priv   10.77.0.37 --[must fail at startup: role in the owner role]--> postgres 10.77.0.50:5432
+#   usg-pg-acct-optout 10.77.0.38 --[same role, allow_privileged_role: starts with a warning]--> postgres
 #
-# Fixed host numbers (.10 .20 .30-.36 .40 .50-.54): the servers' client lists and the
+# Fixed host numbers (.10 .20 .30-.38 .40 .50-.54): the servers' client lists and the
 # proxy's home-server entry are plain IPs, which keeps the configs free of DNS
 # and of compose internals. The 10.77.0 prefix is the default only: run.sh
 # gives every run its own project name, /24 (INTEROP_NET), test PKI
@@ -170,6 +172,8 @@ services:
         ipv4_address: ${INTEROP_NET:-10.77.0}.50
     volumes:
       - ${INTEROP_CERTS:-./certs}:/certs:ro
+      # The shipped accounting migrations and grants, which init.sh applies.
+      - ../../crates/radius-server/migrations/accounting:/migrations/accounting:ro
     environment: &pg-env
       POSTGRES_DB: radius
       POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD:-}
@@ -198,6 +202,7 @@ services:
         ipv4_address: ${INTEROP_NET:-10.77.0}.51
     volumes:
       - ${INTEROP_CERTS:-./certs}:/certs:ro
+      - ../../crates/radius-server/migrations/accounting:/migrations/accounting:ro
     environment: *pg-env
     healthcheck: *pg-health
     depends_on:
@@ -372,4 +377,45 @@ services:
       - ${INTEROP_CERTS:-./certs}:/certs:ro
     environment:
       PG_RADIUS_PASSWORD: ${PG_RADIUS_PASSWORD:-}
+    profiles: ["test"]
+
+  # Scenario 29ad: accounting_backend postgres as radius_acct_priv, a member of
+  # the role that owns the accounting schema. Run once by run.sh (compose run
+  # --no-deps); must exit non-zero (NIST SP 800-53 AU-9).
+  usg-pg-acct-priv:
+    image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
+    command: ["/etc/radius/acct-priv.json"]
+    user: "65534:65534"
+    networks:
+      radius:
+        ipv4_address: ${INTEROP_NET:-10.77.0}.37
+    extra_hosts:
+      - "pg.interop.test:${INTEROP_NET:-10.77.0}.50"
+    tmpfs:
+      - /run/usg-radius:mode=0700,uid=65534,gid=65534
+    volumes:
+      - ${INTEROP_CONF:-.}/usg-radius/acct-priv.json:/etc/radius/acct-priv.json:ro
+      - ${INTEROP_CERTS:-./certs}:/certs:ro
+    environment:
+      PG_ACCT_PASSWORD: ${PG_ACCT_PASSWORD:-}
+    profiles: ["test"]
+
+  # Scenario 29ae: the same role with allow_privileged_role; must start, with a
+  # warning. Started and stopped by run.sh.
+  usg-pg-acct-optout:
+    image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
+    command: ["/etc/radius/acct-optout.json"]
+    user: "65534:65534"
+    networks:
+      radius:
+        ipv4_address: ${INTEROP_NET:-10.77.0}.38
+    extra_hosts:
+      - "pg.interop.test:${INTEROP_NET:-10.77.0}.50"
+    tmpfs:
+      - /run/usg-radius:mode=0700,uid=65534,gid=65534
+    volumes:
+      - ${INTEROP_CONF:-.}/usg-radius/acct-optout.json:/etc/radius/acct-optout.json:ro
+      - ${INTEROP_CERTS:-./certs}:/certs:ro
+    environment:
+      PG_ACCT_PASSWORD: ${PG_ACCT_PASSWORD:-}
     profiles: ["test"]

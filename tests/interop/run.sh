@@ -594,14 +594,16 @@ pg_backend_log_checks() { # 26e/26f, server side
         has_line "fewer than 210000 PBKDF2 iterations" "$home_log"
 }
 
-startup_refusal_check() { # <service> <secret variable>: run once; must exit non-zero, cleanly
-    local service=$1 secret=$2 out rc
+STARTUP_OUTPUT= # the last startup_refusal_check's output, for further checks
+startup_refusal_check() { # <service> <secret variable> [message]: run once; must exit non-zero, cleanly
+    local service=$1 secret=$2 message=${3:-$MSG_BACKEND_NOT_STARTED} out rc
     if out=$(compose run --rm --no-deps "$service" 2>&1); then rc=0; else rc=$?; fi
     out=$(strip_ansi <<<"$out")
-    printf '%s\n' "$out" | grep -F "$MSG_BACKEND_NOT_STARTED" | sed 's/^/    /' || true
+    STARTUP_OUTPUT=$out
+    printf '%s\n' "$out" | grep -F "$message" | sed 's/^/    /' || true
     backend_check "$service exited non-zero at startup (rc=$rc)" test "$rc" -ne 0
-    backend_check "$service named the backend failure ($MSG_BACKEND_NOT_STARTED)" \
-        has_line "$MSG_BACKEND_NOT_STARTED" "$out"
+    backend_check "$service named the backend failure ($message)" \
+        has_line "$message" "$out"
     backend_check "$service's output holds no password" lacks_secret "$secret" "$out"
 }
 
@@ -637,8 +639,18 @@ ACCT_LOG_PATH=/var/log/radius/accounting/accounting.jsonl
 # The not-stored error line, up to the RFC citation (whose section sign is
 # left out so the match does not depend on the locale).
 MSG_NOT_STORED='accounting record not stored; no Accounting-Response'
-MSG_RETENTION_OK='accounting retention: deleted'
-MSG_RETENTION_FAILED='accounting retention failed'
+# The startup check of the accounting role (NIST SP 800-53 AU-9).
+ACCT_SETTINGS=radius_acct.radius_accounting_settings
+ACCT_PURGE='radius_acct.radius_accounting_purge()'
+ACCT_WRITER=radius_acct
+ACCT_OWNER=radius_acct_owner
+ACCT_RETENTION=radius_acct_retention
+ACCT_AGED_SESSION=acct-aged-1
+MSG_ACCT_NOT_STARTED='Accounting backend could not be started'
+MSG_ACCT_STARTED='Accounting backend: postgres'
+MSG_APPEND_ONLY_OK='accounting store is append-only for the accounting_database role'
+MSG_PRIVILEGED_OPT_OUT='accounting_database.allow_privileged_role is set'
+PAT_DENIED='permission denied for table'
 METRIC_NOT_STORED=radius_accounting_records_not_stored_total
 METRICS_PORT=3812 # main.rs default: listen_port 1812 + 2000
 FORGED_JSON='{"event":"forged"}'
@@ -712,10 +724,103 @@ acct_pg_log_checks() { # 29h, 29i, 29o
         pg_authorized_tls13 "$lines" radius_acct
     backend_check "usg-home-pg's log holds no accounting database password (29i)" \
         lacks_secret PG_ACCT_PASSWORD "$home_log"
-    backend_check "usg-home-pg ran accounting retention at startup ($MSG_RETENTION_OK, 29o)" \
-        has_line "$MSG_RETENTION_OK" "$home_log"
-    backend_check "usg-home-pg logged no failed retention run (29o)" \
-        not_in_text "$MSG_RETENTION_FAILED" "$home_log"
+    backend_check "usg-home-pg checked its database role at startup ($MSG_APPEND_ONLY_OK, 29o)" \
+        has_line "$MSG_APPEND_ONLY_OK" "$home_log"
+    backend_check "usg-home-pg runs without the opt-out (no '$MSG_PRIVILEGED_OPT_OUT' warning, 29o)" \
+        not_in_text "$MSG_PRIVILEGED_OPT_OUT" "$home_log"
+}
+
+expect_refused() { # <description> <role> <sql> <error substring>: PASS if PostgreSQL refuses it to that role
+    local desc=$1 out rc
+    if out=$(acct_sql "SET ROLE $2; $3" 2>&1); then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 ]] && has_line "$4" "$out"; then echo "PASS  $desc"; else
+        echo "FAIL  $desc" >&2
+        echo "      expected a refusal with: $4" >&2
+        echo "      got (rc=$rc): $out" >&2
+        exit 1
+    fi
+}
+# The closed row of $ACCT_PG_SESSION (29e) and its events (29f), on one line.
+ACCT_CLOSED_ROW="is_active || '|' || username || '|' || input_octets || '|' || output_octets || '|' || session_time || '|' || terminate_cause"
+ACCT_CLOSED_WANT='false|acct-user|4294968296|2000|30|1'
+
+acct_append_only_checks() { # 29r-29ab: PostgreSQL enforces AU-9 on the shipped schema and grants
+    echo "== checking the accounting records are append-only for $ACCT_WRITER (scenario 29)"
+    expect_refused "$ACCT_WRITER may not DELETE events (29r)" "$ACCT_WRITER" \
+        "DELETE FROM $ACCT_EVENTS" "$PAT_DENIED radius_accounting_events"
+    expect_refused "$ACCT_WRITER may not TRUNCATE events (29s)" "$ACCT_WRITER" \
+        "TRUNCATE $ACCT_EVENTS" "$PAT_DENIED radius_accounting_events"
+    expect_refused "$ACCT_WRITER may not UPDATE events (29t)" "$ACCT_WRITER" \
+        "UPDATE $ACCT_EVENTS SET username = 'x'" "$PAT_DENIED radius_accounting_events"
+    expect_refused "$ACCT_WRITER may not DELETE sessions (29u)" "$ACCT_WRITER" \
+        "DELETE FROM $ACCT_SESSIONS" "$PAT_DENIED radius_sessions"
+    expect_refused "$ACCT_WRITER may not TRUNCATE sessions (29v)" "$ACCT_WRITER" \
+        "TRUNCATE $ACCT_SESSIONS" "$PAT_DENIED radius_sessions"
+    expect_refused "$ACCT_WRITER may not UPDATE the closed session $ACCT_PG_SESSION (trigger, 29w)" "$ACCT_WRITER" \
+        "UPDATE $ACCT_SESSIONS SET input_octets = 0 WHERE session_id = '$ACCT_PG_SESSION'" \
+        "closed session record is append-only"
+    expect_rows "$ACCT_PG_SESSION's closed row and three events are unchanged after 29r-29w (29x)" \
+        "$ACCT_CLOSED_WANT#start,interim_update,stop" \
+        "SELECT (SELECT $ACCT_CLOSED_ROW FROM $ACCT_SESSIONS WHERE session_id = '$ACCT_PG_SESSION') || '#' ||
+                (SELECT string_agg(event_type, ',' ORDER BY id) FROM $ACCT_EVENTS
+                  WHERE session_id = '$ACCT_PG_SESSION' AND username = 'acct-user')"
+    expect_refused "$ACCT_WRITER may not run the purge (29y)" "$ACCT_WRITER" \
+        "SELECT * FROM $ACCT_PURGE" "permission denied for function radius_accounting_purge"
+    expect_refused "$ACCT_RETENTION may not DELETE events itself (29z)" "$ACCT_RETENTION" \
+        "DELETE FROM $ACCT_EVENTS" "$PAT_DENIED radius_accounting_events"
+    acct_age_fixture
+    expect_rows "$ACCT_RETENTION's purge deletes the one aged closed session and the one aged event (29aa)" \
+        "1|1" "SET ROLE $ACCT_RETENTION; SELECT * FROM $ACCT_PURGE"
+    expect_rows "after the purge: the aged records are gone, every record of today is kept (29ab)" \
+        "$ACCT_PG_SESSION,$ACCT_PG_RETX_SESSION,$ACCT_PG_NUL_SESSION#$ACCT_PG_SESSION:3,$ACCT_PG_RETX_SESSION:1,$ACCT_PG_NUL_SESSION:1" \
+        "SELECT (SELECT string_agg(session_id, ',' ORDER BY session_id) FROM $ACCT_SESSIONS) || '#' ||
+                (SELECT string_agg(session_id || ':' || n, ',' ORDER BY session_id)
+                   FROM (SELECT session_id, count(*) AS n FROM $ACCT_EVENTS GROUP BY session_id) e)"
+}
+acct_age_fixture() { # a closed session and an event 3 days old, and a 1-day retention period
+    # The guard trigger sets closed_at itself, so it is off inside this one
+    # transaction (psql -c with several statements), which only the owner or a
+    # superuser can do.
+    acct_sql "ALTER TABLE $ACCT_SESSIONS DISABLE TRIGGER radius_sessions_append_only;
+              INSERT INTO $ACCT_SESSIONS (session_id, username, nas_ip, start_time, last_update, is_active, closed_at)
+              VALUES ('$ACCT_AGED_SESSION', 'acct-aged', '$ACCT_FRAMED_IP', 0, 0, false, now() - interval '3 days');
+              ALTER TABLE $ACCT_SESSIONS ENABLE ALWAYS TRIGGER radius_sessions_append_only;
+              INSERT INTO $ACCT_EVENTS (timestamp, event_type, session_id, nas_ip)
+              VALUES (extract(epoch FROM now())::bigint - 3 * 86400, 'stop', '$ACCT_AGED_SESSION', '$ACCT_FRAMED_IP')"
+    acct_sql "SET ROLE $ACCT_OWNER; UPDATE $ACCT_SETTINGS SET retention_days = 1"
+}
+
+acct_privilege_startup_checks() { # 29ad, 29ae: a role that could erase records stops the start
+    echo "== starting servers whose accounting role belongs to $ACCT_OWNER (scenario 29)"
+    startup_refusal_check usg-pg-acct-priv PG_ACCT_PASSWORD "$MSG_ACCT_NOT_STARTED"
+    backend_check "usg-pg-acct-priv named the ownership and the opt-out key (29ad)" \
+        names_owner_and_opt_out "$STARTUP_OUTPUT"
+
+    local service=usg-pg-acct-optout log='' i=0
+    SERVICES+=("$service") # its log is kept if a check fails
+    compose up -d --no-deps "$service"
+    until has_line "$MSG_ACCT_STARTED" "$log" || [[ $i -ge 60 ]]; do
+        i=$((i + 1)); sleep 1
+        log=$(service_log "$service")
+    done
+    backend_check "$service started with allow_privileged_role ($MSG_ACCT_STARTED, 29ae)" \
+        has_line "$MSG_ACCT_STARTED" "$log"
+    backend_check "$service warned that the role is not append-only (29ae)" \
+        warned_opt_out "$log"
+    backend_check "$service's log holds no accounting database password (29ae)" \
+        lacks_secret PG_ACCT_PASSWORD "$log"
+    compose stop --timeout 5 "$service"
+}
+names_owner_and_opt_out() { # <output>: the refusal line has both
+    local line
+    line=$(grep -F "$MSG_ACCT_NOT_STARTED" <<<"$1") || return 1
+    has_line "is a member of the owner of radius_sessions" "$line" \
+        && has_line "accounting_database.allow_privileged_role" "$line"
+}
+warned_opt_out() { # <log>: a WARN line with the opt-out message
+    local lines
+    lines=$(grep -F "$MSG_PRIVILEGED_OPT_OUT" <<<"$1") || return 1
+    has_line WARN "$lines"
 }
 
 file_events_in_order() { # <file>: the session's events are start, interim update, stop
@@ -800,6 +905,10 @@ acct_refused_checks() { # 29j-29n
     expect_rows "after the CHECK is dropped: one active session and one start event for $ACCT_FAIL_USER (29n)" \
         "1|1" "SELECT (SELECT count(*) FROM $ACCT_SESSIONS WHERE username = '$ACCT_FAIL_USER' AND is_active)
                 || '|' || (SELECT count(*) FROM $ACCT_EVENTS WHERE username = '$ACCT_FAIL_USER')"
+    expect_rows "a Start reusing $ACCT_PG_SESSION added an active row and left the closed one unchanged (29ac)" \
+        "$ACCT_CLOSED_WANT,true" \
+        "SELECT string_agg(CASE WHEN is_active THEN 'true' ELSE $ACCT_CLOSED_ROW END, ',' ORDER BY id)
+           FROM $ACCT_SESSIONS WHERE session_id = '$ACCT_PG_SESSION'"
 }
 
 backend_checks() {
@@ -809,8 +918,10 @@ backend_checks() {
     pg_backend_log_checks
     acct_pg_db_checks
     acct_pg_log_checks
+    acct_append_only_checks
     acct_file_checks
     acct_refused_checks
+    acct_privilege_startup_checks
     classic_refusal_checks
     echo "== stopping ldap and postgres (scenario 28)"
     compose stop --timeout 5 ldap postgres

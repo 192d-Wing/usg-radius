@@ -512,15 +512,6 @@ async fn main() {
     );
     let accounting = Arc::clone(&built_accounting.handler);
 
-    // NIST SP 800-53 AU-11: delete PostgreSQL accounting data older than
-    // `accounting_retention_days`, at startup and then hourly.
-    if let (Some(pg), Some(days)) = (
-        built_accounting.postgres.clone(),
-        config.accounting_retention_days,
-    ) {
-        radius_server::accounting::retention::spawn(pg, days);
-    }
-
     // Reap sessions that never received a Stop (and went silent past the timeout)
     // so the live-session view doesn't accumulate stale entries.
     {

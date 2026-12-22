@@ -95,7 +95,7 @@ rc=$?
 check "P5 probe exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "P5 accounting pool negotiated ML-KEM-1024 / TLS_AES_256_GCM_SHA384 / TLS 1.3" \
     grep -q 'acct_negotiated version=Some(TLSv1_3) suite=Some(TLS13_AES_256_GCM_SHA384) group=Some(MLKEM1024)' "$LOG"
-check "P5 migrate + active-session query succeeded (acct_ok=true)" has "$LOG" "acct_ok=true"
+check "P5 role check (append-only) + active-session query succeeded (acct_ok=true)" has "$LOG" "acct_ok=true"
 
 # ---------------------------------------------------------------------------
 # Negative cases: each must fail closed at pool construction (exit 2) with the

@@ -321,6 +321,7 @@ async fn accounting_connect_refuses_missing_ca() {
         },
         max_connections: 2,
         acquire_timeout_secs: 2,
+        allow_privileged_role: false,
     };
     match PostgresAccountingHandler::connect(&config).await {
         Err(e @ radius_server::PgConnectError::Config(_)) => {
