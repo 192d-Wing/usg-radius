@@ -25,7 +25,7 @@ This module provides CRL (Certificate Revocation List) support according to RFC 
 - ✅ **OCSP Request Building**: ASN.1 DER encoding with manual construction
 - ✅ **HTTP POST Queries**: RFC 6960-compliant OCSP responder communication
 - ✅ **Response Parsing**: Full BasicOCSPResponse parsing
-- ✅ **Nonce Support**: RFC 8954 replay protection
+- ✅ **Nonce Support**: RFC 9654 (was RFC 8954), a new nonce for each request; an answer without it is accepted but not cached
 - ✅ **Response Caching**: TTL-based caching with automatic expiry
 - ✅ **Multiple Check Modes**: OcspOnly, CrlOnly, PreferOcsp, Both
 
@@ -34,6 +34,8 @@ This module provides CRL (Certificate Revocation List) support according to RFC 
 - ✅ **Fail-Open/Fail-Closed**: Configurable error handling policies
 - ✅ **rustls Integration**: Custom ClientCertVerifier implementation
 - ✅ **Thread-Safe**: Concurrent access via DashMap and Arc
+- ✅ **Shared Requests**: Checks that need the same CRL or OCSP response at the same time send one request; each decides about its own certificate
+- ✅ **Bounded Waiting**: The server can set a `NetworkGate`, which admits (`admit`) and runs (`block`) the checks that send a request or wait for one (`NetworkPurpose`); without it there is no limit. A refused check rejects, also under fail-open
 
 ## Quick Start
 

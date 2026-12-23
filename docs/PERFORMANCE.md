@@ -300,21 +300,26 @@ Based on internal testing and RFC recommendations:
 
 *(unreleased)*
 
-- Only the EAP conversation, RadSec handshake or home-server link that needs the
-  answer waits. Other logins go on. On one RadSec connection requests run one
+- Only EAP conversations, RadSec handshakes and home-server links that need the
+  answer wait. Other logins go on. On one RadSec connection requests run one
   after another, so there a waiting login delays the later requests too.
 - Each request may take up to `fetch_timeout_secs`, from connect to the end of
   the body. A check that needs several requests (OCSP, then CRLs, for each
   certificate of the chain) can take the sum.
-- At most 32 requests wait per `revocation` block, with no queue. Further checks
-  are rejected, also with `on_error: fail_open`. By arithmetic, not measured: at
+- Checks that need the same CRL, or an OCSP answer about the same certificate, at
+  the same time share one request. A check that waits for another's request can
+  wait 5 s longer than `fetch_timeout_secs`, counted from the start of that
+  request.
+- Per `revocation` block at most 32 checks send a request and 64 wait for one,
+  and one certificate has at most 8 of these places. Further checks are
+  rejected, also with `on_error: fail_open`. By arithmetic, not measured: at
   250 ms per request that is about 128 uncached requests per second, and at 5 s
   about 6.
 - Up to 32 CRL downloads can be in memory per `revocation` block, each up to
   `crl.max_size_bytes` (default 10 MiB).
-- Identical CRL downloads are not shared. After a restart, more than 32 logins at
-  once that need the same CRL lead to rejects, even when the CRL server is
-  healthy. Static CRLs avoid this.
+- After a restart, more than 65 logins at once that need the same CRL, or OCSP
+  requests for more than 32 different certificates at once, lead to rejects, even
+  when the server that answers is healthy. Static CRLs avoid this.
 - A lower timeout frees places sooner. But a CRL that needs longer is skipped:
   with `fail_open` a revoked certificate can then be accepted, and with
   `fail_closed` the login is rejected.

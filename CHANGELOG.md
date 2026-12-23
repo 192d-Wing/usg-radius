@@ -199,7 +199,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A CRL — static file or Distribution Point alike — is now used only if its
   issuer Name equals the issuing CA's subject, the CA's keyUsage (when present)
   asserts cRLSign, `TBSCertList.signature` equals `signatureAlgorithm`, and the
-  signature verifies with the CA's public key. An unsigned, wrongly signed or
+  signature verifies with the CA's public key. cRLSign is tested on the issuer
+  certificate of each check, also when the CRL was already verified for another
+  one. If a peer sends a CA certificate without cRLSign, no CRL is usable for
+  that check and `on_error` applies, so with `fail_open` a revoked certificate
+  can be accepted. An unsigned, wrongly signed or
   tampered CRL is unusable and the `on_error` policy applies (rejected under the
   default `fail_closed`); it is never read as "not revoked". Delta CRLs, CRLs
   with an Issuing Distribution Point and CRLs with unrecognized critical
@@ -682,10 +686,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   login (CWE-400).** With `revocation` configured, one certificate check that waited
   for the network held up every EAP-TLS and EAP-TEAP conversation, and those
   waiting could occupy all async workers, so the server stopped answering.
-  Now only the EAP conversation, RadSec handshake or home-server link that
-  needs the answer waits. A server that sent its answer a few bytes at a time could hold
+  Now only the EAP conversations, RadSec handshakes and home-server links that
+  need the answer wait. A server that sent its answer a few bytes at a time could hold
   a check almost without limit; the fetch timeout now covers the whole
-  request. See *Changed* for the new limit and for the timeout keys. Known
+  request. See *Changed* for the new limits and for the timeout keys. Known
   limit: requests on one RadSec connection still run one after another, so a
   slow check delays the later ones on that connection.
 - **The RADIUS authorization policy no longer accepts a user when it cannot tell
@@ -705,6 +709,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Logins that need the same CRL share one download.** When several checks
+  need the same CRL, or an OCSP answer about the same certificate, at the same
+  time, one sends the request and the others wait for it. After a restart, up to
+  65 logins at once can use one CRL download. Each login is still judged by its
+  own certificate. If the request fails, it fails for all that waited, and
+  `on_error` decides for each; the next login tries again. A wait ends at the
+  latest `fetch_timeout_secs` plus 5 seconds after the request started. If the
+  request has not ended by then, those that waited are rejected, also with
+  `on_error: "fail_open"`.
 - **Policy condition `present`.** `{ "type": "present", "attribute":
   "NAS-Port-Type" }` is true if the request carries the attribute, whatever its
   value. Use it for a NAS that does not send an attribute. The UI's policy editor
@@ -1170,16 +1183,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A CRL that needs longer is not used: with `on_error: "fail_closed"` the
   certificates that depend on it are rejected, and with `"fail_open"` they are
   accepted, revoked ones included.
-- **At most 32 CRL and OCSP requests wait at once per verifier.** `eap.tls`,
-  `eap.teap_tls`, the RadSec listener and each RadSec home server have one
-  verifier each. While 32 wait, a further check that needs the network is
-  refused in every mode, also with `on_error: "fail_open"`, and a
-  sampled warning `revocation check refused` is logged. Static CRLs and cached
-  answers are not affected.
-- **Library API: revocation.** `RevocationError` has the new variant
-  `CheckLimitReached`, so exhaustive matches need updating. The new trait
-  `NetworkGate`, set with `RevocationCheckingVerifier::with_network_gate`, lets
-  a server decide where and whether the network requests run.
+- **The number of certificate checks that wait for the network is limited.**
+  `eap.tls`, `eap.teap_tls`, the RadSec listener and each RadSec home server
+  have one verifier each. Per verifier, 32 checks can send a CRL or OCSP request
+  and 64 more can wait for the request of another check. One certificate has at
+  most 8 of these places. The numbers are fixed. A check that finds no place is
+  refused in every mode, also with `on_error: "fail_open"`, and a sampled
+  warning `revocation check refused` is logged; its field `limit` is `requests`,
+  `waiting` or `certificate`. Static CRLs and cached answers are not affected.
+  **Before upgrading**, if you use `crl.fetch` (on by default) or OCSP:
+  - Over UDP, keep `max_concurrent_connections` above 96. If `eap.teap_tls` has
+    its own `revocation` block, raise it above 192; the default is 100.
+  - Check whether devices or NASes share one certificate. Only 8 of them can
+    wait at the same time. Give each its own certificate.
+  - If more than 65 logins can need the same CRL at once, or more than 32
+    different certificates an OCSP answer, use static CRLs. The rest of such a
+    burst is rejected.
+
+  Known limit: somebody with a copy of a client certificate can use up its 8
+  places, and its owner is then rejected while the CRL server or OCSP responder
+  is slow and the answer is not cached. Answers of an OCSP responder that does
+  not return the nonce are never cached. Nobody is admitted this way.
+- **Library API: revocation.** `RevocationError` has the new variants
+  `CheckLimitReached`, `SharedRequestFailed` and `SharedRequestAbandoned`, so
+  exhaustive matches need updating. The new trait `NetworkGate`, set with
+  `RevocationCheckingVerifier::with_network_gate`, lets a server limit and place
+  the checks that use the network: `admit` gives or refuses a place for a
+  `NetworkPurpose` (`Request` or `Wait`), and `block` runs the blocking work.
 - **Unknown configuration keys are refused (breaking).** A misspelled key used
   to be ignored, so the restriction it was meant to set was silently missing: a
   misspelled `condition` on an `Allow` in the access policy granted access

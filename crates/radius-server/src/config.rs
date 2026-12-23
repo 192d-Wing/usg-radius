@@ -872,9 +872,11 @@ pub struct EapTlsConfig {
 /// its `fetch_timeout_secs`, so the waits add up; prefer static CRL files (or
 /// short timeouts) where the RADIUS client's own timeout is tight.
 ///
-/// At most 32 requests wait at once per verifier. A check that needs a
-/// further one is refused and the peer rejected, also with
-/// `on_error: fail_open`.
+/// Checks that need the same CRL or OCSP response at the same time share one
+/// request, and its failure. Per verifier, at most 32 requests are open at
+/// once and at most 64 further checks wait for one of them; one client
+/// certificate takes at most 8 of these places. A check that finds no place is
+/// refused and the peer rejected, also with `on_error: fail_open`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevocationConfig {
     /// Which sources to consult. Default `crl_only`.
@@ -883,8 +885,9 @@ pub struct RevocationConfig {
     /// What to do when the status cannot be determined (CRL/OCSP unreachable,
     /// stale, unparseable, or no source covers the certificate). Default
     /// `fail_closed`: reject the client. Whatever this is set to, a positive
-    /// "revoked" answer rejects, and so does a check refused because 32
-    /// requests of the verifier are already waiting.
+    /// "revoked" answer rejects, and so does a check that is refused because
+    /// too many are waiting already, or that waited for a request of another
+    /// check which did not end in time.
     #[serde(default)]
     pub on_error: RevocationFailurePolicy,
     /// CRL settings (used by `crl_only`, `prefer_ocsp` and `both`).
