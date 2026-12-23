@@ -2086,6 +2086,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **CI runs the tests of the UI's BFF.** The new job `UI BFF` checks the
+  format, runs clippy and runs the `ui/bff` tests with default and all
+  features. Before, CI only audited its dependencies.
 - Known-answer vector for both legs of the proxy
   (`crates/radius-server/testdata/proxy-hop.txt`), and interop scenarios 31 to
   33: two NASes with the same Identifier at once over UDP and RadSec, and a
