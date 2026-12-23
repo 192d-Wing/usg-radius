@@ -867,9 +867,14 @@ pub struct EapTlsConfig {
 /// under `eap.tls.revocation`, RadSec NAS clients under `radsec.revocation`).
 ///
 /// Revocation is checked at TLS handshake time, after the certificate chain
-/// has been validated against the CA bundle. Fetches block the handshake for
-/// at most the configured timeout; prefer static CRL files (or short timeouts)
-/// where the RADIUS client's own timeout is tight.
+/// has been validated against the CA bundle. The handshake waits for every CRL
+/// and OCSP request its chain needs, one after another. Each may take up to
+/// its `fetch_timeout_secs`, so the waits add up; prefer static CRL files (or
+/// short timeouts) where the RADIUS client's own timeout is tight.
+///
+/// At most 32 requests wait at once per verifier. A check that needs a
+/// further one is refused and the peer rejected, also with
+/// `on_error: fail_open`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevocationConfig {
     /// Which sources to consult. Default `crl_only`.
@@ -877,8 +882,9 @@ pub struct RevocationConfig {
     pub mode: RevocationMode,
     /// What to do when the status cannot be determined (CRL/OCSP unreachable,
     /// stale, unparseable, or no source covers the certificate). Default
-    /// `fail_closed`: reject the client. A positive "revoked" answer always
-    /// rejects, whatever this is set to.
+    /// `fail_closed`: reject the client. Whatever this is set to, a positive
+    /// "revoked" answer rejects, and so does a check refused because 32
+    /// requests of the verifier are already waiting.
     #[serde(default)]
     pub on_error: RevocationFailurePolicy,
     /// CRL settings (used by `crl_only`, `prefer_ocsp` and `both`).
@@ -937,7 +943,8 @@ pub enum RevocationFailurePolicy {
     #[default]
     FailClosed,
     /// Accept the client and log a warning. Availability over security; only
-    /// for environments that accept the exposure.
+    /// for environments that accept the exposure. Does not apply to a check
+    /// refused because too many requests are waiting: that client is rejected.
     FailOpen,
 }
 
@@ -953,7 +960,11 @@ pub struct CrlSettings {
     /// when no current static CRL covers its issuer. Default true.
     #[serde(default = "default_true")]
     pub fetch: bool,
-    /// HTTP timeout per fetch, seconds. Default 5.
+    /// Time limit of one CRL fetch, seconds, from connecting to the end of the
+    /// body. Default 5. It must be long enough to download the largest CRL
+    /// completely: a slower download gives no status, so `on_error` decides,
+    /// and `fail_open` then accepts even a certificate that CRL revokes. The
+    /// fetches (and OCSP queries) of one check add up.
     #[serde(default = "default_revocation_timeout_secs")]
     pub fetch_timeout_secs: u64,
     /// How long a fetched CRL is reused, seconds (also bounded by its
@@ -984,7 +995,9 @@ impl Default for CrlSettings {
 /// OCSP fetch and cache settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OcspSettings {
-    /// HTTP timeout per responder query, seconds. Default 5.
+    /// Time limit of one responder query, seconds, from connecting to the end
+    /// of the body. Default 5. A slower response gives no status by OCSP. The
+    /// queries (and CRL fetches) of one check add up.
     #[serde(default = "default_revocation_timeout_secs")]
     pub fetch_timeout_secs: u64,
     /// Upper bound on how long a response is reused, seconds (also bounded by

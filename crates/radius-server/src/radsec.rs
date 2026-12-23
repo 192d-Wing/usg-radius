@@ -532,6 +532,15 @@ struct Pending {
 /// is written back within `limits.write_timeout`. Returns an error, which
 /// closes the connection, when a request cannot be admitted or the response
 /// cannot be written in time.
+///
+/// TODO(gap): requests of one connection run one after another, so an EAP
+/// request that waits for a slow OCSP responder or CRL server delays every
+/// later request and CoA of the same connection (other connections are not
+/// affected). That includes the replies to Status-Server watchdogs (RFC 6613
+/// §2.6), without which a NAS may take the connection for dead and close it.
+/// A closed connection is noticed only after the running request, although a
+/// server should then stop processing it (RFC 6613 §2.6.1). Running them concurrently needs an in-flight limit and new
+/// rules for back-pressure, the RFC 6613 §2.6.1 close and `CachePurge`.
 async fn dispatch_inbound(
     frame: &[u8],
     peer: SocketAddr,
@@ -1237,6 +1246,97 @@ mod tests {
             let _ = serve_with(listener, acceptor, server_config, reg, limits).await;
         });
         (addr, registry, paths)
+    }
+
+    /// While the certificate check of one NAS hangs, on a server with one
+    /// async worker, another NAS connects and gets an answer; the first one
+    /// gets its answer once the check ends.
+    ///
+    /// The NASes run on a runtime of their own, so that a blocked server
+    /// cannot stop the clock of their time limits.
+    #[test]
+    fn slow_nas_certificate_check_delays_no_other_connection() {
+        use crate::test_pki::{GatedVerifier, OpenOnDrop, PROMPT};
+
+        let slow_nas = gen_chain();
+        let other_nas = gen_chain();
+        let mut client_cas = RootCertStore::empty();
+        client_cas.add(slow_nas.ca_der.clone()).unwrap();
+        client_cas.add(other_nas.ca_der.clone()).unwrap();
+        // Both trust the CA of the server's certificate.
+        let other_nas = TestChain {
+            ca_der: slow_nas.ca_der.clone(),
+            ..other_nas
+        };
+
+        let provider = usg_fips_tls::provider::fips_provider_arc();
+        let webpki = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_cas),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let verifier = GatedVerifier::new(webpki, slow_nas.client_cert_der.clone());
+        let paths = slow_nas.write_to_tempdir();
+        let tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier.clone())
+            .with_single_cert(
+                crate::tls_certs::load_cert_chain(&paths.server_cert).unwrap(),
+                crate::tls_certs::load_private_key(&paths.server_key)
+                    .unwrap()
+                    .clone_key(),
+            )
+            .unwrap();
+
+        let runtime = |workers| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (server, clients) = (runtime(1), runtime(2));
+        let _gate = OpenOnDrop(Arc::clone(&verifier));
+        let listener = server
+            .block_on(TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        server.spawn(serve_with(
+            listener,
+            TlsAcceptor::from(Arc::new(tls_config)),
+            lenient_server_config(&[]),
+            NasRegistry::new(),
+            // The held handshake must not end by its own time limit.
+            limits(|l| l.handshake_timeout = 3 * PROMPT),
+        ));
+
+        // The reply's code and Identifier. In TLS 1.3 the client finishes its
+        // handshake before the server has checked its certificate.
+        let ask = |nas: TestChain, id: u8| {
+            clients.spawn(async move {
+                let mut tls = connect(&nas, addr).await.unwrap();
+                send_status(&mut tls, id).await;
+                let reply = read_frame(&mut tls, 2 * PROMPT).await?;
+                Some((reply[0], reply[1]))
+            })
+        };
+        let slow = ask(slow_nas, 1);
+        verifier.wait_started(1, PROMPT);
+
+        let other = ask(other_nas, 2);
+        let answered = clients.block_on(async { tokio::time::timeout(PROMPT, other).await });
+        assert_eq!(
+            answered.expect("answered during the check").unwrap(),
+            Some((2, 2)),
+            "the other NAS gets its Access-Accept"
+        );
+        assert!(!slow.is_finished(), "the check is still held");
+
+        verifier.open(false);
+        assert_eq!(clients.block_on(slow).unwrap(), Some((2, 1)));
+        assert_eq!(verifier.started(), 1);
     }
 
     async fn connect(

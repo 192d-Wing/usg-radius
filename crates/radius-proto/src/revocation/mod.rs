@@ -320,7 +320,7 @@ pub use config::{CrlConfig, FallbackBehavior, OcspConfig, RevocationCheckMode, R
 pub use error::RevocationError;
 
 #[cfg(feature = "revocation")]
-pub use verifier::RevocationCheckingVerifier;
+pub use verifier::{NetworkGate, RevocationCheckingVerifier};
 
 /// Module version for tracking implementation progress
 pub const VERSION: &str = "0.12.0 (CRL + OCSP, integrated into radius-server)";

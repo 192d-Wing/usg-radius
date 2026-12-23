@@ -678,6 +678,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate and the first `X-Auth-Request-Groups` header, so a `Deny` on a
   later one did not apply. The UI's BFF also forwarded only the first groups
   header, so upgrade the UI image too.
+- **A slow or dead OCSP responder or CRL server no longer delays every EAP
+  login (CWE-400).** With `revocation` configured, one certificate check that waited
+  for the network held up every EAP-TLS and EAP-TEAP conversation, and those
+  waiting could occupy all async workers, so the server stopped answering.
+  Now only the EAP conversation, RadSec handshake or home-server link that
+  needs the answer waits. A server that sent its answer a few bytes at a time could hold
+  a check almost without limit; the fetch timeout now covers the whole
+  request. See *Changed* for the new limit and for the timeout keys. Known
+  limit: requests on one RadSec connection still run one after another, so a
+  slow check delays the later ones on that connection.
 
 ### Added
 
@@ -1106,6 +1116,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `listen_address` and `listen_port`.
 - **`log_level` in `examples/configs/docker.json` is `info`.** It was
   `${LOG_LEVEL:-info}`, but `log_level` does not expand variables.
+- **A panic in a certificate check no longer blocks all later EAP logins.**
+  It left a lock unusable, so EAP failed until the server was restarted. Now
+  only the conversation it happened in ends.
+- **An EAP conversation that is evicted during its certificate check ends in
+  Access-Reject.** It could still be accepted after the server had dropped it
+  because it was idle or the session store was full.
+- **A late OCSP "good" no longer replaces a newer cached answer.** When two
+  checks of one certificate overlapped, a slow "good" could overwrite the
+  "revoked" that arrived first, and the certificate was accepted until the
+  cache entry expired.
 
 ### Changed
 
@@ -1114,6 +1134,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a failed login, and always for EAP-TEAP over TLS 1.2. With `revocation` set,
   a resumption costs a revocation check, which can be a network request. The
   server sends one TLS 1.3 ticket instead of two.
+- **`fetch_timeout_secs` covers the whole CRL or OCSP download.** The keys
+  `crl.fetch_timeout_secs` and `ocsp.fetch_timeout_secs` (default 5) used to
+  limit each read, so a large CRL could take longer. **Before upgrading**,
+  check that your largest CRL downloads within the value, and raise it if not.
+  A CRL that needs longer is not used: with `on_error: "fail_closed"` the
+  certificates that depend on it are rejected, and with `"fail_open"` they are
+  accepted, revoked ones included.
+- **At most 32 CRL and OCSP requests wait at once per verifier.** `eap.tls`,
+  `eap.teap_tls`, the RadSec listener and each RadSec home server have one
+  verifier each. While 32 wait, a further check that needs the network is
+  refused in every mode, also with `on_error: "fail_open"`, and a
+  sampled warning `revocation check refused` is logged. Static CRLs and cached
+  answers are not affected.
+- **Library API: revocation.** `RevocationError` has the new variant
+  `CheckLimitReached`, so exhaustive matches need updating. The new trait
+  `NetworkGate`, set with `RevocationCheckingVerifier::with_network_gate`, lets
+  a server decide where and whether the network requests run.
 - **Unknown configuration keys are refused (breaking).** A misspelled key used
   to be ignored, so the restriction it was meant to set was silently missing: a
   misspelled `condition` on an `Allow` in the access policy granted access

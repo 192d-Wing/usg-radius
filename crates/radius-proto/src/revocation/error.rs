@@ -30,6 +30,13 @@ pub enum RevocationError {
     #[error("certification path building budget exceeded: {0}")]
     PathBudgetExceeded(String),
 
+    /// The check needed a network request and the server's
+    /// `NetworkGate` refused to run it (too many are waiting already).
+    /// Peers can cause this state, so it rejects regardless of the fail
+    /// policy and is never answered from another source.
+    #[error("too many revocation checks are waiting for the network")]
+    CheckLimitReached,
+
     /// A CRL is older (lower crlNumber) than one already accepted for the
     /// same issuer (RFC 5280 §5.2.3)
     #[error("stale CRL: {0}")]
@@ -94,6 +101,7 @@ impl RevocationError {
             Self::CertificateRevoked(_) => "CertificateRevoked",
             Self::InvalidSignature(_) => "InvalidSignature",
             Self::PathBudgetExceeded(_) => "PathBudgetExceeded",
+            Self::CheckLimitReached => "CheckLimitReached",
             Self::StaleCrl(_) => "StaleCrl",
             Self::CrlExpired(_) => "CrlExpired",
             Self::CrlNotYetValid(_) => "CrlNotYetValid",

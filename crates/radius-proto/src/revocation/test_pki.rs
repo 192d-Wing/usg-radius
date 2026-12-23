@@ -90,10 +90,21 @@ impl Ca {
 
     /// End-entity certificate with the given serial.
     pub fn leaf(&self, cn: &str, serial: &[u8]) -> Vec<u8> {
+        self.leaf_with(cn, serial, |_| {})
+    }
+
+    /// [`Ca::leaf`] with a final adjustment of the parameters.
+    pub fn leaf_with(
+        &self,
+        cn: &str,
+        serial: &[u8],
+        adjust: impl FnOnce(&mut CertificateParams),
+    ) -> Vec<u8> {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.serial_number = Some(SerialNumber::from(serial.to_vec()));
         params.distinguished_name.push(DnType::CommonName, cn);
+        adjust(&mut params);
         params
             .signed_by(&key, &self.issuer())
             .unwrap()
@@ -454,4 +465,48 @@ impl<'a> OcspResponseSpec<'a> {
 pub(crate) fn subject_of(cert_der: &[u8]) -> Vec<u8> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert_der).unwrap();
     cert.subject().as_raw().to_vec()
+}
+
+/// Longest wait for something that should happen soon. Generous: it is
+/// reached only when the property under test is broken.
+pub(crate) const PROMPT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The URL of an HTTP server that answers one request with a body it sends
+/// one byte at a time, far too slowly to finish within [`PROMPT`]. It stops
+/// when the client goes away.
+pub(crate) fn trickling_server() -> String {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The head must be read: unread data would reset the connection.
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\n\
+                  Content-Length: 100000\r\n\r\n",
+            )
+            .unwrap();
+        // Well within the client's limit of 1 s for a single read.
+        while stream.write_all(&[0x30]).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    url
+}
+
+/// Run `request` on a thread of its own; its result, or a failure if it does
+/// not end within [`PROMPT`].
+pub(crate) fn ends_promptly<T: Send + 'static>(request: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(request()));
+    rx.recv_timeout(PROMPT)
+        .expect("the request ends at its deadline")
 }

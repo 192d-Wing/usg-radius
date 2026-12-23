@@ -70,6 +70,8 @@ pub mod proxy;
 pub mod radsec;
 pub mod radsec_frame;
 pub mod ratelimit;
+#[cfg(all(feature = "tls", any(test, feature = "revocation")))]
+mod revocation_gate;
 pub mod server;
 #[cfg(feature = "tls")]
 pub mod server_verifier;
