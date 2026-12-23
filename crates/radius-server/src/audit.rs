@@ -48,7 +48,8 @@ pub enum AuditEventType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentitySource {
-    /// Common Name of the verified client certificate.
+    /// Common Name of the verified client certificate; several are joined with
+    /// `, `.
     ClientCertificateCn,
     /// SHA-256 fingerprint of a verified client certificate without a Common
     /// Name.
@@ -91,8 +92,8 @@ pub struct AuditEntry {
     /// UI's BFF) forwarded; policy evaluation used it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forwarded_user: Option<String>,
-    /// User that an unauthenticated caller claimed; policy evaluation ignored
-    /// it and anyone can have typed it
+    /// User that the request claimed and policy evaluation ignored: anyone can
+    /// have typed it, or there were several (joined with `, `)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unverified_user: Option<String>,
     /// Client IP address

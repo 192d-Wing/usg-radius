@@ -109,6 +109,39 @@ exists only in the container, it prints a warning that the file `was not
 checked` and the exit status does not change. `POLICY_FILE` is checked only if
 it is set in the environment of the `--validate` command.
 
+### Checks on the two policy files
+
+*(unreleased, breaking)* Startup and `--validate` also refuse a policy with a
+condition that can never match, because a deny or reject rule with it would
+have no effect.
+
+- **Management access policy**: unknown condition keys, actions and resources,
+  and values or operators that do not fit the key. See
+  [Statements that are refused](../security/mgmt-api-auth.md#statements-that-are-refused).
+- **Authorization policy**: a condition on an attribute that the server does not
+  read, and an `in_cidr` value that is not an address or range. The attributes
+  are `User-Name`, `NAS-IP-Address`, `NAS-IPv6-Address`, `NAS-Identifier`,
+  `NAS-Port-Type`, `Called-Station-Id`, `Calling-Station-Id`, `Service-Type`,
+  `Framed-Protocol`, `EAP-Type` and `Filter-Id`, in any case.
+  `PUT /api/v1/policy` answers `400` to such a policy and keeps the current one.
+  `POST /api/v1/policy/dry-run` does not check it.
+
+Know these limits of the authorization policy:
+
+- **Do not rely on a reject rule for an attribute that the NAS may leave out.**
+  If the attribute is missing, only `not_equals` matches (and a `not` around
+  another operator), so a rule such as "reject if `Called-Station-Id` equals
+  `guest`" is skipped. If the NAS repeats an attribute, only the first one is
+  read. Prefer rules that accept known values, with a reject profile as
+  `default_profile`.
+- **With an empty `policy_sets` the policy is not applied**, and
+  `default_profile` is ignored even if it rejects. To reject everything, add a
+  policy set without rules and leave `default_profile` out, or point it to a
+  reject profile.
+- A reply value that cannot be encoded, such as `Session-Timeout` = `1h`, is
+  accepted when the policy is loaded. The Access-Accept is then sent without
+  that attribute.
+
 ## Server Settings
 
 ### listen_address

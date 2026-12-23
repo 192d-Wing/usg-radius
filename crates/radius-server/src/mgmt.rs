@@ -11,7 +11,9 @@
 //! prominent warning is logged at startup.
 
 #[cfg(feature = "observability")]
-use crate::access::{AccessContext, AccessPolicy, SOURCE_IP};
+use crate::access::{AccessContext, AccessPolicy};
+#[cfg(feature = "observability")]
+use crate::access_rules::{ContextSources, ROUTES, SOURCE_IP};
 #[cfg(feature = "observability")]
 use crate::accounting::AccountingHandler;
 #[cfg(feature = "observability")]
@@ -79,18 +81,17 @@ pub struct MgmtSecurity {
 /// kept and an error returned — a bad edit can never disable authorization or
 /// fail open. Safe to call from a signal handler task (e.g. SIGHUP).
 ///
-/// With `identity_available` false (see [`crate::config::MgmtConfig::identity_available`])
-/// a policy that would grant more without an identity is refused too
-/// ([`AccessPolicy::validate_without_identity`]).
+/// `sources` is what this listener can tell the policy about a caller (see
+/// [`crate::config::MgmtConfig::context_sources`]).
 #[cfg(feature = "observability")]
 pub fn reload_access_policy(
     cell: &SharedAccessPolicy,
     path: &str,
-    identity_available: bool,
+    sources: ContextSources,
 ) -> Result<(), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let parsed = AccessPolicy::from_json(&raw, identity_available)
-        .map_err(|e| format!("refused {path}: {e}"))?;
+    let parsed =
+        AccessPolicy::from_json(&raw, sources).map_err(|e| format!("refused {path}: {e}"))?;
     *cell
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(parsed);
@@ -101,8 +102,13 @@ pub fn reload_access_policy(
 #[cfg(feature = "observability")]
 #[derive(Clone, Debug, Default)]
 pub struct CertIdentity {
-    pub common_name: Option<String>,
-    pub org_unit: Option<String>,
+    /// Every CN of the subject, in order. Empty if one of them cannot be read:
+    /// a `Deny` on it would not apply, so the policy gets no CN at all.
+    pub common_names: Vec<String>,
+    /// Every OU of the subject, by the same rule.
+    pub org_units: Vec<String>,
+    /// DNS names, email addresses, URIs and IP addresses, by the same rule.
+    /// Other types, such as a UPN, are left out.
     pub sans: Vec<String>,
     /// Lowercase hex SHA-256 of the DER certificate.
     pub fingerprint_sha256: String,
@@ -367,36 +373,22 @@ async fn policy_dry_run(Json(body): Json<DryRunRequest>) -> Json<Decision> {
 /// Unknown routes return `None`, which the middleware treats as deny.
 #[cfg(feature = "observability")]
 fn route_action(method: &Method, path: &str) -> Option<(&'static str, &'static str)> {
-    use Method as M;
-    match (method, path) {
-        (&M::GET, "/api/v1/status") => Some(("radius:GetStatus", "arn:usgradius:mgmt:::status")),
-        (&M::GET, "/api/v1/clients") => {
-            Some(("radius:ListClients", "arn:usgradius:mgmt:::clients"))
-        }
-        (&M::GET, "/api/v1/users") => Some(("radius:ListUsers", "arn:usgradius:mgmt:::users")),
-        (&M::GET, "/api/v1/sessions") => {
-            Some(("radius:ListSessions", "arn:usgradius:mgmt:::sessions"))
-        }
-        (&M::GET, "/api/v1/dictionary") => {
-            Some(("radius:GetDictionary", "arn:usgradius:mgmt:::dictionary"))
-        }
-        (&M::GET, "/api/v1/policy") => Some(("radius:GetPolicy", "arn:usgradius:mgmt:::policy")),
-        (&M::PUT, "/api/v1/policy") => Some(("radius:PutPolicy", "arn:usgradius:mgmt:::policy")),
-        (&M::POST, "/api/v1/policy/dry-run") => {
-            Some(("radius:SimulatePolicy", "arn:usgradius:mgmt:::policy"))
-        }
-        (&M::POST, "/api/v1/coa") => Some(("radius:SendCoA", "arn:usgradius:mgmt:::coa")),
-        _ => None,
-    }
+    ROUTES
+        .iter()
+        .find(|r| r.method == method.as_str() && r.path == path)
+        .map(|r| (r.action, r.resource))
 }
 
-/// Read a single header value as an owned String.
+/// The value of a header that occurs once and is visible ASCII. Several
+/// values are ambiguous, so they are no value.
 #[cfg(feature = "observability")]
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+fn single_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok().map(str::to_string)
 }
 
 /// Upper bound, in bytes, on one identity value in the audit record,
@@ -442,11 +434,41 @@ impl<'a> Caller<'a> {
         }
     }
 
-    /// A forwarded identity header, if it is trusted.
+    /// A forwarded identity header, if it is trusted and unambiguous.
     fn forwarded(&self, name: &str) -> Option<String> {
         self.forwarded_trusted
-            .then(|| header_str(self.headers, name))
+            .then(|| single_header(self.headers, name))
             .flatten()
+    }
+
+    /// The groups in all trusted groups headers. `None` if one of them is not
+    /// visible ASCII: the list would be incomplete, and a `Deny` on a group
+    /// that is missing from it would not apply.
+    fn forwarded_groups(&self) -> Option<Vec<String>> {
+        if !self.forwarded_trusted {
+            return None;
+        }
+        let lists: Vec<&str> = self
+            .headers
+            .get_all(FORWARDED_GROUPS)
+            .iter()
+            .map(|v| v.to_str().ok())
+            .collect::<Option<_>>()?;
+        let groups = lists.iter().flat_map(|list| list.split(','));
+        Some(groups.map(|group| group.trim().to_string()).collect())
+    }
+
+    /// Every readable name in the user headers, for the record of a caller
+    /// whose user policy evaluation did not see.
+    fn claimed_users(&self) -> Option<String> {
+        let names: Vec<&str> = self
+            .headers
+            .get_all(FORWARDED_USER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
     }
 
     /// The identity to record for this caller.
@@ -457,23 +479,31 @@ impl<'a> Caller<'a> {
             principal: "unknown".to_string(),
             source: IdentitySource::None,
             forwarded_user: None,
-            unverified_user: None,
+            unverified_user: if trusted.is_none() {
+                self.claimed_users()
+            } else {
+                None
+            },
         };
         if let Some(cert) = self.cert {
-            (attribution.principal, attribution.source) =
-                match cert.common_name.as_ref().filter(|v| named(v)) {
-                    Some(cn) => (cn.clone(), IdentitySource::ClientCertificateCn),
-                    None => (
-                        cert.fingerprint_sha256.clone(),
-                        IdentitySource::ClientCertificateFingerprint,
-                    ),
-                };
+            let names: Vec<String> = cert
+                .common_names
+                .iter()
+                .filter(|v| named(v))
+                .cloned()
+                .collect();
+            (attribution.principal, attribution.source) = if names.is_empty() {
+                (
+                    cert.fingerprint_sha256.clone(),
+                    IdentitySource::ClientCertificateFingerprint,
+                )
+            } else {
+                (names.join(", "), IdentitySource::ClientCertificateCn)
+            };
             attribution.forwarded_user = trusted;
         } else if let Some(user) = trusted {
             attribution.principal = user;
             attribution.source = IdentitySource::ForwardedHeader;
-        } else if !self.forwarded_trusted {
-            attribution.unverified_user = header_str(self.headers, FORWARDED_USER).filter(named);
         }
         attribution
     }
@@ -487,7 +517,8 @@ struct Attribution {
     source: IdentitySource,
     /// User forwarded over a verified client certificate.
     forwarded_user: Option<String>,
-    /// User claimed in a header that policy evaluation ignored.
+    /// User claimed in a header that policy evaluation ignored: an untrusted
+    /// one, or several, of which it cannot tell the right one.
     unverified_user: Option<String>,
 }
 
@@ -500,6 +531,8 @@ fn quoted_user(user: &Option<String>) -> Option<tracing::field::DebugValue<LogEs
 
 #[cfg(feature = "observability")]
 const FORWARDED_USER: &str = "x-auth-request-user";
+#[cfg(feature = "observability")]
+const FORWARDED_GROUPS: &str = "x-auth-request-groups";
 
 /// Build the ABAC [`AccessContext`] for a request from the merged principal: the
 /// verified mTLS client cert (if any) and the oauth2-proxy identity headers
@@ -520,8 +553,8 @@ fn build_access_context(
 
     let caller = Caller::new(conn, headers, trust_forwarded_identity);
     if let Some(c) = caller.cert {
-        ctx.set("tls:ClientCN", c.common_name.clone())
-            .set("tls:ClientOU", c.org_unit.clone())
+        ctx.set_multi("tls:ClientCN", c.common_names.iter().cloned())
+            .set_multi("tls:ClientOU", c.org_units.iter().cloned())
             .set("tls:Fingerprint", Some(c.fingerprint_sha256.clone()))
             .set_multi("tls:ClientSAN", c.sans.iter().cloned());
     }
@@ -530,16 +563,11 @@ fn build_access_context(
     }
 
     ctx.set("identity:User", caller.forwarded(FORWARDED_USER))
-        .set("identity:Email", caller.forwarded("x-auth-request-email"));
-    if let Some(groups) = caller.forwarded("x-auth-request-groups") {
-        ctx.set_multi(
+        .set("identity:Email", caller.forwarded("x-auth-request-email"))
+        .set_multi(
             "identity:Group",
-            groups
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            caller.forwarded_groups().unwrap_or_default(),
         );
-    }
     ctx
 }
 
@@ -619,8 +647,11 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
 /// IAM-style authorization middleware is mounted ahead of the handlers.
 ///
 /// Only [`start_mgmt_server`] tells the router who the TCP peer is. Served any
-/// other way, no request has a `request:SourceIp`: an `Allow` with a condition on
-/// it then never applies and a `Deny` with one always does.
+/// other way, no request has a `request:SourceIp` or a `tls:*` key, and a
+/// condition on an absent key counts against the caller (see
+/// [`AccessPolicy::evaluate`]). Nor does this function check the policy: call
+/// [`AccessPolicy::validate`] on it first, and on any policy written into the
+/// [`SharedAccessPolicy`] later.
 #[cfg(feature = "observability")]
 pub fn create_mgmt_server(
     config: Arc<Config>,
@@ -800,9 +831,9 @@ fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'s
         .then_some(
             "the management access policy has identity:* conditions, but the X-Auth-Request-* \
              headers are ignored: the listener does not verify client certificates and \
-             mgmt.trust_forwarded_identity is false (the default). Allow statements that \
-             require a user or group never apply, and Deny statements with a negative \
-             identity:* condition (StringNotEquals, StringNotLike) apply to every caller. Set \
+             mgmt.trust_forwarded_identity is false (the default). An Allow statement with such \
+             a condition never applies, and a Deny statement with one applies to every caller \
+             that meets its other conditions. Set \
              mgmt.tls.client_ca_path (needs a build with the `tls` feature), or set \
              mgmt.trust_forwarded_identity to true if something in front of the listener \
              authenticates every caller",
@@ -845,14 +876,15 @@ pub async fn start_mgmt_server(
         .and_then(|m| m.tls.as_ref())
         .is_some_and(|t| t.client_ca_path.is_some());
     // The binary refuses this before it gets here; an embedder may not have.
-    if let Some(policy) = &security.access_policy
-        && !mtls
-        && !security.trust_forwarded_identity
-    {
+    if let Some(policy) = &security.access_policy {
+        let sources = ContextSources {
+            client_certificate: mtls,
+            trust_forwarded_identity: security.trust_forwarded_identity,
+        };
         policy
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .validate_without_identity()
+            .validate(sources)
             .map_err(|e| {
                 let e = crate::strict_json::policy_message(&e);
                 format!("management access policy refused: {e}")
@@ -1047,30 +1079,55 @@ fn parse_cert_identity(der: &rustls::pki_types::CertificateDer<'_>) -> Option<Ce
     };
     let (_, cert) = X509Certificate::from_der(der.as_ref()).ok()?;
     let subject = cert.subject();
-    let first = |it: Option<&x509_parser::x509::AttributeTypeAndValue>| {
-        it.and_then(|a| a.as_str().ok()).map(str::to_string)
-    };
-    let common_name = first(subject.iter_common_name().next());
-    let org_unit = first(subject.iter_organizational_unit().next());
+    let text = |a: &AttributeTypeAndValue| a.as_str().ok().map(str::to_string);
+    let common_names = subject
+        .iter_common_name()
+        .map(text)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    let org_units = subject
+        .iter_organizational_unit()
+        .map(text)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
 
-    let mut sans = Vec::new();
-    if let Ok(Some(ext)) = cert.subject_alternative_name() {
-        for gn in &ext.value.general_names {
-            match gn {
-                GeneralName::DNSName(s) | GeneralName::RFC822Name(s) | GeneralName::URI(s) => {
-                    sans.push(s.to_string())
-                }
-                GeneralName::IPAddress(b) => sans.push(fmt_ip_bytes(b)),
-                _ => {}
-            }
-        }
-    }
     Some(CertIdentity {
-        common_name,
-        org_unit,
-        sans,
+        common_names,
+        org_units,
+        sans: subject_alt_names(&cert).unwrap_or_default(),
         fingerprint_sha256,
     })
+}
+
+/// The SANs that have a text form. `None` if the extension or one of its
+/// entries is not valid: the list would be incomplete, and a `Deny` on a name
+/// that is missing from it would not apply.
+#[cfg(all(feature = "observability", feature = "tls"))]
+fn subject_alt_names(cert: &x509_parser::certificate::X509Certificate<'_>) -> Option<Vec<String>> {
+    use x509_parser::extensions::GeneralName;
+
+    let Some(extension) = cert.subject_alternative_name().ok()? else {
+        return Some(Vec::new());
+    };
+    let mut sans = Vec::new();
+    for name in &extension.value.general_names {
+        match name {
+            GeneralName::DNSName(s) | GeneralName::RFC822Name(s) | GeneralName::URI(s) => {
+                sans.push(s.to_string())
+            }
+            GeneralName::IPAddress(b) => sans.push(ip_text(b)?),
+            GeneralName::Invalid(..) => return None,
+            // No policy value can name these, so a policy does not see them.
+            // Smart card certificates have a UPN (otherName) next to an email
+            // address, which stays usable.
+            GeneralName::OtherName(..)
+            | GeneralName::DirectoryName(_)
+            | GeneralName::X400Address(_)
+            | GeneralName::EDIPartyName(_)
+            | GeneralName::RegisteredID(_) => {}
+        }
+    }
+    Some(sans)
 }
 
 #[cfg(all(feature = "observability", feature = "tls"))]
@@ -1084,22 +1141,25 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 #[cfg(all(feature = "observability", feature = "tls"))]
-fn fmt_ip_bytes(b: &[u8]) -> String {
-    match b.len() {
-        4 => std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string(),
-        16 => {
-            let mut a = [0u8; 16];
-            a.copy_from_slice(b);
-            std::net::Ipv6Addr::from(a).to_string()
-        }
-        _ => String::new(),
-    }
+fn ip_text(b: &[u8]) -> Option<String> {
+    let v4 = <[u8; 4]>::try_from(b).map(IpAddr::from);
+    let ip = v4.or_else(|_| <[u8; 16]>::try_from(b).map(IpAddr::from));
+    ip.ok().map(|ip| ip.to_string())
 }
 
 #[cfg(all(test, feature = "observability"))]
 mod tests {
     use super::*;
     use crate::access::{ConditionEntry, ConditionOp, Effect as AEffect, Statement};
+
+    const NOBODY: ContextSources = ContextSources {
+        client_certificate: false,
+        trust_forwarded_identity: false,
+    };
+    const TRUSTED_HEADERS: ContextSources = ContextSources {
+        trust_forwarded_identity: true,
+        ..NOBODY
+    };
 
     fn headers(user: &str, groups: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -1110,8 +1170,8 @@ mod tests {
 
     fn conn_with_cert(cn: &str, ip: &str) -> ConnContext {
         let cert = CertIdentity {
-            common_name: Some(cn.into()),
-            org_unit: None,
+            common_names: vec![cn.into()],
+            org_units: vec![],
             sans: vec![],
             fingerprint_sha256: "ab".into(),
         };
@@ -1395,7 +1455,7 @@ mod tests {
         )
         .unwrap();
         let path = f.path().to_str().unwrap().to_string();
-        reload_access_policy(&cell, &path, false).expect("valid reload");
+        reload_access_policy(&cell, &path, NOBODY).expect("valid reload");
         assert!(
             cell.read()
                 .unwrap()
@@ -1412,7 +1472,7 @@ mod tests {
         )
         .unwrap();
         let bad_path = bad.path().to_str().unwrap().to_string();
-        assert!(reload_access_policy(&cell, &bad_path, true).is_err());
+        assert!(reload_access_policy(&cell, &bad_path, TRUSTED_HEADERS).is_err());
         assert!(
             cell.read()
                 .unwrap()
@@ -1427,11 +1487,11 @@ mod tests {
             r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{"operator":"StringEquals","key":"request:SourceIp","values":["::ffff:10.0.0.1"]}]}]}"#,
         )
         .unwrap();
-        let err = reload_access_policy(&cell, &bad_path, true).unwrap_err();
+        let err = reload_access_policy(&cell, &bad_path, TRUSTED_HEADERS).unwrap_err();
         assert!(err.contains("never matches"), "{err}");
 
-        // A policy that needs an identity to stay closed is refused when no
-        // request can carry one, and the previous policy is kept.
+        // A policy that needs an identity to tell callers apart is refused when
+        // no request can carry one, and the previous policy is kept.
         let mut open = tempfile::NamedTempFile::new().unwrap();
         write!(
             open,
@@ -1439,16 +1499,18 @@ mod tests {
         )
         .unwrap();
         let open_path = open.path().to_str().unwrap().to_string();
+        let mut staff = AccessContext::new();
+        staff.set("identity:Group", Some("staff"));
         let can_put = || {
             cell.read()
                 .unwrap()
-                .evaluate("radius:PutPolicy", "x", &ctx)
+                .evaluate("radius:PutPolicy", "x", &staff)
                 .allowed
         };
-        let err = reload_access_policy(&cell, &open_path, false).unwrap_err();
-        assert!(err.contains("identity:*"), "{err}");
+        let err = reload_access_policy(&cell, &open_path, NOBODY).unwrap_err();
+        assert!(err.contains("identity:Group"), "{err}");
         assert!(!can_put(), "a refused reload must keep the previous policy");
-        reload_access_policy(&cell, &open_path, true).expect("identity available");
+        reload_access_policy(&cell, &open_path, TRUSTED_HEADERS).expect("identity available");
         assert!(can_put());
     }
 
@@ -1462,7 +1524,7 @@ mod tests {
             r#"{"statements":[{"effect":"Allow","action":["*"],"resource":["*"],"contition":[]}]}"#,
         )
         .unwrap();
-        let err = reload_access_policy(&cell, file.path().to_str().unwrap(), true).unwrap_err();
+        let err = reload_access_policy(&cell, file.path().to_str().unwrap(), NOBODY).unwrap_err();
         assert!(
             err.contains("unknown keys: statements[0].contition"),
             "{err}"
@@ -1516,16 +1578,491 @@ mod tests {
         assert_eq!(stored.policy_sets.len(), 1);
     }
 
+    /// The error of a server started with `policy` and `mgmt`. A listener that
+    /// did start would never return.
+    async fn start_error(policy: &str, mgmt: crate::config::MgmtConfig) -> String {
+        let policy: AccessPolicy = serde_json::from_str(policy).unwrap();
+        let state = mgmt_state_with_accounting(None);
+        let trust_forwarded_identity = mgmt.trust_forwarded_identity;
+        let mut config = Config::example();
+        config.mgmt = Some(mgmt);
+        let start = start_mgmt_server(
+            Arc::new(config),
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity {
+                access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                trust_forwarded_identity,
+                ..Default::default()
+            },
+            None,
+            state.coa_registry,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), start)
+            .await
+            .expect("refused, not served")
+            .unwrap_err()
+            .to_string()
+    }
+
+    fn deny_json(key: &str) -> String {
+        format!(
+            r#"{{"statements":[{{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{{"operator":"StringEquals","key":"{key}","values":["x"]}}]}}]}}"#
+        )
+    }
+
     /// An embedder that skipped the check gets an error, not a listener.
     #[tokio::test]
-    async fn policy_that_opens_up_without_identity_is_never_served() {
-        let policy: AccessPolicy = serde_json::from_str(
-            r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],"condition":[{"operator":"StringEquals","key":"identity:User","values":["mallory"]}]}]}"#,
-        )
-        .unwrap();
+    async fn dead_policy_is_never_served() {
+        for (key, expected) in [
+            ("identity:User", "Deny cannot single out"),
+            ("tls:ClientCN", "mgmt.tls.client_ca_path is not set"),
+            ("identity:user", "unknown condition key 'identity:user'"),
+        ] {
+            let err = start_error(&deny_json(key), Default::default()).await;
+            assert!(
+                err.starts_with("management access policy refused: statement number 1")
+                    && err.contains(expected),
+                "{err}"
+            );
+        }
+    }
+
+    /// The server judges the policy by its own listener. Where the policy is
+    /// accepted, the start fails later, at the missing certificate files.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn start_checks_the_policy_for_its_own_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        for (key, client_ca, trust, accepted) in [
+            ("tls:ClientCN", true, false, true),
+            ("tls:ClientCN", false, true, false),
+            ("identity:Group", true, false, true),
+            ("identity:Group", false, true, true),
+            ("identity:Group", false, false, false),
+        ] {
+            let mgmt = crate::config::MgmtConfig {
+                tls: Some(crate::config::MgmtTlsConfig {
+                    cert_path: missing("cert"),
+                    key_path: missing("key"),
+                    client_ca_path: client_ca.then(|| missing("ca")),
+                }),
+                trust_forwarded_identity: trust,
+                ..Default::default()
+            };
+            let err = start_error(&deny_json(key), mgmt).await;
+            let refused = err.starts_with("management access policy refused");
+            assert_eq!(!refused, accepted, "{key}, {client_ca}, {trust}: {err}");
+        }
+    }
+
+    /// Real requests: certificates, forwarded headers and peer addresses of
+    /// every form, over all routes. Each comes with the texts that its keys are
+    /// expected to hold.
+    fn sample_requests() -> Vec<(AccessContext, Vec<(&'static str, String)>)> {
+        use axum::http::HeaderValue;
+
+        // CN, OU, SAN, user, email, groups, peer address and how it is written.
+        #[rustfmt::skip]
+        let samples: [[&'static str; 8]; 9] = [
+            ["bff.radius.svc", "R&D", "bff.example.mil", "x", "x@example.mil", "staff", "10.0.0.1", "10.0.0.1"],
+            ["10.0.0.1", "10.0.0.1", "10.0.0.1", "10.0.0.1", "a+b@[10.0.0.1]", "10.0.0.1", "192.168.100.200", "192.168.100.200"],
+            ["Zo\u{eb} (ops), 1/2", "\u{130}T", "https://h/a?b=*c", "doe, j", "\"q\"@h", "/ops/admins, kiosk", "::ffff:10.1.2.3", "10.1.2.3"],
+            ["*.example.mil", "a*b", "*.example.mil", "a*b", "*@h", "a*b", "2001:db8::1", "2001:db8::1"],
+            ["10.0.0.0/8", "10.0.0.0/8", "::ffff:10.0.0.1", "10.0.0.0/8", "h", "10.0.0.0/8", "::1", "::1"],
+            ["2001:0db8::1", "true", "2001:db8::1", "true", "true", "true", "fd00::", "fd00::"],
+            ["AB:CD", "GET", "x@example.mil", "a\tb", "a b", "a b", "2001:0:0:1::", "2001:0:0:1::"],
+            ["?", "?", "urn:x", "~", "!", "~", "2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1"],
+            ["x", "x", "x", " x ", "x\t", "x", "::ffff:0:a00:1", "::ffff:0:a00:1"],
+        ];
+        assert_eq!(samples.len(), ROUTES.len());
+        let build = |(i, sample): (usize, [&'static str; 8])| {
+            let [cn, ou, san, user, email, groups, peer, written] = sample;
+            let route = &ROUTES[i];
+            let fingerprint = format!("{:02x}", 0x1b + 0x10 * i).repeat(32);
+            let cert = CertIdentity {
+                common_names: vec![cn.into()],
+                org_units: vec![ou.into()],
+                sans: vec![san.into()],
+                fingerprint_sha256: fingerprint.clone(),
+            };
+            let peer = SocketAddr::new(peer.parse().unwrap(), 5555);
+            let conn = ConnContext::new(Some(Arc::new(cert)), peer);
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (FORWARDED_USER, user),
+                ("x-auth-request-email", email),
+                (FORWARDED_GROUPS, groups),
+            ] {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            let method = route.method.parse().unwrap();
+            let ctx = build_access_context(
+                route.action,
+                route.resource,
+                &method,
+                Some(&conn),
+                &headers,
+                false,
+            );
+            let mut texts = vec![
+                ("tls:ClientCN", cn.to_string()),
+                ("tls:ClientOU", ou.to_string()),
+                ("tls:ClientSAN", san.to_string()),
+                ("tls:Fingerprint", fingerprint),
+                ("identity:User", user.to_string()),
+                ("identity:Email", email.to_string()),
+                ("request:Action", route.action.to_string()),
+                ("request:Resource", route.resource.to_string()),
+                ("request:Method", route.method.to_string()),
+                (SOURCE_IP, written.to_string()),
+            ];
+            texts.extend(
+                groups
+                    .split(',')
+                    .map(|g| ("identity:Group", g.trim().to_string())),
+            );
+            (ctx, texts)
+        };
+        samples.into_iter().enumerate().map(build).collect()
+    }
+
+    /// `text`, and every pattern with one wildcard in place of a part of it.
+    fn patterns_for(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let part = |range: &[char]| range.iter().collect::<String>();
+        let mut found = vec![text.to_string(), text.to_uppercase(), text.to_lowercase()];
+        for start in 0..=chars.len() {
+            for end in start..=chars.len() {
+                let (head, tail) = (part(&chars[..start]), part(&chars[end..]));
+                found.push(format!("{head}*{tail}"));
+                if end == start + 1 {
+                    found.push(format!("{head}?{tail}"));
+                }
+            }
+        }
+        found
+    }
+
+    fn condition(operator: ConditionOp, key: &str, value: &str) -> ConditionEntry {
+        ConditionEntry {
+            operator,
+            key: key.into(),
+            values: vec![value.into()],
+        }
+    }
+
+    /// Does a `Deny` with this condition load on a listener with client
+    /// certificates?
+    fn loads(condition: &ConditionEntry) -> bool {
+        let mut policy = deny_one("", "");
+        policy.statements[1].condition = vec![condition.clone()];
+        policy
+            .validate(ContextSources {
+                client_certificate: true,
+                ..NOBODY
+            })
+            .is_ok()
+    }
+
+    /// Why the plan lets a rule refuse a value that a request could hold.
+    fn refused_by_choice(key: &str, like: bool, value: &str) -> Option<&'static str> {
+        // The rule lets the start of a wildcard certificate's name through.
+        let name = match key {
+            "tls:ClientCN" | "tls:ClientSAN" => value.strip_prefix("*.").unwrap_or(value),
+            _ => value,
+        };
+        if !like && name.contains('*') {
+            Some("wildcard under an exact operator")
+        } else if key == "tls:ClientCN" && value == "10.0.0.0/8" {
+            Some("range as a name")
+        } else if key == SOURCE_IP && like && value.to_lowercase().starts_with("::ffff:") {
+            Some("IPv4-mapped prefix")
+        } else if key.starts_with("identity:") && value.trim() != value {
+            Some("spaces around a header value")
+        } else {
+            None
+        }
+    }
+
+    /// Forms that a person may write and the server does not.
+    const FOREIGN: [&str; 14] = [
+        "",
+        "PATCH",
+        "HEAD",
+        "radius:Delete*",
+        "10.01.*",
+        "10.0.0",
+        "::ffff:10.*",
+        "2001:0db8:*",
+        "2001:db8:0:0:0:0:0:1",
+        "1b:1b:1b*",
+        "staff ",
+        "staff,kiosk",
+        "\u{212a}iosk",
+        "caf\u{e9}",
+    ];
+
+    /// Every key with the patterns for its own texts, the texts of the other
+    /// keys and [`FOREIGN`].
+    fn conditions_to_check(texts: &[(&str, String)]) -> Vec<(&'static str, String)> {
+        let mut found = std::collections::BTreeSet::new();
+        for (key, _) in crate::access_rules::KEYS {
+            found.extend(FOREIGN.map(|value| (key, value.to_string())));
+            found.extend(texts.iter().map(|(_, text)| (key, text.clone())));
+            let own = texts.iter().filter(|(owner, _)| *owner == key);
+            found.extend(
+                own.flat_map(|(_, text)| patterns_for(text))
+                    .map(|p| (key, p)),
+            );
+        }
+        found.into_iter().collect()
+    }
+
+    /// The load rules against evaluation: whatever matches a request that
+    /// `build_access_context` can produce is accepted, except for the choices
+    /// in [`refused_by_choice`]. On `request:Action`, `Resource` and `Method`,
+    /// whose values are all known, exactly the dead conditions are refused.
+    #[test]
+    fn load_rules_agree_with_evaluation() {
+        use ConditionOp::*;
+        let requests = sample_requests();
+        let mut texts = Vec::new();
+        for (ctx, held) in &requests {
+            for (key, text) in held {
+                let c = condition(StringEquals, key, text);
+                assert!(c.matches(ctx), "{key} is not written as expected");
+                texts.push((*key, text.clone()));
+            }
+        }
+        let mut chosen = std::collections::BTreeSet::new();
+        let mut refused = 0;
+        let mut check = |operator, negated, key: &str, value: &str| {
+            let c = condition(operator, key, value);
+            let held = requests.iter().filter(|(ctx, _)| c.matches(ctx)).count();
+            let (accepted, not_accepted) = (loads(&c), loads(&condition(negated, key, value)));
+            refused += usize::from(!accepted);
+            if key.starts_with("request:") && key != SOURCE_IP {
+                assert_eq!(accepted, held > 0, "{operator:?} on {key}: {value}");
+                // "Not any value" leaves no route.
+                let useful = held > 0 && held < requests.len();
+                assert_eq!(not_accepted, useful, "{negated:?} on {key}: {value}");
+                return;
+            }
+            assert_eq!(accepted, not_accepted, "{operator:?} on {key}");
+            if held > 0 && !accepted {
+                let why = refused_by_choice(key, operator == StringLike, value);
+                assert!(
+                    why.is_some(),
+                    "{operator:?} on {key} matches but is refused"
+                );
+                chosen.extend(why);
+            }
+        };
+        for (key, value) in conditions_to_check(&texts) {
+            check(StringEquals, StringNotEquals, key, &value);
+            check(StringLike, StringNotLike, key, &value);
+        }
+        assert_eq!(chosen.len(), 4, "a choice is no longer needed: {chosen:?}");
+        assert!(refused > 100, "only {refused} refused");
+    }
+
+    /// Every range around `ip`, an IPv4 one also in IPv4-mapped form.
+    fn ranges_around(ip: std::net::IpAddr) -> Vec<String> {
+        match ip {
+            std::net::IpAddr::V6(_) => (0..=128).map(|n| format!("{ip}/{n}")).collect(),
+            std::net::IpAddr::V4(v4) => {
+                let mapped = v4.to_ipv6_mapped();
+                (0..=32)
+                    .flat_map(|n| [format!("{ip}/{n}"), format!("{mapped}/{}", 96 + n)])
+                    .collect()
+            }
+        }
+    }
+
+    /// Every range around an address a request can hold is accepted.
+    #[test]
+    fn load_accepts_every_range_that_holds_a_caller() {
+        let mut checked = 0;
+        let mut check = |ctx: &AccessContext, key: &str, ip| {
+            for net in ranges_around(ip) {
+                let c = condition(ConditionOp::IpAddress, key, &net);
+                let not = condition(ConditionOp::NotIpAddress, key, &net);
+                assert!(c.matches(ctx) && !not.matches(ctx), "{key}: {net}");
+                assert!(loads(&c) && loads(&not), "{key}: {net}");
+                checked += 1;
+            }
+        };
+        for (ctx, held) in &sample_requests() {
+            for (key, text) in held {
+                let holds_address = ["tls:ClientCN", "tls:ClientSAN", SOURCE_IP].contains(key);
+                if let (true, Ok(ip)) = (holds_address, text.parse()) {
+                    check(ctx, key, ip);
+                }
+            }
+        }
+        assert!(checked > 500, "only {checked} ranges");
+    }
+
+    /// An action and a resource pattern are refused exactly when no route
+    /// matches both, whatever the effect.
+    #[test]
+    fn load_refuses_exactly_the_patterns_no_route_has() {
+        let sources = ContextSources::default();
+        let patterns = |field: fn(&crate::access_rules::Route) -> &'static str| {
+            let mut found = vec!["*".to_string()];
+            for text in ROUTES.iter().map(field) {
+                found.extend([text.to_string(), text.to_uppercase(), format!("{text}x")]);
+                let cuts = (0..text.len()).step_by(3);
+                found.extend(
+                    cuts.flat_map(|i| [format!("{}*", &text[..i]), format!("*{}", &text[i..])]),
+                );
+            }
+            found.sort();
+            found.dedup();
+            found
+        };
+        let resources = patterns(|r| r.resource);
+        let mut seen = [0, 0];
+        for action in patterns(|r| r.action) {
+            for resource in &resources {
+                let mut policy = deny_one("", "");
+                let mut statement = policy.statements.remove(0);
+                statement.action = vec![action.clone()];
+                statement.resource = vec![resource.clone()];
+                policy.statements = vec![statement];
+                let ctx = AccessContext::new();
+                let applies = ROUTES
+                    .iter()
+                    .any(|r| policy.evaluate(r.action, r.resource, &ctx).allowed);
+                let loaded = policy.validate(sources).is_ok();
+                assert_eq!(loaded, applies, "{action} on {resource}");
+                policy.statements[0].effect = AEffect::Deny;
+                assert_eq!(policy.validate(sources).is_ok(), applies, "Deny {action}");
+                seen[usize::from(applies)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 100), "{seen:?}");
+    }
+
+    /// One dead value among good ones is refused wherever it is.
+    #[test]
+    fn load_checks_every_value_and_every_condition() {
+        let good = condition(ConditionOp::StringEquals, SOURCE_IP, "10.0.0.1");
+        let dead = condition(ConditionOp::StringEquals, SOURCE_IP, "10.0.0.0/8");
+        let mut both = [good.clone(), good.clone()];
+        both[0].values.extend(dead.values.clone());
+        both[1].values.splice(0..0, dead.values.clone());
+        assert!(loads(&good));
+        for c in &both {
+            assert!(!loads(c));
+        }
+        for pair in [[good.clone(), dead.clone()], [dead, good]] {
+            let mut policy = deny_one("", "");
+            policy.statements[1].condition = pair.to_vec();
+            assert!(policy.validate(NOBODY).is_err());
+        }
+    }
+
+    /// The keys that a policy may use are the ones a full request has.
+    #[test]
+    fn context_sets_exactly_the_known_keys() {
+        let cert = CertIdentity {
+            common_names: vec!["bff".into()],
+            org_units: vec!["ops".into()],
+            sans: vec!["bff.example.mil".into()],
+            fingerprint_sha256: "ab".repeat(32),
+        };
+        let conn = ConnContext::new(
+            Some(Arc::new(cert)),
+            SocketAddr::from(([192, 0, 2, 7], 5555)),
+        );
+        let mut headers = headers("alice", "staff");
+        headers.insert("x-auth-request-email", "a@example.mil".parse().unwrap());
+        let ctx = build_access_context("a", "r", &Method::GET, Some(&conn), &headers, false);
+        let mut known = crate::access_rules::KEYS.map(|(key, _)| key);
+        known.sort_unstable();
+        assert_eq!(ctx.keys(), known);
+    }
+
+    /// Every route in the table has a handler for its method, and no other
+    /// method of its path has one.
+    #[tokio::test]
+    async fn routes_table_matches_the_router() {
+        use tower::ServiceExt;
+
         let state = mgmt_state_with_accounting(None);
-        let start = start_mgmt_server(
-            Arc::new(Config::example()),
+        let app = create_mgmt_server(
+            state.config,
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+        );
+        for route in &ROUTES {
+            for method in [
+                Method::GET,
+                Method::PUT,
+                Method::POST,
+                Method::DELETE,
+                Method::PATCH,
+            ] {
+                let request = Request::builder()
+                    .method(&method)
+                    .uri(route.path)
+                    .body(Body::empty())
+                    .unwrap();
+                let status = app.clone().oneshot(request).await.unwrap().status();
+                assert_ne!(status, StatusCode::NOT_FOUND, "{}", route.path);
+                let handled = status != StatusCode::METHOD_NOT_ALLOWED;
+                let mapped = route_action(&method, route.path);
+                assert_eq!(handled, mapped.is_some(), "{method} {}", route.path);
+                if method == route.method {
+                    assert_eq!(mapped, Some((route.action, route.resource)));
+                }
+            }
+        }
+    }
+
+    /// An `Allow` for everyone and a `Deny` for `value` of `key`.
+    fn deny_one(key: &str, value: &str) -> AccessPolicy {
+        let statement = |effect, condition| Statement {
+            sid: None,
+            effect,
+            action: vec!["*".into()],
+            resource: vec!["*".into()],
+            condition,
+        };
+        let condition = ConditionEntry {
+            operator: ConditionOp::StringEquals,
+            key: key.into(),
+            values: vec![value.into()],
+        };
+        AccessPolicy {
+            version: None,
+            statements: vec![
+                statement(AEffect::Allow, vec![]),
+                statement(AEffect::Deny, vec![condition]),
+            ],
+        }
+    }
+
+    /// The status of `GET /api/v1/status` under `policy`, and the body.
+    async fn status_under(
+        policy: AccessPolicy,
+        conn: ConnContext,
+        headers: HeaderMap,
+    ) -> (StatusCode, String) {
+        use tower::ServiceExt;
+
+        let state = mgmt_state_with_accounting(None);
+        let app = create_mgmt_server(
+            state.config,
             state.session_manager,
             state.policy,
             None,
@@ -1535,15 +2072,258 @@ mod tests {
             },
             None,
             state.coa_registry,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
         );
-        // A listener that did start would never return.
-        let err = tokio::time::timeout(std::time::Duration::from_secs(5), start)
+        let mut request = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        *request.headers_mut() = headers;
+        request.extensions_mut().insert(conn);
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
-            .expect("refused, not served")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("block nothing"), "{err}");
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// A client certificate without a usable group list is not a caller in no
+    /// group.
+    #[tokio::test]
+    async fn certificate_without_forwarded_group_is_denied_by_a_group_deny() {
+        let with = |user: Option<&str>, groups: &[&str]| {
+            let value = |v: &str| axum::http::HeaderValue::from_bytes(v.as_bytes()).unwrap();
+            let mut headers = HeaderMap::new();
+            if let Some(user) = user {
+                headers.insert(FORWARDED_USER, value(user));
+            }
+            for list in groups {
+                headers.append(FORWARDED_GROUPS, value(list));
+            }
+            headers
+        };
+        let get = |headers| {
+            status_under(
+                deny_one("identity:Group", "contractors"),
+                conn_with_cert("usg-radius-bff", "192.0.2.7"),
+                headers,
+            )
+        };
+        for (case, headers) in [
+            ("no headers", with(None, &[])),
+            ("user without groups", with(Some("alice"), &[])),
+            ("empty group list", with(Some("alice"), &["", " , "])),
+            ("non-ASCII group", with(Some("alice"), &["staff,caf\u{e9}"])),
+            (
+                "one unreadable header",
+                with(Some("alice"), &["staff", "caf\u{e9}"]),
+            ),
+        ] {
+            let (status, body) = get(headers).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+            assert!(
+                body.ends_with("(the request has no identity:Group)\n"),
+                "{case}: {body}"
+            );
+        }
+        let (status, body) = get(with(Some("alice"), &["contractors"])).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.contains("has no"), "{body}");
+        let (status, _) = get(with(Some("alice"), &["staff"])).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// "Everyone but" a CN does not include a certificate without one.
+    #[tokio::test]
+    async fn certificate_without_cn_is_not_everyone_but() {
+        let mut policy = deny_one("tls:ClientCN", "legacy");
+        let mut everyone_but = policy.statements.remove(1);
+        everyone_but.effect = AEffect::Allow;
+        everyone_but.condition[0].operator = ConditionOp::StringNotEquals;
+        policy.statements = vec![everyone_but];
+        let without_cn = ConnContext::new(
+            Some(Arc::new(CertIdentity {
+                fingerprint_sha256: "ab".repeat(32),
+                ..Default::default()
+            })),
+            SocketAddr::from(([192, 0, 2, 7], 5555)),
+        );
+        for (conn, expected) in [
+            (without_cn, StatusCode::FORBIDDEN),
+            (conn_with_cert("legacy", "192.0.2.7"), StatusCode::FORBIDDEN),
+            (conn_with_cert("bff", "192.0.2.7"), StatusCode::OK),
+        ] {
+            let (status, _) = status_under(policy.clone(), conn, HeaderMap::new()).await;
+            assert_eq!(status, expected);
+        }
+    }
+
+    /// A `Deny` on a group applies whichever groups header names it. One
+    /// unreadable header makes the whole list unknown.
+    #[test]
+    fn every_groups_header_counts() {
+        let unreadable = axum::http::HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(FORWARDED_GROUPS, "staff".parse().unwrap());
+        headers.append(FORWARDED_GROUPS, "visitors, contractors".parse().unwrap());
+        let allowed = |headers: &HeaderMap, group: &str| {
+            let ctx = build_access_context("a", "r", &Method::GET, None, headers, true);
+            deny_one("identity:Group", group)
+                .evaluate("a", "r", &ctx)
+                .allowed
+        };
+        for group in ["staff", "visitors", "contractors"] {
+            assert!(!allowed(&headers, group), "{group}");
+        }
+        assert!(allowed(&headers, "operators"));
+        headers.append(FORWARDED_GROUPS, unreadable);
+        assert!(!allowed(&headers, "operators"), "unreadable header");
+    }
+
+    /// A connection whose self-signed certificate has these names of the type
+    /// `oid` in its subject, and this SAN extension.
+    #[cfg(feature = "tls")]
+    fn conn_with_names(
+        oid: [u64; 4],
+        names: Vec<rcgen::DnValue>,
+        san: Option<&[u8]>,
+    ) -> ConnContext {
+        use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
+
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        // rcgen keeps one value per type, and the encoded OID is the same.
+        let standard = match oid {
+            [2, 5, 4, 3] => DnType::CommonName,
+            _ => DnType::OrganizationalUnitName,
+        };
+        let types = [standard, DnType::CustomDnType(oid.to_vec())];
+        assert!(names.len() <= types.len());
+        for (ty, name) in types.into_iter().zip(names) {
+            params.distinguished_name.push(ty, name);
+        }
+        params.custom_extensions = san
+            .map(|der| CustomExtension::from_oid_content(&[2, 5, 29, 17], der.to_vec()))
+            .into_iter()
+            .collect();
+        let key = KeyPair::generate().unwrap();
+        let der = params.self_signed(&key).unwrap().der().clone();
+        let cert = parse_cert_identity(&der).expect("the certificate parses");
+        ConnContext::new(
+            Some(Arc::new(cert)),
+            SocketAddr::from(([192, 0, 2, 7], 5555)),
+        )
+    }
+
+    /// Is `conn` allowed when everyone is, except `value` of `key`?
+    #[cfg(feature = "tls")]
+    fn allowed_but_for(conn: &ConnContext, key: &str, value: &str) -> bool {
+        let headers = HeaderMap::new();
+        let ctx = build_access_context("a", "r", &Method::GET, Some(conn), &headers, false);
+        deny_one(key, value).evaluate("a", "r", &ctx).allowed
+    }
+
+    #[cfg(feature = "tls")]
+    fn utf8_name(name: &str) -> rcgen::DnValue {
+        rcgen::DnValue::Utf8String(name.into())
+    }
+
+    /// A name in an encoding that the server does not read.
+    #[cfg(feature = "tls")]
+    fn unreadable_name() -> rcgen::DnValue {
+        rcgen::DnValue::BmpString("PKI".try_into().unwrap())
+    }
+
+    #[cfg(feature = "tls")]
+    const CN: [u64; 4] = [2, 5, 4, 3];
+    #[cfg(feature = "tls")]
+    const OU: [u64; 4] = [2, 5, 4, 11];
+
+    /// A `Deny` on a CN or an OU applies whichever of the certificate's it is.
+    /// One that cannot be read leaves the certificate without a known one.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn every_cn_and_ou_is_a_value() {
+        for (oid, key) in [(CN, "tls:ClientCN"), (OU, "tls:ClientOU")] {
+            for (names, known) in [
+                (vec![utf8_name("Users"), utf8_name("legacy")], true),
+                (vec![utf8_name("legacy"), utf8_name("Users")], true),
+                (vec![unreadable_name(), utf8_name("legacy")], false),
+                (vec![utf8_name("legacy"), unreadable_name()], false),
+                (vec![], false),
+            ] {
+                let conn = conn_with_names(oid, names, None);
+                assert!(!allowed_but_for(&conn, key, "LEGACY"), "{key}");
+                assert_eq!(allowed_but_for(&conn, key, "other"), known, "{key}");
+            }
+        }
+    }
+
+    /// The record names a certificate by all its CNs, and by its fingerprint
+    /// if one of them cannot be read.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn denied_certificate_is_named_by_every_cn() {
+        let conn = conn_with_names(CN, vec![utf8_name("Users"), utf8_name("svc-7")], None);
+        let out = denied(AccessPolicy::default(), Some(conn), None, false).await;
+        assert_attributed(&out, "Users, svc-7", "client_certificate_cn", None, None);
+
+        let conn = conn_with_names(CN, vec![utf8_name("Users"), unreadable_name()], None);
+        let fingerprint = conn.cert.as_ref().unwrap().fingerprint_sha256.clone();
+        let out = denied(AccessPolicy::default(), Some(conn), None, false).await;
+        let source = "client_certificate_fingerprint";
+        assert_attributed(&out, &fingerprint, source, None, None);
+    }
+
+    /// A SAN entry or extension that is not valid leaves the certificate
+    /// without a known SAN. A valid entry of a type without a text form does
+    /// not hide the others.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn invalid_san_makes_the_key_absent() {
+        fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+            let body = parts.concat();
+            assert!(body.len() < 128, "short form of the length");
+            [&[tag, body.len() as u8][..], &body].concat()
+        }
+        let dns = |name: &[u8]| der(0x82, &[name]);
+        let legacy = dns(b"legacy");
+        let oid = |body: &[u8]| der(0x06, &[body]);
+        // otherName with the OID of a Microsoft UPN (1.3.6.1.4.1.311.20.2.3).
+        let upn_oid = oid(&[0x2b, 6, 1, 4, 1, 0x82, 0x37, 20, 2, 3]);
+        let upn = der(0xa0, &[&upn_oid, &der(0xa0, &[&der(0x0c, &[b"1@mil"])])]);
+        // directoryName: CN=x.
+        let attribute = der(0x30, &[&oid(&[0x55, 4, 3]), &der(0x0c, &[b"x"])]);
+        let directory = der(0xa4, &[&der(0x30, &[&der(0x31, &[&attribute])])]);
+        let registered_id = der(0x88, &[&[0x2a, 3]]);
+
+        let sequence = |entry: &[u8]| [der(0x30, &[entry, &legacy]), der(0x30, &[&legacy, entry])];
+        for (case, entry, known) in [
+            ("another DNS name", dns(b"ok"), true),
+            ("IPv4 address", der(0x87, &[&[10, 0, 0, 1]]), true),
+            ("UPN", upn, true),
+            ("directory name", directory, true),
+            ("registered ID", registered_id, true),
+            ("not UTF-8", dns(&[b'o', 0xe9]), false),
+            (
+                "IP address of 5 octets",
+                der(0x87, &[&[10, 0, 0, 1, 0]]),
+                false,
+            ),
+            ("unknown type", der(0x89, &[b"x"]), false),
+            ("not a general name", der(0x0c, &[b"x"]), false),
+        ] {
+            for san in sequence(&entry) {
+                let conn = conn_with_names(CN, vec![], Some(&san));
+                let key = "tls:ClientSAN";
+                assert!(!allowed_but_for(&conn, key, "legacy"), "{case}");
+                assert_eq!(allowed_but_for(&conn, key, "other"), known, "{case}");
+            }
+        }
+        for san in [&b"junk"[..], &der(0x30, &[]), &[0x30, 9, 0x82]] {
+            let conn = conn_with_names(CN, vec![], Some(san));
+            assert!(!allowed_but_for(&conn, "tls:ClientSAN", "other"));
+        }
     }
 
     fn mgmt_state_with_accounting(
@@ -1776,10 +2556,10 @@ mod tests {
     #[tokio::test]
     async fn denied_certificate_without_cn_is_named_by_fingerprint() {
         let fingerprint = "ab".repeat(32);
-        for common_name in [None, Some(String::new()), Some(" ".to_string())] {
+        for common_names in [vec![], vec![String::new()], vec![" ".to_string()]] {
             let conn = ConnContext {
                 cert: Some(Arc::new(CertIdentity {
-                    common_name,
+                    common_names,
                     fingerprint_sha256: fingerprint.clone(),
                     ..CertIdentity::default()
                 })),
@@ -1840,15 +2620,26 @@ mod tests {
         }
     }
 
-    /// Of several user headers the record names the first, the one policy
-    /// evaluation reads. A non-ASCII name is seen by neither.
+    /// Several user headers are ambiguous: policy evaluation sees no user, and
+    /// the record has every name as unverified. A non-ASCII name is seen by
+    /// neither.
     #[test]
-    fn attribution_reads_the_header_value_that_policy_reads() {
+    fn several_user_headers_are_no_user_but_are_recorded() {
         let mut twice = headers("alice", "staff");
         twice.append(FORWARDED_USER, "bob".parse().unwrap());
-        let who = Caller::new(None, &twice, false).attribution();
-        assert!(who.unverified_user.as_deref() == Some("alice"), "first");
-        assert!(Caller::new(None, &twice, true).attribution().principal == "alice");
+        let bff = conn_with_cert("usg-radius-bff", "192.0.2.7");
+        for (conn, trust, source) in [
+            (None, false, IdentitySource::None),
+            (None, true, IdentitySource::None),
+            (Some(&bff), false, IdentitySource::ClientCertificateCn),
+        ] {
+            let caller = Caller::new(conn, &twice, trust);
+            assert!(caller.forwarded(FORWARDED_USER).is_none());
+            let who = caller.attribution();
+            assert_eq!(who.source, source);
+            assert!(who.forwarded_user.is_none());
+            assert!(who.unverified_user.as_deref() == Some("alice, bob"), "both");
+        }
 
         let mut non_ascii = HeaderMap::new();
         let value = axum::http::HeaderValue::from_bytes("jos\u{e9}".as_bytes()).unwrap();
@@ -1859,6 +2650,28 @@ mod tests {
             let who = caller.attribution();
             assert_eq!(who.source, IdentitySource::None);
             assert!(who.unverified_user.is_none());
+        }
+    }
+
+    /// A `Deny` on a user or email applies when the header is there twice,
+    /// whichever value it names.
+    #[test]
+    fn several_identity_headers_count_against_the_caller() {
+        for (key, header) in [
+            ("identity:User", FORWARDED_USER),
+            ("identity:Email", "x-auth-request-email"),
+        ] {
+            let mut headers = HeaderMap::new();
+            let allowed = |headers: &HeaderMap, value| {
+                let ctx = build_access_context("a", "r", &Method::GET, None, headers, true);
+                deny_one(key, value).evaluate("a", "r", &ctx).allowed
+            };
+            headers.append(header, "first".parse().unwrap());
+            assert!(allowed(&headers, "second"), "{key}: one header");
+            headers.append(header, "second".parse().unwrap());
+            for value in ["first", "second", "third"] {
+                assert!(!allowed(&headers, value), "{key}: two headers");
+            }
         }
     }
 
@@ -2247,7 +3060,8 @@ mod tests {
         }
     }
 
-    /// A router served without a peer address: no IP rule opens up.
+    /// A router served without a peer address: every IP rule counts against the
+    /// caller.
     #[tokio::test]
     async fn missing_peer_address_fails_closed() {
         use tower::ServiceExt;

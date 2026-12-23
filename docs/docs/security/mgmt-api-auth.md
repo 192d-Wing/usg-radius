@@ -58,35 +58,45 @@ Add an `mgmt` block to `config.json`:
   caller, so that only the UI's BFF can reach the listener or send these headers.
   Otherwise anyone who can reach the listener can claim to be any user or group.
 
+**Whatever is in front of the BFF or the listener must remove `X-Auth-Request-*` headers
+that the client sent**, before it sets its own. The server cannot tell them apart, and it
+adds up the groups of all `X-Auth-Request-Groups` headers, so a header that a client
+slipped in can add a group that an `Allow` names. Check this for your proxy.
+
 ### Access policy without client certificates
 
-With an access policy and no `client_ca_path`, what happens at startup depends on the
-policy *(unreleased)*:
+Without `client_ca_path` no request has a `tls:*` key. Without `trust_forwarded_identity`
+as well, none has an `identity:*` key. What happens at startup depends on the policy
+*(unreleased)*:
 
 | `trust_forwarded_identity` | Policy | At startup |
 |---|---|---|
-| `true` | any | Warning: any caller that reaches the listener can set the headers |
-| `false` or left out | has a statement that opens up without an identity (below) | **The server refuses to start** and names the statement |
-| `false` or left out | has other `identity:*` conditions | Warning: the headers are ignored, so the policy sees no user, email or group |
-| `false` or left out | has no `identity:*` condition | Starts, no warning |
+| any | a statement on `tls:*` that cannot work (below) | **The server refuses to start** and names the statement |
+| `false` or left out | a statement on `identity:*` that cannot work (below) | **The server refuses to start** and names the statement |
+| `false` or left out | other `identity:*` conditions | Warning: the headers are ignored |
+| `false` or left out | no `identity:*` condition | Starts, no warning |
+| `true` | any other | Warning: any caller that reaches the listener can set the headers |
 
-Without an identity, a positive condition (`StringEquals`, `StringLike`) on `identity:*`
-never matches and a negative one (`StringNotEquals`, `StringNotLike`) always holds:
+A condition on a key that is absent [counts against the caller](#a-key-that-the-request-does-not-have),
+so with a key that is always absent:
 
-| Statement | Effect without an identity | |
+| Statement | Effect | |
 |---|---|---|
-| `Deny` for a user or group | blocks nothing | refused |
-| `Allow` for "everyone but this group" | applies to every caller | refused, unless it also requires an `identity:*` or `tls:*` value and so never applies |
-| `Allow` for a user or group | grants nothing: `403` unless another statement allows it | warning |
-| `Deny` for "everyone but this group" | blocks every caller | warning |
+| `Deny` for a named user, group or certificate | would block every caller | refused |
+| `Allow` for "everyone but" the named one | would grant nothing | refused, unless it also requires a value of such a key |
+| `Allow` for a named user, group or certificate | grants nothing | accepted |
+| `Deny` for "everyone but" the named one | blocks every caller | accepted |
 
-To fix a refused policy, set `client_ca_path`, set `trust_forwarded_identity` to `true` if
-something in front of the listener authenticates every caller, or change the statement.
-Each statement is judged alone, so a `Deny` is refused even if no `Allow` could grant what
-it blocks. Conditions on `tls:*` keys are not checked: without `client_ca_path` a `Deny`
-that names a certificate blocks nothing, and the server does not warn about it.
+The last two are accepted so that one policy file can serve listeners with and without
+client certificates. For `tls:*` keys there is no warning about them.
 
-`SIGHUP` applies the same refusal: the server keeps the current policy and logs an error.
+To fix a refused policy, set `client_ca_path`, or change the statement. For `identity:*`
+you can also set `trust_forwarded_identity` to `true`, if something in front of the
+listener authenticates every caller. Each statement is judged alone, so a `Deny` is
+refused even if no `Allow` could grant what it blocks.
+
+`SIGHUP` applies the same refusals, and those [listed below](#statements-that-are-refused):
+the server keeps the current policy and logs an error.
 The warnings are logged only at startup. `usg-radius --validate` reads the access policy
 file *(unreleased)* and reports the refusals, but not these warnings. It exits 1 if the
 policy is invalid or refused. If it cannot read the file it only prints a warning that the
@@ -122,7 +132,7 @@ kill -HUP "$(pidof usg-radius)"     # or: kubectl exec … -- kill -HUP 1
 ```
 
 The file is re-read, parsed, and validated **before** swapping. If the new file is
-unreadable or invalid (an unknown key included) the **currently-enforced policy is kept** and an error is
+unreadable, invalid or refused the **currently-enforced policy is kept** and an error is
 logged — a bad edit can never disable authorization or fail open. Typical flow:
 update the mounted ConfigMap, then signal the pod.
 
@@ -135,6 +145,9 @@ An access policy is a list of statements evaluated with IAM semantics:
 * an explicit **`Deny`** among applicable statements **wins**;
 * otherwise any applicable **`Allow`** grants access;
 * otherwise the request is **denied by default**.
+
+Unlike in AWS IAM, a condition on a key that the request does not have counts against the
+caller ([below](#a-key-that-the-request-does-not-have)).
 
 ```json
 {
@@ -177,29 +190,119 @@ A complete, worked example ships at
 | `GET /api/v1/policy` | `radius:GetPolicy` | `arn:usgradius:mgmt:::policy` |
 | `PUT /api/v1/policy` | `radius:PutPolicy` | `arn:usgradius:mgmt:::policy` |
 | `POST /api/v1/policy/dry-run` | `radius:SimulatePolicy` | `arn:usgradius:mgmt:::policy` |
+| `POST /api/v1/coa` | `radius:SendCoA` | `arn:usgradius:mgmt:::coa` |
 
 Action and resource matching support `*` and `?` wildcards (e.g. `radius:*`,
 `radius:Get*`, `arn:usgradius:mgmt:::*`).
 
 ### Condition operators
 
-`StringEquals`, `StringNotEquals`, `StringLike`/`StringNotLike` (with `*`/`?`),
-`IpAddress`/`NotIpAddress` (CIDR), and `Bool`. String comparisons are
-case-insensitive. When a context key is multi-valued (e.g. group memberships), a
-positive operator matches if **any** value matches; a negative operator requires
-that **none** match.
+| Operator | Use |
+|---|---|
+| `StringEquals`, `StringNotEquals` | whole text; `*` and `?` are ordinary characters |
+| `StringLike`, `StringNotLike` | text with `*` and `?` wildcards |
+| `IpAddress`, `NotIpAddress` | address or CIDR range, only on `request:SourceIp`, `tls:ClientSAN` and `tls:ClientCN` |
+
+String comparisons ignore case. For letters outside ASCII only `StringLike` and
+`StringNotLike` do. If a key has several values (for example groups), a positive operator
+matches if **any** value matches; a negative operator requires that **none** match.
+
+`Bool` is refused *(unreleased)*, because no key is true or false. Use `StringEquals`.
 
 ### Condition keys
 
-| Key | Source |
+Keys are case-sensitive. Those marked "multi" can have several values.
+
+| Key | Source | How to write the value |
+|---|---|---|
+| `tls:ClientCN` (multi), `tls:ClientOU` (multi) | client certificate subject | text |
+| `tls:ClientSAN` (multi) | DNS names, email addresses, URIs and IP addresses in the certificate's SAN | text; for an IP address use `IpAddress` |
+| `tls:Fingerprint` | SHA-256 of the client certificate | 64 hex digits without colons |
+| `identity:User`, `identity:Email` | `X-Auth-Request-User`, `-Email` | ASCII, no space at the start or end |
+| `identity:Group` (multi) | every `X-Auth-Request-Groups` header, split at commas | as above, one group per value, no comma |
+| `request:Action`, `request:Resource`, `request:Method` | the request | as in the [table of actions](#actions-and-resources) |
+| `request:SourceIp` | the address of the TCP peer, see below | use `IpAddress` with an address or range |
+
+To get the fingerprint of a certificate:
+
+```sh
+openssl x509 -in client.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :
+```
+
+* **All CNs and OUs of a certificate count** *(unreleased; 0.13.0 and earlier read only
+  the first)*. A `Deny` on any of them applies, and an `Allow` for one also admits a
+  certificate that has it as its second or third.
+* **The policy does not see a UPN** (`otherName`, as on smart cards), nor a directory name
+  or registered ID in the SAN. A `Deny` on a UPN blocks nothing if the certificate has
+  another SAN. Use the email address, CN or fingerprint.
+
+### A key that the request does not have
+
+*(unreleased)* The server cannot tell "in no group" from "the group list was lost on the
+way". A condition on a key that the request does not have therefore counts against the
+caller: a `Deny` treats it as met, an `Allow` as not met. This holds for every operator.
+Before, a contractor whose groups were not forwarded passed a `Deny` on `contractors`.
+
+A key is absent if:
+
+* the certificate has no such field, or the server cannot read one of its CNs, OUs or SANs.
+  The whole key is then absent, not only that value;
+* the header was not sent, is empty, is not trusted, or has a non-ASCII or control character.
+  One such groups header removes all groups;
+* there are several `X-Auth-Request-User` or several `-Email` headers.
+
+This also blocks callers who did nothing wrong:
+
+| Policy | Who is blocked as well |
 |---|---|
-| `tls:ClientCN`, `tls:ClientOU` | client certificate subject |
-| `tls:ClientSAN` (multi) | client certificate SANs |
-| `tls:Fingerprint` | SHA-256 of the client certificate |
-| `identity:User`, `identity:Email` | forwarded OIDC headers |
-| `identity:Group` (multi) | forwarded OIDC groups |
-| `request:Action`, `request:Resource`, `request:Method` | the request |
-| `request:SourceIp` | the address of the TCP peer, see below |
+| `Deny` for group `contractors` | people in no group; scripts with a client certificate and no forwarded user |
+| `Allow` for everyone but `contractors` | the same |
+| `Deny` for OU `Legacy` | certificates without an OU |
+
+If a `Deny` applied, the `403` body, the log and the audit record name the keys that were
+missing, for example `(the request has no identity:Group)`. To repair a policy that locks
+people out, edit the file and send `SIGHUP`; this does not need the API.
+
+To write policies that avoid this:
+
+* **Name who is allowed** instead of who is not, as the example policy does. A policy with
+  only such statements is not affected.
+* If you need a `Deny` on a group, give every user a basic group in the identity provider,
+  so that the list is never empty.
+* To keep scripts out of a `Deny` on a group, add a second condition to it: `StringEquals`
+  on `tls:ClientCN` with the name of the UI's certificate. It then applies only to
+  requests that come through the UI.
+* Allow a script by its certificate, not by "has no user".
+
+### Statements that are refused
+
+*(unreleased, breaking)* The server refuses a policy with a statement that can never do
+what it says. It does so at startup, on `SIGHUP` and in `--validate`. The error names the
+statement by its `sid`, or by its position, and says what to change. Before an upgrade, run
+`usg-radius --validate` with the **new** binary.
+
+| Refused | Example |
+|---|---|
+| unknown or misspelled key | `identity:group` |
+| action or resource that the API does not have, or not in this combination | `radius:UpdatePolicy`; `radius:SendCoA` on `:::policy` |
+| `request:*` conditions that rule out every action of the statement | `radius:GetStatus` with `request:Method` = `PUT` |
+| operator that does not fit the key | `Bool`; `IpAddress` on `identity:Group` |
+| value that the key can never have | `10.0.0.0/8` under `StringEquals`; a fingerprint with colons; the method `PATCH`; two groups in one value; an empty value |
+| `*` under `StringEquals` or `StringNotEquals`, except a leading `*.` in a CN or SAN | `bff.*` |
+| invalid CIDR range | `10.0.0.0/33` |
+| `tls:*` or `identity:*` condition that cannot work on this listener | see [above](#access-policy-without-client-certificates) |
+
+This includes an action that only a newer version has, so check the policy with the old
+binary before you roll back.
+
+**Not detected:**
+
+* a misspelled group, user or certificate name;
+* conditions on one key that contradict each other, for example two `IpAddress` conditions
+  with separate ranges (all conditions of a statement must hold);
+* patterns that no real value has, such as the address `300.*`.
+
+Programs that embed `create_mgmt_server` must call `AccessPolicy::validate` themselves.
 
 ### The caller's IP address
 
@@ -220,10 +323,8 @@ earlier do not have it over plain HTTP)*.
   `:` and `.`) could never match and is refused when the policy is loaded.
 * An IP address is not an identity: it does not make the `X-Auth-Request-*` headers
   trusted.
-* If the address were ever missing, a condition on `request:SourceIp` would count
-  against the caller: an `Allow` with it does not apply and a `Deny` with it does. Both
-  listeners always set it. This matters only to programs that serve the router from
-  `create_mgmt_server` themselves.
+* Both listeners always set it. Only a program that serves the router from
+  `create_mgmt_server` itself can lack it.
 
 ## BFF: presenting a client certificate
 
@@ -247,8 +348,8 @@ plain HTTP. The server then sees no client certificate, so a policy with `identi
 conditions needs `"trust_forwarded_identity": true`. Set it only if the mesh lets no
 workload but the BFF reach the management port.
 
-In this setup the `tls:*` keys are absent: a positive condition on them never matches and
-a negative one always holds. `request:SourceIp` is the address of whatever opened the
+In this setup the `tls:*` keys are absent, so an `Allow` that names a certificate grants
+nothing, and a `Deny` that names one is refused. `request:SourceIp` is the address of whatever opened the
 connection to the server, the BFF pod or the mesh proxy. The statement
 `DenyPolicyEditsOutsideInternalNetwork` in the example policy then checks that address,
 so it does not restrict where the user is.
@@ -257,18 +358,23 @@ so it does not restrict where the user is.
 
 Authorization denials are logged at `WARN` and written to the JSON audit log
 (`audit_log_path`) as `unauthorized_client` events, including the principal, action,
-resource, and the reason (which statement denied, or implicit default-deny).
+resource, and the reason (which statement denied and which condition keys the request
+lacked, or implicit default-deny).
 
 Both say where the principal came from *(unreleased)*. `identity_source` is set by
 the server, never by the caller:
 
 | Request | `principal` (log) / `username` (audit) | `identity_source` | Other field |
 |---|---|---|---|
-| Client certificate with a CN | the CN | `client_certificate_cn` | `forwarded_user`, if a user was forwarded |
-| Client certificate without a CN | its SHA-256 fingerprint, as in `tls:Fingerprint` | `client_certificate_fingerprint` | `forwarded_user`, if a user was forwarded |
+| Client certificate with a CN | the CN; several are joined with commas | `client_certificate_cn` | `forwarded_user`, if a user was forwarded |
+| Client certificate without a readable CN | its SHA-256 fingerprint, as in `tls:Fingerprint` | `client_certificate_fingerprint` | `forwarded_user`, if a user was forwarded |
 | No certificate, `trust_forwarded_identity` on, user forwarded | the forwarded user | `forwarded_header` | |
+| No certificate, `trust_forwarded_identity` on, several user headers | `unknown` | `none` | `unverified_user`: all names, joined with commas |
 | No certificate, `trust_forwarded_identity` off | `unknown` | `none` | `unverified_user`, if the caller sent a name |
 | No identity | `unknown` | `none` | |
+
+A certificate holder that sends several user headers is recorded with `unverified_user`
+(all names) instead of `forwarded_user`. A name can itself contain a comma.
 
 How far to trust each name:
 

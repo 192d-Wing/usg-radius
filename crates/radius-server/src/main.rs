@@ -92,7 +92,7 @@ fn check_policy_files(config: &Config) -> bool {
         && let Some(path) = &mgmt.access_policy_file
     {
         check("mgmt.access_policy_file", path, "", &|text| {
-            radius_server::AccessPolicy::from_json(text, mgmt.identity_available()).map(|_| ())
+            radius_server::AccessPolicy::from_json(text, mgmt.context_sources()).map(|_| ())
         });
     }
     if let Ok(path) = std::env::var("POLICY_FILE") {
@@ -165,8 +165,12 @@ async fn start_observability(
             .as_ref()
             .and_then(|m| m.access_policy_file.clone()),
     ) {
-        let identity_available = config.mgmt.as_ref().is_some_and(|m| m.identity_available());
-        spawn_access_policy_reloader(cell, path, identity_available);
+        let sources = config
+            .mgmt
+            .as_ref()
+            .map(|m| m.context_sources())
+            .unwrap_or_default();
+        spawn_access_policy_reloader(cell, path, sources);
     }
 
     let bind = format!("[::]:{mgmt_port}");
@@ -210,7 +214,7 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
             error!("mgmt.access_policy_file {path} could not be read: {e}");
             process::exit(1);
         });
-        let parsed = AccessPolicy::from_json(&raw, mgmt.identity_available()).unwrap_or_else(|e| {
+        let parsed = AccessPolicy::from_json(&raw, mgmt.context_sources()).unwrap_or_else(|e| {
             error!("mgmt.access_policy_file {path} is refused: {e}");
             process::exit(1);
         });
@@ -238,7 +242,7 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
 fn spawn_access_policy_reloader(
     cell: radius_server::SharedAccessPolicy,
     path: String,
-    identity_available: bool,
+    sources: radius_server::ContextSources,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
@@ -251,7 +255,7 @@ fn spawn_access_policy_reloader(
         };
         info!("SIGHUP will reload the management access policy from {path}");
         while hup.recv().await.is_some() {
-            match radius_server::reload_access_policy(&cell, &path, identity_available) {
+            match radius_server::reload_access_policy(&cell, &path, sources) {
                 Ok(()) => info!("reloaded management access policy from {path} (SIGHUP)"),
                 Err(e) => error!("SIGHUP access-policy reload failed (keeping current): {e}"),
             }
