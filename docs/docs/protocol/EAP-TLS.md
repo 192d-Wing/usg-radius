@@ -389,7 +389,7 @@ its TLS alert. Policy and attributes are evaluated on every authentication.
   on a full handshake. A failed re-check is followed by a full handshake, so
   the whole revocation check can run twice, each time with a timeout per
   certificate and per CRL or OCSP request. A re-check refused because too many
-  requests are waiting ([below](#slow-crl-server-or-ocsp-responder)) discards
+  checks are waiting ([below](#slow-crl-server-or-ocsp-responder)) discards
   the session, also with fail-open. OCSP answers that do not echo the
   nonce are not cached, so with such a responder every resumption asks again.
 - **TLS 1.2** sessions without Extended Master Secret (RFC 7627) are not stored.
@@ -553,8 +553,9 @@ EAP-Response/Identity starts a new conversation.)
 *(unreleased)* With `crl.fetch` or an OCSP mode, the certificate check may need
 network requests. Static CRLs and cached answers need none.
 
-- **Who waits.** Only the conversation whose certificate is being checked. Other
-  EAP-TLS and EAP-TEAP logins go on. The exception is RadSec: requests of
+- **Who waits.** Only conversations whose certificate check needs the answer.
+  Those that need the same CRL or OCSP response at the same time share one
+  request. Other EAP-TLS and EAP-TEAP logins go on. The exception is RadSec: requests of
   one connection run one after another, so a waiting login delays the later
   requests of that connection.
 - **During the wait.** Retransmissions and other packets of the same
@@ -562,11 +563,15 @@ network requests. Static CRLs and cached answers need none.
   timeout or `eap.max_sessions`), it ends with Access-Reject when the check
   returns.
 - **How long.** Each request may take up to `fetch_timeout_secs`, from connect
-  to the end of the body. One check can need several requests, and their times
-  add up. Then `on_error` decides.
-- **Limit.** At most 32 requests wait at once for EAP-TLS (EAP-TEAP shares them
-  unless `eap.teap_tls` is set). There is no queue. A login that needs one more
-  is refused, also with `on_error: fail_open`: the NAS relays a TLS alert to the
+  to the end of the body, and a wait for the request of another login up to 5 s
+  more, counted from the start of that request. One check can need several
+  requests, and their times add up. Then `on_error` decides. If the request of
+  another login does not end in that time, the logins that wait for it are
+  rejected, also with `on_error: fail_open`.
+- **Limits.** At most 32 logins send a request and 64 wait for one, and one
+  client certificate has at most 8 of these places (EAP-TEAP shares the places
+  of EAP-TLS unless `eap.teap_tls` is set). A login that finds no place is
+  refused, also with `on_error: fail_open`: the NAS relays a TLS alert to the
   peer in an Access-Challenge, then gets Access-Reject with EAP-Failure. The
   user can try again at once.
 

@@ -93,6 +93,21 @@ pub struct CrlInfo {
     pub verified_with: Option<Vec<u8>>,
 }
 
+/// May `issuer` sign CRLs? RFC 5280 §4.2.1.3: a keyUsage extension, if
+/// present, must assert cRLSign.
+pub(crate) fn check_crl_sign(issuer: &X509Certificate<'_>) -> Result<(), RevocationError> {
+    match issuer.key_usage() {
+        Ok(Some(ku)) if !ku.value.crl_sign() => Err(RevocationError::InvalidSignature(format!(
+            "keyUsage of {} does not permit cRLSign",
+            issuer.subject()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) => Err(RevocationError::CertificateError(format!(
+            "keyUsage of CRL issuer: {e}"
+        ))),
+    }
+}
+
 impl CrlInfo {
     /// Parse a CRL from DER-encoded bytes
     ///
@@ -253,20 +268,7 @@ impl CrlInfo {
             )));
         }
 
-        match issuer.key_usage() {
-            Ok(Some(ku)) if !ku.value.crl_sign() => {
-                return Err(RevocationError::InvalidSignature(format!(
-                    "keyUsage of {} does not permit cRLSign",
-                    issuer.subject()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return Err(RevocationError::CertificateError(format!(
-                    "keyUsage of CRL issuer: {e}"
-                )));
-            }
-        }
+        check_crl_sign(&issuer)?;
 
         let signed = split_signed(crl_der)?;
         if !signed.trailing.is_empty() {

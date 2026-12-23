@@ -7,7 +7,8 @@
 //! [`GatedVerifier`] waits inside the production `RevocationGate`, so the
 //! tests that use it cover the handler and the gate, not whether the real
 //! verifier sends its network requests through the gate. That is what
-//! `slow_responder_end_to_end` covers.
+//! `slow_responder_end_to_end` covers, and the tests with a [`CrlLogins`],
+//! where many logins need one CRL at the same time.
 
 use super::*;
 use crate::server::ServerError;
@@ -592,6 +593,25 @@ fn slow_responder_end_to_end() {
     });
 }
 
+/// The verifier the `eap` block builds from `config`, with a gate the test
+/// can fill and look into.
+#[cfg(feature = "revocation")]
+fn verifier_with_gate(
+    ca_path: &str,
+    config: &crate::config::RevocationConfig,
+    gate: &Arc<crate::revocation_gate::RevocationGate>,
+) -> Arc<dyn ClientCertVerifier> {
+    let issuers = crate::tls_certs::load_cert_chain(ca_path).unwrap();
+    let verifier = radius_proto::revocation::RevocationCheckingVerifier::with_webpki_verifier(
+        config.to_proto(),
+        radius_proto::eap::eap_tls::build_client_cert_verifier(ca_path).unwrap(),
+    )
+    .unwrap()
+    .with_issuer_certificates(issuers.iter().map(|c| c.to_vec()).collect())
+    .with_network_gate(gate.clone());
+    Arc::new(verifier)
+}
+
 /// A login whose check finds the gate full is refused like one with a bad
 /// certificate, also with `fail_open`: an Access-Challenge with the TLS alert
 /// (RFC 9190 §2.1.4, RFC 9930 §3.9.2), then Access-Reject with EAP-Failure.
@@ -604,21 +624,12 @@ fn login_at_the_bound_gets_an_alert_then_failure() {
     use crate::config::RevocationFailurePolicy::FailOpen;
     use crate::revocation_gate::RevocationGate;
     use crate::test_pki::HeldResponder;
-    use radius_proto::revocation::RevocationCheckingVerifier;
 
     for_both_methods(|login| {
         let case = format!("{login:?}");
         let gate = Arc::new(RevocationGate::new("test"));
         let (server, responder) = server_with_held_responder(|ca_path| {
-            let issuers = crate::tls_certs::load_cert_chain(ca_path).unwrap();
-            let verifier = RevocationCheckingVerifier::with_webpki_verifier(
-                HeldResponder::config(FailOpen).to_proto(),
-                radius_proto::eap::eap_tls::build_client_cert_verifier(ca_path).unwrap(),
-            )
-            .unwrap()
-            .with_issuer_certificates(issuers.iter().map(|c| c.to_vec()).collect())
-            .with_network_gate(gate.clone());
-            Arc::new(verifier)
+            verifier_with_gate(ca_path, &HeldResponder::config(FailOpen), &gate)
         });
         let (user, config) = &server.slow;
 
@@ -650,4 +661,268 @@ fn login_at_the_bound_gets_an_alert_then_failure() {
         );
         server.assert_nothing_left(&case);
     });
+}
+
+/// A server on one worker, and users whose certificates name one CRL, on a
+/// server that does not answer before the test says so.
+#[cfg(feature = "revocation")]
+struct CrlLogins {
+    // Dropped first, also by a failed assertion, so that the runtime does not
+    // wait for the download.
+    crl_server: crate::test_pki::HeldCrlServer,
+    gate: Arc<crate::revocation_gate::RevocationGate>,
+    users: Vec<User>,
+    /// The certificates of `users`, then the slow user's.
+    certificates: Vec<CertificateDer<'static>>,
+    server: Server,
+}
+
+#[cfg(feature = "revocation")]
+impl CrlLogins {
+    /// `users` users, each with a certificate of its own.
+    fn start(users: usize, on_error: crate::config::RevocationFailurePolicy) -> Self {
+        use crate::test_pki::HeldCrlServer;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = gen_pki();
+        let crl_server = HeldCrlServer::start();
+        let certificate = |user: &str| {
+            let names = vec![email_san(user)];
+            client_cert_with(&pki, "usg device", names, vec![crl_server.extension()])
+        };
+        let mut certificates = Vec::new();
+        let users = (0..users)
+            .map(|n| {
+                let user = user_identity(&format!("crl-{n}"));
+                let auth = certificate(&user);
+                certificates.push(auth.0.clone());
+                let config = Supplicant::client_config(&pki, Some(auth), rustls::DEFAULT_VERSIONS);
+                (user, config)
+            })
+            .collect();
+        let gate = Arc::new(crate::revocation_gate::RevocationGate::new("test"));
+        let verifier = verifier_with_gate(&pki.ca_path, &HeldCrlServer::config(on_error), &gate);
+        let slow_auth = certificate(&slow_user());
+        certificates.push(slow_auth.0.clone());
+        Self {
+            crl_server,
+            gate,
+            users,
+            certificates,
+            server: Server::new(1, pki, slow_auth, verifier),
+        }
+    }
+
+    fn log_in(&self, user: usize) -> mpsc::Receiver<Code> {
+        self.server.log_in(&self.users[user], Login::EapTls)
+    }
+
+    /// Wait until the gate has this many (requests, waiting checks).
+    fn wait_taken(&self, taken: (usize, usize)) {
+        let start = std::time::Instant::now();
+        while self.gate.taken() != taken {
+            assert!(
+                start.elapsed() < PROMPT,
+                "{:?} places are taken, not {taken:?}",
+                self.gate.taken()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Answer the download, and later ones, with a CRL that revokes nothing.
+    fn publish(&self) {
+        self.publish_revoking(None);
+    }
+
+    /// [`Self::publish`], but the CRL lists this one of `certificates`.
+    fn publish_revoking(&self, revoked: Option<usize>) {
+        use rcgen::{
+            CertificateRevocationListParams, KeyIdMethod, RevokedCertParams, SerialNumber,
+            date_time_ymd,
+        };
+
+        let revoked = revoked.map(|n| {
+            let (_, cert) = x509_parser::parse_x509_certificate(&self.certificates[n]).unwrap();
+            RevokedCertParams {
+                serial_number: SerialNumber::from(cert.serial.to_bytes_be()),
+                revocation_time: date_time_ymd(2026, 1, 2),
+                reason_code: None,
+                invalidity_date: None,
+            }
+        });
+
+        let crl = CertificateRevocationListParams {
+            this_update: date_time_ymd(2026, 1, 1),
+            next_update: date_time_ymd(2099, 1, 1),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: revoked.into_iter().collect(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&self.server._pki.ca_issuer)
+        .unwrap();
+        self.crl_server.answer(Some(crl.der().to_vec()));
+    }
+
+    /// Every one of `logins` ends with `code`, and leaves nothing behind.
+    fn assert_all_end(&self, logins: Vec<mpsc::Receiver<Code>>, code: Code) {
+        for login in logins {
+            assert_eq!(login.recv_timeout(PROMPT), Ok(code));
+        }
+        assert_eq!(self.gate.taken(), (0, 0));
+        self.server.assert_nothing_left("after the logins");
+    }
+}
+
+/// More logins than may send requests, each with a certificate of its own,
+/// need one CRL that is not cached: it is downloaded once, and all succeed.
+/// They wait together on a server with one async worker, which meanwhile
+/// finishes a PAP login.
+#[cfg(feature = "revocation")]
+#[test]
+fn burst_of_logins_shares_one_crl_download() {
+    use crate::config::RevocationFailurePolicy::FailClosed;
+
+    const LOGINS: usize = 60;
+    let test = CrlLogins::start(LOGINS, FailClosed);
+    let logins: Vec<_> = (0..LOGINS).map(|user| test.log_in(user)).collect();
+    test.wait_taken((1, LOGINS - 1));
+
+    let pap = test.server.log_in(&test.server.fast, Login::Pap);
+    assert_eq!(
+        pap.recv_timeout(PROMPT),
+        Ok(Code::AccessAccept),
+        "PAP login while the others wait"
+    );
+    assert!(
+        logins.iter().all(|login| login.try_recv().is_err()),
+        "the checks still wait"
+    );
+
+    test.publish();
+    test.assert_all_end(logins, Code::AccessAccept);
+    assert_eq!(test.crl_server.requests(), 1);
+}
+
+/// EAP-TLS and EAP-TEAP logins wait for the same download. Each is judged by
+/// its own certificate: the CRL revokes that of one EAP-TLS user, or of the
+/// user of the EAP-TEAP logins, and only those are rejected, also with
+/// `fail_open`.
+#[cfg(feature = "revocation")]
+#[test]
+fn both_methods_share_a_download_and_not_its_verdict() {
+    use crate::config::RevocationFailurePolicy::FailOpen;
+
+    const TLS: usize = 4;
+    const TEAP: usize = 4;
+    // The slow user's certificate is the last one.
+    for revoked in [0, TLS] {
+        let test = CrlLogins::start(TLS, FailOpen);
+        let tls: Vec<_> = (0..TLS).map(|user| test.log_in(user)).collect();
+        let slow = &test.server.slow;
+        let teap: Vec<_> = (0..TEAP)
+            .map(|_| test.server.log_in(slow, Login::EapTeap))
+            .collect();
+        test.wait_taken((1, TLS + TEAP - 1));
+
+        test.publish_revoking(Some(revoked));
+        let expected = |certificate| {
+            if certificate == revoked {
+                Code::AccessReject
+            } else {
+                Code::AccessAccept
+            }
+        };
+        for (user, login) in tls.into_iter().enumerate() {
+            assert_eq!(login.recv_timeout(PROMPT), Ok(expected(user)), "EAP-TLS");
+        }
+        for login in teap {
+            assert_eq!(login.recv_timeout(PROMPT), Ok(expected(TLS)), "EAP-TEAP");
+        }
+        assert_eq!(test.crl_server.requests(), 1);
+        assert_eq!(test.gate.taken(), (0, 0));
+        test.server.assert_nothing_left("after the logins");
+    }
+}
+
+/// A download that fails ends every login that waits for it, as the fail
+/// policy says. The next login downloads the CRL again and succeeds.
+#[cfg(feature = "revocation")]
+#[test]
+fn failed_crl_download_ends_every_waiting_login() {
+    use crate::config::RevocationFailurePolicy::{FailClosed, FailOpen};
+
+    const LOGINS: usize = 10;
+    for (on_error, code) in [
+        (FailClosed, Code::AccessReject),
+        (FailOpen, Code::AccessAccept),
+    ] {
+        let test = CrlLogins::start(LOGINS + 1, on_error);
+        let logins = (0..LOGINS).map(|user| test.log_in(user)).collect();
+        test.wait_taken((1, LOGINS - 1));
+        test.crl_server.answer(None);
+        test.assert_all_end(logins, code);
+        assert_eq!(test.crl_server.requests(), 1, "{on_error:?}");
+
+        test.publish();
+        test.assert_all_end(vec![test.log_in(LOGINS)], Code::AccessAccept);
+        assert_eq!(test.crl_server.requests(), 2, "{on_error:?}");
+    }
+}
+
+/// One certificate takes its 8 places and no more: its next login is rejected
+/// at once, also with `fail_open`, while another certificate's still waits for
+/// the CRL. Its owner can log in again afterwards.
+#[cfg(feature = "revocation")]
+#[test]
+fn one_certificate_takes_a_bounded_share_of_the_places() {
+    use crate::config::RevocationFailurePolicy::FailOpen;
+    use crate::revocation_gate::MAX_PER_CERTIFICATE;
+
+    const COPIED: usize = 0;
+    const ANOTHER: usize = 1;
+    let test = CrlLogins::start(2, FailOpen);
+    let mut logins: Vec<_> = (0..MAX_PER_CERTIFICATE)
+        .map(|_| test.log_in(COPIED))
+        .collect();
+    test.wait_taken((1, MAX_PER_CERTIFICATE - 1));
+
+    let refused = test.log_in(COPIED);
+    assert_eq!(refused.recv_timeout(PROMPT), Ok(Code::AccessReject));
+    logins.push(test.log_in(ANOTHER));
+    test.wait_taken((1, MAX_PER_CERTIFICATE));
+
+    test.publish();
+    test.assert_all_end(logins, Code::AccessAccept);
+    test.assert_all_end(vec![test.log_in(COPIED)], Code::AccessAccept);
+    assert_eq!(test.crl_server.requests(), 1);
+}
+
+/// All 65 places that one CRL can take, one for the download and 64 for those
+/// who wait, taken by 9 certificates: a login with another certificate is
+/// rejected, also with `fail_open`, and succeeds once the CRL is there.
+#[cfg(feature = "revocation")]
+#[test]
+fn login_beyond_the_waiting_places_is_rejected() {
+    use crate::config::RevocationFailurePolicy::FailOpen;
+    use crate::revocation_gate::{MAX_PER_CERTIFICATE, MAX_WAITING};
+
+    const PLACES: usize = 1 + MAX_WAITING;
+    const CERTIFICATES: usize = PLACES.div_ceil(MAX_PER_CERTIFICATE);
+    assert_eq!(CERTIFICATES, 9);
+    let test = CrlLogins::start(CERTIFICATES + 1, FailOpen);
+    let logins = (0..PLACES)
+        .map(|n| test.log_in(n / MAX_PER_CERTIFICATE))
+        .collect();
+    test.wait_taken((1, MAX_WAITING));
+
+    let refused = test.log_in(CERTIFICATES);
+    assert_eq!(refused.recv_timeout(PROMPT), Ok(Code::AccessReject));
+    assert_eq!(test.gate.taken(), (1, MAX_WAITING));
+
+    test.publish();
+    test.assert_all_end(logins, Code::AccessAccept);
+    test.assert_all_end(vec![test.log_in(CERTIFICATES)], Code::AccessAccept);
+    assert_eq!(test.crl_server.requests(), 1);
 }

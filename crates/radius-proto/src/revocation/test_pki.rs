@@ -8,6 +8,9 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason,
     RevokedCertParams, SerialNumber, SigningKey, date_time_ymd,
 };
+use std::sync::{Arc, Condvar, Mutex};
+
+use super::verifier::{NetworkGate, NetworkPurpose};
 
 /// A certificate authority: its key, its parameters (the issuer identity
 /// rcgen signs with) and its DER certificate.
@@ -118,7 +121,8 @@ impl Ca {
         cert.serial.to_bytes_be()
     }
 
-    /// A current CRL with `crl_number` revoking `revoked` (DER certificates).
+    /// A CRL with `crl_number` revoking `revoked` (DER certificates), current
+    /// until 2099.
     pub fn crl(&self, crl_number: u64, revoked: &[&[u8]]) -> Vec<u8> {
         // rcgen refuses to sign a CRL when the issuer's keyUsage lacks
         // cRLSign; sign with an identity that carries no keyUsage so the
@@ -509,4 +513,229 @@ pub(crate) fn ends_promptly<T: Send + 'static>(request: impl FnOnce() -> T + Sen
     std::thread::spawn(move || tx.send(request()));
     rx.recv_timeout(PROMPT)
         .expect("the request ends at its deadline")
+}
+
+/// One HTTP request an [`AnswerServer`] got.
+pub(crate) struct Asked {
+    /// 1 for the first request of the server
+    pub number: usize,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+impl Asked {
+    /// The nonce of the OCSP request in the body (RFC 9654 §2.1, was
+    /// RFC 8954), 32 octets long.
+    pub fn nonce(&self) -> Vec<u8> {
+        const NONCE_OID: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02];
+        let at = self
+            .body
+            .windows(NONCE_OID.len())
+            .position(|window| window == NONCE_OID)
+            .expect("the request has a nonce");
+        // extnValue OCTET STRING { Nonce OCTET STRING }
+        let value = &self.body[at + NONCE_OID.len()..];
+        assert_eq!(value[..4], [0x04, 34, 0x04, 32], "a nonce of 32 octets");
+        value[4..36].to_vec()
+    }
+}
+
+#[derive(Default)]
+struct AnswerState {
+    requests: usize,
+    held: bool,
+    stopped: bool,
+}
+
+/// An HTTP server for CRLs and OCSP responses that counts its requests and,
+/// while it is held, does not answer them.
+pub(crate) struct AnswerServer {
+    address: std::net::SocketAddr,
+    state: Arc<(Mutex<AnswerState>, Condvar)>,
+}
+
+impl AnswerServer {
+    /// `answer` makes the body of each response; `None` is an HTTP error.
+    pub fn start(answer: impl Fn(&Asked) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::<(Mutex<AnswerState>, Condvar)>::default();
+        let (shared, answer) = (Arc::clone(&state), Arc::new(answer));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if shared.0.lock().unwrap().stopped {
+                    return;
+                }
+                let (shared, answer) = (Arc::clone(&shared), Arc::clone(&answer));
+                std::thread::spawn(move || {
+                    // An error here is a client that went away.
+                    let _ = serve_one(stream?, &shared, answer.as_ref());
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        Self { address, state }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    /// Leave requests unanswered until [`Self::release`].
+    pub fn hold(&self) {
+        self.state.0.lock().unwrap().held = true;
+    }
+
+    pub fn release(&self) {
+        self.state.0.lock().unwrap().held = false;
+        self.state.1.notify_all();
+    }
+
+    pub fn requests(&self) -> usize {
+        self.state.0.lock().unwrap().requests
+    }
+
+    /// Wait until `n` requests have arrived.
+    pub fn wait_requests(&self, n: usize) {
+        let (state, _) = self
+            .state
+            .1
+            .wait_timeout_while(self.state.0.lock().unwrap(), PROMPT, |s| s.requests < n)
+            .unwrap();
+        assert!(state.requests >= n, "the requests never arrived");
+    }
+}
+
+impl Drop for AnswerServer {
+    fn drop(&mut self) {
+        // Not `unwrap`: this may run while a failed test unwinds.
+        if let Ok(mut state) = self.state.0.lock() {
+            state.held = false;
+            state.stopped = true;
+        }
+        self.state.1.notify_all();
+        // Wakes the thread that accepts.
+        let _ = std::net::TcpStream::connect(self.address);
+    }
+}
+
+fn serve_one(
+    mut stream: std::net::TcpStream,
+    (state, changed): &(Mutex<AnswerState>, Condvar),
+    answer: &dyn Fn(&Asked) -> Option<Vec<u8>>,
+) -> std::io::Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte)?;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.trim().parse().unwrap());
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+
+    let number = {
+        let mut state = state.lock().unwrap();
+        state.requests += 1;
+        changed.notify_all();
+        let number = state.requests;
+        drop(changed.wait_while(state, |s| s.held).unwrap());
+        number
+    };
+    let asked = Asked {
+        number,
+        path: head.split(' ').nth(1).unwrap().to_string(),
+        body,
+    };
+    let media_type = if asked.path.contains("ocsp") {
+        "application/ocsp-response"
+    } else {
+        "application/pkix-crl"
+    };
+    let (status, body) = match answer(&asked) {
+        Some(body) => ("200 OK", body),
+        None => ("500 Internal Server Error", Vec::new()),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+/// A [`NetworkGate`] without a bound that records whom it admitted for what,
+/// and refuses one purpose if told to.
+#[derive(Debug, Default)]
+pub(crate) struct RecordingGate {
+    refused: Option<NetworkPurpose>,
+    admitted: Mutex<Vec<(Vec<u8>, NetworkPurpose)>>,
+    changed: Condvar,
+    /// Each place that is held has a clone.
+    places: Arc<()>,
+}
+
+impl RecordingGate {
+    pub fn refusing(purpose: NetworkPurpose) -> Self {
+        Self {
+            refused: Some(purpose),
+            ..Self::default()
+        }
+    }
+
+    /// The certificate and purpose of every place given out so far.
+    pub fn admitted(&self) -> Vec<(Vec<u8>, NetworkPurpose)> {
+        self.admitted.lock().unwrap().clone()
+    }
+
+    /// Wait until `n` places have been given out. A check admitted to wait
+    /// has found the request it waits for.
+    pub fn wait_admitted(&self, n: usize) {
+        let (admitted, _) = self
+            .changed
+            .wait_timeout_while(self.admitted.lock().unwrap(), PROMPT, |a| a.len() < n)
+            .unwrap();
+        assert!(admitted.len() >= n, "the checks never got their places");
+    }
+
+    /// Number of places held now.
+    pub fn places(&self) -> usize {
+        Arc::strong_count(&self.places) - 1
+    }
+}
+
+impl NetworkGate for RecordingGate {
+    fn admit(&self, certificate: &[u8], purpose: NetworkPurpose) -> Option<Box<dyn Send>> {
+        if self.refused == Some(purpose) {
+            return None;
+        }
+        let mut admitted = self.admitted.lock().unwrap();
+        admitted.push((certificate.to_vec(), purpose));
+        self.changed.notify_all();
+        Some(Box::new(Arc::clone(&self.places)))
+    }
+
+    fn block(&self, wait: &mut dyn FnMut()) {
+        wait();
+    }
+}
+
+/// The result of `thread`, or a failure if it does not end within [`PROMPT`]:
+/// shorter than the time limits of the requests under test, so that a check
+/// that ends only at such a limit is noticed.
+pub(crate) fn join_promptly<T>(thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
+    let start = std::time::Instant::now();
+    while !thread.is_finished() {
+        assert!(start.elapsed() < PROMPT, "the thread does not end");
+        std::thread::yield_now();
+    }
+    thread.join()
 }

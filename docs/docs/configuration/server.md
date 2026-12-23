@@ -519,11 +519,11 @@ Concurrent units of work per source IP, enforced on both transports:
   accept (before the TLS handshake). A connection over the cap is closed at
   accept with nothing sent.
 
-On UDP, keep it above 32 when supplicant certificates are checked over the
-network, or above 64 when `eap.teap_tls` has its own `revocation` block. That
-many logins of one NAS can wait for a slow CRL server or OCSP responder, and
-they count as in flight; at a lower cap they can block the NAS's other
-requests. See
+On UDP, keep it above 96 when supplicant certificates are checked over the
+network. When `eap.teap_tls` has its own `revocation` block, keep it above 192:
+**the default of 100 is then too low**. That many logins of one NAS can wait for
+a slow CRL server or OCSP responder, and they count as in flight; at a lower cap
+they can block the NAS's other requests. See
 [Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders).
 
 - **Type**: Integer
@@ -934,18 +934,27 @@ OCSP `mode`). Static CRLs and cached answers need no request.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `on_error` | `fail_closed` | What happens when the status cannot be determined: `fail_closed` rejects, `fail_open` accepts and logs a warning. A revoked certificate is always rejected, and so is a check refused at the limit below |
+| `on_error` | `fail_closed` | What happens when the status cannot be determined: `fail_closed` rejects, `fail_open` accepts and logs a warning. A revoked certificate is always rejected, and so is a check that finds no place or waited for a request that did not end (both below) |
 | `crl.fetch_timeout_secs` | `5` | Longest time for one CRL download, from connect to the end of the body |
 | `ocsp.fetch_timeout_secs` | `5` | The same for one OCSP request |
 
-**Who waits.** Only the EAP conversation, RadSec handshake or home-server link
-whose certificate is being checked. Requests of one RadSec connection run one
+**Who waits.** Only EAP conversations, RadSec handshakes and home-server links
+whose certificate check needs the answer. Requests of one RadSec connection run one
 after another, so there a waiting login also delays the later requests, CoA and
 Status-Server probes of the same connection.
 
+**Checks share requests.** When several checks need the same CRL at the same
+time, the first one downloads it and the others wait for it. The same holds for
+OCSP requests about the same certificate. Each check still decides about its own
+certificate. If the request fails, it has failed for all who waited, and
+`on_error` decides for each. The next login tries again.
+
 **How long.** One check can need several requests: OCSP, then each CRL URL, for
 each certificate in the chain. They run one after another and their timeouts add
-up. Keep the sum below the NAS's RADIUS timeout.
+up. Keep the sum below the NAS's RADIUS timeout. A check that waits for another
+check's request waits at most `fetch_timeout_secs` plus 5 seconds, counted from
+the start of that request. If the request has still not ended, or the check that
+sent it crashed, the waiting checks are rejected, **also with `fail_open`**.
 
 **The timeout covers the whole request.** Before, it started again with every
 read of the body. Set `crl.fetch_timeout_secs` high enough for your largest CRL.
@@ -954,32 +963,51 @@ A CRL that needs longer is skipped, and `on_error` decides:
 - with `fail_open`, a revoked certificate can be accepted;
 - with `fail_closed`, logins that need this CRL are rejected.
 
-**At most 32 requests wait per `revocation` block.** The number is fixed and
-there is no queue. (EAP-TEAP uses the block, and the 32 places, of `eap.tls`
-when `eap.teap_tls` is absent.) A check that needs one more request is refused
-and the certificate rejected, **also with `fail_open`**; otherwise peers could
-fill the limit to skip the check. An EAP peer gets a TLS alert in an
-Access-Challenge, then the NAS gets Access-Reject with EAP-Failure. A RadSec
-handshake fails, and the NAS or the link has to connect again. The server logs
-`revocation check refused: too many are waiting for a CRL server or OCSP
-responder`, with `peer` naming the kind of certificate (`EAP or RadSec client`,
-or `home server`). The line is sampled.
+**Three limits.** Each `revocation` block has a fixed number of places. They
+cannot be configured.
 
-**Risks that remain:**
+| Limit | Places | `limit` in the log |
+|-------|--------|--------------------|
+| Checks that send a request | 32 | `requests` |
+| Checks that wait for another check's request | 64 | `waiting` |
+| Places of one certificate, both kinds together | 8 | `certificate` |
 
-- Anyone with a copy of a valid client certificate, even a revoked one, can fill
-  the 32 places while a responder is slow. The private key is not needed,
-  because the check runs before the peer proves that it has the key. Other
-  logins, or NAS handshakes for `radsec.revocation`, that need a request are
-  then rejected. Nobody is admitted this way.
-- A DNS lookup that hangs cannot be cancelled. Its thread can stay after
-  `fetch_timeout_secs`, when its place among the 32 is already free.
-- Identical CRL downloads are not shared. If more than 32 logins need a CRL that
-  is not cached, for example after a restart, the rest are rejected even when
-  the CRL server is healthy.
-- With `max_concurrent_connections` at 32 or less, waiting logins can use up a
-  NAS's whole allowance (see
-  [max_concurrent_connections](#max_concurrent_connections)).
+So 65 logins with different certificates can share one CRL download: one sends
+the request and 64 wait. EAP-TEAP uses the block, and the places, of `eap.tls`
+when `eap.teap_tls` is absent.
+
+A check that finds no place is refused and the certificate rejected, **also with
+`fail_open`**; otherwise peers could fill the places to skip the check. An EAP
+peer gets a TLS alert in an Access-Challenge, then the NAS gets Access-Reject
+with EAP-Failure. A RadSec handshake fails, and the NAS or the link has to
+connect again. The server logs `revocation check refused: too many are waiting
+for a CRL server or OCSP responder`. The field `limit` names the limit, and
+`peer` the kind of certificate (`EAP or RadSec client`, or `home server`). The
+line is sampled for each limit and does not name the certificate.
+
+**Risks that remain.** The limits only reject logins. They never admit one.
+
+- **A copied certificate can lock out its owner.** The check runs before the
+  peer proves that it has the private key, so a copy of the certificate is
+  enough to take its 8 places, even if it is revoked. The owner is then rejected
+  while the CRL server or OCSP responder is slow and the answer is not cached.
+  Some OCSP responders do not return the nonce. Their answers are never cached,
+  so there the owner can be locked out for as long as the copy is used.
+- **Several copied certificates can block others.** Nine fill all places for one
+  CRL. The 32 places for requests need 32 certificates with one request each, or
+  at least 4 if each has several requests open. Other logins, or NAS handshakes
+  for `radsec.revocation`, that need such a place are then rejected.
+- **Devices that share one certificate share its 8 places.** The same holds for
+  NASes with one certificate. Give each device its own certificate.
+- **Very large bursts.** If more than 65 logins need the same uncached CRL at
+  once, for example after a restart, the rest are rejected even when the CRL
+  server is healthy. With OCSP this happens when more than 32 different
+  certificates need an answer at once, because each needs a request of its own.
+- **Hanging DNS.** A DNS lookup that hangs cannot be cancelled. Its thread can
+  stay after `fetch_timeout_secs`, when its place is already free.
+- **`max_concurrent_connections` too low.** At 96 or less (192 or less with a
+  separate `eap.teap_tls.revocation`), waiting logins can use up a NAS's whole
+  allowance (see [max_concurrent_connections](#max_concurrent_connections)).
 
 Static CRLs (`crl.static_files` with `crl.fetch: false`, `mode: "crl_only"`)
 avoid all of this, but are read only at startup.

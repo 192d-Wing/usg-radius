@@ -31,11 +31,24 @@ pub enum RevocationError {
     PathBudgetExceeded(String),
 
     /// The check needed a network request and the server's
-    /// `NetworkGate` refused to run it (too many are waiting already).
+    /// `NetworkGate` refused it (too many are waiting already).
     /// Peers can cause this state, so it rejects regardless of the fail
     /// policy and is never answered from another source.
     #[error("too many revocation checks are waiting for the network")]
     CheckLimitReached,
+
+    /// Another check made the CRL or OCSP request this one needs, at the same
+    /// time, and it failed. Carries that error's [`RevocationError::kind`]
+    /// only. Inconclusive, like a failed request of its own.
+    #[error("the request shared with another revocation check failed: {0}")]
+    SharedRequestFailed(&'static str),
+
+    /// Another check made the CRL or OCSP request this one needs, at the same
+    /// time, and it did not end: that check panicked or overran its time.
+    /// Says nothing about the certificate, and peers can cause overload, so
+    /// it rejects regardless of the fail policy, like `CheckLimitReached`.
+    #[error("the request shared with another revocation check did not end")]
+    SharedRequestAbandoned,
 
     /// A CRL is older (lower crlNumber) than one already accepted for the
     /// same issuer (RFC 5280 §5.2.3)
@@ -102,6 +115,8 @@ impl RevocationError {
             Self::InvalidSignature(_) => "InvalidSignature",
             Self::PathBudgetExceeded(_) => "PathBudgetExceeded",
             Self::CheckLimitReached => "CheckLimitReached",
+            Self::SharedRequestFailed(_) => "SharedRequestFailed",
+            Self::SharedRequestAbandoned => "SharedRequestAbandoned",
             Self::StaleCrl(_) => "StaleCrl",
             Self::CrlExpired(_) => "CrlExpired",
             Self::CrlNotYetValid(_) => "CrlNotYetValid",

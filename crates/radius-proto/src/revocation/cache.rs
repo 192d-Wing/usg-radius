@@ -51,8 +51,8 @@ use std::time::{Duration, Instant};
 /// CRL cache entry with TTL metadata
 #[derive(Debug, Clone)]
 struct CachedCrl {
-    /// Parsed CRL information
-    crl_info: CrlInfo,
+    /// Parsed CRL information, shared: a CRL can list many serial numbers
+    crl_info: Arc<CrlInfo>,
 
     /// Time when this CRL was cached
     cached_at: Instant,
@@ -131,9 +131,9 @@ impl CrlCache {
     ///
     /// # Returns
     ///
-    /// * `Some(CrlInfo)` - Cached CRL (not expired)
+    /// * `Some(Arc<CrlInfo>)` - Cached CRL (not expired)
     /// * `None` - Not cached or expired
-    pub fn get(&self, url: &str) -> Option<CrlInfo> {
+    pub fn get(&self, url: &str) -> Option<Arc<CrlInfo>> {
         // Get entry from cache
         let entry = self.cache.get(url)?;
 
@@ -141,13 +141,17 @@ impl CrlCache {
         if entry.is_expired() {
             // Drop the read lock before removing
             drop(entry);
-            // Remove expired entry
-            self.cache.remove(url);
+            self.remove_expired(url);
             return None;
         }
 
-        // Return cloned CrlInfo
-        Some(entry.crl_info.clone())
+        Some(Arc::clone(&entry.crl_info))
+    }
+
+    /// Remove the entry of `url` if it has expired. Another thread may have
+    /// replaced it since the caller looked, and a fresh one must stay.
+    fn remove_expired(&self, url: &str) {
+        self.cache.remove_if(url, |_, entry| entry.is_expired());
     }
 
     /// Insert a CRL into the cache
@@ -160,7 +164,7 @@ impl CrlCache {
     /// * `url` - CRL distribution point URL (cache key)
     /// * `crl_info` - Parsed CRL information
     /// * `ttl` - Time-to-live for this cache entry
-    pub fn insert(&self, url: String, crl_info: CrlInfo, ttl: Duration) {
+    pub fn insert(&self, url: String, crl_info: Arc<CrlInfo>, ttl: Duration) {
         // If cache is at capacity, evict oldest entry
         if self.cache.len() >= self.max_entries {
             self.evict_oldest();
@@ -197,7 +201,7 @@ impl CrlCache {
 
         // Remove expired entries
         for url in expired_urls {
-            self.cache.remove(&url);
+            self.remove_expired(&url);
         }
     }
 
@@ -261,8 +265,8 @@ mod tests {
     use x509_parser::num_bigint::BigUint;
 
     // Helper to create a test CrlInfo
-    fn create_test_crl(issuer: &str) -> CrlInfo {
-        CrlInfo {
+    fn create_test_crl(issuer: &str) -> Arc<CrlInfo> {
+        Arc::new(CrlInfo {
             issuer: issuer.to_string(),
             issuer_raw: Vec::new(),
             this_update: Utc::now(),
@@ -271,7 +275,7 @@ mod tests {
             signature_algorithm: "1.2.840.113549.1.1.11".to_string(),
             crl_number: Some(BigUint::from(1u32)),
             verified_with: None,
-        }
+        })
     }
 
     #[test]
@@ -320,6 +324,33 @@ mod tests {
         assert!(cache.get(url).is_none());
 
         // Cache should have auto-removed the expired entry
+        assert!(cache.is_empty());
+    }
+
+    /// `get` finds an entry expired, and before it removes it another thread
+    /// stores a new CRL for the same URL: the new one stays.
+    #[test]
+    fn expired_entry_is_removed_but_not_its_fresh_replacement() {
+        let cache = CrlCache::new(10);
+        let url = "http://ca.example.com/crl.der";
+        cache.insert(url.to_string(), create_test_crl("old"), Duration::ZERO);
+        while !cache.cache.get(url).unwrap().is_expired() {
+            thread::yield_now();
+        }
+        cache.insert(
+            url.to_string(),
+            create_test_crl("new"),
+            Duration::from_secs(3600),
+        );
+        // What `get` does after it saw the expired entry.
+        cache.remove_expired(url);
+        assert_eq!(cache.get(url).expect("the fresh entry").issuer, "new");
+
+        cache.insert(url.to_string(), create_test_crl("old"), Duration::ZERO);
+        while !cache.cache.get(url).unwrap().is_expired() {
+            thread::yield_now();
+        }
+        cache.remove_expired(url);
         assert!(cache.is_empty());
     }
 

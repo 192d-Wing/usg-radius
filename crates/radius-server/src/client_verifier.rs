@@ -489,5 +489,32 @@ mod tests {
             assert!(both.ocsp_config.enabled);
             assert!(!both.ocsp_config.prefer_ocsp);
         }
+
+        /// Checks of one client certificate at the same time share a download,
+        /// within the places of one certificate: with the process's provider,
+        /// as for EAP, and with the RadSec listener's.
+        #[test]
+        fn build_client_verifier_shares_and_bounds_downloads() {
+            use crate::test_pki::{ChainSpec, HeldCrlServer, gen_chain_from};
+
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            for provider in [None, Some(usg_fips_tls::provider::fips_provider_arc())] {
+                let crl_server = HeldCrlServer::start();
+                let chain = gen_chain_from(&ChainSpec {
+                    revoke_server: true,
+                    client_crl_uri: Some(&crl_server.url()),
+                    ..ChainSpec::default()
+                });
+                let paths = chain.write_to_tempdir();
+                let config = HeldCrlServer::config(RevocationFailurePolicy::FailOpen);
+                let v = build_client_verifier(&paths.ca, provider, Some(&config))
+                    .unwrap()
+                    .into_arc();
+                let cert = chain.client_cert_der.clone();
+                crl_server.assert_shared_and_bounded(&chain.crl_der, move || {
+                    v.verify_client_cert(&cert, &[], UnixTime::now()).is_ok()
+                });
+            }
+        }
     }
 }

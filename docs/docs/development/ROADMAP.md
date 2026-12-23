@@ -76,16 +76,20 @@ Follow-ups:
       session
     - ~~The EAP session maps stay locked while the certificate verifier runs, so
       a slow CRL or OCSP responder delays other conversations of the method~~ —
-      **done** *(unreleased)*: only the waiting conversation, handshake or link
-      is delayed, and at most 32 requests wait per verifier; further checks are
-      rejected. Open:
+      **done** *(unreleased)*: only conversations, handshakes and links that
+      need the answer are delayed, and the number of waiting checks is limited
+      per verifier; further checks are rejected. Open:
       - Concurrent requests on one RadSec connection. They run one after
         another, so a waiting login delays the later requests, CoA and
         Status-Server probes of that connection. Needs an in-flight limit and
         rules for back-pressure and for closing the connection (RFC 6613 §2.6.1)
-      - Shared downloads of the same CRL, and a limit on waiting requests per
-        certificate, so that neither a burst of logins nor one copied
-        certificate can use up the 32
+      - ~~Shared downloads of the same CRL, and a limit on waiting requests per
+        certificate~~ — **done** *(unreleased)*: checks that need the same CRL
+        or OCSP answer share one request; 32 requests and 64 waiting checks per
+        verifier, 8 per certificate. Bursts above 65 logins for one uncached
+        CRL, or of OCSP requests for more than 32 different certificates, are
+        still refused in part, and several copied certificates can still fill
+        the places
       - CRL and OCSP material fetched ahead of the handshake, so that no
         handshake waits
     - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
@@ -463,7 +467,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
 #### Certificate Revocation for EAP-TLS & RadSec (v0.12.0)
 
-- ✅ CRL (static files + Distribution Points) and OCSP (RFC 8954 nonce) checking of EAP-TLS supplicant and RadSec NAS certificates via the `revocation` block, fail-closed by default; `revocation` cargo feature built into the release binary and images
+- ✅ CRL (static files + Distribution Points) and OCSP (RFC 9654 nonce) checking of EAP-TLS supplicant and RadSec NAS certificates via the `revocation` block, fail-closed by default; `revocation` cargo feature built into the release binary and images
 - ✅ EAP-Failure attached to every EAP Access-Reject (RFC 3579 §2.6.3)
 - ✅ Interop harness (FreeRADIUS 3.2 + eapol_test, 24 assertions including a revoked supplicant) running in CI
 - ✅ RustCrypto / rand major migration with no wire-format or key-derivation change; `ui/bff` under `cargo audit` gating

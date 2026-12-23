@@ -65,11 +65,17 @@ impl CachedOcspResponse {
         self.cached_at.elapsed() > self.ttl
     }
 
+    /// Whether this entry can still answer: neither its TTL nor the
+    /// response's nextUpdate has passed.
+    fn is_usable(&self) -> bool {
+        !self.is_expired() && self.response.is_fresh()
+    }
+
     /// Whether this entry must not be replaced by `response`: it can still
     /// be used and is more recent (RFC 6960 §2.4, thisUpdate), or as recent
     /// and says "revoked".
     fn outranks(&self, response: &OcspResponse) -> bool {
-        if self.is_expired() || !self.response.is_fresh() {
+        if !self.is_usable() {
             return false;
         }
         let revoked = matches!(
@@ -170,26 +176,24 @@ impl OcspCache {
         // Get entry from cache
         let entry = self.cache.get(serial)?;
 
-        // Check if expired (TTL)
-        if entry.is_expired() {
+        if !entry.is_usable() {
             // Drop the read lock before removing
             drop(entry);
-            // Remove expired entry
-            self.cache.remove(serial);
-            return None;
-        }
-
-        // Check if response is still fresh (not past nextUpdate)
-        if !entry.response.is_fresh() {
-            // Drop the read lock before removing
-            drop(entry);
-            // Remove stale entry
-            self.cache.remove(serial);
+            self.remove_unusable(serial);
             return None;
         }
 
         // Return cloned response
         Some(entry.response.clone())
+    }
+
+    /// Remove the entry of `serial` if it can no longer answer; whether it
+    /// did. Another thread may have replaced it since the caller looked, and
+    /// a fresh one must stay.
+    fn remove_unusable(&self, serial: &[u8]) -> bool {
+        self.cache
+            .remove_if(serial, |_, entry| !entry.is_usable())
+            .is_some()
     }
 
     /// Insert an OCSP response into the cache
@@ -281,13 +285,13 @@ impl OcspCache {
         let to_remove: Vec<Vec<u8>> = self
             .cache
             .iter()
-            .filter(|entry| entry.value().is_expired() || !entry.value().response.is_fresh())
+            .filter(|entry| !entry.value().is_usable())
             .map(|entry| entry.key().clone())
             .collect();
 
         // Remove expired entries
         for serial in to_remove {
-            if self.cache.remove(&serial).is_some() {
+            if self.remove_unusable(&serial) {
                 evicted += 1;
             }
         }
@@ -344,6 +348,41 @@ mod tests {
         let cached = cache.get(&serial);
         assert!(cached.is_some());
         assert_eq!(cached.unwrap().status, OcspResponseStatus::Successful);
+    }
+
+    /// `get` or `evict_expired` finds an entry unusable, by its TTL or its
+    /// nextUpdate, and before it removes it another thread stores a fresh
+    /// response: that one stays.
+    #[test]
+    fn unusable_entry_is_removed_but_not_its_fresh_replacement() {
+        let serial = vec![0x01, 0x02, 0x03];
+        let mut past_next_update = create_test_response(None);
+        past_next_update.next_update = Some(SystemTime::now() - Duration::from_secs(1));
+        for (ttl, unusable) in [
+            (Duration::ZERO, create_test_response(Some(3600))),
+            (Duration::from_secs(3600), past_next_update),
+        ] {
+            let entry = |response, ttl| CachedOcspResponse {
+                response,
+                cached_at: Instant::now(),
+                ttl,
+            };
+            let cache = OcspCache::new(10);
+            let old = entry(unusable, ttl);
+            while old.is_usable() {
+                std::thread::yield_now();
+            }
+            cache.cache.insert(serial.clone(), old.clone());
+            let fresh = entry(create_test_response(Some(3600)), Duration::from_secs(3600));
+            cache.cache.insert(serial.clone(), fresh);
+            // What both do after they saw the old entry.
+            assert!(!cache.remove_unusable(&serial));
+            assert!(cache.get(&serial).is_some());
+
+            cache.cache.insert(serial.clone(), old);
+            assert!(cache.remove_unusable(&serial));
+            assert!(cache.cache.is_empty());
+        }
     }
 
     #[test]

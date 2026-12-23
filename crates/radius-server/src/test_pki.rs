@@ -604,8 +604,8 @@ const HELD_AT_MOST: Duration = Duration::from_secs(60);
 /// opens it, as for a responder that does not answer. Other certificates are
 /// checked at once.
 ///
-/// It waits inside the production [`RevocationGate`], where the real
-/// verifier's network requests wait.
+/// It waits inside the production [`RevocationGate`], where the real verifier
+/// waits for its network requests.
 #[derive(Debug)]
 pub(crate) struct GatedVerifier {
     inner: Arc<dyn ClientCertVerifier>,
@@ -699,15 +699,8 @@ impl ClientCertVerifier for GatedVerifier {
         intermediates: &[CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.slow.as_ref() {
-            let mut answered = false;
-            self.gate.run(|| {
-                self.hold();
-                answered = true;
-            });
-            if !answered {
-                return Err(rustls::Error::General("check refused".to_string()));
-            }
+        if end_entity.as_ref() == self.slow.as_ref() && !self.gate.run(end_entity, || self.hold()) {
+            return Err(rustls::Error::General("check refused".to_string()));
         }
         self.inner
             .verify_client_cert(end_entity, intermediates, now)
@@ -734,6 +727,13 @@ impl ClientCertVerifier for GatedVerifier {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+/// DER TLV with a length below 128.
+#[cfg(feature = "revocation")]
+fn short_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    assert!(content.len() < 0x80, "short-form length");
+    [&[tag, content.len() as u8], content].concat()
 }
 
 /// An OCSP responder that takes a connection and does not answer. Dropping
@@ -776,15 +776,15 @@ impl HeldResponder {
     /// names this responder.
     pub(crate) fn extension(&self) -> rcgen::CustomExtension {
         // SEQUENCE { SEQUENCE { OID id-ad-ocsp, [6] IA5String url } }
-        let tlv = |tag: u8, content: &[u8]| {
-            assert!(content.len() < 0x80, "short-form length");
-            [&[tag, content.len() as u8], content].concat()
-        };
         let id_ad_ocsp = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
-        let access = [tlv(0x06, &id_ad_ocsp), tlv(0x86, self.url.as_bytes())].concat();
+        let access = [
+            short_tlv(0x06, &id_ad_ocsp),
+            short_tlv(0x86, self.url.as_bytes()),
+        ]
+        .concat();
         rcgen::CustomExtension::from_oid_content(
             &[1, 3, 6, 1, 5, 5, 7, 1, 1],
-            tlv(0x30, &tlv(0x30, &access)),
+            short_tlv(0x30, &short_tlv(0x30, &access)),
         )
     }
 
@@ -803,4 +803,168 @@ impl HeldResponder {
             ..Default::default()
         }
     }
+}
+
+/// A CRL server that counts the requests it gets and answers none before the
+/// test says with what. Dropping it answers those that wait with an error.
+#[cfg(feature = "revocation")]
+pub(crate) struct HeldCrlServer {
+    address: SocketAddr,
+    state: Arc<(Mutex<CrlAnswers>, Condvar)>,
+}
+
+#[cfg(feature = "revocation")]
+#[derive(Default)]
+struct CrlAnswers {
+    requests: usize,
+    /// `None` until the test decides; then the CRL, or `None` for an error.
+    answer: Option<Option<Vec<u8>>>,
+    stopped: bool,
+}
+
+#[cfg(feature = "revocation")]
+impl HeldCrlServer {
+    pub(crate) fn start() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::<(Mutex<CrlAnswers>, Condvar)>::default();
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if shared.0.lock().unwrap().stopped {
+                    return;
+                }
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    // An error here is a client that went away.
+                    let _ = serve_crl(stream?, &shared);
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        Self { address, state }
+    }
+
+    /// Answer the requests that wait, and later ones, with `crl`, or with an
+    /// HTTP error.
+    pub(crate) fn answer(&self, crl: Option<Vec<u8>>) {
+        self.state.0.lock().unwrap().answer = Some(crl);
+        self.state.1.notify_all();
+    }
+
+    pub(crate) fn requests(&self) -> usize {
+        self.state.0.lock().unwrap().requests
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("http://{}/ca.crl", self.address)
+    }
+
+    /// `check` checks one certificate that names this server, with a verifier
+    /// that fails open. Of one more check at the same time than a certificate
+    /// has places, exactly one is refused, before the CRL is there. The others
+    /// pass once it is `crl`, after one download.
+    pub(crate) fn assert_shared_and_bounded(
+        &self,
+        crl: &[u8],
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        use crate::revocation_gate::MAX_PER_CERTIFICATE;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let check = Arc::new(check);
+        let (tx, verdicts) = std::sync::mpsc::channel();
+        for _ in 0..=MAX_PER_CERTIFICATE {
+            let (check, tx) = (Arc::clone(&check), tx.clone());
+            runtime.spawn(async move { tx.send(check()) });
+        }
+        // Only a check that found every place taken ends before the answer.
+        let first = verdicts.recv_timeout(PROMPT);
+        let second = verdicts.try_recv();
+        let mut accepted = 0;
+        self.answer(Some(crl.to_vec()));
+        for _ in 0..MAX_PER_CERTIFICATE {
+            accepted += usize::from(verdicts.recv_timeout(PROMPT) == Ok(true));
+        }
+        assert_eq!(first, Ok(false), "one check is refused at once");
+        assert!(second.is_err(), "the others wait");
+        assert_eq!(accepted, MAX_PER_CERTIFICATE);
+        assert_eq!(self.requests(), 1);
+    }
+
+    /// The CRL Distribution Points extension (RFC 5280 §4.2.1.13) that names
+    /// this server.
+    pub(crate) fn extension(&self) -> rcgen::CustomExtension {
+        // SEQUENCE { DistributionPoint SEQUENCE { distributionPoint [0] {
+        //   fullName [0] { uniformResourceIdentifier [6] IA5String } } } }
+        let url = self.url();
+        let full_name = short_tlv(0xa0, &short_tlv(0x86, url.as_bytes()));
+        let point = short_tlv(0x30, &short_tlv(0xa0, &full_name));
+        rcgen::CustomExtension::from_oid_content(&[2, 5, 29, 31], short_tlv(0x30, &point))
+    }
+
+    /// A configuration that downloads the CRL a certificate names. Its timeout
+    /// is longer than any test waits, so it decides nothing.
+    pub(crate) fn config(
+        on_error: crate::config::RevocationFailurePolicy,
+    ) -> crate::config::RevocationConfig {
+        crate::config::RevocationConfig {
+            mode: crate::config::RevocationMode::CrlOnly,
+            on_error,
+            crl: crate::config::CrlSettings {
+                fetch_timeout_secs: 120,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(feature = "revocation")]
+impl Drop for HeldCrlServer {
+    fn drop(&mut self) {
+        // Not `unwrap`: this may run while a failed test unwinds.
+        if let Ok(mut state) = self.state.0.lock() {
+            state.stopped = true;
+            state.answer = Some(None);
+        }
+        self.state.1.notify_all();
+        // Wakes the thread that accepts.
+        let _ = std::net::TcpStream::connect(self.address);
+    }
+}
+
+#[cfg(feature = "revocation")]
+fn serve_crl(
+    mut stream: std::net::TcpStream,
+    (state, changed): &(Mutex<CrlAnswers>, Condvar),
+) -> std::io::Result<()> {
+    use std::io::Read as _;
+
+    // The head must be read: unread data would reset the connection.
+    let mut request = Vec::new();
+    let mut byte = [0u8; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte)?;
+        request.push(byte[0]);
+    }
+    let answer = {
+        let mut state = state.lock().unwrap();
+        state.requests += 1;
+        let state = changed.wait_while(state, |s| s.answer.is_none()).unwrap();
+        state.answer.clone().flatten()
+    };
+    let (status, body) = match answer {
+        Some(crl) => ("200 OK", crl),
+        None => ("500 Internal Server Error", Vec::new()),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
 }
