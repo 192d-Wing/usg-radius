@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Interop test driver. Generates the test PKI, builds the images, starts
 # FreeRADIUS and the usg-radius instances (proxy, home, home with a forged CRL,
-# EAP-TEAP home with client certificates), runs the checks in the `nas`
-# container (eapol_test + radclient), starts the two PostgreSQL 18 servers and
-# runs the PostgreSQL TLS bridge checks in the `pg-probe` container (scenario
-# 18), then the backend scenarios (25-28: usg-radius with auth_backend ldap
+# EAP-TEAP home with client certificates, three with an authorization policy),
+# runs the checks in the `nas` container (eapol_test + radclient), starts the
+# two PostgreSQL 18 servers and runs the PostgreSQL TLS bridge checks in the
+# `pg-probe` container (scenario 18), then the backend scenarios (25-28: usg-radius with auth_backend ldap
 # against OpenLDAP and auth_backend postgres against PostgreSQL 18, both over
 # the CNSA TLS profile; 29-30: accounting_backend postgres and file), and
 # tears everything down.
@@ -73,14 +73,16 @@ RUN_DIR=$PWD/.runs/$INTEROP_PROJECT
 # the old size of a file rewritten a moment earlier, which truncates it.
 # The PostgreSQL role passwords (scenario 18) and the backend scenarios'
 # passwords (25-28: the LDAP service account, the LDAP and PostgreSQL users)
-# are made here, per run, so none is written in the repository; the env file
-# is all that carries them, to the postgres and ldap containers (init.sh,
+# and that of the authorization policy scenarios' PAP user (36) are made here,
+# per run, so none is written in the repository; the env file is all that
+# carries them, to the postgres and ldap containers (init.sh,
 # entrypoint.sh), the pg-probe and nas containers and the usg-radius
 # services whose configs reference them as ${VAR}.
 gen_password() { openssl rand -hex 18; }
 PG_SUPERUSER_PASSWORD=$(gen_password) PG_RADIUS_PASSWORD=$(gen_password) PG_ACCT_PASSWORD=$(gen_password)
 PG_CLEAR_PASSWORD=$(gen_password) PG_MD5_PASSWORD=$(gen_password) PG_USER_PASSWORD=$(gen_password)
 LDAP_BIND_PASSWORD=$(gen_password) LDAP_USER_PASSWORD=$(gen_password)
+POLICY_USER_PASSWORD=$(gen_password)
 write_env() { # write_env <file>
     ENV_FILE=$1
     mkdir -p "$(dirname "$ENV_FILE")"
@@ -92,6 +94,7 @@ write_env() { # write_env <file>
             "$PG_SUPERUSER_PASSWORD" "$PG_RADIUS_PASSWORD" "$PG_ACCT_PASSWORD" "$PG_CLEAR_PASSWORD" "$PG_MD5_PASSWORD"
         printf 'PG_USER_PASSWORD=%s\nLDAP_BIND_PASSWORD=%s\nLDAP_USER_PASSWORD=%s\n' \
             "$PG_USER_PASSWORD" "$LDAP_BIND_PASSWORD" "$LDAP_USER_PASSWORD"
+        printf 'POLICY_USER_PASSWORD=%s\n' "$POLICY_USER_PASSWORD"
     ) > "$ENV_FILE"
 }
 write_env "$RUN_DIR/build.env"
@@ -100,7 +103,8 @@ compose() { ${DOCKER} compose -p "$INTEROP_PROJECT" --env-file "$ENV_FILE" -f "$
 strip_ansi() { perl -pe 's/\e\[[0-9;]*m//g'; }
 echo "run.sh: compose project $INTEROP_PROJECT, suite $INTEROP_SUITE, run directory $RUN_DIR"
 SERVICES=()
-suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl usg-home-teapcert)
+suite_has_radius && SERVICES+=(freeradius usg-proxy usg-home usg-home-badcrl usg-home-teapcert
+    usg-home-policy usg-home-policy-pap usg-home-policy-default)
 suite_has_pg && SERVICES+=(postgres postgres-classic)
 if suite_has_backends; then
     suite_has_pg || SERVICES+=(postgres postgres-classic)
@@ -191,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24, 31 and 31-35 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-36 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -483,6 +487,59 @@ host_check "usg-home-teapcert's server process runs with UID 65534 (real, effect
     proc_ids_are "$teapcert_status" Uid 65534
 host_check "usg-home-teapcert's server process runs with GID 65534 (real, effective, saved, fs)" \
     proc_ids_are "$teapcert_status" Gid 65534
+
+# Authorization policy (scenario 36), from the servers' side: each reject came
+# from the policy, after a successful authentication, for the expected reason.
+echo "== checking the authorization policy decisions (scenario 36)"
+policy_log=$(service_log usg-home-policy)
+policy_pap_log=$(service_log usg-home-policy-pap)
+policy_default_log=$(service_log usg-home-policy-default)
+MSG_AUTHENTICATED='Authentication successful'
+MSG_POLICY_DENIED='Authorization policy denied access'
+MSG_UNDECIDED='could not be decided'
+RULE_BLOCKED="rule \\'Blocked station\\'" # the log escapes the quotes
+authenticated_and_denied() { # <log> <logins> <denials>: exact counts of both lines
+    [[ $(grep -cF "$MSG_AUTHENTICATED" <<<"$1") -eq $2 && $(grep -cF "$MSG_POLICY_DENIED" <<<"$1") -eq $3 ]]
+}
+undecided_denials() { # <log>: the denials whose reason is an undecided condition
+    local lines
+    lines=$(grep -F "$MSG_POLICY_DENIED" <<<"$1") || return 1
+    grep -F "$MSG_UNDECIDED" <<<"$lines"
+}
+denied_undecided_once() { # <log> <attribute and cause>: exactly one such denial names them
+    local lines
+    lines=$(undecided_denials "$1") || return 1
+    [[ $(grep -cF "$2" <<<"$lines") -eq 1 ]]
+}
+undecided_hides_values() { # <log>: no line about an undecided condition has a Called-Station-Id value
+    local lines
+    lines=$(grep -F "$MSG_UNDECIDED" <<<"$1") || return 1
+    ! grep -qF -e staff -e guest <<<"$lines"
+}
+denied_by_default_profile() { # <log>: the denial names the default profile and follows the login
+    awk -v ok="$MSG_AUTHENTICATED" -v denied="$MSG_POLICY_DENIED" '
+        index($0, ok) { seen = 1 }
+        seen && index($0, denied) && index($0, "default profile") { found = 1 }
+        END { exit !found }' <<<"$1"
+}
+host_check "usg-home-policy authenticated five logins and its policy denied three (scenarios 36a-36e)" \
+    authenticated_and_denied "$policy_log" 5 3
+host_check "usg-home-policy denied one login because Called-Station-Id was missing (scenario 36c)" \
+    denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id missing)"
+host_check "usg-home-policy denied one login because Called-Station-Id was repeated (scenario 36d)" \
+    denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id repeated)"
+host_check "usg-home-policy's undecided lines carry no Called-Station-Id value" \
+    undecided_hides_values "$policy_log"
+host_check "usg-home-policy-pap authenticated two logins and its policy denied one (scenario 36f)" \
+    authenticated_and_denied "$policy_pap_log" 2 1
+host_check "usg-home-policy-pap denied it because Called-Station-Id was missing (scenario 36f)" \
+    denied_undecided_once "$policy_pap_log" "$RULE_BLOCKED (Called-Station-Id missing)"
+host_check "usg-home-policy-default authenticated one login and its policy denied it (scenario 36g)" \
+    authenticated_and_denied "$policy_default_log" 1 1
+host_check "usg-home-policy-default denied it by the default profile (scenario 36g)" \
+    denied_by_default_profile "$policy_default_log"
+host_check "the PAP policy servers' logs hold no user password" \
+    lacks_secret POLICY_USER_PASSWORD "$policy_pap_log$policy_default_log"
 }
 
 # Scenario 18: radius-server's PostgreSQL TLS bridge (pg_tls_probe in the

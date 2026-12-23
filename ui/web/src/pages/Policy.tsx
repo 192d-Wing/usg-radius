@@ -20,9 +20,11 @@ import { get, put, post } from "../api";
 type Effect = "accept" | "reject";
 interface Attr { name: string; value: string }
 interface AttrCond { type: "attr"; attribute: string; operator: string; value: string }
+interface PresentCond { type: "present"; attribute: string }
+type LeafCond = AttrCond | PresentCond;
 type Condition =
   | { type: "always" }
-  | AttrCond
+  | LeafCond
   | { type: "all"; conditions: Condition[] }
   | { type: "any"; conditions: Condition[] }
   | { type: "not"; condition: Condition };
@@ -30,13 +32,16 @@ interface Profile { id: string; name: string; effect: Effect; attributes: Attr[]
 interface Rule { id: string; name: string; enabled: boolean; condition: Condition; profile: string }
 interface PolicySet { id: string; name: string; enabled: boolean; condition: Condition; rules: Rule[] }
 interface Policy { policy_sets: PolicySet[]; authz_profiles: Profile[]; default_profile?: string }
-interface Decision { effect: Effect; policy_set?: string; rule?: string; profile?: string; attributes?: Attr[]; reason: string }
+interface Undecided { policy_set: string; rule?: string; attributes: { name: string; cause: string }[] }
+interface Decision { effect: Effect; policy_set?: string; rule?: string; profile?: string; attributes?: Attr[]; reason: string; undecided?: Undecided[] }
 
 const uid = (p: string) => `${p}-${Math.random().toString(36).slice(2, 8)}`;
 const OPERATORS = ["equals", "not_equals", "contains", "starts_with", "ends_with", "matches_regex", "in_cidr"];
+const LEAF_OPTIONS = [...OPERATORS.map((o) => ({ value: o, label: o })), { value: "present", label: "is present" }];
 
 // ---- recursive condition editor (Phase 3b: nested ALL/ANY groups + NOT) ----
 const newAttr = (): AttrCond => ({ type: "attr", attribute: "", operator: "equals", value: "" });
+const isLeaf = (c: Condition): c is LeafCond => c.type === "attr" || c.type === "present";
 const newGroup = (): Condition => ({ type: "all", conditions: [newAttr()] });
 
 // A group as the editor sees it: an ALL/ANY operator, an optional NOT wrapper,
@@ -47,7 +52,7 @@ function asGroup(c: Condition): GroupView | null {
     const inner = c.condition;
     if (inner.type === "all" || inner.type === "any")
       return { negated: true, op: inner.type, children: inner.conditions };
-    return { negated: true, op: "all", children: [inner] }; // not(attr) → negated group of one
+    return { negated: true, op: "all", children: [inner] }; // not(leaf) → negated group of one
   }
   if (c.type === "all" || c.type === "any") return { negated: false, op: c.type, children: c.conditions };
   return null;
@@ -57,18 +62,25 @@ function fromGroup(g: GroupView): Condition {
   return g.negated ? { type: "not", condition: grp } : grp;
 }
 
-// A single leaf condition row: attribute / operator / value.
+// A single leaf condition row: attribute / operator / value, or attribute / "is present".
 function AttrRow({
   value,
   onChange,
   onRemove,
   attrOptions,
 }: {
-  value: AttrCond;
-  onChange: (c: AttrCond) => void;
+  value: LeafCond;
+  onChange: (c: LeafCond) => void;
   onRemove: () => void;
   attrOptions: { label: string; value: string }[];
 }) {
+  const operator = value.type === "present" ? "present" : value.operator || "equals";
+  const setOperator = (op: string) =>
+    onChange(
+      op === "present"
+        ? { type: "present", attribute: value.attribute }
+        : { type: "attr", attribute: value.attribute, operator: op, value: value.type === "attr" ? value.value : "" }
+    );
   return (
     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
       <div style={{ flex: 2, minWidth: 150 }}>
@@ -82,13 +94,15 @@ function AttrRow({
       </div>
       <div style={{ flex: 1, minWidth: 130 }}>
         <Select
-          selectedOption={{ value: value.operator || "equals", label: value.operator || "equals" }}
-          options={OPERATORS.map((o) => ({ value: o, label: o }))}
-          onChange={(e) => onChange({ ...value, operator: e.detail.selectedOption.value! })}
+          selectedOption={LEAF_OPTIONS.find((o) => o.value === operator) ?? { value: operator, label: operator }}
+          options={LEAF_OPTIONS}
+          onChange={(e) => setOperator(e.detail.selectedOption.value!)}
         />
       </div>
       <div style={{ flex: 2, minWidth: 130 }}>
-        <Input value={value.value} placeholder="value" onChange={(e) => onChange({ ...value, value: e.detail.value })} />
+        {value.type === "attr" && (
+          <Input value={value.value} placeholder="value" onChange={(e) => onChange({ ...value, value: e.detail.value })} />
+        )}
       </div>
       <Button iconName="remove" variant="icon" ariaLabel="Remove condition" onClick={onRemove} />
     </div>
@@ -144,7 +158,7 @@ function GroupEditor({
           <Box color="text-status-inactive" fontSize="body-s">Empty group — add a condition (an empty group is rejected on save).</Box>
         )}
         {g.children.map((child, i) =>
-          child.type === "attr" ? (
+          isLeaf(child) ? (
             <AttrRow key={i} value={child} attrOptions={attrOptions} onChange={(c) => setChild(i, c)} onRemove={() => removeChild(i)} />
           ) : (
             <GroupEditor key={i} value={child} depth={depth + 1} attrOptions={attrOptions} onChange={(c) => setChild(i, c)} onRemove={() => removeChild(i)} />
@@ -171,8 +185,8 @@ function ConditionEditor({
         <Button iconName="add-plus" onClick={() => onChange(newGroup())}>Add conditions</Button>
       </SpaceBetween>
     );
-  // A bare leaf at the root is editable as a single-child group (all([attr]) ≡ attr).
-  const editable: Condition = value.type === "attr" ? { type: "all", conditions: [value] } : value;
+  // A bare leaf at the root is editable as a single-child group (all([leaf]) ≡ leaf).
+  const editable: Condition = isLeaf(value) ? { type: "all", conditions: [value] } : value;
   return (
     <GroupEditor
       value={editable}
@@ -209,6 +223,11 @@ export default function PolicyPage() {
   useEffect(load, []);
 
   const profileOptions = policy.authz_profiles.map((p) => ({ label: p.name, value: p.id }));
+  // Without policy sets and without a default profile the server does not apply the policy.
+  const noDefault = {
+    value: "",
+    label: policy.policy_sets.length === 0 ? "Not applied (every authenticated user is accepted)" : "Reject (implicit)",
+  };
 
   const save = () => {
     setSaving(true);
@@ -307,20 +326,23 @@ export default function PolicyPage() {
         {/* Policy sets */}
         <Container header={<Header variant="h2" counter={`(${policy.policy_sets.length})`} actions={<Button onClick={addSet} iconName="add-plus">Add policy set</Button>}>Policy sets (evaluated in order)</Header>}>
           <SpaceBetween size="s">
-            <FormField label="Default result" description="Applied when the selected set matches no rule, or no set matches. Defaults to reject.">
+            <FormField label="Default result" description="Applied when the selected set matches no rule, or no set matches. Without policy sets it applies to every authenticated user.">
               <Select
                 selectedOption={
                   policy.default_profile
                     ? profileOptions.find((o) => o.value === policy.default_profile) ?? { value: policy.default_profile, label: `${policy.default_profile} (missing)` }
-                    : { value: "", label: "Reject (implicit)" }
+                    : noDefault
                 }
-                options={[{ value: "", label: "Reject (implicit)" }, ...profileOptions]}
+                options={[noDefault, ...profileOptions]}
                 onChange={(e) => {
                   const v = e.detail.selectedOption.value;
                   setPolicy({ ...policy, default_profile: v || undefined });
                 }}
               />
             </FormField>
+            {policy.policy_sets.length === 0 && !policy.default_profile && policy.authz_profiles.length > 0 && (
+              <Alert type="warning">This policy has profiles but no policy set and no default result, so it is not applied: every authenticated user is accepted.</Alert>
+            )}
             {policy.policy_sets.length === 0 && <Box color="text-status-inactive">No policy sets yet.</Box>}
             {policy.policy_sets.map((s, idx) => (
               <ExpandableSection key={s.id} defaultExpanded headerText={`${idx + 1}. ${s.name}`} variant="container">
@@ -404,7 +426,10 @@ function SimulatePanel({ policy }: { policy: Policy }) {
   const run = () => {
     setRunning(true);
     setSimErr(null);
-    const request = { attributes: Object.fromEntries(attrs.filter((a) => a.name).map((a) => [a.name, a.value])) };
+    // Rows with the same name are the instances of one repeated attribute.
+    const instances = new Map<string, string[]>();
+    for (const a of attrs.filter((a) => a.name)) instances.set(a.name, [...(instances.get(a.name) ?? []), a.value]);
+    const request = { attributes: Object.fromEntries([...instances].map(([name, v]) => [name, v.length === 1 ? v[0] : v])) };
     post<Decision>("/api/policy/dry-run", { policy, request })
       .then((d) => {
         setDecision(d);
@@ -424,6 +449,7 @@ function SimulatePanel({ policy }: { policy: Policy }) {
           addButtonText="Add attribute"
           removeButtonText="Remove"
           empty="No request attributes"
+          additionalInfo="Repeat a row for an attribute sent more than once, leave a value empty for a malformed one, and leave the row out for one the NAS does not send."
           definition={[
             { label: "Attribute", control: (it, i) => <Input value={it.name} placeholder="e.g. User-Name" onChange={(e) => setAttrs(attrs.map((a, j) => (j === i ? { ...a, name: e.detail.value } : a)))} /> },
             { label: "Value", control: (it, i) => <Input value={it.value} onChange={(e) => setAttrs(attrs.map((a, j) => (j === i ? { ...a, value: e.detail.value } : a)))} /> },
@@ -435,9 +461,19 @@ function SimulatePanel({ policy }: { policy: Policy }) {
         {decision && (
           <ColumnLayout columns={2} variant="text-grid">
             <div><Box variant="awsui-key-label">Effect</Box><StatusIndicator type={decision.effect === "accept" ? "success" : "error"}>{decision.effect}</StatusIndicator></div>
-            <div><Box variant="awsui-key-label">Matched</Box>{decision.policy_set ? `${decision.policy_set} → ${decision.rule}` : "—"}</div>
+            <div><Box variant="awsui-key-label">Matched</Box>{decision.policy_set && decision.rule ? `${decision.policy_set} → ${decision.rule}` : "—"}</div>
             <div><Box variant="awsui-key-label">Returned attributes</Box>{decision.attributes?.length ? decision.attributes.map((a) => `${a.name}=${a.value}`).join(", ") : "—"}</div>
             <div><Box variant="awsui-key-label">Reason</Box>{decision.reason}</div>
+            {!!decision.undecided?.length && (
+              <div>
+                <Box variant="awsui-key-label">Could not be decided</Box>
+                {decision.undecided.map((u, i) => (
+                  <div key={i}>
+                    {u.rule ? `${u.policy_set} → ${u.rule}` : u.policy_set}: {u.attributes.map((a) => `${a.name} (${a.cause})`).join(", ")}
+                  </div>
+                ))}
+              </div>
+            )}
           </ColumnLayout>
         )}
       </SpaceBetween>

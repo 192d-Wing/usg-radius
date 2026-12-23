@@ -38,6 +38,8 @@ nas 10.77.0.40 ──[nas-proxy-secret-1]──▶ usg-proxy 10.77.0.20 ──[p
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home 10.77.0.30   (usg-radius as EAP-TLS / EAP-TEAP home server, no proxy)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-badcrl 10.77.0.31 (EAP-TLS home server whose CRL is signed by the wrong key)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-teapcert 10.77.0.32 (EAP-TEAP home server requiring a Phase 1 client certificate; runs as UID/GID 65534)
+nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-policy 10.77.0.39 (EAP-TLS home server with an authorization policy; UID/GID 65534)
+nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-policy-pap 10.77.0.41, usg-home-policy-default 10.77.0.42 (PAP, authorization policy; UID/GID 65534)
 nas 10.77.0.40 ──[nas-backend-secret-5]──▶ usg-home-ldap 10.77.0.33 ──[ldaps, TLS 1.3, ML-KEM-1024]──▶ ldap 10.77.0.53:1636     (auth_backend ldap)
 nas 10.77.0.40 ──[nas-backend-secret-5]──▶ usg-home-pg   10.77.0.34 ──[TLS bridge, TLS 1.3, ML-KEM-1024]──▶ postgres 10.77.0.50:5432 (auth_backend postgres)
 usg-ldap-classic 10.77.0.35 ──[must fail at startup]──▶ ldap-classic 10.77.0.54:1636      (classical groups only)
@@ -149,7 +151,9 @@ check does). On failure it uploads an `interop-logs` artifact holding
 `run.log` (the full `run.sh` output: the PASS/FAIL line per assertion, the
 eapol_test and radclient summaries and the per-check log tails) and the
 complete `freeradius.log`, `usg-proxy.log`, `usg-home.log`,
-`usg-home-badcrl.log`, `postgres.log` and `postgres-classic.log`.
+`usg-home-badcrl.log`, `usg-home-teapcert.log`, `usg-home-policy.log`,
+`usg-home-policy-pap.log`, `usg-home-policy-default.log`, `postgres.log` and
+`postgres-classic.log`.
 
 The four harness images build from public Debian, `rust:*-slim-bookworm` and
 `postgres:18-trixie` images, not from the Iron Bank base the shipping `Dockerfile` uses, so the job
@@ -167,14 +171,14 @@ image build (default 2).
 
 ## What is checked
 
-306 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–35
+348 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–36
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 45 in scenario 35), plus 46
+19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 45 in scenario 35; 42 in scenario 36), plus 55
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23 and §31; its two resumed
-EAP-TLS logins, §35; and the EAP-TEAP
+EAP-TLS logins, §35; the decisions of the three authorization policy servers, §36; and the EAP-TEAP
 identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
 usg-home-teapcert (§31d and §31e only) and of usg-home (none on EAP-TEAP), and the three checks that usg-home-teapcert runs
 unprivileged, §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
@@ -186,7 +190,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 527 in all.
+startup of over-privileged roles and the not-stored metric: 578 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -200,7 +204,8 @@ alerts of failed handshakes (scenarios 31a–31e and the alert checks in 5, 7
 and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (29af–29aj, 30g): 467/0 on
 2026-12-22 on the tree merged with those alerts. With scenarios 32–34, on the
 tree merged with all of the above: 481/0 on 2026-12-22. With the
-reauthentication scenarios 35a–35e: 527/0 on 2026-12-22.
+reauthentication scenarios 35a–35e: 527/0 on 2026-12-22. With the
+authorization policy scenarios 36a–36g: 578/0 on 2026-12-23.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -871,6 +876,39 @@ Limits: the server's refusals are covered by unit tests only
 first login, another identity, the 8-hour limit, a session offered to the other
 EAP method. The harness loads its CRLs at start-up, and a restart would empty
 the session store. EAP-TEAP resumption has no interop evidence.
+
+### 36 — Authorization policy with missing and repeated attributes (RFC 2865 §2, §4.3)
+
+Three usg-radius servers run with a `POLICY_FILE`. `policy-station.json` refuses
+Called-Station-Id `guest` and gives every other station VLAN 10. The NAS named
+`no-station-id` is known not to send the attribute; a rule with `present` gives
+it VLAN 20. The last rule is `always`, so a server that skipped a reject rule it
+cannot decide would accept 36c, 36d and the second login of 36f.
+`policy-default.json` has no policy sets, only a reject profile as default.
+
+| Scenario | Request | Expected |
+|----------|---------|----------|
+| 36a | EAP-TLS, station `staff` | Access-Accept, VLAN 10 |
+| 36b | EAP-TLS, station `guest` | Access-Reject by the rule |
+| 36c | EAP-TLS, no station | Access-Reject, the rule cannot be decided |
+| 36d | EAP-TLS, stations `staff` and `guest` in one request | Access-Reject, the rule cannot be decided |
+| 36e | EAP-TLS, NAS `no-station-id`, no station | Access-Accept, VLAN 20 |
+| 36f | PAP, station `staff`, then no station | Access-Accept with VLAN 10, then Access-Reject |
+| 36g | PAP, correct password, policy with only a default profile | Access-Reject with that profile's Reply-Message |
+
+The 42 assertions check that the MS-MPPE keys match on each EAP accept. On each
+EAP reject they check that the EAP-TLS login itself succeeded, that the
+Access-Reject carries exactly one EAP-Message, an EAP-Failure, and that it
+carries no vendor attribute, so no key. 36c, 36d and 36e also check how many
+Called-Station-Ids the requests carry.
+
+Nine host-side checks read the servers' logs: the number of successful logins and
+policy denials, the rule and the cause (`missing`, `repeated`) of each undecided
+denial, no Called-Station-Id value in those lines, and no user password.
+
+Limits: the EAP-Failure identifier and the attributes Tunnel-Type and
+Tunnel-Medium-Type are not compared here. Attributes of a wrong length and split
+EAP-Messages are covered by unit tests only.
 
 ### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
 

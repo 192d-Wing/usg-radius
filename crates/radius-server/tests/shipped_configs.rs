@@ -68,6 +68,7 @@ fn shipped_files_have_only_known_keys() {
     assert!(paths.len() >= 20, "only {} files found", paths.len());
 
     let mut access_policies = 0;
+    let mut authorization_policies = 0;
     let mut problems = Vec::new();
     for path in paths {
         let text = read(&path);
@@ -75,6 +76,9 @@ fn shipped_files_have_only_known_keys() {
         let result = if name.starts_with("access-policy") {
             access_policies += 1;
             load_access_policy(&text)
+        } else if name.starts_with("policy") {
+            authorization_policies += 1;
+            PolicyConfig::from_json(&text).map(|_| ())
         } else {
             strict_json::from_str::<Config>(&text)
                 .map(|_| ())
@@ -86,6 +90,10 @@ fn shipped_files_have_only_known_keys() {
     }
     assert_none(&problems);
     assert!(access_policies >= 1, "no access policy found");
+    assert!(
+        authorization_policies >= 2,
+        "only {authorization_policies} authorization policies found"
+    );
 }
 
 #[test]

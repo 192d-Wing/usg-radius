@@ -1165,7 +1165,10 @@ fn shipped_configurations_are_valid_against_the_schema() {
         let entries = std::fs::read_dir(root.join(dir)).unwrap();
         paths.extend(entries.map(|e| e.unwrap().path()).filter(|p| {
             let name = p.file_name().unwrap().to_string_lossy();
-            name.ends_with(".json") && !name.starts_with("access-policy")
+            // Policy files have no schema; `shipped_configs.rs` loads them.
+            name.ends_with(".json")
+                && !name.starts_with("access-policy")
+                && !name.starts_with("policy")
         }));
     }
     assert!(paths.len() >= 18, "only {} files found", paths.len());

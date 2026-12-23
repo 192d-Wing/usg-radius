@@ -2250,103 +2250,78 @@ impl RadiusServer {
                     response.add_attribute(attr);
                 }
 
-                // Phase 2b: enforce the authorization policy. Only active when a
-                // policy with at least one policy set is loaded; otherwise the
-                // accept is unchanged. A poisoned lock is recovered (read-only use)
-                // rather than panicking the request handler.
+                // Enforce the authorization policy. One without policy sets and
+                // default profile accepts without attributes, which changes
+                // nothing. A poisoned lock is recovered (read-only use) rather
+                // than panicking the request handler.
                 if let Some(policy_lock) = config.policy.as_ref() {
-                    // Evaluate under the lock in a tight scope that yields an OWNED
-                    // Decision, so the non-Send RwLockReadGuard is dropped before the
-                    // audit `.await` below (the future must stay Send).
-                    let decision = {
+                    let ctx = crate::policy_enforce::request_context(request, auth_user);
+                    // The non-Send guard is dropped before the audit `.await`
+                    // below (the future must stay Send).
+                    let outcome = {
                         let guard = policy_lock
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.policy_sets.is_empty() {
-                            None
-                        } else {
-                            let ctx = crate::policy_enforce::request_context(request, auth_user);
-                            Some(guard.evaluate(&ctx))
-                        }
+                        crate::policy_enforce::enforce(&guard, &ctx)
                     };
-                    if let Some(decision) = decision {
-                        match decision.effect {
-                            crate::policy::Effect::Reject => {
-                                warn!(
-                                    username = ?LogEscaped(auth_user),
-                                    reason = ?LogEscaped(&decision.reason),
-                                    "Authorization policy denied access"
-                                );
+                    match outcome.decision.effect {
+                        crate::policy::Effect::Reject => {
+                            let reason = &outcome.decision.reason;
+                            warn!(
+                                username = ?LogEscaped(auth_user),
+                                reason = ?LogEscaped(reason),
+                                "Authorization policy denied access"
+                            );
 
-                                // Audit the authorization denial. Authentication
-                                // itself succeeded (logged above), so this is a
-                                // distinct AuthFailure carrying the policy reason —
-                                // without it, the audit trail shows only the success
-                                // and the access reject is invisible.
-                                config
-                                    .audit_logger
-                                    .log(
-                                        AuditEntry::new(AuditEventType::AuthFailure)
-                                            .with_username(auth_user)
-                                            .with_client_ip(source_ip)
-                                            .with_request_id(request.identifier)
-                                            .with_client_name(
-                                                client_name
-                                                    .clone()
-                                                    .unwrap_or_else(|| "unknown".to_string()),
-                                            )
-                                            .with_details(format!(
-                                                "authorization policy denied: {}",
-                                                decision.reason
-                                            )),
-                                    )
-                                    .await;
+                            // Audit the authorization denial. Authentication
+                            // itself succeeded (logged above), so this is a
+                            // distinct AuthFailure carrying the policy reason —
+                            // without it, the audit trail shows only the success
+                            // and the access reject is invisible.
+                            config
+                                .audit_logger
+                                .log(
+                                    AuditEntry::new(AuditEventType::AuthFailure)
+                                        .with_username(auth_user)
+                                        .with_client_ip(source_ip)
+                                        .with_request_id(request.identifier)
+                                        .with_client_name(
+                                            client_name
+                                                .clone()
+                                                .unwrap_or_else(|| "unknown".to_string()),
+                                        )
+                                        .with_details(format!(
+                                            "authorization policy denied: {reason}"
+                                        )),
+                                )
+                                .await;
 
-                                // Build the reject, preserving EAP semantics: if this
-                                // was an EAP conversation the reject MUST carry an
-                                // EAP-Failure EAP-Message (RFC 3579 §2.6.3), else the
-                                // supplicant sees a malformed/again-Success state. The
-                                // Message-Authenticator is added below for any reply
-                                // that ends up carrying EAP-Message.
-                                response =
-                                    Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
-                                if let Some(eap_id) = request
-                                    .find_attribute(AttributeType::EapMessage as u8)
-                                    .and_then(|a| a.value.get(1).copied())
-                                {
-                                    let failure =
-                                        radius_proto::eap::EapPacket::failure(eap_id).to_bytes();
-                                    if let Ok(a) =
-                                        Attribute::new(AttributeType::EapMessage as u8, failure)
-                                    {
-                                        response.add_attribute(a);
-                                    }
-                                }
-                                if let Some(msg) = decision.reply_message
-                                    && let Ok(a) =
-                                        Attribute::string(AttributeType::ReplyMessage as u8, msg)
+                            // Build the reject, preserving EAP semantics: if this
+                            // was an EAP conversation the reject carries an
+                            // EAP-Failure EAP-Message (RFC 3579 §2.6.3), else the
+                            // supplicant sees a malformed/again-Success state. The
+                            // Message-Authenticator is added below for any reply
+                            // that ends up carrying EAP-Message.
+                            response =
+                                Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
+                            if let Some(eap_id) = crate::policy_enforce::eap_message(request)
+                                .and_then(|eap| eap.get(1).copied())
+                            {
+                                let failure =
+                                    radius_proto::eap::EapPacket::failure(eap_id).to_bytes();
+                                if let Ok(a) =
+                                    Attribute::new(AttributeType::EapMessage as u8, failure)
                                 {
                                     response.add_attribute(a);
                                 }
                             }
-                            crate::policy::Effect::Accept => {
-                                for ra in &decision.attributes {
-                                    match crate::policy_enforce::reply_attribute(ra) {
-                                        Some(a) => add_policy_reply_attribute(&mut response, a),
-                                        None => tracing::debug!(
-                                            attribute = ?LogEscaped(&ra.name),
-                                            "policy reply attribute not encodable; skipped"
-                                        ),
-                                    }
-                                }
-                                if let Some(msg) = &decision.reply_message
-                                    && let Ok(a) = Attribute::string(
-                                        AttributeType::ReplyMessage as u8,
-                                        msg.clone(),
-                                    )
-                                {
-                                    response.add_attribute(a);
-                                }
+                            for attr in outcome.attributes {
+                                response.add_attribute(attr);
+                            }
+                        }
+                        crate::policy::Effect::Accept => {
+                            for attr in outcome.attributes {
+                                add_policy_reply_attribute(&mut response, attr);
                             }
                         }
                     }
@@ -5112,6 +5087,16 @@ mod tests {
         handler: Arc<PeerIdHandler>,
         policy: Option<crate::policy::PolicyConfig>,
     ) -> (Packet, Vec<serde_json::Value>, Vec<u8>) {
+        run_with_attributes(handler, policy, vec![eap_identity_attr()]).await
+    }
+
+    /// As [`run_authorized_identity`], with these attributes after the
+    /// User-Name.
+    async fn run_with_attributes(
+        handler: Arc<PeerIdHandler>,
+        policy: Option<crate::policy::PolicyConfig>,
+        attributes: Vec<Attribute>,
+    ) -> (Packet, Vec<serde_json::Value>, Vec<u8>) {
         let audit = tempfile::NamedTempFile::new().unwrap();
         let audit_path = audit.path().to_str().unwrap().to_string();
         let config = Config {
@@ -5124,13 +5109,9 @@ mod tests {
             cfg = cfg.with_policy(Arc::new(std::sync::RwLock::new(policy)));
         }
         let secret = random_secret();
-        let data = signed_access_request_bytes(
-            vec![
-                Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap(),
-                eap_identity_attr(),
-            ],
-            &secret,
-        );
+        let mut attrs = vec![Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap()];
+        attrs.extend(attributes);
+        let data = signed_access_request_bytes(attrs, &secret);
         let reply = RadiusServer::process_request(
             &data,
             "10.0.0.1:1812".parse().unwrap(),
@@ -5265,6 +5246,114 @@ mod tests {
         assert_eq!(reply.code, Code::AccessReject);
         assert!(user_names(&reply).is_empty());
         assert_eq!(audit_usernames(&records, "auth_failure"), vec![peer_id]);
+    }
+
+    /// An EAP login whose request lacks the attribute of a reject rule: the
+    /// Access-Reject carries EAP-Failure with the peer's identifier (RFC 3579
+    /// §2.6.3), however the EAP packet was split (§3.1), and no keys or
+    /// Peer-Id. One audit record names the attribute.
+    #[tokio::test]
+    async fn policy_reject_for_an_omitted_attribute() {
+        let policy = || {
+            crate::policy::PolicyConfig::from_json(
+                r#"{"authz_profiles":[{"id":"deny","name":"deny","effect":"reject"},
+                    {"id":"permit","name":"permit","effect":"accept"}],
+                    "policy_sets":[{"id":"s","name":"s","rules":[
+                    {"id":"r","name":"Guests","profile":"deny","condition":
+                    {"type":"attr","attribute":"Called-Station-Id","operator":"equals","value":"guest"}},
+                    {"id":"a","name":"a","profile":"permit","condition":{"type":"always"}}]}]}"#,
+            )
+            .unwrap()
+        };
+        let handler =
+            || Arc::new(PeerIdHandler::new(Some(anon_peer_id())).with_msk(vec![0x5A; 64]));
+        // EAP-Response/Identity with identifier 9.
+        let response = [2, 9, 0, 6, 1, b'a'];
+        let eap =
+            |value: &[u8]| Attribute::new(AttributeType::EapMessage as u8, value.to_vec()).unwrap();
+        let has_keys = |reply: &Packet| {
+            reply
+                .find_attribute(AttributeType::VendorSpecific as u8)
+                .is_some()
+        };
+        for split in [0, 1, 4] {
+            let (first, second) = response.split_at(split);
+            let (reply, records, secret) =
+                run_with_attributes(handler(), Some(policy()), vec![eap(first), eap(second)]).await;
+            assert_eq!(reply.code, Code::AccessReject);
+            let failures: Vec<_> = reply
+                .find_all_attributes(AttributeType::EapMessage as u8)
+                .iter()
+                .map(|a| a.value.clone())
+                .collect();
+            assert_eq!(failures, [[4, 9, 0, 4]], "split at {split}");
+            assert!(reply_message_authenticator_valid(
+                &reply, &[0u8; 16], &secret
+            ));
+            assert!(!has_keys(&reply));
+            assert!(user_names(&reply).is_empty() && filter_ids(&reply).is_empty());
+            let details: Vec<&str> = records
+                .iter()
+                .filter(|r| r["event_type"] == "auth_failure")
+                .map(|r| r["details"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                details,
+                [
+                    "authorization policy denied: set 's' rule 'Guests' -> profile 'deny'; \
+                  could not be decided: set 's' rule 'Guests' (Called-Station-Id missing)"
+                ]
+            );
+        }
+
+        // Control: with the attribute the same login is accepted.
+        let station = Attribute::string(AttributeType::CalledStationId as u8, "staff").unwrap();
+        let (reply, _, _) =
+            run_with_attributes(handler(), Some(policy()), vec![eap(&response), station]).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert!(has_keys(&reply));
+    }
+
+    /// The log and the audit trail say which attribute was undecided and why,
+    /// not what the request or the policy holds.
+    #[tokio::test]
+    async fn policy_reject_records_no_attribute_values() {
+        use crate::log_escape::test_support::{LogCapture, lines_with};
+
+        const DENIED: &str = "Authorization policy denied access";
+        let [sent, expected] = std::array::from_fn(|_| hex::encode(random_secret()));
+        let policy = crate::policy::PolicyConfig::from_json(
+            &serde_json::json!({
+                "authz_profiles": [{"id": "deny", "name": "deny", "effect": "reject"},
+                    {"id": "permit", "name": "permit", "effect": "accept"}],
+                "policy_sets": [{"id": "s", "name": "s", "rules": [
+                    {"id": "r", "name": "r", "profile": "deny", "condition": {"type": "attr",
+                     "attribute": "Called-Station-Id", "operator": "equals", "value": expected}}]}],
+                "default_profile": "permit",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let station = |v: &str| Attribute::string(AttributeType::CalledStationId as u8, v).unwrap();
+        let capture = LogCapture::start();
+        let (reply, records, _) = run_with_attributes(
+            Arc::new(PeerIdHandler::new(Some(anon_peer_id()))),
+            Some(policy),
+            vec![eap_identity_attr(), station(&sent), station(&expected)],
+        )
+        .await;
+        assert_eq!(reply.code, Code::AccessReject);
+        let log = capture.text();
+        let audit = serde_json::to_string(&records).unwrap();
+        let denied = lines_with(&log, DENIED);
+        assert_eq!(denied.len(), 1);
+        for text in [denied[0], audit.as_str()] {
+            assert!(text.contains("Called-Station-Id repeated"));
+        }
+        for value in [sent, expected] {
+            assert!(!log.contains(&value), "the log holds a value");
+            assert!(!audit.contains(&value), "the audit trail holds a value");
+        }
     }
 
     /// Audit: the AuthAttempt record keeps the outer User-Name, the
@@ -6423,10 +6512,12 @@ mod tests {
         /// results are not reported.
         #[tokio::test]
         async fn accept_decision_is_reported_once() {
-            use crate::policy::{Effect, user_name_equals_policy};
+            use crate::policy::Effect;
 
-            let deny = || Some(user_name_equals_policy(&forged_value("r"), Effect::Reject));
-            let allow = || Some(user_name_equals_policy(&forged_value("r"), Effect::Accept));
+            let deny = || Some(every_user_policy(Effect::Reject));
+            let allow = || Some(every_user_policy(Effect::Accept));
+            let mut unencodable = every_user_policy(Effect::Accept);
+            unencodable.authz_profiles[0].attributes[0].value.clear();
             let challenge = AuthResult::Challenge {
                 message: None,
                 state: random_secret(),
@@ -6447,6 +6538,13 @@ mod tests {
                     accept(None, None),
                     false,
                     deny(),
+                    &[false],
+                ),
+                (
+                    "policy reply cannot be encoded",
+                    accept(None, None),
+                    false,
+                    Some(unencodable),
                     &[false],
                 ),
                 ("no attributes", accept(None, None), true, None, &[false]),
@@ -6478,40 +6576,54 @@ mod tests {
             }
         }
 
+        /// A policy whose rule holds for every user. The forged User-Names of
+        /// these tests have control characters, so none can be compared.
+        fn every_user_policy(effect: crate::policy::Effect) -> crate::policy::PolicyConfig {
+            let mut policy = crate::policy::user_name_equals_policy("", effect);
+            policy.policy_sets[0].rules[0].condition = crate::policy::Condition::Always;
+            policy
+        }
+
         /// server.rs `Authorization policy denied access`.
         #[tokio::test]
         async fn policy_deny_log_escapes_username() {
-            let policy = crate::policy::user_name_equals_policy(
-                &forged_value("r"),
-                crate::policy::Effect::Reject,
-            );
+            let policy = every_user_policy(crate::policy::Effect::Reject);
             let log =
                 log_for_handler(Arc::new(FixedResult(accept(None, None))), Some(policy)).await;
             assert_field_escaped_on(&log, "Authorization policy denied access", USERNAME);
         }
 
-        /// server.rs `Authorization policy denied access` and `policy reply
-        /// attribute not encodable`: names from a policy written through the
-        /// management API stay inside one quoted field.
+        /// server.rs `Authorization policy denied access`: names from a policy
+        /// written through the management API stay inside one quoted field.
         #[tokio::test]
         async fn policy_logs_quote_policy_names() {
             use crate::log_escape::test_support::{assert_hostile_field_contained, hostile_value};
-            use crate::policy::{Effect, user_name_equals_policy};
+            use crate::policy::Effect;
 
             let handler = || Arc::new(FixedResult(accept(None, None)));
-            let mut policy = user_name_equals_policy(&forged_value("r"), Effect::Reject);
+            let mut policy = every_user_policy(Effect::Reject);
             policy.authz_profiles[0].name = hostile_value("profile");
             let log = log_for_handler(handler(), Some(policy)).await;
             assert_hostile_field_contained(&log, "Authorization policy denied access", "reason");
 
-            let mut policy = user_name_equals_policy(&forged_value("r"), Effect::Accept);
+            let mut policy = every_user_policy(Effect::Accept);
             policy.authz_profiles[0].attributes[0].name = hostile_value("Class");
             let log = log_for_handler(handler(), Some(policy)).await;
-            assert_hostile_field_contained(
-                &log,
-                "policy reply attribute not encodable",
-                "attribute",
-            );
+            assert_hostile_field_contained(&log, "Authorization policy denied access", "reason");
+
+            // The list of undecided conditions names the rule: the request has
+            // no Called-Station-Id, and the fallback sends another reply.
+            let mut policy = every_user_policy(Effect::Accept);
+            let rule = &mut policy.policy_sets[0].rules[0];
+            rule.name = hostile_value("rule");
+            rule.condition = crate::policy::Condition::Attr {
+                attribute: "Called-Station-Id".into(),
+                operator: crate::policy::Operator::Equals,
+                value: "x".into(),
+            };
+            let log = log_for_handler(handler(), Some(policy)).await;
+            assert!(log.contains("could not be decided"));
+            assert_hostile_field_contained(&log, "Authorization policy denied access", "reason");
         }
 
         /// server.rs `Processing accounting request`: User-Name and

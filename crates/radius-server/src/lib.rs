@@ -101,8 +101,8 @@ pub use pg_transport::{
     AccountingDatabaseConfig, DbPassword, PgConnectError, PgConnectionConfig, PgTransportPool,
 };
 pub use policy::{
-    AuthzProfile, Condition, Decision, Dictionary, Effect, Operator, PolicyConfig, PolicySet,
-    ReplyAttribute, RequestContext, Rule, dictionary,
+    AuthzProfile, Cause, Condition, Decision, Dictionary, Effect, Operator, PolicyConfig,
+    PolicySet, ReplyAttribute, RequestContext, Rule, Undecided, UndecidedAttribute, dictionary,
 };
 pub use postgres_auth::{PostgresAuthHandler, PostgresConfig, PostgresError};
 pub use ratelimit::{RateLimitConfig, RateLimiter};
