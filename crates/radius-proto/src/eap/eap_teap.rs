@@ -2040,10 +2040,11 @@ fn password_matches(supplied: &[u8], expected: &[u8]) -> bool {
 /// The returned `String` is moved into [`Zeroizing`] at once.
 /// See [`BasicPasswordAuthHandler::with_password_lookup`].
 ///
-/// The lookup runs inside [`EapTeapServer::process_client_message`]; the
-/// server calls that while holding its TEAP session-table write lock, so a
-/// lookup that blocks or does I/O stalls every other TEAP conversation. It
-/// must return promptly from memory (prefetch or cache anything slower).
+/// The lookup runs inside [`EapTeapServer::process_client_message`], which
+/// the server calls on an async worker thread without holding a lock. A
+/// lookup that blocks or does I/O keeps that worker from every other request,
+/// so it must return promptly from memory (prefetch or cache anything
+/// slower).
 pub type PasswordLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Basic Password Authentication Handler (RFC 9930 §3.6.3)

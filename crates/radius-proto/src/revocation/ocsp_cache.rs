@@ -40,8 +40,9 @@
 //! # }
 //! ```
 
-use super::ocsp::OcspResponse;
+use super::ocsp::{CertificateStatus, OcspResponse};
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,21 @@ impl CachedOcspResponse {
     /// Check if this cache entry has expired
     fn is_expired(&self) -> bool {
         self.cached_at.elapsed() > self.ttl
+    }
+
+    /// Whether this entry must not be replaced by `response`: it can still
+    /// be used and is more recent (RFC 6960 §2.4, thisUpdate), or as recent
+    /// and says "revoked".
+    fn outranks(&self, response: &OcspResponse) -> bool {
+        if self.is_expired() || !self.response.is_fresh() {
+            return false;
+        }
+        let revoked = matches!(
+            self.response.cert_status,
+            Some(CertificateStatus::Revoked { .. })
+        );
+        self.response.this_update > response.this_update
+            || (self.response.this_update == response.this_update && revoked)
     }
 }
 
@@ -181,6 +197,11 @@ impl OcspCache {
     /// The TTL is automatically calculated from the response's nextUpdate field.
     /// If the cache is full, the oldest entry (by insertion time) is evicted.
     ///
+    /// Checks of one certificate can overlap, so their responses can arrive
+    /// out of order. A usable entry is kept when its thisUpdate is later than
+    /// that of `response`, or the same and its status is "revoked": a late
+    /// "good" does not hide a revocation that is already known.
+    ///
     /// # Arguments
     ///
     /// * `serial` - Certificate serial number (cache key)
@@ -192,8 +213,10 @@ impl OcspCache {
     /// and remove the oldest entry. This is O(n) but only happens when the cache
     /// is full, which should be rare with appropriate sizing.
     pub fn insert(&self, serial: Vec<u8>, response: OcspResponse) {
-        // Evict oldest entry if cache is full
-        if self.cache.len() >= self.max_entries {
+        // Evict oldest entry if cache is full. Not when this serial has an
+        // entry: no room is needed, and the evicted entry could be that one.
+        // Done before `entry` below, whose guard would deadlock the scan.
+        if self.cache.len() >= self.max_entries && !self.cache.contains_key(&serial) {
             self.evict_oldest();
         }
 
@@ -209,7 +232,16 @@ impl OcspCache {
             ttl,
         };
 
-        self.cache.insert(serial, cached);
+        // The guard makes the comparison and the replacement one step.
+        match self.cache.entry(serial) {
+            Entry::Occupied(entry) if entry.get().outranks(&cached.response) => {}
+            Entry::Occupied(mut entry) => {
+                entry.insert(cached);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(cached);
+            }
+        }
     }
 
     /// Evict the oldest cache entry (LRU)
@@ -281,7 +313,7 @@ impl OcspCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::revocation::ocsp::{CertificateStatus, OcspResponseStatus};
+    use crate::revocation::ocsp::OcspResponseStatus;
     use std::time::SystemTime;
 
     fn create_test_response(next_update_secs: Option<u64>) -> OcspResponse {
@@ -338,10 +370,92 @@ mod tests {
             raw_bytes: vec![],
         };
 
+        // It is older than the cached one, which would be kept.
+        cache.clear();
         cache.insert(serial.clone(), expired_response);
 
         // Should not be cached (expired)
         assert!(cache.get(&serial).is_none());
+    }
+
+    /// Of two overlapping checks' responses the more recent one stays,
+    /// whichever is stored last; of two equally recent ones, "revoked". Also
+    /// in a full cache, where storing the late one must not evict the other.
+    #[test]
+    fn late_response_does_not_replace_a_more_recent_one() {
+        let now = SystemTime::now();
+        let revoked = CertificateStatus::Revoked {
+            revocation_time: now,
+            reason: None,
+        };
+        let response = |status: &CertificateStatus, age_secs| OcspResponse {
+            cert_status: Some(status.clone()),
+            this_update: now - Duration::from_secs(age_secs),
+            ..create_test_response(Some(3600))
+        };
+        let good = CertificateStatus::Good;
+        // (kept, other), as (status, age of thisUpdate)
+        for ((kept, kept_age), (other, other_age)) in [
+            ((&revoked, 10), (&good, 60)),
+            ((&good, 10), (&revoked, 60)),
+            ((&revoked, 10), (&good, 10)),
+        ] {
+            for max_entries in [1, 10] {
+                for kept_first in [true, false] {
+                    let mut responses = [response(kept, kept_age), response(other, other_age)];
+                    if !kept_first {
+                        responses.reverse();
+                    }
+                    let cache = OcspCache::new(max_entries);
+                    for response in responses {
+                        cache.insert(vec![1], response);
+                    }
+                    assert_eq!(
+                        cache.get(&[1]).unwrap().cert_status.as_ref(),
+                        Some(kept),
+                        "{kept:?} over {other:?}, stored first: {kept_first}, room: {max_entries}"
+                    );
+                    assert_eq!(cache.size(), 1);
+                }
+            }
+        }
+    }
+
+    /// An entry that can no longer be used is replaced, however recent and
+    /// whatever its status: past its nextUpdate, or past the configured TTL.
+    #[test]
+    fn unusable_entry_is_always_replaced() {
+        let now = SystemTime::now();
+        let revoked = |next_update| OcspResponse {
+            cert_status: Some(CertificateStatus::Revoked {
+                revocation_time: now,
+                reason: None,
+            }),
+            this_update: now - Duration::from_secs(10),
+            next_update: Some(next_update),
+            ..create_test_response(None)
+        };
+        let older_good = OcspResponse {
+            this_update: now - Duration::from_secs(60),
+            ..create_test_response(Some(3600))
+        };
+        let stored_status = |cache: &OcspCache| {
+            let entry = cache.cache.get(&vec![1]).unwrap();
+            entry.response.cert_status.clone()
+        };
+
+        let stale = OcspCache::new(10);
+        stale.insert(vec![1], revoked(now - Duration::from_secs(5)));
+        stale.insert(vec![1], older_good.clone());
+        assert_eq!(stored_status(&stale), Some(CertificateStatus::Good));
+
+        let expired = OcspCache::with_max_ttl(10, Duration::ZERO);
+        expired.insert(vec![1], revoked(now + Duration::from_secs(3600)));
+        while !expired.cache.get(&vec![1]).unwrap().is_expired() {
+            std::thread::yield_now();
+        }
+        expired.insert(vec![1], older_good);
+        assert_eq!(stored_status(&expired), Some(CertificateStatus::Good));
     }
 
     #[test]

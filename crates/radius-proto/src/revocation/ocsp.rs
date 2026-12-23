@@ -1219,6 +1219,8 @@ fn unix_secs(time: SystemTime) -> i64 {
 pub struct OcspClient {
     /// HTTP client (reused for connection pooling)
     http_client: reqwest::blocking::Client,
+    /// Limit for one whole query, from connect to the end of the body
+    timeout: Duration,
 }
 
 impl OcspClient {
@@ -1228,8 +1230,9 @@ impl OcspClient {
     /// * `timeout` - HTTP request timeout in seconds
     pub fn new(timeout: u64) -> Result<Self, RevocationError> {
         super::ensure_default_crypto_provider();
+        let timeout = Duration::from_secs(timeout);
         let http_client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(timeout))
+            .timeout(timeout)
             // No redirects: a 307/308 would replay the request to wherever
             // the party on the path points it.
             .redirect(reqwest::redirect::Policy::none())
@@ -1238,7 +1241,10 @@ impl OcspClient {
                 RevocationError::HttpError(format!("Failed to create HTTP client: {}", e))
             })?;
 
-        Ok(Self { http_client })
+        Ok(Self {
+            http_client,
+            timeout,
+        })
     }
 
     /// Query an OCSP responder
@@ -1256,10 +1262,13 @@ impl OcspClient {
         request: &[u8],
         max_response_size: usize,
     ) -> Result<Vec<u8>, RevocationError> {
-        // Send HTTP POST request
+        // Send HTTP POST request. The client's own timeout restarts at every
+        // body read, so a responder that trickles its answer could hold the
+        // caller without limit; the request's covers connect to end of body.
         let response = self
             .http_client
             .post(url)
+            .timeout(self.timeout)
             .header("Content-Type", "application/ocsp-request")
             .header("Accept", "application/ocsp-response")
             .body(request.to_vec())
@@ -1297,7 +1306,9 @@ impl OcspClient {
         {
             return Err(too_large());
         }
-        super::fetch::read_body_limited(response, max_response_size)?.ok_or_else(too_large)
+        super::fetch::read_body_limited(response, max_response_size)
+            .map_err(|e| RevocationError::HttpError(format!("Failed to read response: {}", e)))?
+            .ok_or_else(too_large)
     }
 
     /// Extract OCSP responder URL from a certificate
@@ -1545,5 +1556,23 @@ mod tests {
         let t = parse_generalized_time("20260101000000.5Z").unwrap();
         assert_eq!(unix_secs(t), 1_767_225_600);
         assert!(parse_generalized_time("20260101000000").is_err());
+    }
+
+    /// The timeout covers the whole query: a responder that keeps sending,
+    /// one byte at a time, does not hold the caller past it.
+    #[test]
+    fn trickled_body_ends_at_the_deadline() {
+        use crate::revocation::test_pki::{ends_promptly, trickling_server};
+
+        let url = trickling_server();
+        let result = ends_promptly(move || {
+            OcspClient::new(1)
+                .unwrap()
+                .query(&url, &[0x30, 0x00], 1 << 20)
+        });
+        assert!(
+            matches!(result, Err(RevocationError::HttpError(_))),
+            "{result:?}"
+        );
     }
 }

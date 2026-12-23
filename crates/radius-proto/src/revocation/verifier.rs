@@ -92,6 +92,18 @@ const MAX_PATH_NODES: usize = 32;
 /// chain. An honest chain needs one per link; WebPKI itself budgets 100.
 const MAX_SIGNATURE_CHECKS: usize = 64;
 
+/// Runs the verifier's network requests for the embedding server, which can
+/// thereby keep them off its async workers and bound how many wait at once.
+///
+/// See [`RevocationCheckingVerifier::with_network_gate`].
+pub trait NetworkGate: std::fmt::Debug + Send + Sync {
+    /// Run `request`, which blocks until one CRL or OCSP request is answered
+    /// or times out, before returning; or return without running it to
+    /// refuse it. A refused request rejects the certificate
+    /// ([`RevocationError::CheckLimitReached`]), whatever the fail policy.
+    fn run(&self, request: &mut dyn FnMut());
+}
+
 /// A CRL file preloaded from `CrlConfig::static_crl_paths`.
 #[derive(Debug)]
 struct StaticCrl {
@@ -139,7 +151,7 @@ struct StaticCrl {
 ///   authentication (secure default)
 ///
 /// A certificate that a verified CRL or OCSP response reports as revoked is
-/// always rejected.
+/// always rejected, and so is one whose check a [`NetworkGate`] refused.
 ///
 /// # Caching
 ///
@@ -183,6 +195,9 @@ pub struct RevocationCheckingVerifier {
 
     /// OCSP client for querying responders
     ocsp_client: Option<OcspClient>,
+
+    /// Runs the network requests; `None` runs them on the calling thread
+    gate: Option<Arc<dyn NetworkGate>>,
 }
 
 impl RevocationCheckingVerifier {
@@ -271,6 +286,7 @@ impl RevocationCheckingVerifier {
             crl_fetcher,
             ocsp_cache,
             ocsp_client,
+            gate: None,
         })
     }
 
@@ -297,6 +313,13 @@ impl RevocationCheckingVerifier {
         algorithms: WebPkiSupportedAlgorithms,
     ) -> Self {
         self.algorithms = algorithms;
+        self
+    }
+
+    /// Run every CRL and OCSP network request through `gate`. Checks that a
+    /// static CRL or a cached answer decides do not reach it.
+    pub fn with_network_gate(mut self, gate: Arc<dyn NetworkGate>) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -511,7 +534,7 @@ impl RevocationCheckingVerifier {
                 // OCSP only: an inconclusive answer falls to the fail policy.
                 match self.ocsp_status(cert_der, issuer_der, now) {
                     Ok(()) => Ok(()),
-                    Err(e @ RevocationError::CertificateRevoked(_)) => Err(e),
+                    Err(e) if is_final(&e) => Err(e),
                     Err(e) => self.handle_error(e),
                 }
             }
@@ -522,7 +545,7 @@ impl RevocationCheckingVerifier {
                 // Try OCSP first; anything but a definite answer falls back to CRL.
                 match self.ocsp_status(cert_der, issuer_der, now) {
                     Ok(()) => Ok(()),
-                    Err(e @ RevocationError::CertificateRevoked(_)) => Err(e),
+                    Err(e) if is_final(&e) => Err(e),
                     Err(_) => {
                         // The reason is not logged: it can carry certificate
                         // identifiers; the CRL outcome decides.
@@ -536,6 +559,9 @@ impl RevocationCheckingVerifier {
                 // Check both OCSP and CRL. `check_crl` already applies the fail
                 // policy to its own errors; OCSP errors are handled here.
                 let ocsp_result = self.ocsp_status(cert_der, issuer_der, now);
+                if let Err(e @ RevocationError::CheckLimitReached) = ocsp_result {
+                    return Err(e);
+                }
                 let crl_result = self.check_crl(cert_der, issuer_der, now);
 
                 match (ocsp_result, crl_result) {
@@ -571,7 +597,7 @@ impl RevocationCheckingVerifier {
     ) -> Result<(), RevocationError> {
         match self.crl_status(cert_der, issuer_der, now) {
             Ok(()) => Ok(()),
-            Err(e @ RevocationError::CertificateRevoked(_)) => Err(e),
+            Err(e) if is_final(&e) => Err(e),
             Err(e) => self.handle_error(e),
         }
     }
@@ -623,7 +649,7 @@ impl RevocationCheckingVerifier {
                     now,
                 ) {
                     Ok(()) => return Ok(()),
-                    Err(e @ RevocationError::CertificateRevoked(_)) => return Err(e),
+                    Err(e) if is_final(&e) => return Err(e),
                     Err(e) => last_error = Some(e),
                 }
             }
@@ -748,7 +774,7 @@ impl RevocationCheckingVerifier {
             .crl_fetcher
             .as_ref()
             .ok_or_else(|| RevocationError::FetchError("HTTP fetching is disabled".to_string()))?;
-        let crl_der = crl_der_from_bytes(&fetcher.fetch_crl(url)?)?;
+        let crl_der = crl_der_from_bytes(&self.on_network(|| fetcher.fetch_crl(url))?)?;
 
         let crl_info = CrlInfo::parse_and_verify(&crl_der, issuer_der, &self.algorithms)?;
         self.accept_crl(&crl_info, issuer_spki, now)?;
@@ -760,6 +786,25 @@ impl RevocationCheckingVerifier {
             Duration::from_secs(self.config.crl_config.cache_ttl_secs),
         );
         result
+    }
+
+    /// Run one blocking network request through the [`NetworkGate`], if any.
+    /// A gate that returns without having run it refused it.
+    fn on_network<T>(
+        &self,
+        request: impl FnOnce() -> Result<T, RevocationError>,
+    ) -> Result<T, RevocationError> {
+        let Some(gate) = &self.gate else {
+            return request();
+        };
+        let mut request = Some(request);
+        let mut outcome = Err(RevocationError::CheckLimitReached);
+        gate.run(&mut || {
+            if let Some(request) = request.take() {
+                outcome = request();
+            }
+        });
+        outcome
     }
 
     /// Raw OCSP outcome for `cert_der`, issued by `issuer_der`. Callers
@@ -806,11 +851,13 @@ impl RevocationCheckingVerifier {
         };
         let request_der = request_builder.build()?;
 
-        let response_der = ocsp_client.query(
-            &ocsp_url,
-            &request_der,
-            self.config.ocsp_config.max_response_size_bytes,
-        )?;
+        let response_der = self.on_network(|| {
+            ocsp_client.query(
+                &ocsp_url,
+                &request_der,
+                self.config.ocsp_config.max_response_size_bytes,
+            )
+        })?;
         let (response, cacheable) = self.evaluate_ocsp_response(
             &response_der,
             &cert_id,
@@ -893,6 +940,7 @@ impl RevocationCheckingVerifier {
             Err(RevocationError::CertificateRevoked(_)) => Err(RevocationError::OcspError(
                 "OCSP responder certificate is revoked".to_string(),
             )),
+            Err(e @ RevocationError::CheckLimitReached) => Err(e),
             Err(e) => Err(RevocationError::OcspError(format!(
                 "revocation status of the OCSP responder certificate is unknown: {e}"
             ))),
@@ -935,6 +983,17 @@ impl RevocationCheckingVerifier {
             FallbackBehavior::FailClosed => Err(error),
         }
     }
+}
+
+/// Outcomes that decide the check whatever the mode and the fail policy, and
+/// that no other source is asked about: a verified "revoked", and a refused
+/// network request. Peers can use up the gate, so a refusal that led to
+/// "allowed" would let them skip the check.
+fn is_final(error: &RevocationError) -> bool {
+    matches!(
+        error,
+        RevocationError::CertificateRevoked(_) | RevocationError::CheckLimitReached
+    )
 }
 
 /// Does the mode consult CRLs?
@@ -2303,5 +2362,198 @@ mod tests {
             ])];
         })
         .unwrap();
+    }
+
+    // --- Network gate ----------------------------------------------------------
+
+    /// A gate that refuses every request and counts them.
+    #[derive(Debug, Default)]
+    struct Refusing(AtomicUsize);
+
+    impl NetworkGate for Refusing {
+        fn run(&self, _request: &mut dyn FnMut()) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Refusing {
+        fn requests(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    const NETWORK_MODES: [RevocationCheckMode; 4] = [
+        RevocationCheckMode::CrlOnly,
+        RevocationCheckMode::OcspOnly,
+        RevocationCheckMode::PreferOcsp,
+        RevocationCheckMode::Both,
+    ];
+
+    /// A CRL URL of [`networked_leaf`]. Nothing listens there.
+    const CRL_URL: &str = "http://127.0.0.1:9/a.crl";
+
+    fn crl_points() -> Vec<rcgen::CrlDistributionPoint> {
+        [CRL_URL, "http://127.0.0.1:9/b.crl"]
+            .map(|url| rcgen::CrlDistributionPoint {
+                uris: vec![url.to_string()],
+            })
+            .into()
+    }
+
+    /// A certificate that names an OCSP responder and two CRLs.
+    fn networked_leaf(ca: &Ca) -> Vec<u8> {
+        use crate::revocation::test_pki::{seq, tlv};
+
+        // AuthorityInfoAccessSyntax with id-ad-ocsp (RFC 5280 §4.2.2.1).
+        let id_ad_ocsp = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+        let access = seq(&[&seq(&[
+            &tlv(0x06, &id_ad_ocsp),
+            &tlv(0x86, b"http://127.0.0.1:9/ocsp"),
+        ])]);
+        ca.leaf_with("good@usg.test", &[0x40, 0x01], |params| {
+            params.crl_distribution_points = crl_points();
+            params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+                access,
+            )];
+        })
+    }
+
+    /// A verifier that may use the network, through a [`Refusing`] gate, and
+    /// `static_crls`.
+    fn refused_verifier(
+        check_mode: RevocationCheckMode,
+        fallback_behavior: FallbackBehavior,
+        static_crls: &[&TempFile],
+        ca: &Ca,
+    ) -> (RevocationCheckingVerifier, Arc<Refusing>) {
+        let gate = Arc::new(Refusing::default());
+        let config = RevocationConfig {
+            check_mode,
+            fallback_behavior,
+            crl_config: CrlConfig {
+                static_crl_paths: static_crls.iter().map(|file| file.path()).collect(),
+                ..CrlConfig::http_fetch(1, 60, 10)
+            },
+            ocsp_config: OcspConfig::http_fetch(1, 60, 10),
+        };
+        let verifier = RevocationCheckingVerifier::with_webpki_verifier(config, accept_all())
+            .unwrap()
+            .with_issuer_certificates(vec![ca.der.clone()])
+            .with_network_gate(gate.clone());
+        (verifier, gate)
+    }
+
+    /// A refused network request rejects the certificate in every mode, also
+    /// with the fail-open policy, and no other source is asked instead: not
+    /// the second CRL, and not the CRL after OCSP.
+    #[test]
+    fn refused_network_request_rejects_in_every_mode() {
+        let ca = Ca::root("USG Gate CA");
+        let leaf = networked_leaf(&ca);
+        for mode in NETWORK_MODES {
+            for policy in [FallbackBehavior::FailClosed, FallbackBehavior::FailOpen] {
+                let (verifier, gate) = refused_verifier(mode, policy, &[], &ca);
+                assert!(
+                    matches!(
+                        check(&verifier, &leaf, &[]),
+                        Err(RevocationError::CheckLimitReached)
+                    ),
+                    "{mode:?}, {policy:?}"
+                );
+                assert_eq!(gate.requests(), 1, "{mode:?}, {policy:?}");
+                // The same through the interface rustls calls.
+                let verdict = verifier.verify_client_cert(
+                    &CertificateDer::from(leaf.clone()),
+                    &[],
+                    UnixTime::now(),
+                );
+                assert!(verdict.is_err(), "{mode:?}, {policy:?}");
+            }
+        }
+    }
+
+    /// OCSP that is refused does not fall back to a CRL that could answer.
+    #[test]
+    fn refused_ocsp_request_is_not_answered_from_a_crl() {
+        let ca = Ca::root("USG Gate CA");
+        let leaf = networked_leaf(&ca);
+        let crl = TempFile::new(&ca.crl(1, &[]));
+        for mode in [RevocationCheckMode::PreferOcsp, RevocationCheckMode::Both] {
+            let (verifier, _) = refused_verifier(mode, FallbackBehavior::FailOpen, &[&crl], &ca);
+            assert!(
+                matches!(
+                    check(&verifier, &leaf, &[]),
+                    Err(RevocationError::CheckLimitReached)
+                ),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// The CRL that decides about a delegated OCSP responder goes through the
+    /// gate too, and its refusal is not taken for an inconclusive answer.
+    #[test]
+    fn refused_crl_of_the_ocsp_responder_is_final() {
+        let ca = Ca::root("USG Gate CA");
+        let leaf = networked_leaf(&ca);
+        let cert_id = OcspRequestBuilder::new(&leaf, &ca.der).unwrap().cert_id();
+        let (key, responder) = ca.responder_with("USG OCSP Responder", true, false, |params| {
+            params.crl_distribution_points = crl_points();
+        });
+        let mut spec = OcspResponseSpec::good(&cert_id, subject_of(&responder), &key);
+        spec.certs = vec![responder.clone()];
+        let (verifier, gate) = refused_verifier(
+            RevocationCheckMode::PreferOcsp,
+            FallbackBehavior::FailOpen,
+            &[],
+            &ca,
+        );
+        assert!(matches!(
+            evaluate(&verifier, &spec.build(), &leaf, &ca, None),
+            Err(RevocationError::CheckLimitReached)
+        ));
+        assert_eq!(gate.requests(), 1);
+    }
+
+    /// A check that a static CRL or a cached answer decides does not reach
+    /// the gate, so it works while the gate refuses.
+    #[test]
+    fn local_answers_do_not_use_the_gate() {
+        let ca = Ca::root("USG Gate CA");
+        let leaf = networked_leaf(&ca);
+        let closed = FallbackBehavior::FailClosed;
+
+        let (good, revoked) = (ca.crl(1, &[]), ca.crl(1, &[&leaf]));
+        let file = TempFile::new(&good);
+        let (verifier, gate) =
+            refused_verifier(RevocationCheckMode::CrlOnly, closed, &[&file], &ca);
+        check(&verifier, &leaf, &[]).unwrap();
+        assert_eq!(gate.requests(), 0, "static CRL");
+
+        for (crl, accepted) in [(&good, true), (&revoked, false)] {
+            let (verifier, gate) = refused_verifier(RevocationCheckMode::CrlOnly, closed, &[], &ca);
+            let info = CrlInfo::parse_and_verify(crl, &ca.der, &verifier.algorithms).unwrap();
+            let ttl = Duration::from_secs(60);
+            verifier.crl_cache.insert(CRL_URL.to_string(), info, ttl);
+            match check(&verifier, &leaf, &[]) {
+                Ok(()) => assert!(accepted),
+                Err(e) => assert!(
+                    !accepted && matches!(e, RevocationError::CertificateRevoked(_)),
+                    "{}",
+                    e.kind()
+                ),
+            }
+            assert_eq!(gate.requests(), 0, "cached CRL");
+        }
+
+        let (verifier, gate) = refused_verifier(RevocationCheckMode::OcspOnly, closed, &[], &ca);
+        let cert_id = OcspRequestBuilder::new(&leaf, &ca.der).unwrap().cert_id();
+        let response = OcspResponseSpec::good(&cert_id, subject_of(&ca.der), &ca.key).build();
+        let (response, _) = evaluate(&verifier, &response, &leaf, &ca, None).unwrap();
+        let cache = verifier.ocsp_cache.as_ref().unwrap();
+        cache.insert(cert_id.cache_key(), response);
+        check(&verifier, &leaf, &[]).unwrap();
+        assert_eq!(gate.requests(), 0, "cached OCSP response");
     }
 }

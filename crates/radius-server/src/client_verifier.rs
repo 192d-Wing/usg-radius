@@ -115,7 +115,10 @@ pub fn build_client_verifier(
                     webpki,
                 )
                 .map_err(|e| ClientVerifierError::Revocation(e.to_string()))?
-                .with_issuer_certificates(issuers);
+                .with_issuer_certificates(issuers)
+                .with_network_gate(Arc::new(
+                    crate::revocation_gate::RevocationGate::new("EAP or RadSec client"),
+                ));
             if let Some(algorithms) = signature_algorithms {
                 verifier = verifier.with_signature_verification_algorithms(algorithms);
             }

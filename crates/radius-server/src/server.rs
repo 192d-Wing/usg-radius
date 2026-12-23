@@ -442,10 +442,10 @@ pub trait AuthHandler: Send + Sync {
     /// This is needed for CHAP authentication since the server must compute
     /// the expected response using the plaintext password.
     ///
-    /// EAP-TEAP calls this for the inner Basic-Password-Auth identity while
-    /// holding the TEAP session-table write lock
+    /// EAP-TEAP calls this for the inner Basic-Password-Auth identity on an
+    /// async worker thread, without holding a lock
     /// ([`radius_proto::eap::eap_teap::PasswordLookup`]); an implementation
-    /// must not block or do I/O, or every TEAP conversation stalls behind it.
+    /// must not block or do I/O, or it keeps that worker from other requests.
     ///
     /// Callers move the returned `String` into [`Zeroizing`] at once, so that
     /// it is wiped on drop.

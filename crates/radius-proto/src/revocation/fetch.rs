@@ -69,7 +69,7 @@ pub struct CrlFetcher {
     /// Maximum allowed CRL size in bytes
     max_size: usize,
 
-    /// Timeout in seconds (stored for error reporting)
+    /// Limit for one whole fetch, in seconds
     timeout_secs: u64,
 }
 
@@ -158,14 +158,21 @@ impl CrlFetcher {
             }
         }
 
-        // Send HTTP GET request
-        let response = self.client.get(url).send().map_err(|e| {
-            if e.is_timeout() {
-                RevocationError::HttpTimeout(self.timeout_secs)
-            } else {
-                RevocationError::HttpError(format!("GET {} failed: {}", url, e))
-            }
-        })?;
+        // Send HTTP GET request. The client's own timeout restarts at every
+        // body read, so a server that trickles its answer could hold the
+        // caller without limit; the request's covers connect to end of body.
+        let response = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .send()
+            .map_err(|e| {
+                if e.is_timeout() {
+                    RevocationError::HttpTimeout(self.timeout_secs)
+                } else {
+                    RevocationError::HttpError(format!("GET {} failed: {}", url, e))
+                }
+            })?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -188,11 +195,27 @@ impl CrlFetcher {
 
         // Read at most max_size + 1 bytes: a body without Content-Length
         // (chunked) must not be buffered whole before the limit applies.
-        read_body_limited(response, self.max_size)?.ok_or(RevocationError::CrlTooLarge(
+        let body = read_body_limited(response, self.max_size).map_err(|e| {
+            if is_timeout(&e) {
+                RevocationError::HttpTimeout(self.timeout_secs)
+            } else {
+                RevocationError::HttpError(format!("Failed to read response: {}", e))
+            }
+        })?;
+        body.ok_or(RevocationError::CrlTooLarge(
             self.max_size + 1,
             self.max_size,
         ))
     }
+}
+
+/// Whether a body read failed because the request's time was up: `reqwest`
+/// wraps its own error, which knows, in an [`std::io::Error`] of kind `Other`.
+fn is_timeout(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_timeout)
 }
 
 /// Read an HTTP body, stopping one byte past `max`. Returns `None` when the
@@ -200,13 +223,11 @@ impl CrlFetcher {
 pub(crate) fn read_body_limited(
     body: impl std::io::Read,
     max: usize,
-) -> Result<Option<Vec<u8>>, RevocationError> {
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
     let mut buf = Vec::new();
-    body.take(max as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| RevocationError::HttpError(format!("Failed to read response: {}", e)))?;
+    body.take(max as u64 + 1).read_to_end(&mut buf)?;
     Ok((buf.len() <= max).then_some(buf))
 }
 
@@ -406,4 +427,18 @@ mod tests {
 
     // Note: Full testing of extract_crl_distribution_points() requires
     // real certificate data, which will be added in Phase 1.6 integration tests
+
+    /// The timeout covers the whole fetch: a server that keeps sending, one
+    /// byte at a time, does not hold the caller past it.
+    #[test]
+    fn trickled_body_ends_at_the_deadline() {
+        use crate::revocation::test_pki::{ends_promptly, trickling_server};
+
+        let url = trickling_server();
+        let result = ends_promptly(move || CrlFetcher::new(1).unwrap().fetch_crl(&url));
+        assert!(
+            matches!(result, Err(RevocationError::HttpTimeout(1))),
+            "{result:?}"
+        );
+    }
 }

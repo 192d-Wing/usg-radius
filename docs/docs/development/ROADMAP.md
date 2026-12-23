@@ -73,8 +73,20 @@ Follow-ups:
       §5.1)
     - Interop evidence for EAP-TEAP resumption: `eapol_test` offers no TEAP
       session
-    - The EAP session maps stay locked while the certificate verifier runs, so
-      a slow CRL or OCSP responder delays other conversations of the method
+    - ~~The EAP session maps stay locked while the certificate verifier runs, so
+      a slow CRL or OCSP responder delays other conversations of the method~~ —
+      **done** *(unreleased)*: only the waiting conversation, handshake or link
+      is delayed, and at most 32 requests wait per verifier; further checks are
+      rejected. Open:
+      - Concurrent requests on one RadSec connection. They run one after
+        another, so a waiting login delays the later requests, CoA and
+        Status-Server probes of that connection. Needs an in-flight limit and
+        rules for back-pressure and for closing the connection (RFC 6613 §2.6.1)
+      - Shared downloads of the same CRL, and a limit on waiting requests per
+        certificate, so that neither a burst of logins nor one copied
+        certificate can use up the 32
+      - CRL and OCSP material fetched ahead of the handshake, so that no
+        handshake waits
     - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
       handshakes too (RFC 7627 §5.4)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
@@ -1549,7 +1561,7 @@ let config = RevocationConfig::disabled();
 - [ ] Certificate pinning / fingerprint trust - **not shipped** (inbound and outbound)
 - [x] CRL/OCSP checks on NAS certificates (`radsec.revocation`, v0.12.0) and on home-server certificates (`proxy.pools[].servers[].tls.revocation`, unreleased)
 
-**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, proxying under the inbound RadSec listener, TCP keepalive on outbound links, revocation fetches off the handshake path
+**Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, proxying under the inbound RadSec listener, TCP keepalive on outbound links, concurrent requests on one inbound connection, CRL and OCSP material fetched ahead of the handshake
 
 ---
 

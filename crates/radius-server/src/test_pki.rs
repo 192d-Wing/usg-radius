@@ -15,11 +15,13 @@
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use radius_proto::Packet;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::version::TLS13;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -28,6 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::coa::NasRegistry;
 use crate::config::{Config, RadSecConfig};
 use crate::radsec_frame::{RADIUS_MAX_LEN, take_frame};
+use crate::revocation_gate::RevocationGate;
 use crate::server::{ServerConfig, SimpleAuthHandler};
 
 /// A throwaway CA plus a CA-signed server cert and client cert.
@@ -56,6 +59,8 @@ pub(crate) struct ChainSpec<'a> {
     pub client_cn: &'a str,
     /// CRL Distribution Point URI of the client certificate, as is.
     pub client_crl_uri: Option<&'a str>,
+    /// Further extensions of the server certificate.
+    pub server_extensions: Vec<rcgen::CustomExtension>,
 }
 
 impl Default for ChainSpec<'_> {
@@ -65,6 +70,7 @@ impl Default for ChainSpec<'_> {
             revoke_server: false,
             client_cn: "switch-eth0",
             client_crl_uri: None,
+            server_extensions: Vec::new(),
         }
     }
 }
@@ -112,6 +118,7 @@ pub(crate) fn gen_chain_from(spec: &ChainSpec<'_>) -> TestChain {
     .unwrap();
     let server_serial = SerialNumber::from(vec![0x53, 0x52, 0x56, 0x01]);
     server_params.serial_number = Some(server_serial.clone());
+    server_params.custom_extensions = spec.server_extensions.clone();
     let server = server_params.signed_by(&server_key, &issuer).unwrap();
 
     let client_key = KeyPair::generate().unwrap();
@@ -584,4 +591,216 @@ pub(crate) async fn spawn_fake_tls_home(
 ) -> SocketAddr {
     spawn_fake_tls_home_with_provider(chain, usg_fips_tls::provider::fips_provider(), on_frame)
         .await
+}
+
+/// Longest wait for something that should happen at once. Generous: it is
+/// reached only when the property under test is broken.
+pub(crate) const PROMPT: Duration = Duration::from_secs(20);
+
+/// Longest time a check stays held if a failing test never opens the gate.
+const HELD_AT_MOST: Duration = Duration::from_secs(60);
+
+/// A client verifier whose check of one certificate waits until the test
+/// opens it, as for a responder that does not answer. Other certificates are
+/// checked at once.
+///
+/// It waits inside the production [`RevocationGate`], where the real
+/// verifier's network requests wait.
+#[derive(Debug)]
+pub(crate) struct GatedVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    slow: CertificateDer<'static>,
+    gate: RevocationGate,
+    check: Mutex<HeldCheck>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct HeldCheck {
+    open: bool,
+    /// The check panics instead of returning a verdict.
+    panics: bool,
+    /// Checks of the slow certificate started so far.
+    started: usize,
+}
+
+impl GatedVerifier {
+    pub(crate) fn new(
+        inner: Arc<dyn ClientCertVerifier>,
+        slow: CertificateDer<'static>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            slow,
+            gate: RevocationGate::new("test"),
+            check: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// Let the held check, and every later one, go on to its verdict, or to a
+    /// panic.
+    pub(crate) fn open(&self, panics: bool) {
+        let mut check = self.check.lock().unwrap();
+        check.open = true;
+        check.panics = panics;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn started(&self) -> usize {
+        self.check.lock().unwrap().started
+    }
+
+    /// Wait until `n` checks of the slow certificate have started; fail after
+    /// `limit`.
+    pub(crate) fn wait_started(&self, n: usize, limit: Duration) {
+        let check = self.check.lock().unwrap();
+        let (check, _) = self
+            .changed
+            .wait_timeout_while(check, limit, |c| c.started < n)
+            .unwrap();
+        let started = check.started;
+        drop(check);
+        assert!(started >= n, "the slow check never started");
+    }
+
+    fn hold(&self) {
+        let mut check = self.check.lock().unwrap();
+        check.started += 1;
+        self.changed.notify_all();
+        let (check, _) = self
+            .changed
+            .wait_timeout_while(check, HELD_AT_MOST, |c| !c.open)
+            .unwrap();
+        let panics = check.panics;
+        drop(check);
+        assert!(!panics, "the test asked this check to panic");
+    }
+}
+
+/// Opens the gate when the test ends, also by a failed assertion, so that
+/// dropping the runtime does not wait for the held check.
+pub(crate) struct OpenOnDrop(pub(crate) Arc<GatedVerifier>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open(false);
+    }
+}
+
+impl ClientCertVerifier for GatedVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.slow.as_ref() {
+            let mut answered = false;
+            self.gate.run(|| {
+                self.hold();
+                answered = true;
+            });
+            if !answered {
+                return Err(rustls::Error::General("check refused".to_string()));
+            }
+        }
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// An OCSP responder that takes a connection and does not answer. Dropping
+/// it closes the connection, which ends the client's request with an error.
+#[cfg(feature = "revocation")]
+pub(crate) struct HeldResponder {
+    url: String,
+    asked: std::sync::mpsc::Receiver<()>,
+    _held: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(feature = "revocation")]
+impl HeldResponder {
+    pub(crate) fn start() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, asked) = std::sync::mpsc::channel();
+        let (held, until_dropped) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let connection = listener.accept();
+            let _ = tx.send(());
+            let _ = until_dropped.recv();
+            drop(connection);
+        });
+        Self {
+            url,
+            asked,
+            _held: held,
+        }
+    }
+
+    /// Wait until a client has connected.
+    pub(crate) fn wait_asked(&self) {
+        self.asked
+            .recv_timeout(PROMPT)
+            .expect("the check asks the responder");
+    }
+
+    /// The Authority Information Access extension (RFC 5280 §4.2.2.1) that
+    /// names this responder.
+    pub(crate) fn extension(&self) -> rcgen::CustomExtension {
+        // SEQUENCE { SEQUENCE { OID id-ad-ocsp, [6] IA5String url } }
+        let tlv = |tag: u8, content: &[u8]| {
+            assert!(content.len() < 0x80, "short-form length");
+            [&[tag, content.len() as u8], content].concat()
+        };
+        let id_ad_ocsp = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+        let access = [tlv(0x06, &id_ad_ocsp), tlv(0x86, self.url.as_bytes())].concat();
+        rcgen::CustomExtension::from_oid_content(
+            &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+            tlv(0x30, &tlv(0x30, &access)),
+        )
+    }
+
+    /// A configuration that asks only the responder a certificate names. Its
+    /// timeout is longer than any test waits, so it decides nothing.
+    pub(crate) fn config(
+        on_error: crate::config::RevocationFailurePolicy,
+    ) -> crate::config::RevocationConfig {
+        crate::config::RevocationConfig {
+            mode: crate::config::RevocationMode::OcspOnly,
+            on_error,
+            ocsp: crate::config::OcspSettings {
+                fetch_timeout_secs: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
 }

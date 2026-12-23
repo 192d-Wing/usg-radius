@@ -388,7 +388,9 @@ its TLS alert. Policy and attributes are evaluated on every authentication.
   (`cache_ttl_secs`), and a fail-open policy accepts an unknown status, both as
   on a full handshake. A failed re-check is followed by a full handshake, so
   the whole revocation check can run twice, each time with a timeout per
-  certificate and per CRL or OCSP source. OCSP answers that do not echo the
+  certificate and per CRL or OCSP request. A re-check refused because too many
+  requests are waiting ([below](#slow-crl-server-or-ocsp-responder)) discards
+  the session, also with fail-open. OCSP answers that do not echo the
   nonce are not cached, so with such a responder every resumption asks again.
 - **TLS 1.2** sessions without Extended Master Secret (RFC 7627) are not stored.
   Resumption over TLS 1.2 has no forward secrecy: whoever steals a stored
@@ -522,6 +524,7 @@ EAP-Response/Identity starts a new conversation.)
 | Certificate expired | `certificate_expired` (45) |
 | Certificate revoked | `certificate_revoked` (44) |
 | Revocation status undeterminable, `on_error` `fail_closed` | `certificate_unknown` (46) |
+| Too many revocation requests waiting, any `on_error` | `certificate_unknown` (46) |
 | No certificate although `require_client_cert` is on | `certificate_required` (116) |
 | CertificateVerify signature wrong | `decrypt_error` (51) |
 | No common TLS version, cipher suite or group | `handshake_failure` (40) or `protocol_version` (70) |
@@ -533,7 +536,8 @@ EAP-Response/Identity starts a new conversation.)
 - No alert is sent when the peer sent the fatal alert itself (for example
   because it does not trust the server certificate), when the EAP-TLS packet is
   invalid before TLS sees it, or when a TLS message in mid-handshake is empty or
-  truncated. Those get Access-Reject at once.
+  truncated. Those get Access-Reject at once. The same holds when the
+  conversation was evicted while its certificate check was waiting.
 - A peer that never answers the alert is dropped by the EAP session's idle
   timeout. The `auth_failure` audit record is written with the Access-Reject, so
   for such a peer only the log line below records the failure.
@@ -543,6 +547,31 @@ EAP-Response/Identity starts a new conversation.)
   identity reject).
 - EAP-TEAP does the same for a failed Phase 1 handshake (RFC 9930 §3.9.2). TLS
   errors in Phase 2 send no alert.
+
+### Slow CRL server or OCSP responder
+
+*(unreleased)* With `crl.fetch` or an OCSP mode, the certificate check may need
+network requests. Static CRLs and cached answers need none.
+
+- **Who waits.** Only the conversation whose certificate is being checked. Other
+  EAP-TLS and EAP-TEAP logins go on. The exception is RadSec: requests of
+  one connection run one after another, so a waiting login delays the later
+  requests of that connection.
+- **During the wait.** Retransmissions and other packets of the same
+  conversation get no reply. If the conversation is evicted meanwhile (idle
+  timeout or `eap.max_sessions`), it ends with Access-Reject when the check
+  returns.
+- **How long.** Each request may take up to `fetch_timeout_secs`, from connect
+  to the end of the body. One check can need several requests, and their times
+  add up. Then `on_error` decides.
+- **Limit.** At most 32 requests wait at once for EAP-TLS (EAP-TEAP shares them
+  unless `eap.teap_tls` is set). There is no queue. A login that needs one more
+  is refused, also with `on_error: fail_open`: the NAS relays a TLS alert to the
+  peer in an Access-Challenge, then gets Access-Reject with EAP-Failure. The
+  user can try again at once.
+
+[Server Configuration](../configuration/server.md#slow-crl-servers-and-ocsp-responders)
+has the settings and the risks that remain.
 
 ### Reason codes
 

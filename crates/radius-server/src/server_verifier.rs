@@ -21,17 +21,15 @@
 //!
 //! **Blocking fetches inside the handshake.** `check_chain` is a
 //! synchronous rustls callback; with `crl.fetch = true` or any OCSP mode it
-//! performs a blocking HTTP fetch from inside the TLS handshake future, on the
-//! tokio worker that runs the link task, and the link's `connect_timeout`
-//! cannot pre-empt it. The effective handshake deadline is therefore
-//! `connect_timeout + revocation.http_timeout_secs` (and the CRL fetch
-//! timeout), and that worker is pinned for the duration — the same pattern
-//! as the inbound listener's client verifier, now also on every reconnect of
-//! an outbound link. Static CRLs (`crl.static_files`, what the examples and
-//! the interop harness use) are loaded at build time and never block.
-//! TODO(gap): run the revocation fetch off the handshake path (pre-fetched
-//! CRL-DP / OCSP material refreshed by a background task, or
-//! `spawn_blocking`) for both the inbound and the outbound verifier.
+//! performs a blocking HTTP fetch from inside the TLS handshake future. The
+//! `RevocationGate` takes the fetch off the tokio worker, so only this link
+//! waits, and bounds how many wait; the inbound listeners' client verifier
+//! does the same. Static CRLs (`crl.static_files`, what the examples and the
+//! interop harness use) are loaded at build time and never block.
+//! TODO(gap): the link's `connect_timeout` cannot interrupt a running fetch,
+//! so a handshake may take `connect_timeout` plus the fetch timeout of every
+//! CRL and OCSP request its chain needs. Pre-fetched CRL / OCSP material
+//! would remove the fetch from the handshake.
 
 use std::sync::Arc;
 
@@ -141,7 +139,10 @@ pub fn build_server_verifier(
                 )
                 .map_err(|e| ServerVerifierError::Revocation(e.to_string()))?
                 .with_issuer_certificates(issuers)
-                .with_signature_verification_algorithms(signature_algorithms);
+                .with_signature_verification_algorithms(signature_algorithms)
+                .with_network_gate(Arc::new(
+                    crate::revocation_gate::RevocationGate::new("home server"),
+                ));
             Ok(ServerVerifier::RevocationChecking(Arc::new(
                 RevocationCheckingServerVerifier { webpki, revocation },
             )))
@@ -365,6 +366,47 @@ mod tests {
             cfg.crl.static_files = vec![format!("{}.missing", paths.crl)];
             let err = build_server_verifier(&paths.ca, provider(), Some(&cfg)).unwrap_err();
             assert!(matches!(err, ServerVerifierError::Revocation(_)), "{err}");
+        }
+
+        /// While the check of a home server's certificate waits for its OCSP
+        /// responder, the only async worker runs other tasks: the verifier
+        /// sends its request through the `RevocationGate`. The check ends
+        /// with the fail policy's verdict once the responder hangs up.
+        #[test]
+        fn build_server_verifier_uses_the_gate() {
+            use crate::test_pki::{ChainSpec, HeldResponder, PROMPT, gen_chain_from};
+
+            for (on_error, accepted) in [
+                (RevocationFailurePolicy::FailClosed, false),
+                (RevocationFailurePolicy::FailOpen, true),
+            ] {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .build()
+                    .unwrap();
+                let responder = HeldResponder::start();
+                let chain = gen_chain_from(&ChainSpec {
+                    server_sans: &["home.test"],
+                    server_extensions: vec![responder.extension()],
+                    ..ChainSpec::default()
+                });
+                let paths = chain.write_to_tempdir();
+                let v = build(&paths, Some(&HeldResponder::config(on_error)));
+                let cert = server_der(&chain);
+                let (tx, verdict) = std::sync::mpsc::channel();
+                runtime.spawn(async move { tx.send(verify(&v, &cert, "home.test").is_ok()) });
+                responder.wait_asked();
+
+                let (tx, other_task) = std::sync::mpsc::channel();
+                runtime.spawn(async move { tx.send(()) });
+                other_task
+                    .recv_timeout(PROMPT)
+                    .expect("the check does not occupy the worker");
+                assert!(verdict.try_recv().is_err(), "the check still waits");
+
+                drop(responder);
+                assert_eq!(verdict.recv_timeout(PROMPT), Ok(accepted), "{on_error:?}");
+            }
         }
     }
 }

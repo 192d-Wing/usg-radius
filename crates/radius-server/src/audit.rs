@@ -185,9 +185,9 @@ pub enum Sample {
 }
 
 /// One fixed-size sampler: O(1) memory whatever the number of sources, so it
-/// cannot itself be grown by a flood. Also used directly (as a `static`) to
-/// sample `warn!` lines a peer could otherwise flood.
-#[derive(Default)]
+/// cannot itself be grown by a flood. Also used directly to sample `warn!`
+/// lines a peer could otherwise flood.
+#[derive(Debug, Default)]
 pub(crate) struct EventSampler {
     /// Last emit time and events suppressed since.
     state: std::sync::Mutex<(Option<Instant>, u64)>,

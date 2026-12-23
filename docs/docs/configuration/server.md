@@ -486,6 +486,13 @@ Concurrent units of work per source IP, enforced on both transports:
   accept (before the TLS handshake). A connection over the cap is closed at
   accept with nothing sent.
 
+On UDP, keep it above 32 when supplicant certificates are checked over the
+network, or above 64 when `eap.teap_tls` has its own `revocation` block. That
+many logins of one NAS can wait for a slow CRL server or OCSP responder, and
+they count as in flight; at a lower cap they can block the NAS's other
+requests. See
+[Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders).
+
 - **Type**: Integer
 - **Default**: `100`
 - **Valid range**: 0 (unlimited) and up
@@ -541,7 +548,8 @@ NAS networks.
 RadSec only. Seconds from TCP accept to a completed TLS handshake; a slower
 handshake is closed and its slots released. CRL/OCSP revocation fetches for
 the NAS certificate (`radsec.revocation`) run inside the handshake, so keep
-this above their worst-case total. Without revocation fetching it can be
+this above their worst-case total. The timeout cannot interrupt a fetch that is
+running. Without revocation fetching it can be
 lowered to shorten how long a silent peer holds a slot.
 
 - **Type**: Integer (seconds)
@@ -795,7 +803,7 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `key_path` | String | required | PEM private key for `cert_path` |
 | `ca_path` | String | none | PEM CA bundle used to verify supplicant certificates |
 | `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(unreleased)* |
-| `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json` |
+| `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json`. Behaviour when a CRL server or responder is slow: [below](#slow-crl-servers-and-ocsp-responders) |
 | `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
 
 The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS.
@@ -883,6 +891,65 @@ does not select one. See
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md#rfc-9930---tunnel-eap-teap-version-1-obsoletes-rfc-7170)
 for the remaining limits (no Error TLV with the Failure, no Identity-Type
 Outer TLV required).
+
+### Slow CRL servers and OCSP responders
+
+*(unreleased)* This applies to every `revocation` block: `eap.tls`,
+`eap.teap_tls`, `radsec` and the `tls` block of a RadSec home server. It
+matters only when a check needs the network (`crl.fetch`, on by default, or an
+OCSP `mode`). Static CRLs and cached answers need no request.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `on_error` | `fail_closed` | What happens when the status cannot be determined: `fail_closed` rejects, `fail_open` accepts and logs a warning. A revoked certificate is always rejected, and so is a check refused at the limit below |
+| `crl.fetch_timeout_secs` | `5` | Longest time for one CRL download, from connect to the end of the body |
+| `ocsp.fetch_timeout_secs` | `5` | The same for one OCSP request |
+
+**Who waits.** Only the EAP conversation, RadSec handshake or home-server link
+whose certificate is being checked. Requests of one RadSec connection run one
+after another, so there a waiting login also delays the later requests, CoA and
+Status-Server probes of the same connection.
+
+**How long.** One check can need several requests: OCSP, then each CRL URL, for
+each certificate in the chain. They run one after another and their timeouts add
+up. Keep the sum below the NAS's RADIUS timeout.
+
+**The timeout covers the whole request.** Before, it started again with every
+read of the body. Set `crl.fetch_timeout_secs` high enough for your largest CRL.
+A CRL that needs longer is skipped, and `on_error` decides:
+
+- with `fail_open`, a revoked certificate can be accepted;
+- with `fail_closed`, logins that need this CRL are rejected.
+
+**At most 32 requests wait per `revocation` block.** The number is fixed and
+there is no queue. (EAP-TEAP uses the block, and the 32 places, of `eap.tls`
+when `eap.teap_tls` is absent.) A check that needs one more request is refused
+and the certificate rejected, **also with `fail_open`**; otherwise peers could
+fill the limit to skip the check. An EAP peer gets a TLS alert in an
+Access-Challenge, then the NAS gets Access-Reject with EAP-Failure. A RadSec
+handshake fails, and the NAS or the link has to connect again. The server logs
+`revocation check refused: too many are waiting for a CRL server or OCSP
+responder`, with `peer` naming the kind of certificate (`EAP or RadSec client`,
+or `home server`). The line is sampled.
+
+**Risks that remain:**
+
+- Anyone with a copy of a valid client certificate, even a revoked one, can fill
+  the 32 places while a responder is slow. The private key is not needed,
+  because the check runs before the peer proves that it has the key. Other
+  logins, or NAS handshakes for `radsec.revocation`, that need a request are
+  then rejected. Nobody is admitted this way.
+- A DNS lookup that hangs cannot be cancelled. Its thread can stay after
+  `fetch_timeout_secs`, when its place among the 32 is already free.
+- Identical CRL downloads are not shared. If more than 32 logins need a CRL that
+  is not cached, for example after a restart, the rest are rejected even when
+  the CRL server is healthy.
+- With `max_concurrent_connections` at 32 or less, waiting logins can use up a
+  NAS's whole allowance (see
+  [max_concurrent_connections](#max_concurrent_connections)).
+
+Static CRLs (`crl.static_files` with `crl.fetch: false`, `mode: "crl_only"`)
+avoid all of this, but are read only at startup.
 
 ### eap.enable_tls
 
@@ -1040,8 +1107,8 @@ server stops the server before it binds a socket.
 | `tls.cert_path` | String | required | PEM client certificate chain the proxy presents (leaf first) |
 | `tls.key_path` | String | required | PEM private key for `tls.cert_path` |
 | `tls.server_name` | String | required | DNS name or IP literal the home server's certificate must be valid for; also sent as SNI |
-| `tls.revocation` | Object | none | CRL/OCSP checking of the home server's certificate; same fields as `eap.tls.revocation` and `radsec.revocation` (`mode`, `on_error`, `crl`, `ocsp`); needs a binary built with the `revocation` feature |
-| `timeout` | Integer | `30` | Request timeout in seconds; for `radsec` also the TCP connect and TLS handshake deadline. Must be > 0 |
+| `tls.revocation` | Object | none | CRL/OCSP checking of the home server's certificate; same fields as `eap.tls.revocation` and `radsec.revocation` (`mode`, `on_error`, `crl`, `ocsp`); needs a binary built with the `revocation` feature. See [Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders) |
+| `timeout` | Integer | `30` | Request timeout in seconds; for `radsec` also the TCP connect and TLS handshake deadline, which cannot interrupt a running CRL or OCSP request. Must be > 0 |
 | `max_outstanding` | Integer | `100` | Requests in flight to this server; ≤ 255 for `radsec` (RFC 6613 §2.6, §2.6.5) |
 | `name` | String | none | Label used in logs and statistics |
 

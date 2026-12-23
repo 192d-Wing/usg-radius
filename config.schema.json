@@ -938,7 +938,7 @@
         },
         "on_error": {
           "type": "string",
-          "description": "What to do when the status cannot be determined. 'fail_closed' rejects the peer; 'fail_open' accepts it and logs a warning, so a revoked certificate is accepted whenever its status cannot be fetched, which an attacker on the path can cause. A certificate reported as revoked is always rejected",
+          "description": "What to do when the status cannot be determined. 'fail_closed' rejects the peer; 'fail_open' accepts it and logs a warning, so a revoked certificate is accepted whenever its status cannot be fetched, which an attacker on the path can cause. While 32 CRL and OCSP requests are waiting, a check that needs another one is refused with either value. A certificate reported as revoked is always rejected",
           "enum": ["fail_closed", "fail_open"],
           "default": "fail_closed"
         },
@@ -963,7 +963,7 @@
             },
             "fetch_timeout_secs": {
               "type": "integer",
-              "description": "HTTP timeout of one fetch, in seconds",
+              "description": "Limit for one whole CRL download, in seconds. A CRL that takes longer is not used and on_error decides, so allow enough time for the largest CRL",
               "default": 5,
               "minimum": 1
             },
@@ -995,7 +995,7 @@
           "properties": {
             "fetch_timeout_secs": {
               "type": "integer",
-              "description": "HTTP timeout of one responder query, in seconds",
+              "description": "Limit for one whole responder query, in seconds",
               "default": 5,
               "minimum": 1
             },
