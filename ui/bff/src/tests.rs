@@ -301,15 +301,21 @@ async fn every_api_route_needs_the_proof_and_the_probe_does_not() {
 
 #[tokio::test]
 async fn without_a_configured_secret_no_identity_is_forwarded() {
-    for secret in [None, Some(""), Some("  "), Some("\n\t")] {
+    let cases = [
+        ("unset", None),
+        ("empty", Some("")),
+        ("spaces", Some("  ")),
+        ("other whitespace", Some("\n\t")),
+    ];
+    for (case, secret) in cases {
         let bff = bff(secret.map(str::to_string)).await;
         // The proof matches what is configured, and still does not count.
         let headers = [from_proxy(secret.unwrap_or_default()), forged()].concat();
-        assert_eq!(forwarded(&bff, &headers).await, json!([]), "{secret:?}");
+        assert!(forwarded(&bff, &headers).await == json!([]), "{case}");
         let (_, me) = send(&bff, "GET", "/api/me", &headers).await;
-        assert_eq!(
-            me, r#"{"email":null,"groups":[],"user":null}"#,
-            "{secret:?}"
+        assert!(
+            me == r#"{"email":null,"groups":[],"user":null}"#,
+            "{case}: /api/me"
         );
     }
 }
