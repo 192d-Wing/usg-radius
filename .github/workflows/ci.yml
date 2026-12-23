@@ -317,6 +317,54 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  ui-bff:
+    name: UI BFF
+    runs-on: ubuntu-latest
+    # ui/bff is its own crate, not a workspace member, so the jobs above never
+    # build it.
+    defaults:
+      run:
+        working-directory: ui/bff
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: ui/bff/target
+          key: ${{ runner.os }}-cargo-ui-bff-${{ hashFiles('ui/bff/Cargo.lock') }}
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      # The published image is built without the `mtls` feature.
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Run tests (all features)
+        run: cargo test --locked --all-features
+
   web-ui:
     name: Web UI
     runs-on: ubuntu-latest

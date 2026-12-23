@@ -25,7 +25,7 @@ hand-edited JSON uploaded via API), so the builder UI is net-new.
 ## Architecture (three workstreams)
 
 ```
-        oauth2-proxy (Keycloak OIDC, X-Auth-Request-* headers)
+        oauth2-proxy (Keycloak OIDC, X-Forwarded-* headers + shared secret)
                  │
         ┌────────▼─────────┐    serves SPA + aggregates
         │  usg-radius-ui   │    (Prometheus/Loki) + proxies mgmt API
@@ -118,8 +118,8 @@ identity plumbing for attribute/group lookups.
   client cert (or runs in-cluster with mTLS to the server service).
 
 ## Auth / RBAC
-- **UI**: oauth2-proxy forward-auth (Keycloak OIDC), identity via `X-Auth-Request-*` →
-  `/api/me`. Reuse the tacacs `deploy/k3s/ui/oauth2-proxy.yaml` pattern.
+- **UI**: oauth2-proxy forward-auth (Keycloak OIDC), identity via `X-Forwarded-*` and a
+  shared secret → `/api/me`. Reuse the tacacs `deploy/k3s/ui/oauth2-proxy.yaml` pattern.
 - **Management API**: mTLS client-cert; RBAC roles (viewer / operator / policy-admin) keyed
   on cert CN (+ optionally the oauth2 group claim forwarded by the BFF).
 

@@ -1,0 +1,24 @@
+---
+# Only oauth2-proxy may connect to the UI's BFF. This needs a network plugin that
+# enforces NetworkPolicy (Cilium does). Kubernetes always allows traffic from the
+# node a pod runs on, so the kubelet's probes keep working.
+# If you use another front end, change the selector to its pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: usg-radius-ui
+  namespace: radius
+  labels:
+    app.kubernetes.io/name: usg-radius-ui
+    app.kubernetes.io/part-of: usg-radius
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: usg-radius-ui
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: oauth2-proxy }
+      ports:
+        - { port: 8088, protocol: TCP }

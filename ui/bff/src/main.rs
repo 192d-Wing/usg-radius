@@ -3,14 +3,19 @@
 //!
 //! Serves the Cloudscape SPA and aggregates the RADIUS server's health/metrics
 //! into a small JSON API. Authentication is enforced upstream by oauth2-proxy
-//! (Keycloak OIDC); the identity is read from forwarded `X-Auth-Request-*` headers.
+//! (Keycloak OIDC); see [`identity`] for how the signed-in user is established.
 
 mod handlers;
+mod identity;
+#[cfg(test)]
+mod tests;
 
 use axum::{
+    middleware,
     routing::{get, post},
     Router,
 };
+use identity::ProxySecret;
 use std::net::SocketAddr;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -84,6 +89,37 @@ fn configure_mtls(builder: reqwest::ClientBuilder) -> anyhow::Result<reqwest::Cl
     Ok(builder)
 }
 
+/// All routes. `/healthz` and the static files need no identity.
+fn app(state: AppState, secret: ProxySecret, static_dir: &str) -> Router {
+    // SPA: serve files, fall back to index.html for client-side routes.
+    let index = format!("{static_dir}/index.html");
+    let spa = ServeDir::new(static_dir).not_found_service(ServeFile::new(index));
+
+    let api = Router::new()
+        .route("/me", get(handlers::me))
+        .route("/health", get(handlers::health))
+        .route("/overview", get(handlers::overview))
+        .route("/status", get(handlers::status))
+        .route("/clients", get(handlers::clients))
+        .route("/users", get(handlers::users))
+        .route("/sessions", get(handlers::sessions))
+        .route(
+            "/policy",
+            get(handlers::policy_get).put(handlers::policy_put),
+        )
+        .route("/dictionary", get(handlers::dictionary))
+        .route("/policy/dry-run", post(handlers::policy_dry_run))
+        // Every API route above goes through this check.
+        .layer(middleware::from_fn_with_state(secret, identity::establish))
+        .with_state(state);
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .nest("/api", api)
+        .fallback_service(spa)
+        .layer(TraceLayer::new_for_http())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -103,35 +139,26 @@ async fn main() -> anyhow::Result<()> {
             "RADIUS_HEALTH_URL",
             "http://usg-radius-internal.radius.svc:2812",
         ),
-        radius_api_url: env_or("RADIUS_API_URL", "http://usg-radius-internal.radius.svc:4812"),
+        radius_api_url: env_or(
+            "RADIUS_API_URL",
+            "http://usg-radius-internal.radius.svc:4812",
+        ),
     };
     let listen: SocketAddr = env_or("BFF_LISTEN", "0.0.0.0:8088").parse()?;
     let static_dir = env_or("UI_STATIC_DIR", "/app/web");
 
-    // SPA: serve files, fall back to index.html for client-side routes.
-    let index = format!("{static_dir}/index.html");
-    let spa = ServeDir::new(&static_dir).not_found_service(ServeFile::new(index));
+    let secret = ProxySecret::from_env()?;
+    if !secret.is_configured() {
+        tracing::warn!(
+            "{} is not set or blank: the identity of the signed-in user is ignored and not sent \
+             to the management API",
+            identity::SECRET_VAR
+        );
+    }
+    let metrics = state.radius_metrics_url.clone();
+    let app = app(state, secret, &static_dir);
 
-    let api = Router::new()
-        .route("/me", get(handlers::me))
-        .route("/health", get(handlers::health))
-        .route("/overview", get(handlers::overview))
-        .route("/status", get(handlers::status))
-        .route("/clients", get(handlers::clients))
-        .route("/users", get(handlers::users))
-        .route("/sessions", get(handlers::sessions))
-        .route("/policy", get(handlers::policy_get).put(handlers::policy_put))
-        .route("/dictionary", get(handlers::dictionary))
-        .route("/policy/dry-run", post(handlers::policy_dry_run))
-        .with_state(state.clone());
-
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .nest("/api", api)
-        .fallback_service(spa)
-        .layer(TraceLayer::new_for_http());
-
-    tracing::info!(%listen, metrics = %state.radius_metrics_url, "radius-ui-bff listening");
+    tracing::info!(%listen, %metrics, "radius-ui-bff listening");
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())

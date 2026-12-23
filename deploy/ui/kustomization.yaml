@@ -8,7 +8,9 @@ namespace: radius
 resources:
   - deployment.yaml
   - service.yaml
+  - networkpolicy.yaml
 
 images:
   - name: ghcr.io/192d-wing/usg-radius-ui
+    # Set this to the release you deploy. UI_PROXY_SECRET needs one newer than 0.13.0.
     newTag: "0.9.3"

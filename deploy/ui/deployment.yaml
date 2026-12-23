@@ -39,6 +39,15 @@ spec:
               value: "http://usg-radius-internal.radius.svc:2812"
             - name: RADIUS_API_URL
               value: "http://usg-radius-internal.radius.svc:4812"
+            # Shared with oauth2-proxy (oauth2-proxy.yaml). Without it the BFF
+            # ignores who is signed in. With it, API requests that do not come
+            # from oauth2-proxy get 401. Restart both Deployments to change it.
+            - name: UI_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: radius-ui-oidc
+                  key: proxy-secret
+                  optional: true
           readinessProbe:
             httpGet:
               path: /healthz

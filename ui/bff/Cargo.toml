@@ -7,7 +7,7 @@ name = "radius-ui-bff"
 version = "0.9.3"
 edition = "2021"
 license = "Apache-2.0"
-description = "Backend-for-frontend for the usg-radius operator UI: serves the Cloudscape SPA and aggregates the RADIUS server's health/metrics. Identity comes from oauth2-proxy headers."
+description = "Backend-for-frontend for the usg-radius operator UI: serves the Cloudscape SPA and aggregates the RADIUS server's health/metrics. Identity comes from oauth2-proxy."
 
 [[bin]]
 name = "radius-ui-bff"
@@ -31,8 +31,15 @@ reqwest = { version = "0.13", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# Check of the secret shared with oauth2-proxy (all three were in the lockfile).
+base64 = "0.22"
+subtle = "2"
+zeroize = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [features]
 # Present a client certificate to the mgmt API (RADIUS_API_CLIENT_CERT/_KEY/_CA).
