@@ -10,9 +10,8 @@ use crate::AppState;
 /// Identity forwarded by oauth2-proxy. Falls back to "operator" in local/dev.
 pub async fn me(headers: HeaderMap) -> Json<Value> {
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let groups = h("x-auth-request-groups")
-        .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-        .unwrap_or_else(Vec::new);
+    let lists = headers.get_all("x-auth-request-groups").iter().filter_map(|v| v.to_str().ok());
+    let groups: Vec<&str> = lists.flat_map(|g| g.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect();
     Json(json!({
         "user": h("x-auth-request-user"),
         "email": h("x-auth-request-email"),
@@ -96,7 +95,9 @@ async fn proxy(
     let url = format!("{}{}", st.radius_api_url, path);
     let mut req = st.http.request(method, &url);
     for name in IDENTITY_HEADERS {
-        if let Some(v) = in_headers.get(name) {
+        // Every value: a policy may deny a group in any groups header, and the
+        // server treats several users or emails as ambiguous.
+        for v in in_headers.get_all(name) {
             req = req.header(name, v);
         }
     }
@@ -186,4 +187,57 @@ fn parse_prometheus(body: &str) -> Vec<Metric> {
         out.push(Metric { name, value, labels });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+
+    /// Group headers that reach the management API, for a request that has
+    /// the group list in two headers.
+    async fn forwarded_groups() -> Vec<String> {
+        let upstream = axum::Router::new().route(
+            "/api/v1/status",
+            get(|h: HeaderMap| async move {
+                let groups: Vec<_> = h
+                    .get_all("x-auth-request-groups")
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect();
+                Json(json!(groups))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, upstream).await });
+        let state = AppState {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            radius_metrics_url: url.clone(),
+            radius_health_url: url.clone(),
+            radius_api_url: url,
+        };
+        let Json(body) = status(State(state), two_group_headers()).await.unwrap();
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn two_group_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for groups in ["staff", "contractors, visitors"] {
+            headers.append("x-auth-request-groups", groups.parse().unwrap());
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn me_lists_the_groups_of_every_header() {
+        let Json(body) = me(two_group_headers()).await;
+        assert_eq!(body["groups"], json!(["staff", "contractors", "visitors"]));
+    }
+
+    /// The access policy may deny a group that is only in the second header.
+    #[tokio::test]
+    async fn every_groups_header_is_forwarded() {
+        assert_eq!(forwarded_groups().await, ["staff", "contractors, visitors"]);
+    }
 }

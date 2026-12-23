@@ -272,6 +272,35 @@ mod tests {
         );
     }
 
+    /// `Condition::validate` accepts exactly the attributes a full request sets.
+    #[test]
+    fn request_context_sets_exactly_the_known_attributes() {
+        let text = |ty: AttributeType| Attribute::string(ty as u8, "x").unwrap();
+        let number = |ty: AttributeType| Attribute::integer(ty as u8, 1).unwrap();
+        let p = req(vec![
+            Attribute::ipv4(AttributeType::NasIpAddress as u8, [10, 0, 1, 5]).unwrap(),
+            Attribute::new(AttributeType::NasIpv6Address as u8, vec![0x20; 16]).unwrap(),
+            text(AttributeType::NasIdentifier),
+            text(AttributeType::CalledStationId),
+            text(AttributeType::CallingStationId),
+            text(AttributeType::FilterId),
+            number(AttributeType::NasPortType),
+            number(AttributeType::ServiceType),
+            number(AttributeType::FramedProtocol),
+            Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 13, 0]).unwrap(),
+        ]);
+        let ctx = request_context(&p, "alice");
+        let mut set: Vec<&str> = ctx.attributes.keys().map(String::as_str).collect();
+        let mut known: Vec<&str> = crate::policy::dictionary()
+            .attributes
+            .iter()
+            .map(|a| a.name)
+            .collect();
+        set.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(set, known);
+    }
+
     #[test]
     fn context_maps_integer_codes_and_eap_type() {
         // EAP-Response/EAP-TLS: code=2, id=1, len=6, type=13.

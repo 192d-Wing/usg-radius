@@ -396,7 +396,7 @@ function RuleList({
 function SimulatePanel({ policy }: { policy: Policy }) {
   const [attrs, setAttrs] = useState<Attr[]>([
     { name: "NAS-Port-Type", value: "Wireless-802.11" },
-    { name: "identity-group", value: "staff" },
+    { name: "NAS-Identifier", value: "switch-01" },
   ]);
   const [decision, setDecision] = useState<Decision | null>(null);
   const [simErr, setSimErr] = useState<string | null>(null);

@@ -2,7 +2,7 @@
 //! comment is accepted there. A misspelled `condition` or `enabled` would
 //! otherwise widen access.
 
-use radius_server::{AccessPolicy, PolicyConfig};
+use radius_server::{AccessPolicy, ContextSources, PolicyConfig};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -119,5 +119,7 @@ fn policy_file_refuses_unknown_and_misspelled_keys_everywhere() {
 
 #[test]
 fn access_policy_refuses_unknown_and_misspelled_keys_everywhere() {
-    check(&access_policy(), |json| AccessPolicy::from_json(json, true));
+    check(&access_policy(), |json| {
+        AccessPolicy::from_json(json, ContextSources::default())
+    });
 }

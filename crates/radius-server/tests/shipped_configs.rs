@@ -1,12 +1,13 @@
 //! Every configuration and policy the repository ships, and the JSON in its
-//! user documentation, has only keys the server knows.
+//! user documentation, has only keys the server knows. The access and
+//! authorization policies among them also load as the server loads them.
 //!
-//! Only keys are checked: a document may lack required fields, use `${VAR}`
-//! or hold placeholders. Assert messages name the file and the keys, never a
-//! value.
+//! Of a configuration only the keys are checked: a document may lack required
+//! fields, use `${VAR}` or hold placeholders. Assert messages about
+//! configurations name the file and the keys, never a value.
 
 use radius_server::strict_json::{self, StrictJsonError};
-use radius_server::{AccessPolicy, Config, PolicyConfig};
+use radius_server::{AccessPolicy, Config, ContextSources, PolicyConfig};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,20 @@ fn unknown_keys<T: serde::de::DeserializeOwned>(json: &str) -> Option<String> {
     }
 }
 
+/// Load an access policy for every kind of management listener.
+fn load_access_policy(json: &str) -> Result<(), String> {
+    for client_certificate in [false, true] {
+        for trust_forwarded_identity in [false, true] {
+            let sources = ContextSources {
+                client_certificate,
+                trust_forwarded_identity,
+            };
+            AccessPolicy::from_json(json, sources).map_err(|e| format!("{sources:?}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn assert_none(problems: &[String]) {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
@@ -52,20 +67,25 @@ fn shipped_files_have_only_known_keys() {
     }
     assert!(paths.len() >= 20, "only {} files found", paths.len());
 
+    let mut access_policies = 0;
     let mut problems = Vec::new();
     for path in paths {
         let text = read(&path);
         let name = path.file_name().unwrap().to_string_lossy();
         let result = if name.starts_with("access-policy") {
-            strict_json::from_str::<AccessPolicy>(&text).map(|_| ())
+            access_policies += 1;
+            load_access_policy(&text)
         } else {
-            strict_json::from_str::<Config>(&text).map(|_| ())
+            strict_json::from_str::<Config>(&text)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         };
         if let Err(e) = result {
             problems.push(format!("{}: {e}", path.display()));
         }
     }
     assert_none(&problems);
+    assert!(access_policies >= 1, "no access policy found");
 }
 
 #[test]
@@ -152,6 +172,7 @@ fn documented_json_has_only_known_keys() {
     markdown(&root().join("docs"), &mut pages);
 
     let mut checked = 0;
+    let mut policies = 0;
     let mut problems = Vec::new();
     for page in pages {
         for (line, json) in json_blocks(&read(&page)) {
@@ -161,9 +182,11 @@ fn documented_json_has_only_known_keys() {
             };
             let has = |key: &str| object.contains_key(key);
             let unknown = if has("statements") {
-                unknown_keys::<AccessPolicy>(&json)
+                policies += 1;
+                load_access_policy(&json).err()
             } else if has("policy_sets") {
-                unknown_keys::<PolicyConfig>(&json)
+                policies += 1;
+                PolicyConfig::from_json(&json).err()
             } else if object.keys().any(|k| config_keys.contains_key(k)) {
                 unknown_keys::<Config>(&json)
             } else if has("event_type") {
@@ -185,4 +208,5 @@ fn documented_json_has_only_known_keys() {
     }
     assert_none(&problems);
     assert!(checked >= 90, "only {checked} blocks checked");
+    assert!(policies >= 1, "no policy found");
 }

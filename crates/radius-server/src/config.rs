@@ -713,14 +713,15 @@ pub struct MgmtConfig {
 }
 
 impl MgmtConfig {
-    /// Can a request carry an identity the access policy may use: a verified
-    /// client certificate, or `X-Auth-Request-*` headers trusted without one?
-    pub fn identity_available(&self) -> bool {
-        self.trust_forwarded_identity
-            || self
+    /// What the access policy can learn about a caller of this listener.
+    pub fn context_sources(&self) -> crate::ContextSources {
+        crate::ContextSources {
+            client_certificate: self
                 .tls
                 .as_ref()
-                .is_some_and(|t| t.client_ca_path.is_some())
+                .is_some_and(|t| t.client_ca_path.is_some()),
+            trust_forwarded_identity: self.trust_forwarded_identity,
+        }
     }
 }
 
@@ -3240,19 +3241,25 @@ mod tests {
         assert!(trusts(r#"{"trust_forwarded_identity": true}"#));
         assert!(!MgmtConfig::default().trust_forwarded_identity);
 
-        let available = |mgmt: &str| {
-            serde_json::from_str::<MgmtConfig>(mgmt)
+        let sources = |mgmt: &str| {
+            let sources = serde_json::from_str::<MgmtConfig>(mgmt)
                 .unwrap()
-                .identity_available()
+                .context_sources();
+            (sources.client_certificate, sources.trust_forwarded_identity)
         };
-        assert!(!available("{}"));
-        assert!(!available(
-            r#"{"tls": {"cert_path": "c", "key_path": "k"}}"#
-        ));
-        assert!(available(
-            r#"{"tls": {"cert_path": "c", "key_path": "k", "client_ca_path": "ca"}}"#
-        ));
-        assert!(available(r#"{"trust_forwarded_identity": true}"#));
+        assert_eq!(sources("{}"), (false, false));
+        assert_eq!(
+            sources(r#"{"tls": {"cert_path": "c", "key_path": "k"}}"#),
+            (false, false)
+        );
+        assert_eq!(
+            sources(r#"{"tls": {"cert_path": "c", "key_path": "k", "client_ca_path": "ca"}}"#),
+            (true, false)
+        );
+        assert_eq!(
+            sources(r#"{"trust_forwarded_identity": true}"#),
+            (false, true)
+        );
     }
 
     #[test]
