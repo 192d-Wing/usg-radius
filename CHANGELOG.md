@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The UI passes on the user that oauth2-proxy signed in, and no other
+  (CWE-290; breaking).** With the manifests in `deploy/ui`, the signed-in
+  user did not reach the management API, and the UI's BFF passed on
+  `X-Auth-Request-*` headers from the client. An access policy with
+  `identity:*` conditions could not rely on them. The BFF now ignores these
+  headers. It accepts the user only from oauth2-proxy, proven by a shared
+  secret, and sends no identity if no secret is configured. A new
+  NetworkPolicy lets only oauth2-proxy connect to the BFF. Installations
+  without an access policy did not use these headers. See *Changed* for the
+  upgrade steps.
 - **Identity headers are no longer trusted without a client certificate
   (CWE-290, CWE-1188; breaking).** `mgmt.trust_forwarded_identity` now
   defaults to `false`. With the old default `true` and no
@@ -1129,6 +1139,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The UI needs a secret shared with oauth2-proxy to know who is signed in
+  (breaking).** To upgrade: set `newTag` in `deploy/ui/kustomization.yaml` to
+  the new release (`kubectl apply -k` installs the image named there), add the
+  key `proxy-secret` (at least 32 characters) to the Secret `radius-ui-oidc`,
+  apply `deploy/ui` and `deploy/ui/oauth2-proxy.yaml`, and restart both
+  Deployments. The steps are in `docs/docs/security/mgmt-api-auth.md`.
+  - Without the secret the UI still works, but the management API gets no
+    identity, so a policy that requires a user or group denies UI requests.
+  - With the secret, API requests that do not come through oauth2-proxy get
+    `401`.
+  - `identity:User` is the OIDC subject (in Keycloak normally a UUID), not the
+    login name. Check policies that name users.
+  - If something other than oauth2-proxy is in front of the UI, change the pod
+    label in `deploy/ui/networkpolicy.yaml` and let it send the same headers.
 - **EAP TLS session resumption has limits.** No configuration or supplicant
   change is needed. A full handshake now happens at least every 8 hours, after
   a failed login, and always for EAP-TEAP over TLS 1.2. With `revocation` set,

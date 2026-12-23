@@ -14,13 +14,14 @@ policy** for fine-grained authorization.
 ## How it fits together
 
 ```
-Browser ──OIDC──> oauth2-proxy ──X-Auth-Request-*──> BFF ──mTLS + headers──> mgmt API
+Browser ──OIDC──> oauth2-proxy ──X-Forwarded-* + secret──> BFF ──mTLS + X-Auth-Request-*──> mgmt API
 ```
 
 * **mTLS** authenticates the *channel* — the calling service (typically the UI's
   BFF) presents a client certificate verified against a configured CA.
-* The BFF forwards the **oauth2-proxy / Keycloak identity** (`X-Auth-Request-User`,
-  `-Email`, `-Groups`). These headers are honored over a verified mTLS channel.
+* The BFF takes the **oauth2-proxy / Keycloak identity** from oauth2-proxy
+  ([setup](#the-signed-in-user-of-the-ui)) and sends it to the mgmt API as
+  `X-Auth-Request-User`, `-Email` and `-Groups`. These headers are honored over a verified mTLS channel.
   **Without a client certificate they are ignored**, because any caller that reaches
   the listener could set them, unless you set `trust_forwarded_identity` (below).
 * The mgmt API maps the request to a granular **action + resource**, builds an ABAC
@@ -58,10 +59,11 @@ Add an `mgmt` block to `config.json`:
   caller, so that only the UI's BFF can reach the listener or send these headers.
   Otherwise anyone who can reach the listener can claim to be any user or group.
 
-**Whatever is in front of the BFF or the listener must remove `X-Auth-Request-*` headers
-that the client sent**, before it sets its own. The server cannot tell them apart, and it
-adds up the groups of all `X-Auth-Request-Groups` headers, so a header that a client
-slipped in can add a group that an `Allow` names. Check this for your proxy.
+**Whatever connects to the listener must not pass on `X-Auth-Request-*` headers that a
+client sent.** The server cannot tell them apart, and it adds up the groups of all
+`X-Auth-Request-Groups` headers, so a header that a client slipped in can add a group that
+an `Allow` names. The UI's BFF never copies a header of the client *(unreleased)*. If you
+use something else in front of the listener, check this for it.
 
 ### Access policy without client certificates
 
@@ -218,7 +220,7 @@ Keys are case-sensitive. Those marked "multi" can have several values.
 | `tls:ClientCN` (multi), `tls:ClientOU` (multi) | client certificate subject | text |
 | `tls:ClientSAN` (multi) | DNS names, email addresses, URIs and IP addresses in the certificate's SAN | text; for an IP address use `IpAddress` |
 | `tls:Fingerprint` | SHA-256 of the client certificate | 64 hex digits without colons |
-| `identity:User`, `identity:Email` | `X-Auth-Request-User`, `-Email` | ASCII, no space at the start or end |
+| `identity:User`, `identity:Email` | `X-Auth-Request-User`, `-Email`; through the UI, the user is the [OIDC subject](#what-the-policy-sees), not the login name | ASCII, no space at the start or end |
 | `identity:Group` (multi) | every `X-Auth-Request-Groups` header, split at commas | as above, one group per value, no comma |
 | `request:Action`, `request:Resource`, `request:Method` | the request | as in the [table of actions](#actions-and-resources) |
 | `request:SourceIp` | the address of the TCP peer, see below | use `IpAddress` with an address or range |
@@ -325,6 +327,96 @@ earlier do not have it over plain HTTP)*.
   trusted.
 * Both listeners always set it. Only a program that serves the router from
   `create_mgmt_server` itself can lack it.
+
+## The signed-in user of the UI
+
+*(unreleased)* The UI's BFF accepts the user only from oauth2-proxy. The two share a
+secret. oauth2-proxy sends the user in `X-Forwarded-User`, `-Email` and `-Groups`, and proves
+it with `Authorization: Basic`, which holds the user and the secret. The BFF checks both and
+passes neither the secret nor any header of the client on.
+
+| `UI_PROXY_SECRET` of the BFF | Request | Result |
+|---|---|---|
+| not set, empty or only spaces | any | The BFF ignores the user and logs a warning at startup. The management API gets no identity: a policy that needs one denies the request. |
+| set | valid proof, one user, one email | The identity is sent to the management API |
+| set, shorter than 32 characters | any | The BFF does not start |
+| set | anything else | `401` from every API route; the log gives the reason. This includes `kubectl port-forward` to the BFF. |
+
+A user without groups has no `identity:Group` key, which
+[counts against them](#a-key-that-the-request-does-not-have).
+
+### Set up the secret
+
+The files are in `deploy/ui`. If something other than oauth2-proxy is in front of the UI,
+first change the pod label in `networkpolicy.yaml`.
+
+1. In `deploy/ui/kustomization.yaml`, set `newTag` to a release newer than 0.13.0.
+   **`kubectl apply -k` always installs the image that is named there**, and older images
+   ignore the secret without a warning. Use a server newer than 0.13.0 as well: older ones
+   do not count missing groups against the caller.
+
+2. Add the key `proxy-secret` to the Secret `radius-ui-oidc`. This command sets it without
+   showing it:
+
+   ```sh
+   openssl rand -hex 32 | tr -d '\n' | kubectl -n radius create secret generic tmp \
+     --from-file=proxy-secret=/dev/stdin --dry-run=client -o jsonpath='{"{"}"data":{.data}{"}"}' \
+     | kubectl -n radius patch secret radius-ui-oidc --patch-file /dev/stdin
+   ```
+
+3. Apply the manifests. They give the key to both Deployments. Until both have restarted,
+   the UI can answer `401`:
+
+   ```sh
+   kubectl apply -k deploy/ui
+   kubectl apply -f deploy/ui/oauth2-proxy.yaml
+   ```
+
+4. Restart both, because a pod reads the secret only when it starts:
+
+   ```sh
+   kubectl -n radius rollout restart deployment/oauth2-proxy deployment/usg-radius-ui
+   ```
+
+5. Sign in and open `/api/me`. It must show your user, email and groups. If they are empty,
+   the BFF has no secret or the image is too old.
+
+6. Let the server accept the identity: use a client certificate
+   ([below](#bff-presenting-a-client-certificate)), or set `trust_forwarded_identity`, but
+   only if [nothing except the BFF can reach the management port](#configuration). The
+   manifests do neither, so the server ignores the identity until you do.
+
+**To change the secret**, repeat steps 2 and 4. Until both restarts are finished, pods with
+different secrets can meet, and the UI then answers `401`. Nobody has to sign in again. If the
+secret may have leaked, change it at once.
+
+If only one of the two has the secret, the BFF either ignores the user or answers `401`.
+
+### Settings that must stay
+
+* **oauth2-proxy:** `--pass-user-headers=true`, `--pass-basic-auth=true` and
+  `--skip-auth-strip-headers=true`. All three are defaults, and the manifest sets them. The
+  proof does not cover the groups: with `--skip-auth-strip-headers=false`, oauth2-proxy would
+  add groups that the client sent to the real ones.
+* **NetworkPolicy:** `deploy/ui/networkpolicy.yaml` lets only pods with the label
+  `app: oauth2-proxy` in the same namespace connect to the BFF. It needs a network plugin that
+  enforces it, such as Cilium. Traffic from the pod's own node stays allowed, so health probes
+  work. If you use another front end, change the label.
+* The secret crosses the pod network without TLS. If others can read that traffic, encrypt it
+  (for example with Cilium's transparent encryption).
+
+Another front end works too, if it removes these headers from the client's request and sends
+the `X-Forwarded-*` headers and `Authorization: Basic base64(<user>:<secret>)` itself.
+
+### What the policy sees
+
+* **`identity:User` is the OIDC subject (`sub`), not the login name.** In Keycloak it is
+  normally a UUID, shown as the user's ID. To name a person, use this ID or
+  `identity:Email`. The audit record has the same value in `forwarded_user`.
+* **`identity:Group` needs a `groups` claim** in the ID token. In Keycloak, add a *Group
+  Membership* mapper to the client. With *Full group path* on, the value is `/operators`,
+  not `operators`.
+* The server splits the list at commas, so a group name must not contain one.
 
 ## BFF: presenting a client certificate
 

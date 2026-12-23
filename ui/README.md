@@ -46,12 +46,17 @@ kubectl apply -k deploy/ui          # into the existing `radius` namespace
 kubectl -n radius port-forward svc/usg-radius-ui 8088:80   # quick look
 ```
 
-Front with oauth2-proxy (Keycloak OIDC) + an ingress for real access; the BFF
-reads identity from `X-Auth-Request-*` headers.
+The quick look shows no data once `UI_PROXY_SECRET` is set (see [Auth](#auth)).
+
+Front with oauth2-proxy (Keycloak OIDC) + an ingress for real access. The
+NetworkPolicy in `deploy/ui` lets only oauth2-proxy connect to the BFF.
 
 ## Auth
 
-- **UI**: oauth2-proxy forward-auth (Keycloak). Identity via `X-Auth-Request-*`
-  headers exposed at `GET /api/me`.
+- **UI**: oauth2-proxy as a reverse proxy (Keycloak). The BFF accepts its
+  `X-Forwarded-User`, `-Email` and `-Groups` headers only with the secret in
+  `UI_PROXY_SECRET`, which both share. `GET /api/me` shows the result. Without the
+  secret the BFF ignores who is signed in. Setup:
+  [Management API Authentication](../docs/docs/security/mgmt-api-auth.md#the-signed-in-user-of-the-ui).
 - The BFF talks to the RADIUS server's in-cluster health/metrics over plain HTTP
   (`RADIUS_METRICS_URL`, `RADIUS_HEALTH_URL`).

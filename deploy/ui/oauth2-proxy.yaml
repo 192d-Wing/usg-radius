@@ -1,12 +1,14 @@
 # oauth2-proxy (reverse-proxy mode) fronting usg-radius-ui with Keycloak OIDC.
 # It redirects unauthenticated users to Keycloak and proxies authenticated
-# requests to the UI BFF, injecting X-Auth-Request-* identity headers.
+# requests to the UI BFF with the user in X-Forwarded-User/-Email/-Groups. The
+# shared `proxy-secret` proves to the BFF that these headers come from here.
 #
 # Apply this alongside ingress.yaml AFTER providing (operator):
 #   - Secret `radius-ui-oidc` (ns radius) with keys:
 #       oidc-issuer-url : https://icam.oopl.dev.mil/realms/<REALM>
 #       client-id       : <keycloak client id for radius-ui>
 #       cookie-secret   : openssl rand -base64 32 | head -c 32
+#       proxy-secret    : openssl rand -hex 32   (at least 32 characters; without it the BFF ignores the user)
 #   - Keycloak client `radius-ui` (public + PKCE) with redirect URI
 #       https://radius-ui.oopl.dev.mil/oauth2/callback
 #   - Secret `oopl-ca` (ns radius) with key ca.pem (internal CA that signed Keycloak)
@@ -55,7 +57,11 @@ spec:
             - "--redirect-url=https://radius-ui.oopl.dev.mil/oauth2/callback"
             - "--upstream=http://usg-radius-ui.radius.svc.cluster.local"
             - "--skip-provider-button=true"
+            # Identity for the BFF. Keep all three: they add the user, the proof
+            # (with OAUTH2_PROXY_BASIC_AUTH_PASSWORD), and remove what the client sent.
             - "--pass-user-headers=true"
+            - "--pass-basic-auth=true"
+            - "--skip-auth-strip-headers=true"
             - "--code-challenge-method=S256"
             - "--provider-ca-file=/etc/ssl/oopl/ca.pem"
           env:
@@ -64,6 +70,8 @@ spec:
             # Public PKCE client — value is an unused placeholder; PKCE authenticates the exchange.
             - { name: OAUTH2_PROXY_CLIENT_SECRET, value: "unused-public-client-pkce" }
             - { name: OAUTH2_PROXY_COOKIE_SECRET, valueFrom: { secretKeyRef: { name: radius-ui-oidc, key: cookie-secret } } }
+            # Same key as UI_PROXY_SECRET in deployment.yaml.
+            - { name: OAUTH2_PROXY_BASIC_AUTH_PASSWORD, valueFrom: { secretKeyRef: { name: radius-ui-oidc, key: proxy-secret, optional: true } } }
           ports:
             - { name: http, containerPort: 4180 }
           securityContext:
