@@ -662,6 +662,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Both listeners now use the address of the TCP peer, IPv4 as `a.b.c.d`, and
   a denial over plain HTTP has `client_ip` in its audit record. See *Changed*
   for who is affected.
+- **A management access policy statement that cannot do what it says no longer
+  opens access (CWE-636, NIST SP 800-53 SI-10, SI-17; breaking).** If a
+  condition had a misspelled key, a value that can never match, or a key that
+  the request lacked, a `Deny` that names callers blocked nobody, and an
+  `Allow` for everyone except them applied to everyone. The server now refuses
+  a policy whose error shows at load, and counts a key that a request lacks
+  against the caller. See *Changed* for both.
+- **`StringLike` matches text that contains `*` (CWE-697).** In the management
+  access policy, `*.guest.example.mil` did not match the certificate name
+  `*.lab.guest.example.mil`, so a `Deny` on it did not apply. Patterns with a
+  capital sigma could fail in the same way.
+- **A `Deny` applies to every CN, OU and groups header (CWE-636).** The
+  management access policy read only the first CN and OU of a client
+  certificate and the first `X-Auth-Request-Groups` header, so a `Deny` on a
+  later one did not apply. The UI's BFF also forwarded only the first groups
+  header, so upgrade the UI image too.
 
 ### Added
 
@@ -1189,10 +1205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy then sees no user, email or group: a request that only a group
   statement allows gets 403, and a `Deny` with `StringNotEquals` or
   `StringNotLike` on such a key blocks everyone. The server logs a warning at
-  startup in this case. **It refuses to start if a statement would open up
-  without an identity**: a `Deny` that names a user or group would block
-  nothing, and an `Allow` with `StringNotEquals` or `StringNotLike` would
-  apply to everyone. The error names the statement. This also applies to a
+  startup in this case. **It refuses to start if a statement needs an identity
+  to tell callers apart**: a `Deny` that names a user or group, or an `Allow`
+  with `StringNotEquals` or `StringNotLike` and no condition that names a user,
+  group or certificate. The error names the statement. This also applies to a
   config that already sets `trust_forwarded_identity: false`, and a `SIGHUP`
   reload of such a policy is refused and keeps the current one.
   **Before upgrading**, either set
@@ -1202,11 +1218,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RADIUS_API_CLIENT_KEY` and `RADIUS_API_CA`, and use an `https://`
   `RADIUS_API_URL`), or, only if something in
   front of the listener such as a service mesh authenticates every caller,
-  set `"trust_forwarded_identity": true`. Deployments with `client_ca_path`
-  need no change. For users of the `radius-server` crate, `Config::validate`
+  set `"trust_forwarded_identity": true`. The new default does not affect
+  deployments with `client_ca_path`. For users of the `radius-server` crate,
+  `Config::validate`
   no longer logs the spoofing warning; `start_mgmt_server` does, and returns
-  an error for a refused policy. `reload_access_policy` has a new
-  `identity_available` parameter.
+  an error for a refused policy.
+- **Management access policies with a statement that can never work are refused
+  (breaking).** The server does not start, a `SIGHUP` reload keeps the current
+  policy, and `--validate` exits 1. The error names the statement and the
+  problem. Refused:
+  - an unknown condition key; keys are case-sensitive;
+  - `Bool` on any key, and `IpAddress` or `NotIpAddress` on a key other than
+    `request:SourceIp`, `tls:ClientSAN` and `tls:ClientCN`;
+  - `*` under `StringEquals` or `StringNotEquals`, which compare it literally
+    (use `StringLike` or `StringNotLike`); a leading `*.` is allowed on
+    `tls:ClientCN` and `tls:ClientSAN`;
+  - a value that its key never has: an empty value, a range under a text
+    operator, a `request:SourceIp` that is not written as the server writes it
+    (`2001:db8::1`, not `2001:0db8::1`), a `tls:Fingerprint` with colons, or an
+    `identity:*` value with outer spaces, non-ASCII characters or, for a group,
+    a comma;
+  - an action, a resource or a `request:*` value that the management API does
+    not have, or a combination of them that no request has;
+  - without `mgmt.tls.client_ca_path`, a `Deny` that names a certificate, or an
+    `Allow` for everyone except one, unless that `Allow` also names a
+    certificate. For `identity:*` keys see the entry above.
+
+  **Before upgrading**, run `usg-radius --validate <config>` with the new
+  binary. It reports the first problem, so repeat it until it passes.
+- **A condition on a key that the request lacks counts against the caller
+  (breaking; can lock callers out).** The server cannot tell "in no group" from
+  "the group list was lost". A `Deny` that names a user, group or certificate
+  field now also blocks callers without that field, and an `Allow` for everyone
+  except the named ones no longer admits them. For example, `Deny` on the group
+  `contractors` now blocks a signed-in user in no group and a script that sends
+  only a client certificate. A field also counts as missing if part of it
+  cannot be read, or if there are several user or email headers. Policies that
+  only allow named groups or certificates, like the shipped example, are
+  not affected. **`--validate` cannot find who will be locked out**: before
+  upgrading, look for such statements and check that every caller has the
+  field. If not:
+  - allow the groups or certificates that may have access, instead of denying
+    the others;
+  - or give every user a basic group in the identity provider;
+  - or limit the `Deny` to the UI with a second condition on the BFF's
+    `tls:ClientCN`, so that it skips scripts with their own certificate.
+
+  A 403 from such a `Deny` names the statement and the missing keys, also in
+  the log and the audit record. To recover, correct the policy file and send
+  `SIGHUP`; this does not need the API.
+- **An `Allow` on `tls:ClientCN`, `tls:ClientOU` or `identity:Group` can match
+  more callers (check before upgrading).** It now matches any CN or OU of the
+  certificate, and a group in any `X-Auth-Request-Groups` header; only the
+  first counted. Whatever sets these headers must remove the ones a client
+  sends.
+- **Authorization policies with an unknown attribute or an invalid range are
+  refused (breaking).** The server never sees an attribute it does not read,
+  such as `identity-group` or a misspelled name, so a reject rule with
+  `equals` on it was skipped; the same holds for an `in_cidr` value that is no
+  address or range. Disabled rules are checked too. The server does not start
+  with such a `POLICY_FILE`, `--validate` exits 1, and `PUT /api/v1/policy`
+  answers 400. The error for an attribute lists the supported ones, which
+  `/api/v1/dictionary` also returns, now with `NAS-IPv6-Address`.
+  `POST /api/v1/policy/dry-run` does not check this.
+  **Before upgrading**, run `--validate` with `POLICY_FILE` set as for the
+  server.
+- **Management access policy library API (breaking for library users).**
+  `AccessPolicy::validate` and `reload_access_policy` take the new type
+  `ContextSources`, which `MgmtConfig::context_sources` returns.
+  `CertIdentity` has `common_names` and `org_units`, both `Vec<String>`,
+  instead of `common_name` and `org_unit`. `start_mgmt_server` returns an error
+  for a refused policy; `create_mgmt_server` does not check it, so call
+  `validate` first.
 - **The server no longer creates the PostgreSQL accounting schema
   (breaking).** It runs no DDL. A DBA applies the files in
   `crates/radius-server/migrations/accounting/` before the first start:
@@ -1279,11 +1362,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     log line it follows `principal`.
   - New `forwarded_user`, only with a client certificate: the user that its
     holder, usually the UI's BFF, forwarded. It used to be lost.
-  - New `unverified_user`, only without a client certificate and with
-    `trust_forwarded_identity: false`: the name the caller claimed. The
-    principal is then `unknown`; it used to be that name.
+  - New `unverified_user`: the name in `X-Auth-Request-User` if the access
+    policy ignored it, because the header is not trusted or occurs more than
+    once (the names are then joined with commas). Without a client certificate
+    the principal is then `unknown`; it used to be that name.
   - For a certificate without a CN the principal is its SHA-256 fingerprint;
-    it used to be the forwarded user or `unknown`.
+    it used to be the forwarded user or `unknown`. For one with several CNs it
+    is all of them, joined with commas; it used to be the first.
   - In the audit record these names are cut at 512 bytes.
 
   A log parser that expects `reason` right after `principal` must be updated.

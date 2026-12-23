@@ -44,6 +44,7 @@
 //! ```
 
 pub mod access;
+mod access_rules;
 pub mod accounting;
 pub mod audit;
 pub mod backend_attributes;
@@ -83,6 +84,7 @@ pub use access::{
     AccessContext, AccessDecision, AccessPolicy, ConditionEntry, ConditionOp,
     Effect as AccessEffect, Statement as AccessStatement,
 };
+pub use access_rules::ContextSources;
 pub use accounting::durable::DurableAccounting;
 pub use accounting::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
 pub use audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};

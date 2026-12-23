@@ -20,6 +20,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
+- ⚠️ RADIUS authorization policy: a reject rule is skipped if the NAS leaves out the attribute it names, only the first of a repeated attribute is read, `default_profile` is ignored when `policy_sets` is empty, and a reply value that cannot be encoded is dropped
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener and does not verify the home server's Message-Authenticator on a proxied response
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
@@ -306,6 +307,18 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [ ] A RadSec base or overlay in `deploy/` (certificate Secret, 2083/TCP
   Service); the base runs `udp-insecure` so it starts without certificates
 - [ ] A test seam for the PBKDF2 semaphore timeout
+- [x] Management access policy fails safe (unreleased): a condition on a key
+  that the request lacks counts against the caller, and statements that can
+  never do what they say are refused at load. The RADIUS authorization policy
+  refuses unknown attributes and invalid `in_cidr` ranges
+- [ ] RADIUS authorization policy: decide a reject rule on a missing attribute
+  against the caller, also inside `not` and `any`, and read every instance of
+  a repeated attribute. Changes RADIUS decisions, so it needs interop tests
+- [ ] RADIUS authorization policy: apply `default_profile` when `policy_sets` is
+  empty
+- [ ] RADIUS authorization policy: refuse at load a reply value that cannot be
+  encoded (for example `Session-Timeout` = `1h`), which is now dropped from
+  the Access-Accept
 
 ### Completed Features (v0.1.0 through v0.13.0)
 

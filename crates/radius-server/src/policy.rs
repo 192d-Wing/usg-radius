@@ -219,7 +219,9 @@ impl Condition {
 
     /// Validate a condition tree: composite (`all`/`any`) conditions must be
     /// non-empty (an empty `all` is vacuously true — a silent fail-open — and an
-    /// empty `any` vacuously false), and every `matches_regex` pattern must compile.
+    /// empty `any` vacuously false), every attribute must be one the server reads
+    /// from a request (on any other, a reject rule would never match), and every
+    /// `matches_regex` pattern and `in_cidr` range must parse.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Condition::All { conditions } | Condition::Any { conditions } => {
@@ -237,13 +239,11 @@ impl Condition {
             }
             Condition::Not { condition } => condition.validate(),
             Condition::Attr {
-                operator: Operator::MatchesRegex,
-                value,
                 attribute,
-            } => regex::Regex::new(value)
-                .map(|_| ())
-                .map_err(|e| format!("invalid regex for attribute '{attribute}': {e}")),
-            Condition::Attr { .. } | Condition::Always => Ok(()),
+                operator,
+                value,
+            } => validate_leaf(attribute, *operator, value),
+            Condition::Always => Ok(()),
         }
     }
 
@@ -264,6 +264,27 @@ impl Condition {
                 None => matches!(operator, Operator::NotEquals),
             },
         }
+    }
+}
+
+/// Validate one attribute comparison. Names ignore case, as in evaluation.
+fn validate_leaf(attribute: &str, operator: Operator, value: &str) -> Result<(), String> {
+    let known = |a: &DictionaryAttribute| a.name.eq_ignore_ascii_case(attribute);
+    if !REQUEST_ATTRIBUTES.iter().any(known) {
+        return Err(format!(
+            "unknown attribute '{attribute}' in a condition (supported: {})",
+            REQUEST_ATTRIBUTES.map(|a| a.name).join(", ")
+        ));
+    }
+    match operator {
+        Operator::MatchesRegex => regex::Regex::new(value)
+            .map(|_| ())
+            .map_err(|e| format!("invalid regex for attribute '{attribute}': {e}")),
+        Operator::InCidr => value
+            .parse::<ipnetwork::IpNetwork>()
+            .map(|_| ())
+            .map_err(|e| format!("invalid CIDR '{value}' for attribute '{attribute}': {e}")),
+        _ => Ok(()),
     }
 }
 
@@ -304,8 +325,8 @@ pub struct PolicyConfig {
 }
 
 /// Request attributes the engine evaluates against (e.g. `User-Name`,
-/// `NAS-IP-Address`, `NAS-Port-Type`, `Calling-Station-Id`, `EAP-Type`,
-/// `identity-group`, ...).
+/// `NAS-IP-Address`, `NAS-Port-Type`, `Calling-Station-Id`, `EAP-Type`, ...). A
+/// condition may use only the attributes that [`dictionary`] lists.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestContext {
     #[serde(default)]
@@ -503,40 +524,51 @@ pub struct Dictionary {
     pub reply_attributes: Vec<&'static str>,
 }
 
-/// Build the policy dictionary. Condition attributes are limited to those the
-/// enforcement path actually populates from the request (so the UI can't offer a
-/// condition that would silently never match).
-pub fn dictionary() -> Dictionary {
-    let attr = |name, label, description| DictionaryAttribute {
+const fn attr(
+    name: &'static str,
+    label: &'static str,
+    description: &'static str,
+) -> DictionaryAttribute {
+    DictionaryAttribute {
         name,
         label,
         description,
-    };
+    }
+}
+
+/// The attributes that `policy_enforce::request_context` reads from a request.
+/// A condition on any other name could never match.
+const REQUEST_ATTRIBUTES: [DictionaryAttribute; 11] = [
+    attr("User-Name", "User name", "RADIUS User-Name"),
+    attr(
+        "NAS-IP-Address",
+        "NAS IP",
+        "Network Access Server source IP",
+    ),
+    attr("NAS-IPv6-Address", "NAS IPv6", "RADIUS NAS-IPv6-Address"),
+    attr("NAS-Identifier", "NAS identifier", "RADIUS NAS-Identifier"),
+    attr(
+        "NAS-Port-Type",
+        "NAS port type",
+        "e.g. Ethernet, Wireless-802.11",
+    ),
+    attr(
+        "Called-Station-Id",
+        "Called-Station-Id",
+        "Often the NAS MAC/SSID",
+    ),
+    attr("Calling-Station-Id", "Calling-Station-Id", "Client MAC"),
+    attr("Service-Type", "Service-Type", "e.g. Framed, Login"),
+    attr("Framed-Protocol", "Framed-Protocol", "e.g. PPP"),
+    attr("EAP-Type", "EAP type", "e.g. EAP-TLS, PEAP, EAP-TEAP"),
+    attr("Filter-Id", "Filter-Id", "RADIUS Filter-Id"),
+];
+
+/// Build the policy dictionary: the condition attributes that
+/// [`Condition::validate`] accepts, the operators and the reply attributes.
+pub fn dictionary() -> Dictionary {
     Dictionary {
-        attributes: vec![
-            attr("User-Name", "User name", "RADIUS User-Name"),
-            attr(
-                "NAS-IP-Address",
-                "NAS IP",
-                "Network Access Server source IP",
-            ),
-            attr("NAS-Identifier", "NAS identifier", "RADIUS NAS-Identifier"),
-            attr(
-                "NAS-Port-Type",
-                "NAS port type",
-                "e.g. Ethernet, Wireless-802.11",
-            ),
-            attr(
-                "Called-Station-Id",
-                "Called-Station-Id",
-                "Often the NAS MAC/SSID",
-            ),
-            attr("Calling-Station-Id", "Calling-Station-Id", "Client MAC"),
-            attr("Service-Type", "Service-Type", "e.g. Framed, Login"),
-            attr("Framed-Protocol", "Framed-Protocol", "e.g. PPP"),
-            attr("EAP-Type", "EAP type", "e.g. EAP-TLS, PEAP, EAP-TEAP"),
-            attr("Filter-Id", "Filter-Id", "RADIUS Filter-Id"),
-        ],
+        attributes: REQUEST_ATTRIBUTES.to_vec(),
         operators: vec![
             "equals",
             "not_equals",
@@ -708,7 +740,7 @@ mod tests {
                     name: "Staff -> VLAN".into(),
                     enabled: true,
                     condition: Condition::Attr {
-                        attribute: "identity-group".into(),
+                        attribute: "NAS-Identifier".into(),
                         operator: Operator::Equals,
                         value: "staff".into(),
                     },
@@ -719,7 +751,7 @@ mod tests {
 
         let d = policy.evaluate(&ctx(&[
             ("NAS-Port-Type", "Wireless-802.11"),
-            ("identity-group", "staff"),
+            ("NAS-Identifier", "staff"),
         ]));
         assert_eq!(d.effect, Effect::Accept);
         assert_eq!(d.profile.as_deref(), Some("vlan-staff"));
@@ -728,7 +760,7 @@ mod tests {
         // Set matches but rule doesn't -> default profile (reject).
         let d2 = policy.evaluate(&ctx(&[
             ("NAS-Port-Type", "Wireless-802.11"),
-            ("identity-group", "guest"),
+            ("NAS-Identifier", "guest"),
         ]));
         assert_eq!(d2.effect, Effect::Reject);
 
@@ -805,7 +837,7 @@ mod tests {
                     enabled: true,
                     condition: Condition::All {
                         conditions: vec![Condition::Attr {
-                            attribute: "identity-group".into(),
+                            attribute: "NAS-Identifier".into(),
                             operator: Operator::Equals,
                             value: "staff".into(),
                         }],
@@ -1012,6 +1044,46 @@ mod tests {
 
     fn policy_with_condition(condition: &str) -> String {
         format!(r#"{{"policy_sets":[{{"id":"s","name":"s","rules":[],"condition":{condition}}}]}}"#)
+    }
+
+    fn load_leaf(attribute: &str, operator: &str, value: &str) -> Result<PolicyConfig, String> {
+        PolicyConfig::from_json(&policy_with_condition(&format!(
+            r#"{{"type":"not","condition":{{"type":"attr","attribute":"{attribute}","operator":"{operator}","value":"{value}"}}}}"#
+        )))
+    }
+
+    /// `equals` on a misspelled name would never match, so its reject rule
+    /// would be skipped.
+    #[test]
+    fn validate_refuses_unknown_request_attributes() {
+        for name in ["NAS-Identifer", "identity-group", "User-Name ", ""] {
+            for operator in dictionary().operators {
+                let err = load_leaf(name, operator, "10.0.0.0/8").unwrap_err();
+                assert!(
+                    err.contains(&format!("unknown attribute '{name}'"))
+                        && err.contains("NAS-IPv6-Address"),
+                    "{err}"
+                );
+            }
+        }
+        for a in dictionary().attributes {
+            for name in [a.name.to_string(), a.name.to_uppercase()] {
+                assert!(load_leaf(&name, "equals", "x").is_ok(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_bad_cidr() {
+        for value in ["10.0.0.0/33", "10.0.0.0/8 ", "10.0.0", "internal", ""] {
+            let err = load_leaf("NAS-IP-Address", "in_cidr", value).unwrap_err();
+            assert!(err.contains(&format!("invalid CIDR '{value}'")), "{err}");
+            // Only `in_cidr` reads the value as a range.
+            assert!(load_leaf("NAS-IP-Address", "equals", value).is_ok());
+        }
+        for value in ["10.0.0.0/8", "10.0.0.1", "2001:db8::/32"] {
+            assert!(load_leaf("NAS-IP-Address", "in_cidr", value).is_ok());
+        }
     }
 
     #[test]
