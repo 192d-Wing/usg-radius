@@ -314,7 +314,7 @@ async fn policy(State(st): State<MgmtState>) -> Json<PolicyConfig> {
     Json(p)
 }
 
-/// Replace the authorization policy: validate referential integrity, persist to
+/// Replace the authorization policy: validate it, persist to
 /// POLICY_FILE (if configured), then swap the in-memory policy.
 #[cfg(feature = "observability")]
 async fn policy_put(
@@ -346,6 +346,9 @@ async fn policy_put(
 
     *st.policy.write().expect("policy lock poisoned") = new_policy.clone();
     tracing::info!("authorization policy updated");
+    if let Some(warning) = new_policy.warning() {
+        tracing::warn!("{warning}");
+    }
     Ok(Json(new_policy))
 }
 
@@ -363,10 +366,19 @@ struct DryRunRequest {
     request: RequestContext,
 }
 
-/// Evaluate a candidate policy against a request without saving it ("what-if").
+/// Evaluate a candidate policy against a request without saving it ("what-if"):
+/// the decision the server would take. A policy that PUT refuses is refused
+/// here too.
 #[cfg(feature = "observability")]
-async fn policy_dry_run(Json(body): Json<DryRunRequest>) -> Json<Decision> {
-    Json(body.policy.evaluate(&body.request))
+async fn policy_dry_run(
+    Json(body): Json<DryRunRequest>,
+) -> Result<Json<Decision>, (StatusCode, String)> {
+    body.policy
+        .validate()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(
+        crate::policy_enforce::enforce(&body.policy, &body.request).decision,
+    ))
 }
 
 /// Map an HTTP method + path to the granular IAM `(action, resource)` it requires.
@@ -746,22 +758,22 @@ async fn coa(State(st): State<MgmtState>, Json(body): Json<CoaBody>) -> Response
     let request = match body.action {
         CoaAction::Disconnect => crate::coa::disconnect_request(&session),
         CoaAction::Coa => {
-            // Encode every requested change; reject the whole request if any name
-            // is unsupported rather than silently applying a partial change.
+            // Encode every requested change; reject the whole request if any
+            // cannot be encoded rather than silently applying a partial change.
             let mut changes = Vec::with_capacity(body.changes.len());
-            let mut unknown = Vec::new();
+            let mut refused = Vec::new();
             for c in &body.changes {
                 match crate::policy_enforce::reply_attribute(c) {
-                    Some(attr) => changes.push(attr),
-                    None => unknown.push(c.name.clone()),
+                    Ok(attr) => changes.push(attr),
+                    Err(expected) => refused.push(format!("{} (expected {expected})", c.name)),
                 }
             }
-            if !unknown.is_empty() {
+            if !refused.is_empty() {
                 return (
                     StatusCode::BAD_REQUEST,
                     format!(
                         "unsupported or invalid CoA change attribute(s): {}\n",
-                        unknown.join(", ")
+                        refused.join(", ")
                     ),
                 )
                     .into_response();
@@ -1576,6 +1588,156 @@ mod tests {
         let stored = PolicyConfig::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(*state.policy.read().unwrap(), stored);
         assert_eq!(stored.policy_sets.len(), 1);
+    }
+
+    /// `method uri` with a JSON body: the status and the body of the answer.
+    async fn call(app: &Router, method: Method, uri: &str, body: String) -> (StatusCode, String) {
+        use tower::ServiceExt;
+
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn open_app(policy: &Arc<RwLock<PolicyConfig>>, policy_file: Option<Arc<str>>) -> Router {
+        let state = mgmt_state_with_accounting(None);
+        create_mgmt_server(
+            state.config,
+            state.session_manager,
+            Arc::clone(policy),
+            policy_file,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+        )
+    }
+
+    const DRY_RUN: &str = "/api/v1/policy/dry-run";
+
+    /// `PUT` and the dry-run refuse the same policies with the same text, and
+    /// the policy in force and its file stay.
+    #[tokio::test]
+    async fn put_and_dry_run_refuse_a_policy_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, "{}").unwrap();
+        let live = Arc::new(RwLock::new(PolicyConfig::default()));
+        let app = open_app(&live, Some(Arc::from(path.to_str().unwrap())));
+        let timeout = r#"{"authz_profiles":[{"id":"p","name":"p","effect":"accept","attributes":[{"name":"Session-Timeout","value":"1h"}]}],"default_profile":"p"}"#;
+        let unknown = r#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"present","attribute":"NAS-Port-Typ"}}]}"#;
+        for (policy, expected) in [
+            (
+                timeout,
+                "attribute 'Session-Timeout' = '1h' is not a whole number",
+            ),
+            (unknown, "unknown attribute 'NAS-Port-Typ'"),
+        ] {
+            let (status, put) = call(&app, Method::PUT, "/api/v1/policy", policy.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(put.contains(expected), "{put}");
+            let body = format!(r#"{{"policy":{policy},"request":{{}}}}"#);
+            let (status, dry_run) = call(&app, Method::POST, DRY_RUN, body).await;
+            assert_eq!((status, dry_run), (StatusCode::BAD_REQUEST, put));
+        }
+        assert_eq!(*live.read().unwrap(), PolicyConfig::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    /// The answer of the dry-run is the decision of `enforce` on the same
+    /// input, with a string, a list and names in another case.
+    #[tokio::test]
+    async fn dry_run_answers_what_the_server_enforces() {
+        let app = open_app(&Arc::default(), None);
+        let policy = r#"{"authz_profiles":[{"id":"deny","name":"deny","effect":"reject"},{"id":"permit","name":"permit","effect":"accept","attributes":[{"name":"Class","value":"c"}]}],"policy_sets":[{"id":"s","name":"s","rules":[{"id":"r","name":"r","condition":{"type":"attr","attribute":"Called-Station-Id","operator":"equals","value":"guest"},"profile":"deny"}]}],"default_profile":"permit"}"#;
+        for (attributes, effect, cause) in [
+            (r#"{"Called-Station-Id":"staff"}"#, "accept", None),
+            (r#"{"Called-Station-Id":["staff","lab"]}"#, "accept", None),
+            (
+                r#"{"Called-Station-Id":["staff","guest"]}"#,
+                "reject",
+                Some("repeated"),
+            ),
+            (
+                r#"{"Called-Station-Id":"staff","called-station-id":"guest"}"#,
+                "reject",
+                Some("repeated"),
+            ),
+            (r#"{"Called-Station-Id":""}"#, "reject", Some("malformed")),
+            (r#"{"Called-Station-Id":"guest"}"#, "reject", None),
+            ("{}", "reject", Some("missing")),
+        ] {
+            let request = format!(r#"{{"attributes":{attributes}}}"#);
+            let body = format!(r#"{{"policy":{policy},"request":{request}}}"#);
+            let (status, answer) = call(&app, Method::POST, DRY_RUN, body).await;
+            assert_eq!(status, StatusCode::OK);
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["effect"], effect, "{attributes}");
+            assert_eq!(
+                answer["undecided"][0]["attributes"][0]["cause"].as_str(),
+                cause,
+                "{attributes}"
+            );
+            let enforced = crate::policy_enforce::enforce(
+                &PolicyConfig::from_json(policy).unwrap(),
+                &serde_json::from_str(&request).unwrap(),
+            );
+            assert_eq!(answer, serde_json::to_value(enforced.decision).unwrap());
+        }
+
+        let body = r#"{"policy":{},"request":{"attributes":{}}}"#.to_string();
+        let (_, answer) = call(&app, Method::POST, DRY_RUN, body).await;
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["effect"], "accept");
+        assert!(answer["reason"].as_str().unwrap().contains("not applied"));
+    }
+
+    #[tokio::test]
+    async fn put_warns_about_a_policy_that_is_not_applied() {
+        use crate::log_escape::test_support::LogCapture;
+
+        let app = open_app(&Arc::default(), None);
+        let profile = r#""authz_profiles":[{"id":"p","name":"p","effect":"reject"}]"#;
+        for (policy, warned) in [
+            (format!("{{{profile}}}"), true),
+            (format!(r#"{{{profile},"default_profile":"p"}}"#), false),
+        ] {
+            let capture = LogCapture::start();
+            let (status, _) = call(&app, Method::PUT, "/api/v1/policy", policy).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(capture.text().contains("it is not applied"), warned);
+        }
+    }
+
+    #[tokio::test]
+    async fn coa_refuses_changes_that_cannot_be_encoded() {
+        let app = open_app(&Arc::default(), None);
+        let change = |changes: &str| {
+            let body = format!(r#"{{"nas":"n","action":"coa","changes":[{changes}]}}"#);
+            call(&app, Method::POST, "/api/v1/coa", body)
+        };
+        let (status, text) = change(
+            r#"{"name":"Class","value":"c"},{"name":"Filter-Id","value":""},{"name":"Tunnel-Type","value":"16777216"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            text,
+            "unsupported or invalid CoA change attribute(s): \
+             Filter-Id (expected text of 1 to 253 octets), \
+             Tunnel-Type (expected a whole number from 0 to 16777215)\n"
+        );
+        // Encodable: refused only because the NAS is not connected.
+        let (status, _) = change(r#"{"name":"Tunnel-Type","value":"13"}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// The error of a server started with `policy` and `mgmt`. A listener that

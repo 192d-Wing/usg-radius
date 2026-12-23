@@ -8,10 +8,15 @@ PROXY=${PROXY:-10.77.0.20}
 USG_HOME=${USG_HOME:-10.77.0.30}
 USG_HOME_BADCRL=${USG_HOME_BADCRL:-10.77.0.31}
 USG_HOME_TEAPCERT=${USG_HOME_TEAPCERT:-10.77.0.32}
+USG_HOME_POLICY=${USG_HOME_POLICY:-10.77.0.39}
+USG_HOME_POLICY_PAP=${USG_HOME_POLICY_PAP:-10.77.0.41}
+USG_HOME_POLICY_DEFAULT=${USG_HOME_POLICY_DEFAULT:-10.77.0.42}
 FREERADIUS=${FREERADIUS:-10.77.0.10}
 NAS_PROXY_SECRET=${NAS_PROXY_SECRET:-nas-proxy-secret-1}
 NAS_USGHOME_SECRET=${NAS_USGHOME_SECRET:-nas-usghome-secret-3}
 LOGDIR=${LOGDIR:-/tmp/interop}
+# Generated per run by run.sh (scenario 36).
+[ -n "${POLICY_USER_PASSWORD:-}" ] || { echo "ERROR: POLICY_USER_PASSWORD is not set" >&2; exit 2; }
 
 # Log lines and identities that several scenarios assert on.
 TLS13_NEGOTIATED='Using TLS version TLSv1.3'
@@ -191,6 +196,9 @@ wait_ready usg-proxy "$PROXY" "$NAS_PROXY_SECRET" || exit 2
 wait_ready usg-home "$USG_HOME" "$NAS_USGHOME_SECRET" || exit 2
 wait_ready usg-home-badcrl "$USG_HOME_BADCRL" "$NAS_USGHOME_SECRET" || exit 2
 wait_ready usg-home-teapcert "$USG_HOME_TEAPCERT" "$NAS_USGHOME_SECRET" || exit 2
+wait_ready usg-home-policy "$USG_HOME_POLICY" "$NAS_USGHOME_SECRET" || exit 2
+wait_ready usg-home-policy-pap "$USG_HOME_POLICY_PAP" "$NAS_USGHOME_SECRET" || exit 2
+wait_ready usg-home-policy-default "$USG_HOME_POLICY_DEFAULT" "$NAS_USGHOME_SECRET" || exit 2
 # FreeRADIUS only accepts the proxy as a client; probe it through nothing and
 # just give it a moment to finish starting (the proxy test below covers it).
 sleep 1
@@ -933,6 +941,123 @@ check_reauth_succeeded "$LOG" "$rc"
 check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check_full_reauth "$LOG"
 check "the server sent no NewSessionTicket" sh -c "! grep -qF '$PAT_TICKET' '$LOG'"
+
+# ---------------------------------------------------------------------------
+# Authorization policy (scenario 36), usg-radius/policy-station.json: station
+# "guest" is refused, any other gets VLAN 10, and the NAS "no-station-id", which
+# is known not to send Called-Station-Id, gets VLAN 20. A policy must be
+# decided on what the request holds, so a missing or contradictory attribute
+# is an Access-Reject (RFC 2865 4.3). eapol_test sends no Called-Station-Id
+# of its own. run.sh checks the reasons in the servers' logs.
+POLICY_USER='policyuser@usg.test'
+ATTR_VENDOR=26
+ATTR_CALLED_STATION=30
+ATTR_EAP_MESSAGE=79
+ATTR_TUNNEL_GROUP=81
+
+# Values of attribute <type> in the messages with code <code> of an eapol_test
+# log, one per line as dumped: text in quotes, octets as hex digits.
+radius_attr_values() { # radius_attr_values <log> <code> <type>
+    _rav_log=$1 _rav_code=$2 _rav_type=$3
+    awk -v want="$_rav_code" -v attr="Attribute $_rav_type (" '
+        /RADIUS message: code=/ { inmsg = index($0, "code=" want " "); hit = 0; next }
+        inmsg && index($0, attr) { hit = 1; next }
+        hit && /Value: / { v = $0; sub(/.*Value: /, "", v); sub(/[ \t\r]+$/, "", v); print v }
+        { hit = 0 }
+    ' "$_rav_log"
+}
+# Every message with code <code> has exactly <count> attributes <type>, and
+# there is at least one such message.
+attr_count_is() { # attr_count_is <log> <code> <type> <count>
+    _aci_log=$1 _aci_code=$2 _aci_type=$3 _aci_count=$4
+    awk -v want="$_aci_code" -v attr="Attribute $_aci_type (" -v count="$_aci_count" '
+        function flush() { if (inmsg) { n++; if (cnt != count) bad = 1 } }
+        /RADIUS message: code=/ { flush(); inmsg = index($0, "code=" want " "); cnt = 0; next }
+        inmsg && index($0, attr) { cnt++ }
+        END { flush(); exit !(n > 0 && !bad) }
+    ' "$_aci_log"
+}
+policy_eap() { # policy_eap <log> <eapol_test -N options...>: sets rc
+    LOG=$1; shift
+    eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME_POLICY" -p 1812 \
+        -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e "$@" >"$LOG" 2>&1
+    rc=$?
+    summarize_eapol "$LOG"
+}
+check_policy_accept() { # check_policy_accept <log> <rc> <VLAN> <hex of tag 1 and VLAN>
+    _cpa_log=$1 _cpa_rc=$2 _cpa_vlan=$3 _cpa_hex=$4
+    check "eapol_test exit status 0 (rc=$_cpa_rc)" test "$_cpa_rc" -eq 0
+    check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$_cpa_log"
+    check "MS-MPPE keys from usg-radius match the supplicant MSK" \
+        grep -q 'MPPE keys OK: 1  mismatch: 0' "$_cpa_log"
+    check "the Access-Accept carries Tunnel-Private-Group-Id $_cpa_vlan" \
+        test "$(radius_attr_values "$_cpa_log" 2 $ATTR_TUNNEL_GROUP)" = "$_cpa_hex"
+}
+check_policy_reject() { # check_policy_reject <log> <rc>
+    _cpr_log=$1 _cpr_rc=$2
+    check_anon_rejected "$_cpr_log" "$_cpr_rc"
+    check "control: EAP-TLS itself succeeded (the peer ACKed the RFC 9190 commitment)" \
+        grep -qF "$PAT_COMMITMENT_ACK" "$_cpr_log"
+    radius_attr_values "$_cpr_log" 3 $ATTR_EAP_MESSAGE >"$_cpr_log.reject-eap"
+    check "the Access-Reject carries one EAP-Message" attr_count_is "$_cpr_log" 3 $ATTR_EAP_MESSAGE 1
+    check "the Access-Reject carries an EAP-Failure (RFC 3579 2.6.3)" \
+        grep -qx '04[0-9a-f][0-9a-f]0004' "$_cpr_log.reject-eap"
+    check "the Access-Reject carries no vendor attribute, so no MS-MPPE key" \
+        attr_count_is "$_cpr_log" 3 $ATTR_VENDOR 0
+}
+# PAP with the correct password. The transcript is kept without the password.
+policy_pap() { # policy_pap <log> <server> [attribute line]
+    printf 'User-Name = "%s"\nUser-Password = "%s"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n%s\n' \
+        "$POLICY_USER" "$POLICY_USER_PASSWORD" "${3:-}" |
+        radclient -x -t 5 -r 1 "$2" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$1"
+    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$1" | sed 's/^/    /'
+}
+check_policy_pap_reject() { # check_policy_pap_reject <log>
+    _cppr_log=$1
+    check "Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$_cppr_log"
+    check "it is not the reject of a failed authentication (its Reply-Message is absent)" \
+        sh -c "! grep -qF '$PAT_LOCAL_REJECT_REPLY' '$_cppr_log'"
+}
+
+section "36a. Authorization policy, EAP-TLS: Called-Station-Id staff -> usg-radius (accepted, VLAN 10)"
+policy_eap "$LOGDIR/policy-eap-staff.log" -N 32:s:interop-nas -N 30:s:staff
+check_policy_accept "$LOG" "$rc" 10 013130
+
+section "36b. Authorization policy, EAP-TLS: Called-Station-Id guest -> usg-radius (rejected by the rule)"
+policy_eap "$LOGDIR/policy-eap-guest.log" -N 32:s:interop-nas -N 30:s:guest
+check_policy_reject "$LOG" "$rc"
+
+section "36c. Authorization policy, EAP-TLS: no Called-Station-Id -> usg-radius (rejected, the rule cannot be decided)"
+policy_eap "$LOGDIR/policy-eap-missing.log" -N 32:s:interop-nas
+check "control: no Access-Request carries a Called-Station-Id" attr_count_is "$LOG" 1 $ATTR_CALLED_STATION 0
+check_policy_reject "$LOG" "$rc"
+
+section "36d. Authorization policy, EAP-TLS: Called-Station-Id staff and guest in one request -> usg-radius (rejected)"
+policy_eap "$LOGDIR/policy-eap-repeated.log" -N 32:s:interop-nas -N 30:s:staff -N 30:s:guest
+check "control: every Access-Request carries two Called-Station-Ids" attr_count_is "$LOG" 1 $ATTR_CALLED_STATION 2
+check_policy_reject "$LOG" "$rc"
+
+section "36e. Authorization policy, EAP-TLS: a NAS the policy knows to send no Called-Station-Id -> usg-radius (accepted, VLAN 20)"
+policy_eap "$LOGDIR/policy-eap-present.log" -N 32:s:no-station-id
+check "control: no Access-Request carries a Called-Station-Id" attr_count_is "$LOG" 1 $ATTR_CALLED_STATION 0
+check_policy_accept "$LOG" "$rc" 20 013230
+
+section "36f. Authorization policy, PAP: with and without Called-Station-Id -> usg-radius"
+LOG=$LOGDIR/policy-pap-staff.log
+policy_pap "$LOG" "$USG_HOME_POLICY_PAP" 'Called-Station-Id = "staff"'
+check "Called-Station-Id staff: Access-Accept received" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
+check "the Access-Accept carries Tunnel-Private-Group-Id 10" grep -qF 'Tunnel-Private-Group-Id:1 = "10"' "$LOG"
+# The same user and password, so only the missing attribute can cause the reject.
+LOG=$LOGDIR/policy-pap-missing.log
+policy_pap "$LOG" "$USG_HOME_POLICY_PAP"
+check_policy_pap_reject "$LOG"
+
+section "36g. Authorization policy, PAP: a default profile without policy sets -> usg-radius (rejected)"
+LOG=$LOGDIR/policy-pap-default.log
+policy_pap "$LOG" "$USG_HOME_POLICY_DEFAULT"
+check_policy_pap_reject "$LOG"
+check "the Access-Reject carries the default profile's Reply-Message" \
+    grep -qF 'Reply-Message = "refused by the default profile"' "$LOG"
 
 # ---------------------------------------------------------------------------
 section "result"

@@ -80,6 +80,7 @@ Rule      { id, name, enabled, order, condition: Condition, result: ResultRef }
 enum Condition {                               // AND/OR tree
   All(Vec<Condition>), Any(Vec<Condition>), Not(Box<Condition>),
   Attr { attribute: AttrRef, op: Operator, value: Value },
+  Present { attribute: AttrRef },              // the request carries the attribute
   Ref(String),                                 // named condition
 }
 // AttrRef: User-Name, identity/LDAP group, NAS-IP, device group, NAS-Port-Type,

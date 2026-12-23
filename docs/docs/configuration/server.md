@@ -111,36 +111,191 @@ it is set in the environment of the `--validate` command.
 
 ### Checks on the two policy files
 
-*(unreleased, breaking)* Startup and `--validate` also refuse a policy with a
-condition that can never match, because a deny or reject rule with it would
-have no effect.
+*(unreleased, breaking)* Startup and `--validate` also refuse conditions that
+cannot work, because a deny or reject rule with one would have no effect.
 
 - **Management access policy**: unknown condition keys, actions and resources,
   and values or operators that do not fit the key. See
   [Statements that are refused](../security/mgmt-api-auth.md#statements-that-are-refused).
 - **Authorization policy**: a condition on an attribute that the server does not
-  read, and an `in_cidr` value that is not an address or range. The attributes
+  read, an `in_cidr` value that is not an address or range, and a pattern that
+  does not compile. The attributes
   are `User-Name`, `NAS-IP-Address`, `NAS-IPv6-Address`, `NAS-Identifier`,
   `NAS-Port-Type`, `Called-Station-Id`, `Calling-Station-Id`, `Service-Type`,
   `Framed-Protocol`, `EAP-Type` and `Filter-Id`, in any case.
-  `PUT /api/v1/policy` answers `400` to such a policy and keeps the current one.
-  `POST /api/v1/policy/dry-run` does not check it.
+- **Authorization policy, reply values**: every value in every profile must fit
+  its attribute, also in a reject profile and in one that no rule uses.
 
-Know these limits of the authorization policy:
+  | Attribute | Accepted value |
+  |---|---|
+  | `Session-Timeout`, `Idle-Timeout` | Whole number from 0 to 4294967295 |
+  | `Tunnel-Type`, `Tunnel-Medium-Type` | Whole number from 0 to 16777215 |
+  | `Termination-Action` | `Default` or `0`, `RADIUS-Request` or `1` |
+  | `Tunnel-Private-Group-ID` | Text of 1 to 252 octets |
+  | `Filter-Id`, `Class`, `Reply-Message`, and the profile's `reply_message` | Text of 1 to 253 octets |
 
-- **Do not rely on a reject rule for an attribute that the NAS may leave out.**
-  If the attribute is missing, only `not_equals` matches (and a `not` around
-  another operator), so a rule such as "reject if `Called-Station-Id` equals
-  `guest`" is skipped. If the NAS repeats an attribute, only the first one is
-  read. Prefer rules that accept known values, with a reject profile as
-  `default_profile`.
-- **With an empty `policy_sets` the policy is not applied**, and
-  `default_profile` is ignored even if it rejects. To reject everything, add a
-  policy set without rules and leave `default_profile` out, or point it to a
-  reject profile.
-- A reply value that cannot be encoded, such as `Session-Timeout` = `1h`, is
-  accepted when the policy is loaded. The Access-Accept is then sent without
-  that attribute.
+`PUT /api/v1/policy` and `POST /api/v1/policy/dry-run` answer `400` to an
+authorization policy that fails these checks. The `PUT` keeps the current one.
+
+### When a condition cannot be decided
+
+*(unreleased, breaking)* The authorization policy decides on the attributes that
+the NAS sends. The server cannot tell whether a condition is met if the
+attribute it tests is
+
+- **missing** from the request,
+- **repeated**, with instances that give different results, or
+- **malformed**: a wrong length, no value, text that is not UTF-8, or text with
+  a control character (a NUL at the end, for example).
+
+This holds for every operator, `not_equals` included. The user is then accepted
+**only if the reply is the same whatever the unclear value was**:
+
+- A reject rule that cannot be decided counts as met. The user is rejected.
+- An accept rule that cannot be decided is skipped. If a later rule or the
+  `default_profile` accepts with the same attributes and the same
+  `reply_message`, the user is accepted. If the reply would differ, for example
+  in the VLAN, the user is rejected.
+- A policy set whose own condition cannot be decided is treated in the same way:
+  the user is accepted only if the reply does not depend on that set.
+
+A condition that does not affect the result does no harm. In an `all`, one part
+that is false makes the whole condition false, even if another part is unclear.
+In an `any`, one part that is true makes it true.
+
+`EAP-Type` is an exception. A login without EAP has no EAP type, and the server
+knows that, so `EAP-Type` `equals` anything is false and `not_equals` is true.
+
+The log line `Authorization policy denied access` and the audit record name the
+policy set, the rule, the attribute and the cause, for example
+`Called-Station-Id missing`. They never contain the value.
+
+#### Allowing for a NAS that does not send an attribute
+
+The condition type `present` is true if the request carries the attribute,
+whatever its value. It can always be decided. Use it to say that a missing
+attribute is normal. In this policy wireless users get VLAN 20 and all others get
+VLAN 10. A NAS that does not send `NAS-Port-Type` gets VLAN 10. Without the
+`present` condition its users would be rejected, because the VLAN is unclear.
+
+```json
+{
+  "policy_sets": [
+    {
+      "id": "all",
+      "name": "All users",
+      "rules": [
+        {
+          "id": "wireless",
+          "name": "Wireless",
+          "condition": {
+            "type": "all",
+            "conditions": [
+              { "type": "present", "attribute": "NAS-Port-Type" },
+              {
+                "type": "attr",
+                "attribute": "NAS-Port-Type",
+                "operator": "contains",
+                "value": "wireless"
+              }
+            ]
+          },
+          "profile": "guest"
+        },
+        {
+          "id": "others",
+          "name": "All others",
+          "condition": { "type": "always" },
+          "profile": "staff"
+        }
+      ]
+    }
+  ],
+  "authz_profiles": [
+    {
+      "id": "guest",
+      "name": "Guest VLAN",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "20" }
+      ]
+    },
+    {
+      "id": "staff",
+      "name": "Staff VLAN",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "10" }
+      ]
+    }
+  ]
+}
+```
+
+!!! warning
+    `present` in front of a restriction switches the restriction off for every
+    request without the attribute. Use it only if you know which NASes leave the
+    attribute out, and name them in the rule, for example with a second condition
+    on `NAS-Identifier`, if the restriction matters.
+
+#### Testing a policy
+
+`POST /api/v1/policy/dry-run` and **Simulate** on the UI's Policy page give the
+decision that the server would take for a sample request. The body of the API
+request has two members: `policy`, the policy document, and `request`, the sample.
+A repeated attribute is a list of strings. An empty string stands for a malformed
+value. A `request` looks like this:
+
+```json
+{
+  "attributes": {
+    "NAS-Identifier": "switch-01",
+    "Called-Station-Id": ["staff", "guest"]
+  }
+}
+```
+
+Leave an attribute out to see what happens if a NAS does not send it. If the
+user is rejected and a condition could not be decided, the answer lists it under
+`undecided`, with the policy set, the rule and the attributes.
+
+### Policies without policy sets
+
+*(unreleased, breaking)* `default_profile` also applies if `policy_sets` is
+empty, so a policy with only a reject profile as default rejects every user. With
+no policy set and no `default_profile` the policy is not applied, and every
+authenticated user is accepted. If such a policy has profiles, the server logs a
+warning at startup and after a `PUT`, and `--validate` prints it.
+
+### Limits of the authorization policy
+
+- **It relies on what the NAS sends.** A NAS can send any value. Prefer rules
+  that accept known values, and end with a reject profile as `default_profile`.
+- **Some conditions never match but are not refused.** `NAS-Port-Type`,
+  `Service-Type`, `Framed-Protocol` and `EAP-Type` are compared by name: write
+  `Wireless-802.11`, not `19`. A type without a name in the server is compared as
+  its number; this includes the wireless types 22 to 24, which
+  `contains wireless` does not match. Write an IPv6 address under `equals` in its
+  short form (`2001:db8::1`), or use `in_cidr`. Use `in_cidr` only on the two
+  address attributes. Test each reject rule with a request that it must reject.
+- **`Filter-Id` does not belong in an Access-Request** (RFC 2865 §5.44). A
+  condition on it can normally not be decided, so do not use one.
+- **`User-Name` is compared as the user typed it**, ignoring case. An LDAP
+  directory may also ignore extra spaces, so a rule for one `User-Name` may not
+  apply to every spelling that the directory accepts. Do not rely on such a rule
+  alone to restrict a user; restrict the account in the directory.
+- **Replies are compared as they are written.** `Default` and `0` for
+  `Termination-Action` count as different replies.
+- **`reply_message` is for logins without EAP.** With EAP the server sends it
+  beside the EAP-Message, which RFC 3579 §2.6.5 forbids, and the NAS may discard
+  it or show it in an unexpected way.
+- If a profile lists `Session-Timeout`, `Idle-Timeout`, `Termination-Action` or a
+  tunnel attribute twice, only the last one is sent.
+- A reply longer than 4096 octets is not sent, so the user gets no access.
 
 ## Server Settings
 

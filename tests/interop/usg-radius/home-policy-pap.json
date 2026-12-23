@@ -1,0 +1,17 @@
+{
+  "_comment": "usg-radius with one PAP user and an authorization policy (scenarios 36f and 36g). Two services run this file: usg-home-policy-pap with policy-station.json and usg-home-policy-default with policy-default.json, each named in POLICY_FILE by compose.yaml. The user's password is generated per run by run.sh.",
+  "listen_address": "0.0.0.0",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "transport": "udp-insecure",
+  "secret": "unused-default-secret",
+  "clients": [
+    { "name": "nas (radclient)", "address": "10.77.0.40/32", "secret": "nas-usghome-secret-3" }
+  ],
+  "users": [
+    { "username": "policyuser@usg.test", "password": "${POLICY_USER_PASSWORD}" }
+  ],
+  "verbose": true,
+  "log_level": "debug",
+  "strict_rfc_compliance": true
+}
