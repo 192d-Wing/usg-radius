@@ -1,0 +1,63 @@
+{
+  "_comment": "Authorization policy of scenarios 36a-36f. Called-Station-Id 'guest' is refused and every other station gets VLAN 10. A request without the attribute, or with both values, leaves the refusing rule undecided and is refused; if that rule were skipped, the last one would accept it. The NAS named no-station-id is known not to send the attribute and gets VLAN 20 through a presence condition.",
+  "policy_sets": [
+    {
+      "id": "station",
+      "name": "Station",
+      "enabled": true,
+      "condition": { "type": "always" },
+      "rules": [
+        {
+          "id": "no-station",
+          "name": "NAS without station",
+          "enabled": true,
+          "condition": {
+            "type": "all",
+            "conditions": [
+              { "type": "attr", "attribute": "NAS-Identifier", "operator": "equals", "value": "no-station-id" },
+              { "type": "not", "condition": { "type": "present", "attribute": "Called-Station-Id" } }
+            ]
+          },
+          "profile": "vlan20"
+        },
+        {
+          "id": "blocked",
+          "name": "Blocked station",
+          "enabled": true,
+          "condition": { "type": "attr", "attribute": "Called-Station-Id", "operator": "equals", "value": "guest" },
+          "profile": "deny"
+        },
+        {
+          "id": "allowed",
+          "name": "Every other station",
+          "enabled": true,
+          "condition": { "type": "always" },
+          "profile": "vlan10"
+        }
+      ]
+    }
+  ],
+  "authz_profiles": [
+    { "id": "deny", "name": "Deny", "effect": "reject", "attributes": [] },
+    {
+      "id": "vlan10",
+      "name": "VLAN 10",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "10" }
+      ]
+    },
+    {
+      "id": "vlan20",
+      "name": "VLAN 20",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "20" }
+      ]
+    }
+  ]
+}

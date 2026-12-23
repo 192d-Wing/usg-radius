@@ -20,7 +20,7 @@ export async function post<T = any>(path: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new Error((await res.text()) || `${res.status} ${res.statusText}`);
   return res.json();
 }
 

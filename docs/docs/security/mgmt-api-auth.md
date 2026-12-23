@@ -124,6 +124,13 @@ misspelled `condition` is stored without it and matches every request, so check 
 that the `PUT` response returns. Both answer `422` if a condition has a field that belongs to
 another condition type (for example `value` on `always`) *(unreleased; it was dropped)*.
 
+The other checks are the same as for the file *(unreleased)*: both answer `400` with the
+same text to a policy that the server would refuse at startup for its content, such as an
+unknown attribute in a condition or a reply value that cannot be encoded. The dry-run used
+to accept these. Its answer is the decision that the server would take, and it lists
+conditions that could not be decided under `undecided`. See
+[When a condition cannot be decided](../configuration/server.md#when-a-condition-cannot-be-decided).
+
 ### Hot-reload (SIGHUP)
 
 The access policy can be reloaded from disk **without restarting** the server by

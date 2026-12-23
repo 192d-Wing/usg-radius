@@ -16,6 +16,7 @@ fn policy() -> Value {
             "condition": {"type": "all", "conditions": [
                 {"type": "any", "conditions": [attr]},
                 {"type": "not", "condition": {"type": "always"}},
+                {"type": "present", "attribute": "NAS-Port-Type"},
             ]},
             "rules": [{
                 "id": "r", "name": "r", "enabled": true, "condition": attr, "profile": "p",

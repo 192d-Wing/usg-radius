@@ -11,6 +11,8 @@
 //! - **CRL Parsing & Validation**: Full DER/PEM parsing with `thisUpdate`/`nextUpdate` validation
 //! - **HTTP Fetching**: Automatic CRL download from certificate distribution points
 //! - **Thread-Safe Caching**: TTL-based caching with LRU eviction using DashMap
+//! - **Shared Requests**: Checks that need the same CRL or OCSP response at the
+//!   same time send one request; [`NetworkGate`] bounds how many send or wait
 //! - **Fail-Open/Fail-Closed**: Configurable error handling policy
 //! - **Static CRL Files**: Pre-loaded CRL files (PEM or DER), matched to the
 //!   certificate by issuer and consulted before any Distribution Point fetch
@@ -309,6 +311,8 @@ pub mod ocsp;
 #[cfg(feature = "revocation")]
 pub mod ocsp_cache;
 #[cfg(feature = "revocation")]
+mod shared;
+#[cfg(feature = "revocation")]
 pub(crate) mod signature;
 #[cfg(all(test, feature = "revocation"))]
 pub(crate) mod test_pki;
@@ -320,7 +324,7 @@ pub use config::{CrlConfig, FallbackBehavior, OcspConfig, RevocationCheckMode, R
 pub use error::RevocationError;
 
 #[cfg(feature = "revocation")]
-pub use verifier::{NetworkGate, RevocationCheckingVerifier};
+pub use verifier::{NetworkGate, NetworkPurpose, RevocationCheckingVerifier};
 
 /// Module version for tracking implementation progress
 pub const VERSION: &str = "0.12.0 (CRL + OCSP, integrated into radius-server)";

@@ -22,9 +22,10 @@
 //! **Blocking fetches inside the handshake.** `check_chain` is a
 //! synchronous rustls callback; with `crl.fetch = true` or any OCSP mode it
 //! performs a blocking HTTP fetch from inside the TLS handshake future. The
-//! `RevocationGate` takes the fetch off the tokio worker, so only this link
-//! waits, and bounds how many wait; the inbound listeners' client verifier
-//! does the same. Static CRLs (`crl.static_files`, what the examples and the
+//! `RevocationGate` takes the fetch, or the wait for one that another check of
+//! this verifier has started, off the tokio worker, so only this link waits,
+//! and bounds how many wait; the inbound listeners' client verifier does the
+//! same. Static CRLs (`crl.static_files`, what the examples and the
 //! interop harness use) are loaded at build time and never block.
 //! TODO(gap): the link's `connect_timeout` cannot interrupt a running fetch,
 //! so a handshake may take `connect_timeout` plus the fetch timeout of every
@@ -407,6 +408,27 @@ mod tests {
                 drop(responder);
                 assert_eq!(verdict.recv_timeout(PROMPT), Ok(accepted), "{on_error:?}");
             }
+        }
+
+        /// Checks of a home server's certificate at the same time share one
+        /// download, within the places of one certificate.
+        #[test]
+        fn build_server_verifier_shares_and_bounds_downloads() {
+            use crate::test_pki::{ChainSpec, HeldCrlServer, gen_chain_from};
+
+            let crl_server = HeldCrlServer::start();
+            let chain = gen_chain_from(&ChainSpec {
+                server_sans: &["home.test"],
+                server_extensions: vec![crl_server.extension()],
+                ..ChainSpec::default()
+            });
+            let paths = chain.write_to_tempdir();
+            let config = HeldCrlServer::config(RevocationFailurePolicy::FailOpen);
+            let v = build(&paths, Some(&config));
+            let cert = server_der(&chain);
+            crl_server.assert_shared_and_bounded(&chain.crl_der, move || {
+                verify(&v, &cert, "home.test").is_ok()
+            });
         }
     }
 }

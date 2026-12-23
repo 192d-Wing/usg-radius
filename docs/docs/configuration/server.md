@@ -111,36 +111,191 @@ it is set in the environment of the `--validate` command.
 
 ### Checks on the two policy files
 
-*(unreleased, breaking)* Startup and `--validate` also refuse a policy with a
-condition that can never match, because a deny or reject rule with it would
-have no effect.
+*(unreleased, breaking)* Startup and `--validate` also refuse conditions that
+cannot work, because a deny or reject rule with one would have no effect.
 
 - **Management access policy**: unknown condition keys, actions and resources,
   and values or operators that do not fit the key. See
   [Statements that are refused](../security/mgmt-api-auth.md#statements-that-are-refused).
 - **Authorization policy**: a condition on an attribute that the server does not
-  read, and an `in_cidr` value that is not an address or range. The attributes
+  read, an `in_cidr` value that is not an address or range, and a pattern that
+  does not compile. The attributes
   are `User-Name`, `NAS-IP-Address`, `NAS-IPv6-Address`, `NAS-Identifier`,
   `NAS-Port-Type`, `Called-Station-Id`, `Calling-Station-Id`, `Service-Type`,
   `Framed-Protocol`, `EAP-Type` and `Filter-Id`, in any case.
-  `PUT /api/v1/policy` answers `400` to such a policy and keeps the current one.
-  `POST /api/v1/policy/dry-run` does not check it.
+- **Authorization policy, reply values**: every value in every profile must fit
+  its attribute, also in a reject profile and in one that no rule uses.
 
-Know these limits of the authorization policy:
+  | Attribute | Accepted value |
+  |---|---|
+  | `Session-Timeout`, `Idle-Timeout` | Whole number from 0 to 4294967295 |
+  | `Tunnel-Type`, `Tunnel-Medium-Type` | Whole number from 0 to 16777215 |
+  | `Termination-Action` | `Default` or `0`, `RADIUS-Request` or `1` |
+  | `Tunnel-Private-Group-ID` | Text of 1 to 252 octets |
+  | `Filter-Id`, `Class`, `Reply-Message`, and the profile's `reply_message` | Text of 1 to 253 octets |
 
-- **Do not rely on a reject rule for an attribute that the NAS may leave out.**
-  If the attribute is missing, only `not_equals` matches (and a `not` around
-  another operator), so a rule such as "reject if `Called-Station-Id` equals
-  `guest`" is skipped. If the NAS repeats an attribute, only the first one is
-  read. Prefer rules that accept known values, with a reject profile as
-  `default_profile`.
-- **With an empty `policy_sets` the policy is not applied**, and
-  `default_profile` is ignored even if it rejects. To reject everything, add a
-  policy set without rules and leave `default_profile` out, or point it to a
-  reject profile.
-- A reply value that cannot be encoded, such as `Session-Timeout` = `1h`, is
-  accepted when the policy is loaded. The Access-Accept is then sent without
-  that attribute.
+`PUT /api/v1/policy` and `POST /api/v1/policy/dry-run` answer `400` to an
+authorization policy that fails these checks. The `PUT` keeps the current one.
+
+### When a condition cannot be decided
+
+*(unreleased, breaking)* The authorization policy decides on the attributes that
+the NAS sends. The server cannot tell whether a condition is met if the
+attribute it tests is
+
+- **missing** from the request,
+- **repeated**, with instances that give different results, or
+- **malformed**: a wrong length, no value, text that is not UTF-8, or text with
+  a control character (a NUL at the end, for example).
+
+This holds for every operator, `not_equals` included. The user is then accepted
+**only if the reply is the same whatever the unclear value was**:
+
+- A reject rule that cannot be decided counts as met. The user is rejected.
+- An accept rule that cannot be decided is skipped. If a later rule or the
+  `default_profile` accepts with the same attributes and the same
+  `reply_message`, the user is accepted. If the reply would differ, for example
+  in the VLAN, the user is rejected.
+- A policy set whose own condition cannot be decided is treated in the same way:
+  the user is accepted only if the reply does not depend on that set.
+
+A condition that does not affect the result does no harm. In an `all`, one part
+that is false makes the whole condition false, even if another part is unclear.
+In an `any`, one part that is true makes it true.
+
+`EAP-Type` is an exception. A login without EAP has no EAP type, and the server
+knows that, so `EAP-Type` `equals` anything is false and `not_equals` is true.
+
+The log line `Authorization policy denied access` and the audit record name the
+policy set, the rule, the attribute and the cause, for example
+`Called-Station-Id missing`. They never contain the value.
+
+#### Allowing for a NAS that does not send an attribute
+
+The condition type `present` is true if the request carries the attribute,
+whatever its value. It can always be decided. Use it to say that a missing
+attribute is normal. In this policy wireless users get VLAN 20 and all others get
+VLAN 10. A NAS that does not send `NAS-Port-Type` gets VLAN 10. Without the
+`present` condition its users would be rejected, because the VLAN is unclear.
+
+```json
+{
+  "policy_sets": [
+    {
+      "id": "all",
+      "name": "All users",
+      "rules": [
+        {
+          "id": "wireless",
+          "name": "Wireless",
+          "condition": {
+            "type": "all",
+            "conditions": [
+              { "type": "present", "attribute": "NAS-Port-Type" },
+              {
+                "type": "attr",
+                "attribute": "NAS-Port-Type",
+                "operator": "contains",
+                "value": "wireless"
+              }
+            ]
+          },
+          "profile": "guest"
+        },
+        {
+          "id": "others",
+          "name": "All others",
+          "condition": { "type": "always" },
+          "profile": "staff"
+        }
+      ]
+    }
+  ],
+  "authz_profiles": [
+    {
+      "id": "guest",
+      "name": "Guest VLAN",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "20" }
+      ]
+    },
+    {
+      "id": "staff",
+      "name": "Staff VLAN",
+      "effect": "accept",
+      "attributes": [
+        { "name": "Tunnel-Type", "value": "13" },
+        { "name": "Tunnel-Medium-Type", "value": "6" },
+        { "name": "Tunnel-Private-Group-ID", "value": "10" }
+      ]
+    }
+  ]
+}
+```
+
+!!! warning
+    `present` in front of a restriction switches the restriction off for every
+    request without the attribute. Use it only if you know which NASes leave the
+    attribute out, and name them in the rule, for example with a second condition
+    on `NAS-Identifier`, if the restriction matters.
+
+#### Testing a policy
+
+`POST /api/v1/policy/dry-run` and **Simulate** on the UI's Policy page give the
+decision that the server would take for a sample request. The body of the API
+request has two members: `policy`, the policy document, and `request`, the sample.
+A repeated attribute is a list of strings. An empty string stands for a malformed
+value. A `request` looks like this:
+
+```json
+{
+  "attributes": {
+    "NAS-Identifier": "switch-01",
+    "Called-Station-Id": ["staff", "guest"]
+  }
+}
+```
+
+Leave an attribute out to see what happens if a NAS does not send it. If the
+user is rejected and a condition could not be decided, the answer lists it under
+`undecided`, with the policy set, the rule and the attributes.
+
+### Policies without policy sets
+
+*(unreleased, breaking)* `default_profile` also applies if `policy_sets` is
+empty, so a policy with only a reject profile as default rejects every user. With
+no policy set and no `default_profile` the policy is not applied, and every
+authenticated user is accepted. If such a policy has profiles, the server logs a
+warning at startup and after a `PUT`, and `--validate` prints it.
+
+### Limits of the authorization policy
+
+- **It relies on what the NAS sends.** A NAS can send any value. Prefer rules
+  that accept known values, and end with a reject profile as `default_profile`.
+- **Some conditions never match but are not refused.** `NAS-Port-Type`,
+  `Service-Type`, `Framed-Protocol` and `EAP-Type` are compared by name: write
+  `Wireless-802.11`, not `19`. A type without a name in the server is compared as
+  its number; this includes the wireless types 22 to 24, which
+  `contains wireless` does not match. Write an IPv6 address under `equals` in its
+  short form (`2001:db8::1`), or use `in_cidr`. Use `in_cidr` only on the two
+  address attributes. Test each reject rule with a request that it must reject.
+- **`Filter-Id` does not belong in an Access-Request** (RFC 2865 §5.44). A
+  condition on it can normally not be decided, so do not use one.
+- **`User-Name` is compared as the user typed it**, ignoring case. An LDAP
+  directory may also ignore extra spaces, so a rule for one `User-Name` may not
+  apply to every spelling that the directory accepts. Do not rely on such a rule
+  alone to restrict a user; restrict the account in the directory.
+- **Replies are compared as they are written.** `Default` and `0` for
+  `Termination-Action` count as different replies.
+- **`reply_message` is for logins without EAP.** With EAP the server sends it
+  beside the EAP-Message, which RFC 3579 §2.6.5 forbids, and the NAS may discard
+  it or show it in an unexpected way.
+- If a profile lists `Session-Timeout`, `Idle-Timeout`, `Termination-Action` or a
+  tunnel attribute twice, only the last one is sent.
+- A reply longer than 4096 octets is not sent, so the user gets no access.
 
 ## Server Settings
 
@@ -519,11 +674,11 @@ Concurrent units of work per source IP, enforced on both transports:
   accept (before the TLS handshake). A connection over the cap is closed at
   accept with nothing sent.
 
-On UDP, keep it above 32 when supplicant certificates are checked over the
-network, or above 64 when `eap.teap_tls` has its own `revocation` block. That
-many logins of one NAS can wait for a slow CRL server or OCSP responder, and
-they count as in flight; at a lower cap they can block the NAS's other
-requests. See
+On UDP, keep it above 96 when supplicant certificates are checked over the
+network. When `eap.teap_tls` has its own `revocation` block, keep it above 192:
+**the default of 100 is then too low**. That many logins of one NAS can wait for
+a slow CRL server or OCSP responder, and they count as in flight; at a lower cap
+they can block the NAS's other requests. See
 [Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders).
 
 - **Type**: Integer
@@ -934,18 +1089,27 @@ OCSP `mode`). Static CRLs and cached answers need no request.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `on_error` | `fail_closed` | What happens when the status cannot be determined: `fail_closed` rejects, `fail_open` accepts and logs a warning. A revoked certificate is always rejected, and so is a check refused at the limit below |
+| `on_error` | `fail_closed` | What happens when the status cannot be determined: `fail_closed` rejects, `fail_open` accepts and logs a warning. A revoked certificate is always rejected, and so is a check that finds no place or waited for a request that did not end (both below) |
 | `crl.fetch_timeout_secs` | `5` | Longest time for one CRL download, from connect to the end of the body |
 | `ocsp.fetch_timeout_secs` | `5` | The same for one OCSP request |
 
-**Who waits.** Only the EAP conversation, RadSec handshake or home-server link
-whose certificate is being checked. Requests of one RadSec connection run one
+**Who waits.** Only EAP conversations, RadSec handshakes and home-server links
+whose certificate check needs the answer. Requests of one RadSec connection run one
 after another, so there a waiting login also delays the later requests, CoA and
 Status-Server probes of the same connection.
 
+**Checks share requests.** When several checks need the same CRL at the same
+time, the first one downloads it and the others wait for it. The same holds for
+OCSP requests about the same certificate. Each check still decides about its own
+certificate. If the request fails, it has failed for all who waited, and
+`on_error` decides for each. The next login tries again.
+
 **How long.** One check can need several requests: OCSP, then each CRL URL, for
 each certificate in the chain. They run one after another and their timeouts add
-up. Keep the sum below the NAS's RADIUS timeout.
+up. Keep the sum below the NAS's RADIUS timeout. A check that waits for another
+check's request waits at most `fetch_timeout_secs` plus 5 seconds, counted from
+the start of that request. If the request has still not ended, or the check that
+sent it crashed, the waiting checks are rejected, **also with `fail_open`**.
 
 **The timeout covers the whole request.** Before, it started again with every
 read of the body. Set `crl.fetch_timeout_secs` high enough for your largest CRL.
@@ -954,32 +1118,51 @@ A CRL that needs longer is skipped, and `on_error` decides:
 - with `fail_open`, a revoked certificate can be accepted;
 - with `fail_closed`, logins that need this CRL are rejected.
 
-**At most 32 requests wait per `revocation` block.** The number is fixed and
-there is no queue. (EAP-TEAP uses the block, and the 32 places, of `eap.tls`
-when `eap.teap_tls` is absent.) A check that needs one more request is refused
-and the certificate rejected, **also with `fail_open`**; otherwise peers could
-fill the limit to skip the check. An EAP peer gets a TLS alert in an
-Access-Challenge, then the NAS gets Access-Reject with EAP-Failure. A RadSec
-handshake fails, and the NAS or the link has to connect again. The server logs
-`revocation check refused: too many are waiting for a CRL server or OCSP
-responder`, with `peer` naming the kind of certificate (`EAP or RadSec client`,
-or `home server`). The line is sampled.
+**Three limits.** Each `revocation` block has a fixed number of places. They
+cannot be configured.
 
-**Risks that remain:**
+| Limit | Places | `limit` in the log |
+|-------|--------|--------------------|
+| Checks that send a request | 32 | `requests` |
+| Checks that wait for another check's request | 64 | `waiting` |
+| Places of one certificate, both kinds together | 8 | `certificate` |
 
-- Anyone with a copy of a valid client certificate, even a revoked one, can fill
-  the 32 places while a responder is slow. The private key is not needed,
-  because the check runs before the peer proves that it has the key. Other
-  logins, or NAS handshakes for `radsec.revocation`, that need a request are
-  then rejected. Nobody is admitted this way.
-- A DNS lookup that hangs cannot be cancelled. Its thread can stay after
-  `fetch_timeout_secs`, when its place among the 32 is already free.
-- Identical CRL downloads are not shared. If more than 32 logins need a CRL that
-  is not cached, for example after a restart, the rest are rejected even when
-  the CRL server is healthy.
-- With `max_concurrent_connections` at 32 or less, waiting logins can use up a
-  NAS's whole allowance (see
-  [max_concurrent_connections](#max_concurrent_connections)).
+So 65 logins with different certificates can share one CRL download: one sends
+the request and 64 wait. EAP-TEAP uses the block, and the places, of `eap.tls`
+when `eap.teap_tls` is absent.
+
+A check that finds no place is refused and the certificate rejected, **also with
+`fail_open`**; otherwise peers could fill the places to skip the check. An EAP
+peer gets a TLS alert in an Access-Challenge, then the NAS gets Access-Reject
+with EAP-Failure. A RadSec handshake fails, and the NAS or the link has to
+connect again. The server logs `revocation check refused: too many are waiting
+for a CRL server or OCSP responder`. The field `limit` names the limit, and
+`peer` the kind of certificate (`EAP or RadSec client`, or `home server`). The
+line is sampled for each limit and does not name the certificate.
+
+**Risks that remain.** The limits only reject logins. They never admit one.
+
+- **A copied certificate can lock out its owner.** The check runs before the
+  peer proves that it has the private key, so a copy of the certificate is
+  enough to take its 8 places, even if it is revoked. The owner is then rejected
+  while the CRL server or OCSP responder is slow and the answer is not cached.
+  Some OCSP responders do not return the nonce. Their answers are never cached,
+  so there the owner can be locked out for as long as the copy is used.
+- **Several copied certificates can block others.** Nine fill all places for one
+  CRL. The 32 places for requests need 32 certificates with one request each, or
+  at least 4 if each has several requests open. Other logins, or NAS handshakes
+  for `radsec.revocation`, that need such a place are then rejected.
+- **Devices that share one certificate share its 8 places.** The same holds for
+  NASes with one certificate. Give each device its own certificate.
+- **Very large bursts.** If more than 65 logins need the same uncached CRL at
+  once, for example after a restart, the rest are rejected even when the CRL
+  server is healthy. With OCSP this happens when more than 32 different
+  certificates need an answer at once, because each needs a request of its own.
+- **Hanging DNS.** A DNS lookup that hangs cannot be cancelled. Its thread can
+  stay after `fetch_timeout_secs`, when its place is already free.
+- **`max_concurrent_connections` too low.** At 96 or less (192 or less with a
+  separate `eap.teap_tls.revocation`), waiting logins can use up a NAS's whole
+  allowance (see [max_concurrent_connections](#max_concurrent_connections)).
 
 Static CRLs (`crl.static_files` with `crl.fetch: false`, `mode: "crl_only"`)
 avoid all of this, but are read only at startup.

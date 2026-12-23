@@ -20,7 +20,8 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
-- ⚠️ RADIUS authorization policy: a reject rule is skipped if the NAS leaves out the attribute it names, only the first of a repeated attribute is read, `default_profile` is ignored when `policy_sets` is empty, and a reply value that cannot be encoded is dropped
+- ⚠️ RADIUS authorization policy (fails safe since the unreleased change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
+- ⚠️ Reply-Message is sent beside EAP-Message (RFC 3579 §2.6.5), and the Access-Reject of a failed EAP login has no EAP-Failure if the first EAP-Message has only one octet
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener and does not verify the home server's Message-Authenticator on a proxied response
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
@@ -76,16 +77,20 @@ Follow-ups:
       session
     - ~~The EAP session maps stay locked while the certificate verifier runs, so
       a slow CRL or OCSP responder delays other conversations of the method~~ —
-      **done** *(unreleased)*: only the waiting conversation, handshake or link
-      is delayed, and at most 32 requests wait per verifier; further checks are
-      rejected. Open:
+      **done** *(unreleased)*: only conversations, handshakes and links that
+      need the answer are delayed, and the number of waiting checks is limited
+      per verifier; further checks are rejected. Open:
       - Concurrent requests on one RadSec connection. They run one after
         another, so a waiting login delays the later requests, CoA and
         Status-Server probes of that connection. Needs an in-flight limit and
         rules for back-pressure and for closing the connection (RFC 6613 §2.6.1)
-      - Shared downloads of the same CRL, and a limit on waiting requests per
-        certificate, so that neither a burst of logins nor one copied
-        certificate can use up the 32
+      - ~~Shared downloads of the same CRL, and a limit on waiting requests per
+        certificate~~ — **done** *(unreleased)*: checks that need the same CRL
+        or OCSP answer share one request; 32 requests and 64 waiting checks per
+        verifier, 8 per certificate. Bursts above 65 logins for one uncached
+        CRL, or of OCSP requests for more than 32 different certificates, are
+        still refused in part, and several copied certificates can still fill
+        the places
       - CRL and OCSP material fetched ahead of the handshake, so that no
         handshake waits
     - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
@@ -323,14 +328,26 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   that the request lacks counts against the caller, and statements that can
   never do what they say are refused at load. The RADIUS authorization policy
   refuses unknown attributes and invalid `in_cidr` ranges
-- [ ] RADIUS authorization policy: decide a reject rule on a missing attribute
-  against the caller, also inside `not` and `any`, and read every instance of
-  a repeated attribute. Changes RADIUS decisions, so it needs interop tests
-- [ ] RADIUS authorization policy: apply `default_profile` when `policy_sets` is
-  empty
-- [ ] RADIUS authorization policy: refuse at load a reply value that cannot be
-  encoded (for example `Session-Timeout` = `1h`), which is now dropped from
-  the Access-Accept
+- [x] RADIUS authorization policy: accept a user only if the reply is the same
+  whatever a missing, contradictory or malformed attribute was, and read every
+  instance of a repeated attribute (unreleased; interop scenario 36). The new
+  condition `present` tests whether an attribute is there
+- [x] RADIUS authorization policy: apply `default_profile` when `policy_sets` is
+  empty (unreleased; interop scenario 36g)
+- [x] RADIUS authorization policy: refuse at load a reply value that cannot be
+  encoded, for example `Session-Timeout` = `1h` (unreleased)
+- [ ] RADIUS authorization policy: refuse at load conditions that can never match
+  a well-formed value (a number that has a name, an IPv6 address that is not in
+  its short form, `in_cidr` on an attribute that is no address), and complete
+  the NAS-Port-Type names
+- [ ] RADIUS authorization policy: decide on the identity that the directory
+  matched instead of the User-Name as typed
+- [ ] `PUT /api/v1/policy` and `POST /api/v1/policy/dry-run`: refuse unknown keys
+  as the file loader does
+- [ ] Leave Reply-Message out of every reply that carries EAP-Message (RFC 3579
+  §2.6.5)
+- [ ] Read the EAP identifier of the Access-Reject for a failed login from the
+  joined EAP-Messages (RFC 3579 §3.1), as the policy reject does
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -463,7 +480,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
 #### Certificate Revocation for EAP-TLS & RadSec (v0.12.0)
 
-- ✅ CRL (static files + Distribution Points) and OCSP (RFC 8954 nonce) checking of EAP-TLS supplicant and RadSec NAS certificates via the `revocation` block, fail-closed by default; `revocation` cargo feature built into the release binary and images
+- ✅ CRL (static files + Distribution Points) and OCSP (RFC 9654 nonce) checking of EAP-TLS supplicant and RadSec NAS certificates via the `revocation` block, fail-closed by default; `revocation` cargo feature built into the release binary and images
 - ✅ EAP-Failure attached to every EAP Access-Reject (RFC 3579 §2.6.3)
 - ✅ Interop harness (FreeRADIUS 3.2 + eapol_test, 24 assertions including a revoked supplicant) running in CI
 - ✅ RustCrypto / rand major migration with no wire-format or key-derivation change; `ui/bff` under `cargo audit` gating

@@ -1,0 +1,8 @@
+{
+  "_comment": "Authorization policy of scenario 36g: no policy sets, only a default profile, which refuses every user. Its Reply-Message tells this reject from a failed authentication.",
+  "policy_sets": [],
+  "authz_profiles": [
+    { "id": "deny", "name": "Deny", "effect": "reject", "attributes": [], "reply_message": "refused by the default profile" }
+  ],
+  "default_profile": "deny"
+}

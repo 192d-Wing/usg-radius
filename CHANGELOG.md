@@ -209,7 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A CRL — static file or Distribution Point alike — is now used only if its
   issuer Name equals the issuing CA's subject, the CA's keyUsage (when present)
   asserts cRLSign, `TBSCertList.signature` equals `signatureAlgorithm`, and the
-  signature verifies with the CA's public key. An unsigned, wrongly signed or
+  signature verifies with the CA's public key. cRLSign is tested on the issuer
+  certificate of each check, also when the CRL was already verified for another
+  one. If a peer sends a CA certificate without cRLSign, no CRL is usable for
+  that check and `on_error` applies, so with `fail_open` a revoked certificate
+  can be accepted. An unsigned, wrongly signed or
   tampered CRL is unusable and the `on_error` policy applies (rejected under the
   default `fail_closed`); it is never read as "not revoked". Delta CRLs, CRLs
   with an Issuing Distribution Point and CRLs with unrecognized critical
@@ -692,15 +696,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   login (CWE-400).** With `revocation` configured, one certificate check that waited
   for the network held up every EAP-TLS and EAP-TEAP conversation, and those
   waiting could occupy all async workers, so the server stopped answering.
-  Now only the EAP conversation, RadSec handshake or home-server link that
-  needs the answer waits. A server that sent its answer a few bytes at a time could hold
+  Now only the EAP conversations, RadSec handshakes and home-server links that
+  need the answer wait. A server that sent its answer a few bytes at a time could hold
   a check almost without limit; the fetch timeout now covers the whole
-  request. See *Changed* for the new limit and for the timeout keys. Known
+  request. See *Changed* for the new limits and for the timeout keys. Known
   limit: requests on one RadSec connection still run one after another, so a
   slow check delays the later ones on that connection.
+- **The RADIUS authorization policy no longer accepts a user when it cannot tell
+  whether a rule applies (CWE-636, NIST SP 800-53 AC-3, SI-17; breaking).** If a
+  request lacked the attribute of a reject rule, repeated it, or carried it
+  malformed, the rule could be skipped and a later rule accepted the user, or
+  the user got another VLAN than intended. A user is now accepted only if the
+  reply is the same whatever the unclear value was. This affects `POLICY_FILE`
+  and `PUT /api/v1/policy`. See *Changed* for the upgrade steps.
+- **A `default_profile` that rejects is no longer ignored (CWE-636; breaking).**
+  With an empty `policy_sets` the policy was not applied, so every authenticated
+  user was accepted.
+- **An Access-Accept is no longer sent without a restriction that could not be
+  encoded (CWE-636; breaking).** A profile with `Session-Timeout` = `1h` was
+  loaded, and the user was accepted without a timeout. Such a policy is now
+  refused at load.
 
 ### Added
 
+- **Logins that need the same CRL share one download.** When several checks
+  need the same CRL, or an OCSP answer about the same certificate, at the same
+  time, one sends the request and the others wait for it. After a restart, up to
+  65 logins at once can use one CRL download. Each login is still judged by its
+  own certificate. If the request fails, it fails for all that waited, and
+  `on_error` decides for each; the next login tries again. A wait ends at the
+  latest `fetch_timeout_secs` plus 5 seconds after the request started. If the
+  request has not ended by then, those that waited are rejected, also with
+  `on_error: "fail_open"`.
+- **Policy condition `present`.** `{ "type": "present", "attribute":
+  "NAS-Port-Type" }` is true if the request carries the attribute, whatever its
+  value. Use it for a NAS that does not send an attribute. The UI's policy editor
+  offers it as "is present".
+- **The policy dry-run shows what could not be decided.** The answer of
+  `POST /api/v1/policy/dry-run` has a list `undecided` with the policy set, the
+  rule, the attributes and the cause (`missing`, `repeated` or `malformed`) if a
+  user is rejected and a condition was unclear. A request attribute may be a list
+  of strings, for one that is sent more than once. The UI's simulator supports
+  both. The log line and the audit record of the reject name the same, without
+  values.
 - **`eap.tls_session_resumption`** (default `true`): whether supplicants may
   resume a TLS session when they reauthenticate with EAP-TLS or EAP-TEAP,
   after the re-check described under *Security*. `false` gives a full
@@ -1136,6 +1174,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks of one certificate overlapped, a slow "good" could overwrite the
   "revoked" that arrived first, and the certificate was accepted until the
   cache entry expired.
+- **A reject by the authorization policy always ends the EAP conversation.** If a
+  NAS put only one octet in the first EAP-Message attribute, the Access-Reject had
+  no EAP-Failure (RFC 3579 §2.6.3, §3.1), so the supplicant waited for a timeout.
+  The Access-Reject of a failed authentication still has this problem.
 
 ### Changed
 
@@ -1165,16 +1207,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A CRL that needs longer is not used: with `on_error: "fail_closed"` the
   certificates that depend on it are rejected, and with `"fail_open"` they are
   accepted, revoked ones included.
-- **At most 32 CRL and OCSP requests wait at once per verifier.** `eap.tls`,
-  `eap.teap_tls`, the RadSec listener and each RadSec home server have one
-  verifier each. While 32 wait, a further check that needs the network is
-  refused in every mode, also with `on_error: "fail_open"`, and a
-  sampled warning `revocation check refused` is logged. Static CRLs and cached
-  answers are not affected.
-- **Library API: revocation.** `RevocationError` has the new variant
-  `CheckLimitReached`, so exhaustive matches need updating. The new trait
-  `NetworkGate`, set with `RevocationCheckingVerifier::with_network_gate`, lets
-  a server decide where and whether the network requests run.
+- **The number of certificate checks that wait for the network is limited.**
+  `eap.tls`, `eap.teap_tls`, the RadSec listener and each RadSec home server
+  have one verifier each. Per verifier, 32 checks can send a CRL or OCSP request
+  and 64 more can wait for the request of another check. One certificate has at
+  most 8 of these places. The numbers are fixed. A check that finds no place is
+  refused in every mode, also with `on_error: "fail_open"`, and a sampled
+  warning `revocation check refused` is logged; its field `limit` is `requests`,
+  `waiting` or `certificate`. Static CRLs and cached answers are not affected.
+  **Before upgrading**, if you use `crl.fetch` (on by default) or OCSP:
+  - Over UDP, keep `max_concurrent_connections` above 96. If `eap.teap_tls` has
+    its own `revocation` block, raise it above 192; the default is 100.
+  - Check whether devices or NASes share one certificate. Only 8 of them can
+    wait at the same time. Give each its own certificate.
+  - If more than 65 logins can need the same CRL at once, or more than 32
+    different certificates an OCSP answer, use static CRLs. The rest of such a
+    burst is rejected.
+
+  Known limit: somebody with a copy of a client certificate can use up its 8
+  places, and its owner is then rejected while the CRL server or OCSP responder
+  is slow and the answer is not cached. Answers of an OCSP responder that does
+  not return the nonce are never cached. Nobody is admitted this way.
+- **Library API: revocation.** `RevocationError` has the new variants
+  `CheckLimitReached`, `SharedRequestFailed` and `SharedRequestAbandoned`, so
+  exhaustive matches need updating. The new trait `NetworkGate`, set with
+  `RevocationCheckingVerifier::with_network_gate`, lets a server limit and place
+  the checks that use the network: `admit` gives or refuses a place for a
+  `NetworkPurpose` (`Request` or `Wait`), and `block` runs the blocking work.
 - **Unknown configuration keys are refused (breaking).** A misspelled key used
   to be ignored, so the restriction it was meant to set was silently missing: a
   misspelled `condition` on an `Allow` in the access policy granted access
@@ -1341,9 +1400,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with such a `POLICY_FILE`, `--validate` exits 1, and `PUT /api/v1/policy`
   answers 400. The error for an attribute lists the supported ones, which
   `/api/v1/dictionary` also returns, now with `NAS-IPv6-Address`.
-  `POST /api/v1/policy/dry-run` does not check this.
+  `POST /api/v1/policy/dry-run` answers 400 too.
   **Before upgrading**, run `--validate` with `POLICY_FILE` set as for the
   server.
+- **A user is rejected if the authorization policy cannot be decided and the
+  result depends on it (breaking; can lock users out).** A condition cannot be
+  decided if its attribute is missing, repeated with different results, or
+  malformed (a wrong length, no value, text that is not UTF-8 or has a control
+  character such as a NUL). `not_equals` on a missing attribute used to be true
+  and is now undecided too. A reject rule that cannot be decided counts as met.
+  An accept rule is skipped, and the user is rejected if the policy then ends in
+  a different reply. A NAS that sends each attribute the policy tests once and
+  well formed is not affected. The usual cases that are:
+  - a policy that gives, for example, wireless users one VLAN and all others
+    another, with a NAS that does not send `NAS-Port-Type`;
+  - rules on both `NAS-IP-Address` and `NAS-IPv6-Address`, because a NAS often
+    sends only one of them (a request with only `NAS-IPv6-Address` and no
+    `NAS-Identifier` is discarded, as before);
+  - any condition on `Filter-Id`, which does not belong in an Access-Request
+    (RFC 2865 §5.44);
+  - `contains` with an empty value or `matches_regex` with `.*`, used to test
+    whether an attribute is there. Use `present`;
+  - a NAS that ends text attributes with a NUL.
+
+  **Before upgrading:**
+  1. Run `usg-radius --validate <config>` with the new binary and `POLICY_FILE`
+     set as for the server. It finds invalid policies, but not the users who will
+     be rejected.
+  2. List the attributes in the policy's conditions. For each kind of NAS, find
+     out which of them it sends, for example from a packet capture.
+  3. Start the new version on a test machine that is not reachable from the
+     network, because its management API is open without a `mgmt` block. An older
+     server's dry-run does not show the new behaviour. For each kind of NAS, send
+     the policy and a sample request with exactly the attributes that the NAS
+     sends. The management port is `listen_port` + 3000 unless `MGMT_PORT` is set:
+
+     ```sh
+     curl -s http://localhost:4812/api/v1/policy/dry-run \
+       -H 'Content-Type: application/json' -d @sample.json
+     ```
+
+     `sample.json` is `{ "policy": <the policy file>, "request": { "attributes":
+     { "NAS-IP-Address": "192.0.2.10" } } }`. The UI's **Simulate** does the same.
+     Write the values as the policy sees them: `Wireless-802.11`, not `19`.
+  4. If the answer has `undecided`, it names the rule and the attribute. Make the
+     NAS send the attribute, or, if it is normal that it does not, add `present`.
+     Then repeat step 3.
+
+  Example: rule 1 gives wireless users VLAN 20, the last rule gives all others
+  VLAN 10. The condition of rule 1 before:
+
+  ```json
+  {
+    "type": "attr",
+    "attribute": "NAS-Port-Type",
+    "operator": "contains",
+    "value": "wireless"
+  }
+  ```
+
+  After, so that a NAS without `NAS-Port-Type` gets VLAN 10 as before:
+
+  ```json
+  {
+    "type": "all",
+    "conditions": [
+      { "type": "present", "attribute": "NAS-Port-Type" },
+      {
+        "type": "attr",
+        "attribute": "NAS-Port-Type",
+        "operator": "contains",
+        "value": "wireless"
+      }
+    ]
+  }
+  ```
+
+  `present` in front of a reject rule switches that rule off for every request
+  without the attribute, so add it only where that is what you want.
+  Upgrade the server before you install a policy with `present`: 0.13.0 and
+  older do not start with it. After the upgrade, look for `could not be decided`
+  in the log or the audit trail.
+- **`default_profile` applies without policy sets (breaking).** **Before
+  upgrading**, check whether your policy has an empty `policy_sets` and a
+  `default_profile`. If that profile rejects, every user is rejected after the
+  upgrade; if it accepts, its attributes are now sent. Remove `default_profile`
+  to keep the old behaviour. A policy with profiles but without both is not
+  applied; the server now logs a warning at startup and after a `PUT`, and
+  `--validate` prints it.
+- **Reply values that cannot be encoded are refused (breaking).** The server does
+  not start with such a `POLICY_FILE`, `--validate` exits 1, and
+  `PUT /api/v1/policy` answers 400. The error names the profile and the
+  attribute. Every profile is checked, also an unused one and one that rejects.
+  Timeouts are whole numbers from 0 to 4294967295, `Tunnel-Type` and
+  `Tunnel-Medium-Type` from 0 to 16777215; `Termination-Action` is `Default`,
+  `RADIUS-Request`, `0` or `1`; text has 1 to 253 octets,
+  `Tunnel-Private-Group-ID` 1 to 252. **Before upgrading**, run `--validate` as
+  above and correct each value. It reports the first problem, so repeat it until
+  it passes.
+- **`POST /api/v1/policy/dry-run` answers 400 to a policy that `PUT` refuses
+  (breaking for scripts).** It also reports the decision that the server takes:
+  for a policy that is not applied it says accept instead of reject, and a reject
+  lists no returned attributes.
+- **`POST /api/v1/coa` answers 400 to a change that cannot be encoded.** An empty
+  text was sent empty, and a tunnel number above 16777215 was truncated.
+- **Library API: authorization policy (breaking for library users).**
+  `Condition` has the new variant `Present`, and `Condition::matches` is removed;
+  use `PolicyConfig::evaluate`. The fields of `RequestContext` are private: fill it
+  with `RequestContext::add` (`RequestContext::new` is removed). It no longer
+  implements `Serialize`. `Decision` has
+  the new field `undecided`, with the new types `Undecided`, `UndecidedAttribute`
+  and `Cause`. `policy_enforce::reply_attribute` returns a `Result`, and
+  `policy_enforce::enforce` evaluates a policy and encodes the reply.
+  `PolicyConfig::is_applied` and `PolicyConfig::warning` are new.
 - **Management access policy library API (breaking for library users).**
   `AccessPolicy::validate` and `reload_access_policy` take the new type
   `ContextSources`, which `MgmtConfig::context_sources` returns.
@@ -1931,6 +2100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run only by hand, so usage reports that failed on every real database went
   unnoticed. The job fails unless exactly that many tests pass.
   `tests/postgres-live.sh` runs the same tests locally.
+- Interop scenarios 36a–36g (`nas` suite; 578 checks in all): the authorization
+  policy with Called-Station-Id sent, missing and repeated, over EAP-TLS and PAP;
+  `present` for a NAS that does not send it; and a default profile without policy
+  sets. Unit tests compare the policy engine with an independent reference for all
+  small policies.
 - Interop scenarios 35a–35e (`nas` suite; 527 checks in all): `eapol_test`
   reauthenticates. It resumes its EAP-TLS session with usg-radius over TLS 1.3
   and 1.2, with matching keys, and gets a full handshake with
