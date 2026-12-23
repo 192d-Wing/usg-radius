@@ -285,10 +285,9 @@ See [Server Configuration](../configuration/server.md#rate-limits-and-connection
 
 ```json
 {
-  "auth_handler": {
-    "type": "ldap",
+  "ldap": {
     "max_connections": 10,  // ⚡ Concurrent LDAP queries
-    "acquire_timeout_secs": 10
+    "acquire_timeout": 10
   }
 }
 ```
@@ -540,9 +539,9 @@ ldapsearch -H ldaps://ldap.example.com -D bind_dn -w password -b base_dn "(uid=t
 1. **Increase timeouts**:
    ```json
    {
-     "auth_handler": {
-       "connection_timeout_ms": 5000,
-       "acquire_timeout_secs": 10
+     "ldap": {
+       "timeout": 5,
+       "acquire_timeout": 10
      }
    }
    ```

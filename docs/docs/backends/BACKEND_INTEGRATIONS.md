@@ -420,7 +420,7 @@ Consider if you need to migrate or can keep LDAP. If migrating:
 ```json
 {
   "auth_backend": "ldap",
-  "ldap": { "...": "..." }
+  "ldap": { "_comment": "see LDAP Integration" }
 }
 ```
 

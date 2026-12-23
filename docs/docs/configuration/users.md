@@ -61,14 +61,16 @@ The user's password in plaintext.
 
 ### attributes
 
-Additional RADIUS attributes to include in Access-Accept responses.
+Reserved for RADIUS attributes. **The server does not send them and they do not
+restrict the user.**
 
 - **Type**: Object (key-value pairs)
 - **Required**: No
 - **Default**: `{}`
 
-!!! info "Future Feature"
-    Attribute configuration is planned for a future release. Currently, this field must be an empty object.
+The server accepts any entry, also one with an unknown attribute name, without a
+warning. The only place the entries appear is `GET /api/v1/users` in the
+management API. Leave the field empty or out.
 
 ## User Examples
 

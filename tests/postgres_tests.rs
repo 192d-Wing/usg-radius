@@ -5,6 +5,7 @@
 //! `PGTEST_PORT`, `PGTEST_USER`, `PGTEST_PASSWORD`, `PGTEST_DB` and (for TLS)
 //! `PGTEST_CA`; without `PGTEST_CA` they use the `allow_cleartext` lab path.
 
+use radius_server::strict_json::{self, StrictJsonError};
 use radius_server::{PgConnectionConfig, PostgresAuthHandler, PostgresConfig, PostgresError};
 
 /// Runtime-built password so no credential literal appears in source.
@@ -169,8 +170,14 @@ fn sslmode_in_connection_is_refused() {
         r#""ca_path": "/etc/radius/pg-ca.pem""#,
         r#""ca_path": "/etc/radius/pg-ca.pem", "sslmode": "disable""#,
     );
-    let err = serde_json::from_str::<PostgresConfig>(&json).unwrap_err();
-    assert!(err.to_string().contains("unknown field"), "{err}");
+    match strict_json::from_str::<PostgresConfig>(&json) {
+        Err(e @ StrictJsonError::UnknownKeys(_)) => {
+            let shown = format!("{e} {e:?}");
+            assert!(shown.contains("unknown keys: connection.sslmode "));
+            assert!(!shown.contains(&test_password()), "quotes the password");
+        }
+        _ => panic!("sslmode was not refused as an unknown key"),
+    }
 }
 
 #[test]

@@ -42,21 +42,16 @@ fn load_policy() -> (
                 error!("POLICY_FILE {path} could not be read: {e}");
                 process::exit(1);
             }
-            Ok(s) => match serde_json::from_str::<radius_server::PolicyConfig>(&s) {
-                // Validate on load with the SAME rules the PUT API enforces, so a
-                // structurally-invalid file can't be loaded and then enforced.
-                Ok(p) => match p.validate() {
-                    Ok(()) => {
-                        info!("Loaded authorization policy from {path}");
-                        p
-                    }
-                    Err(e) => {
-                        error!("POLICY_FILE {path} is invalid: {e}");
-                        process::exit(1);
-                    }
-                },
+            // Validated on load, so a structurally-invalid file can't be loaded
+            // and then enforced. The rules are those of the PUT API, plus one:
+            // an unknown key is refused here, while the API ignores it.
+            Ok(s) => match radius_server::PolicyConfig::from_json(&s) {
+                Ok(p) => {
+                    info!("Loaded authorization policy from {path}");
+                    p
+                }
                 Err(e) => {
-                    error!("POLICY_FILE {path} is not valid JSON: {e}");
+                    error!("POLICY_FILE {path} is invalid: {e}");
                     process::exit(1);
                 }
             },
@@ -64,6 +59,51 @@ fn load_policy() -> (
         None => radius_server::PolicyConfig::default(),
     };
     (Arc::new(std::sync::RwLock::new(loaded)), policy_file)
+}
+
+/// `--validate`: check the two policy files with the functions startup uses.
+/// Returns whether both are usable as far as could be seen. A file that is not
+/// readable here may be readable on the server (like the certificates, which
+/// `--validate` does not open either), so that is a warning.
+fn check_policy_files(config: &Config) -> bool {
+    let mut ok = true;
+    let mut check =
+        |what: &str, path: &str, missing: &str, parse: &dyn Fn(&str) -> Result<(), String>| {
+            let problem = match std::fs::read_to_string(path) {
+                Ok(text) => parse(&text).err(),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(e.to_string()),
+                Err(e) => {
+                    let missing = if e.kind() == std::io::ErrorKind::NotFound {
+                        missing
+                    } else {
+                        ""
+                    };
+                    eprintln!("⚠️  WARNING: {what} {path} was not checked: {e}{missing}");
+                    None
+                }
+            };
+            if let Some(e) = problem {
+                eprintln!("❌ Configuration validation failed!");
+                eprintln!("   Error: {what} {path} is invalid: {e}");
+                ok = false;
+            }
+        };
+    if let Some(mgmt) = &config.mgmt
+        && let Some(path) = &mgmt.access_policy_file
+    {
+        check("mgmt.access_policy_file", path, "", &|text| {
+            radius_server::AccessPolicy::from_json(text, mgmt.identity_available()).map(|_| ())
+        });
+    }
+    if let Ok(path) = std::env::var("POLICY_FILE") {
+        check(
+            "POLICY_FILE",
+            &path,
+            "; the server would start with an empty policy",
+            &|text| radius_server::PolicyConfig::from_json(text).map(|_| ()),
+        );
+    }
+    ok
 }
 
 #[cfg(feature = "observability")]
@@ -170,20 +210,10 @@ fn load_access_policy(config: &Config) -> radius_server::MgmtSecurity {
             error!("mgmt.access_policy_file {path} could not be read: {e}");
             process::exit(1);
         });
-        let parsed: AccessPolicy = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            error!("mgmt.access_policy_file {path} is not valid JSON: {e}");
-            process::exit(1);
-        });
-        if let Err(e) = parsed.validate() {
-            error!("mgmt.access_policy_file {path} is invalid: {e}");
-            process::exit(1);
-        }
-        if !mgmt.identity_available()
-            && let Err(e) = parsed.validate_without_identity()
-        {
+        let parsed = AccessPolicy::from_json(&raw, mgmt.identity_available()).unwrap_or_else(|e| {
             error!("mgmt.access_policy_file {path} is refused: {e}");
             process::exit(1);
-        }
+        });
         info!("Loaded management access policy from {path}");
         // Held in a swappable cell so SIGHUP can reload it without a restart.
         Arc::new(std::sync::RwLock::new(Arc::new(parsed)))
@@ -289,15 +319,6 @@ fn on_off(eap_cfg: &radius_server::config::EapConfig) -> &'static str {
     }
 }
 
-/// The warning for a key of the `eap` block that has no effect. The name comes
-/// from the file, so it is escaped; the value is not shown.
-fn unknown_eap_key(key: &str) -> String {
-    format!(
-        "unknown key \"{}\" in the eap block is ignored",
-        radius_server::log_escape::LogEscaped(key)
-    )
-}
-
 /// Startup lines for the enabled EAP methods (paths and switches only).
 #[cfg(feature = "tls")]
 fn log_eap_methods(eap_cfg: &radius_server::config::EapConfig) {
@@ -372,9 +393,8 @@ async fn main() {
     }
 
     // Load or create configuration (without logging first)
-    let (config, unknown_eap_keys) = match Config::from_file_with_unknown_eap_keys(&cli.config_path)
-    {
-        Ok(loaded) => loaded,
+    let config = match Config::from_file(&cli.config_path) {
+        Ok(cfg) => cfg,
         Err(e) => {
             // Initialize basic logging to show config creation messages
             tracing_subscriber::registry()
@@ -427,6 +447,9 @@ async fn main() {
 
     // If validate-only mode, validate and exit
     if cli.validate {
+        if !check_policy_files(&config) {
+            process::exit(1);
+        }
         println!("✓ Configuration validated successfully!");
         println!();
         println!("Configuration summary:");
@@ -451,9 +474,6 @@ async fn main() {
         }
         if let Some(eap) = &config.eap {
             println!("  EAP TLS session resumption: {}", on_off(eap));
-        }
-        for key in &unknown_eap_keys {
-            println!("  WARNING: {}", unknown_eap_key(key));
         }
         println!();
 
@@ -489,9 +509,6 @@ async fn main() {
     info!("USG RADIUS Server v{}", env!("CARGO_PKG_VERSION"));
     info!("Based on RFC 2865 (RADIUS)");
     info!("Loaded configuration from: {}", cli.config_path);
-    for key in &unknown_eap_keys {
-        warn!("{}", unknown_eap_key(key));
-    }
     info!("");
 
     // The one credential backend `auth_backend` selects (users, LDAP or

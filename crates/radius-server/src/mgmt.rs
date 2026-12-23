@@ -89,16 +89,8 @@ pub fn reload_access_policy(
     identity_available: bool,
 ) -> Result<(), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let parsed: AccessPolicy =
-        serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
-    parsed
-        .validate()
-        .map_err(|e| format!("validate {path}: {e}"))?;
-    if !identity_available {
-        parsed
-            .validate_without_identity()
-            .map_err(|e| format!("refused {path}: {e}"))?;
-    }
+    let parsed = AccessPolicy::from_json(&raw, identity_available)
+        .map_err(|e| format!("refused {path}: {e}"))?;
     *cell
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(parsed);
@@ -861,7 +853,10 @@ pub async fn start_mgmt_server(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .validate_without_identity()
-            .map_err(|e| format!("management access policy refused: {e}"))?;
+            .map_err(|e| {
+                let e = crate::strict_json::policy_message(&e);
+                format!("management access policy refused: {e}")
+            })?;
     }
 
     if security.access_policy.is_none() {
@@ -1455,6 +1450,70 @@ mod tests {
         assert!(!can_put(), "a refused reload must keep the previous policy");
         reload_access_policy(&cell, &open_path, true).expect("identity available");
         assert!(can_put());
+    }
+
+    #[test]
+    fn reload_with_an_unknown_key_keeps_the_old_policy() {
+        let current = Arc::new(AccessPolicy::default());
+        let cell: SharedAccessPolicy = Arc::new(RwLock::new(Arc::clone(&current)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"{"statements":[{"effect":"Allow","action":["*"],"resource":["*"],"contition":[]}]}"#,
+        )
+        .unwrap();
+        let err = reload_access_policy(&cell, file.path().to_str().unwrap(), true).unwrap_err();
+        assert!(
+            err.contains("unknown keys: statements[0].contition"),
+            "{err}"
+        );
+        assert!(Arc::ptr_eq(&cell.read().unwrap(), &current), "swapped");
+    }
+
+    /// `PUT /api/v1/policy` with a condition field that its type does not
+    /// take: 422, and neither the live policy nor the file changes. The same
+    /// policy without the field is stored and loads as a `POLICY_FILE`.
+    #[tokio::test]
+    async fn policy_put_refuses_a_misplaced_condition_field() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mut state = mgmt_state_with_accounting(None);
+        state.policy_file = Some(Arc::from(path.to_str().unwrap()));
+        let app = create_mgmt_server(
+            state.config,
+            state.session_manager,
+            Arc::clone(&state.policy),
+            state.policy_file,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+        );
+        let put = |extra: &str| {
+            let body = format!(
+                r#"{{"policy_sets":[{{"id":"s","name":"s","rules":[],"condition":{{"type":"always"{extra}}}}}]}}"#
+            );
+            let request = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/policy")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let response = put(r#","value":"x""#).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(*state.policy.read().unwrap(), PolicyConfig::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+
+        let response = put("").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = PolicyConfig::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(*state.policy.read().unwrap(), stored);
+        assert_eq!(stored.policy_sets.len(), 1);
     }
 
     /// An embedder that skipped the check gets an error, not a listener.

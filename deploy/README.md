@@ -98,7 +98,10 @@ deploy/
      `docs/docs/deployment/DEPLOYMENT.md`.
 
    Check the result before applying, e.g.
-   `usg-radius --validate config.json` on the extracted JSON.
+   `usg-radius --validate config.json` on the extracted JSON. Use the binary of
+   the release you are about to deploy: a key it does not know is an error, and
+   the pod would exit at startup. A policy file whose path exists only in the
+   pod gives a warning that it `was not checked`; check it where it is readable.
 4. Deploy:
    ```bash
    kubectl apply -k deploy/overlays/k8s    # or deploy/overlays/k3s

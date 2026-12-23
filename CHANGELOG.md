@@ -669,6 +669,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resume a TLS session when they reauthenticate with EAP-TLS or EAP-TEAP,
   after the re-check described under *Security*. `false` gives a full
   handshake every time. Startup logs the value and `--validate` prints it.
+- **`config.schema.json` describes every configuration block.** `eap`, `ldap`,
+  `proxy`, `mgmt` and `radsec.revocation` were missing. It refuses unknown keys
+  as the server does, and a test compares it with the server's own structs.
 - **Accounting records the NAS and the event time (RFC 2866 §5.2, §5.13).**
   `nas_id` is the NAS-IP-Address (`ip:…`), NAS-IPv6-Address (`ipv6:…`) or
   NAS-Identifier (`id:…`, or `idhex:…` for other octets) of the request, and
@@ -1082,6 +1085,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `eduroam` rule in `examples/proxy_config.json` could never match.**
   Its regex `^.*@.*\.edu$` required an `@`, but rules are matched against
   the realm, which never contains one. It is now `^.*\.edu$`.
+- **`examples/proxy_config.json` set its listener with keys that do not
+  exist.** `host` and `port` were ignored, so the defaults applied. It now uses
+  `listen_address` and `listen_port`.
+- **`log_level` in `examples/configs/docker.json` is `info`.** It was
+  `${LOG_LEVEL:-info}`, but `log_level` does not expand variables.
 
 ### Changed
 
@@ -1090,8 +1098,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a failed login, and always for EAP-TEAP over TLS 1.2. With `revocation` set,
   a resumption costs a revocation check, which can be a network request. The
   server sends one TLS 1.3 ticket instead of two.
-- **Unknown keys in the `eap` block log a warning** at startup and in
-  `--validate`. They are still ignored.
+- **Unknown configuration keys are refused (breaking).** A misspelled key used
+  to be ignored, so the restriction it was meant to set was silently missing: a
+  misspelled `condition` on an `Allow` in the access policy granted access
+  without a condition. The server now exits at startup if the configuration,
+  `POLICY_FILE` or `mgmt.access_policy_file` has a key it does not know, and a
+  `SIGHUP` reload of such an access policy is refused and keeps the current
+  one. The error gives the path of each key, such as `clients[0].secrett`,
+  and never the value. `accounting_database` and the PostgreSQL `connection`
+  blocks refuse unknown keys in the same way, by name.
+  **Before upgrading**, run `usg-radius --validate <config>` with the new
+  binary, with `POLICY_FILE` set as for the server; an older binary does not
+  report these keys. It lists up to 20 keys per file at once and counts the
+  rest. Correct or remove each one. To keep a note in a file, start its key
+  with `_`. `$schema` is allowed at the root of a file.
+- **`--validate` checks the two policy files.** Invalid content in
+  `mgmt.access_policy_file` or `POLICY_FILE` exits 1, as at startup. A file
+  that cannot be read gives a warning only, because it may exist only on the
+  server.
+- **A policy condition with a field of another type is refused (breaking).**
+  For example, `value` on a condition of type `always` was ignored. The server
+  does not start with such a `POLICY_FILE`, and `PUT /api/v1/policy` and
+  `POST /api/v1/policy/dry-run` answer 422. Other unknown keys in these
+  request bodies are still ignored.
+- **Library API: strict loading.** `ConfigError` has the new variant
+  `UnknownKeys`, so exhaustive matches need updating. `Config::from_json`
+  loads a configuration from text as `Config::from_file` does, and the new
+  module `strict_json` parses any type and refuses unknown keys. Plain serde
+  deserialization ignores them, also for `PgConnectionConfig` and
+  `AccountingDatabaseConfig`.
 - **Library API.** Resumption needs an `EapTlsConfigTemplate`
   (`EapAuthHandler::configure_tls_with_template`, and the new
   `configure_teap_with_template`); a raw `ServerConfig` no longer resumes.

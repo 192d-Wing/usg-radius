@@ -10,6 +10,7 @@
 //! drive from the management API's dry-run endpoint. Wiring the engine into the live
 //! request path (enforcement) is a separate step.
 
+use crate::strict_json::policy_message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -90,8 +91,11 @@ impl Operator {
 }
 
 /// A condition tree evaluated against the request attributes.
+///
+/// Read through [`ConditionFields`], which refuses a field of another
+/// condition type instead of dropping it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "ConditionFields")]
 pub enum Condition {
     /// Logical AND (empty = true).
     All { conditions: Vec<Condition> },
@@ -107,6 +111,105 @@ pub enum Condition {
     },
     /// Always matches (handy for catch-all rules / default policy set).
     Always,
+}
+
+/// The `type` values of [`Condition`].
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConditionType {
+    All,
+    Any,
+    Not,
+    Attr,
+    Always,
+}
+
+impl ConditionType {
+    fn as_str(self) -> &'static str {
+        match self {
+            ConditionType::All => "all",
+            ConditionType::Any => "any",
+            ConditionType::Not => "not",
+            ConditionType::Attr => "attr",
+            ConditionType::Always => "always",
+        }
+    }
+}
+
+/// The JSON form of a [`Condition`]: `type` and the fields of every type.
+///
+/// serde buffers the content of an internally tagged enum, which hides
+/// unknown keys below it from [`crate::strict_json`], and it drops a field
+/// that belongs to another variant. This flat struct does neither.
+#[derive(Deserialize)]
+struct ConditionFields {
+    #[serde(rename = "type")]
+    kind: ConditionType,
+    #[serde(default, deserialize_with = "present")]
+    conditions: Option<Vec<Condition>>,
+    #[serde(default, deserialize_with = "present")]
+    condition: Option<Box<Condition>>,
+    #[serde(default, deserialize_with = "present")]
+    attribute: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    operator: Option<Operator>,
+    #[serde(default, deserialize_with = "present")]
+    value: Option<String>,
+}
+
+/// A field that is there, `null` included: `null` is then a type error, not
+/// an absent field.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<ConditionFields> for Condition {
+    type Error = String;
+
+    fn try_from(mut fields: ConditionFields) -> Result<Self, String> {
+        fn take<T>(field: &mut Option<T>, kind: &str, name: &str) -> Result<T, String> {
+            field
+                .take()
+                .ok_or_else(|| format!("a condition of type `{kind}` needs `{name}`"))
+        }
+
+        let kind = fields.kind.as_str();
+        let condition = match fields.kind {
+            ConditionType::All => Condition::All {
+                conditions: take(&mut fields.conditions, kind, "conditions")?,
+            },
+            ConditionType::Any => Condition::Any {
+                conditions: take(&mut fields.conditions, kind, "conditions")?,
+            },
+            ConditionType::Not => Condition::Not {
+                condition: take(&mut fields.condition, kind, "condition")?,
+            },
+            ConditionType::Attr => Condition::Attr {
+                attribute: take(&mut fields.attribute, kind, "attribute")?,
+                operator: take(&mut fields.operator, kind, "operator")?,
+                value: take(&mut fields.value, kind, "value")?,
+            },
+            ConditionType::Always => Condition::Always,
+        };
+        // Whatever is still set belongs to another type.
+        let left_over = [
+            ("conditions", fields.conditions.is_some()),
+            ("condition", fields.condition.is_some()),
+            ("attribute", fields.attribute.is_some()),
+            ("operator", fields.operator.is_some()),
+            ("value", fields.value.is_some()),
+        ];
+        match left_over.into_iter().find(|(_, set)| *set) {
+            Some((name, _)) => Err(format!(
+                "a condition of type `{kind}` does not take `{name}`"
+            )),
+            None => Ok(condition),
+        }
+    }
 }
 
 impl Condition {
@@ -243,6 +346,15 @@ pub struct Decision {
 impl PolicyConfig {
     fn profile(&self, id: &str) -> Option<&AuthzProfile> {
         self.authz_profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Parse and [`validate`](Self::validate) a policy file. Unknown keys are
+    /// refused; see [`crate::strict_json`]. The error text is escaped for a
+    /// log or a terminal.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let policy: Self = crate::strict_json::from_str(json).map_err(|e| e.policy_text())?;
+        policy.validate().map_err(|e| policy_message(&e))?;
+        Ok(policy)
     }
 
     /// Validate referential integrity: every rule (and the optional default) must
@@ -787,5 +899,177 @@ mod tests {
         let json = serde_json::to_string(&policy).unwrap();
         let back: PolicyConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(policy, back);
+    }
+
+    /// The five condition types in their exact JSON form.
+    fn condition_forms() -> [(&'static str, Condition, &'static str); 5] {
+        let leaf = || Condition::Attr {
+            attribute: "NAS-IP-Address".into(),
+            operator: Operator::InCidr,
+            value: "10.0.0.0/8".into(),
+        };
+        [
+            (
+                "all",
+                Condition::All {
+                    conditions: vec![leaf()],
+                },
+                r#"{"type":"all","conditions":[{"type":"attr","attribute":"NAS-IP-Address","operator":"in_cidr","value":"10.0.0.0/8"}]}"#,
+            ),
+            (
+                "any",
+                Condition::Any { conditions: vec![] },
+                r#"{"type":"any","conditions":[]}"#,
+            ),
+            (
+                "not",
+                Condition::Not {
+                    condition: Box::new(Condition::Always),
+                },
+                r#"{"type":"not","condition":{"type":"always"}}"#,
+            ),
+            (
+                "attr",
+                leaf(),
+                r#"{"type":"attr","attribute":"NAS-IP-Address","operator":"in_cidr","value":"10.0.0.0/8"}"#,
+            ),
+            ("always", Condition::Always, r#"{"type":"always"}"#),
+        ]
+    }
+
+    #[test]
+    fn condition_json_is_exact_in_both_directions() {
+        for (kind, condition, json) in condition_forms() {
+            assert_eq!(serde_json::to_string(&condition).unwrap(), json, "{kind}");
+            let back: Condition = serde_json::from_str(json).unwrap();
+            assert_eq!(back, condition, "{kind}");
+            // `type` may come last.
+            let mut object: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(json).unwrap();
+            object.remove("type");
+            let mut body = serde_json::to_string(&object).unwrap();
+            body.pop();
+            let comma = if object.is_empty() { "" } else { "," };
+            let last = format!(r#"{body}{comma}"type":"{kind}"}}"#);
+            let back: Condition = serde_json::from_str(&last).unwrap();
+            assert_eq!(back, condition, "{kind}, type last");
+        }
+    }
+
+    #[test]
+    fn condition_refuses_a_field_of_another_type() {
+        let samples = [
+            ("conditions", r#"[{"type":"always"}]"#),
+            ("condition", r#"{"type":"always"}"#),
+            ("attribute", r#""User-Name""#),
+            ("operator", r#""equals""#),
+            ("value", r#""x""#),
+        ];
+        for (kind, _, json) in condition_forms() {
+            let own: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(json).unwrap();
+            let body = json.strip_suffix('}').unwrap();
+            for (name, sample) in samples {
+                if own.contains_key(name) {
+                    continue;
+                }
+                let with = |v: &str| format!(r#"{body},"{name}":{v}}}"#);
+                let err = serde_json::from_str::<Condition>(&with(sample))
+                    .unwrap_err()
+                    .to_string();
+                let expected = format!("a condition of type `{kind}` does not take `{name}`");
+                assert!(err.contains(&expected), "{kind} + {name}: {err}");
+                assert!(
+                    serde_json::from_str::<Condition>(&with("null")).is_err(),
+                    "{kind} + {name}: null"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn condition_needs_every_field_of_its_type() {
+        for (kind, _, json) in condition_forms() {
+            let full: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(json).unwrap();
+            for name in full.keys() {
+                let mut partial = full.clone();
+                partial.remove(name);
+                let err = serde_json::from_value::<Condition>(partial.into())
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&format!("`{name}`")), "{kind} - {name}: {err}");
+            }
+        }
+        for bad in [
+            r#"{"type":"nope"}"#,
+            r#"{"type":"any","conditions":[],"type":"any"}"#,
+            r#"{"type":"any","conditions":null}"#,
+        ] {
+            assert!(serde_json::from_str::<Condition>(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn policy_with_condition(condition: &str) -> String {
+        format!(r#"{{"policy_sets":[{{"id":"s","name":"s","rules":[],"condition":{condition}}}]}}"#)
+    }
+
+    #[test]
+    fn from_json_names_unknown_keys_by_path() {
+        for (condition, path) in [
+            (
+                r#"{"type":"always","valu":1}"#,
+                "policy_sets[0].condition.valu",
+            ),
+            (
+                r#"{"type":"all","conditions":[{"type":"not","condition":{"type":"attr","attribut":"x","operator":"equals","value":"v"}}]}"#,
+                "policy_sets[0].condition.conditions[0].condition.attribut",
+            ),
+            (r#"{"typ":"always"}"#, "policy_sets[0].condition.typ"),
+        ] {
+            let err = PolicyConfig::from_json(&policy_with_condition(condition)).unwrap_err();
+            assert!(err.starts_with(&format!("unknown keys: {path} (")), "{err}");
+        }
+        // The set's default condition is `always`, so this typo would open it.
+        let err = PolicyConfig::from_json(
+            r#"{"policy_sets":[{"id":"s","name":"s","rules":[],"conditon":{"type":"always"}}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("policy_sets[0].conditon"), "{err}");
+    }
+
+    #[test]
+    fn from_json_reports_a_misplaced_field_with_its_position() {
+        let err =
+            PolicyConfig::from_json(&policy_with_condition(r#"{"type":"always","value":"x"}"#))
+                .unwrap_err();
+        assert!(
+            err.contains("a condition of type `always` does not take `value` at line 1 column "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn from_json_allows_comments_and_validates() {
+        assert!(
+            PolicyConfig::from_json(&policy_with_condition(
+                r#"{"_why":"catch-all","type":"always"}"#
+            ))
+            .is_ok()
+        );
+        let err =
+            PolicyConfig::from_json(&policy_with_condition(r#"{"type":"any","conditions":[]}"#))
+                .unwrap_err();
+        assert!(err.contains("at least one sub-condition"), "{err}");
+    }
+
+    #[test]
+    fn from_json_escapes_validation_errors() {
+        let err =
+            PolicyConfig::from_json(r#"{"default_profile":"x\n\u001b[2Jforged"}"#).unwrap_err();
+        assert_eq!(
+            err,
+            r"default_profile 'x\n\u{1b}[2Jforged' is not a defined profile"
+        );
     }
 }

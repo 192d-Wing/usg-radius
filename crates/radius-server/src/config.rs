@@ -1,6 +1,7 @@
+use crate::strict_json::{StrictJsonError, UnknownKeys};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -17,6 +18,9 @@ pub enum ConfigError {
     Parse(ParseErrorInfo),
     #[error("Invalid configuration: {0}")]
     Invalid(String),
+    /// Keys that no configuration block reads, by path; never a value.
+    #[error("Unknown configuration keys: {0}")]
+    UnknownKeys(UnknownKeys),
     #[error("Environment variable not found: {0}")]
     EnvVarNotFound(String),
 }
@@ -69,16 +73,31 @@ impl std::fmt::Display for ParseErrorInfo {
     }
 }
 
-impl From<serde_json::Error> for ConfigError {
-    fn from(e: serde_json::Error) -> Self {
+impl From<&serde_json::Error> for ParseErrorInfo {
+    fn from(e: &serde_json::Error) -> Self {
         // The serde_json message is dropped here on purpose (CRYPTO-009).
         // TODO(gap): the field path of a type error is not reported; that
         // needs serde_path_to_error as a direct dependency.
-        ConfigError::Parse(ParseErrorInfo {
+        ParseErrorInfo {
             category: e.classify(),
             line: e.line(),
             column: e.column(),
-        })
+        }
+    }
+}
+
+impl From<serde_json::Error> for ConfigError {
+    fn from(e: serde_json::Error) -> Self {
+        ConfigError::Parse(ParseErrorInfo::from(&e))
+    }
+}
+
+impl From<StrictJsonError> for ConfigError {
+    fn from(e: StrictJsonError) -> Self {
+        match e {
+            StrictJsonError::UnknownKeys(keys) => ConfigError::UnknownKeys(keys),
+            StrictJsonError::Json(e) => e.into(),
+        }
     }
 }
 
@@ -367,6 +386,10 @@ impl std::fmt::Display for AccountingPort {
 }
 
 /// Server configuration
+///
+/// Load it with [`Config::from_file`] or [`Config::from_json`]. Plain serde
+/// (`serde_json::from_str::<Config>`) ignores unknown keys, expands no
+/// `${VAR}` and validates nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Server listen address
@@ -771,39 +794,23 @@ pub struct EapConfig {
     pub tls_session_resumption: bool,
 }
 
-impl EapConfig {
-    /// The keys of the `eap` block in the configuration `json` that this
-    /// version does not know and so ignores.
-    fn unknown_keys(&self, json: &str) -> Vec<String> {
-        #[derive(Deserialize)]
-        struct Block {
-            eap: BTreeMap<String, serde::de::IgnoredAny>,
-        }
-        // Every field is serialized, so these are all the known keys.
-        let (Ok(block), Ok(serde_json::Value::Object(known))) = (
-            serde_json::from_str::<Block>(json),
-            serde_json::to_value(self),
-        ) else {
-            return Vec::new();
-        };
-        let keys = block.eap.into_keys();
-        keys.filter(|key| !known.contains_key(key)).collect()
-    }
-}
-
 /// Name `eap.tls_session_resumption` if it is why `json` was refused.
 /// [`ParseErrorInfo`] carries only a position.
+///
+/// Every other value is skipped in place, so no secret is copied.
 fn eap_resumption_type_error(json: &str) -> Option<ConfigError> {
     #[derive(Deserialize)]
-    struct Block {
-        eap: Switch,
+    struct Block<T> {
+        #[serde(rename = "eap")]
+        _eap: Switch<T>,
     }
     #[derive(Deserialize)]
-    struct Switch {
-        tls_session_resumption: serde_json::Value,
+    struct Switch<T> {
+        #[serde(rename = "tls_session_resumption")]
+        _value: T,
     }
-    let block: Block = serde_json::from_str(json).ok()?;
-    (!block.eap.tls_session_resumption.is_boolean()).then(|| {
+    let present = serde_json::from_str::<Block<serde::de::IgnoredAny>>(json).is_ok();
+    (present && serde_json::from_str::<Block<bool>>(json).is_err()).then(|| {
         ConfigError::Invalid("eap.tls_session_resumption must be true or false".to_string())
     })
 }
@@ -825,8 +832,16 @@ fn default_eap_max_sessions() -> usize {
 pub struct EapTlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// CA bundle (PEM) for supplicant certificates. Required with
+    /// `require_client_cert`; not used, and nothing is verified, without it.
     #[serde(default)]
     pub ca_path: Option<String>,
+    /// Require a supplicant certificate that chains to `ca_path` and names
+    /// the user. Default false: the server asks for no certificate, and
+    /// EAP-TLS accepts any supplicant under any User-Name, so EAP-TLS
+    /// deployments must set it to true. For the EAP-TEAP tunnel false is
+    /// usual: the tunnel then authenticates only the server, and the inner
+    /// Basic-Password-Auth authenticates the user.
     #[serde(default)]
     pub require_client_cert: bool,
     /// CRL/OCSP revocation checking of supplicant certificates. Requires
@@ -1156,7 +1171,22 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load configuration from a JSON file
+    /// Load configuration from a JSON file; see [`Config::from_json`].
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        // The file may hold literal secrets: read it into one wiped buffer,
+        // sized from the file length (and wiped if it is not UTF-8, too).
+        let mut contents = Zeroizing::new(String::new());
+        fs::File::open(path)?.read_to_string(&mut contents)?;
+        Self::from_json(&contents)
+    }
+
+    /// Load configuration from JSON text: parse, expand, validate.
+    ///
+    /// An unknown key is refused ([`ConfigError::UnknownKeys`]), so a
+    /// misspelled setting never falls back to its default (NIST SP 800-53
+    /// CM-6). A key that starts with `_` is a comment, and `$schema` is
+    /// allowed at the root. `json` may hold literal secrets: keep it in
+    /// [`Zeroizing`].
     ///
     /// Supports environment variable expansion using `${VAR_NAME}` syntax in
     /// every secret-bearing key: the top-level `secret`, `clients[].secret`,
@@ -1164,26 +1194,11 @@ impl Config {
     /// included), `ldap.bind_password`, `postgres.connection.password` and
     /// `accounting_database.connection.password`. Expansion runs before
     /// `validate()`, so an expanded `CHANGE_ME` value is still refused.
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        Self::from_file_with_unknown_eap_keys(path).map(|(config, _)| config)
-    }
-
-    /// [`Self::from_file`], and the names of the keys in the `eap` block that
-    /// this version ignores, for the caller to warn about. They are text from
-    /// the file: escape them before logging.
-    pub fn from_file_with_unknown_eap_keys<P: AsRef<Path>>(
-        path: P,
-    ) -> Result<(Self, Vec<String>), ConfigError> {
-        // The file may hold literal secrets: read it into one wiped buffer,
-        // sized from the file length (and wiped if it is not UTF-8, too).
-        let mut contents = Zeroizing::new(String::new());
-        fs::File::open(path)?.read_to_string(&mut contents)?;
-        let mut config: Config = serde_json::from_str(&contents)
-            .map_err(|e| eap_resumption_type_error(&contents).unwrap_or_else(|| e.into()))?;
-        let unknown_eap_keys = match &config.eap {
-            Some(eap) => eap.unknown_keys(&contents),
-            None => Vec::new(),
-        };
+    pub fn from_json(json: &str) -> Result<Self, ConfigError> {
+        let mut config: Config = crate::strict_json::from_str(json).map_err(|e| match e {
+            StrictJsonError::Json(e) => eap_resumption_type_error(json).unwrap_or_else(|| e.into()),
+            unknown => unknown.into(),
+        })?;
 
         // Expand environment variables in secrets
         config.secret = expand_env_vars(config.secret.expose())?.into();
@@ -1219,7 +1234,7 @@ impl Config {
         }
 
         config.validate()?;
-        Ok((config, unknown_eap_keys))
+        Ok(config)
     }
 
     /// Write this configuration to `path` only if no file exists there
@@ -3090,71 +3105,13 @@ mod tests {
             ("radsec_max_connections", 4096),
         ] {
             let prop = &schema["properties"][key];
-            assert_eq!(prop["type"], "integer", "{key}");
+            assert_eq!(
+                prop["type"],
+                serde_json::json!(["integer", "null"]),
+                "{key}"
+            );
             assert_eq!(prop["minimum"], 1, "{key}");
             assert_eq!(prop["default"], default, "{key}");
-        }
-    }
-
-    /// `config.schema.json` describes the PostgreSQL blocks with exactly the
-    /// serde field names, refuses the removed URL keys, and knows every
-    /// top-level key of the two examples that carry those blocks.
-    #[test]
-    fn schema_matches_postgres_serde_types() {
-        use crate::pg_transport::{AccountingDatabaseConfig, PgConnectionConfig};
-        use std::collections::BTreeSet;
-
-        let read = |rel: &str| -> serde_json::Value {
-            let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
-        };
-        let keys = |v: &serde_json::Value| -> BTreeSet<String> {
-            v.as_object().unwrap().keys().cloned().collect()
-        };
-        let schema = read("config.schema.json");
-        let props = &schema["properties"];
-
-        // Serialising a value lists every serde field (`url` is
-        // skip_serializing, so it is absent as it should be).
-        let conn = PgConnectionConfig::default();
-        let acct = AccountingDatabaseConfig {
-            connection: conn.clone(),
-            max_connections: 10,
-            acquire_timeout_secs: 30,
-            allow_privileged_role: false,
-        };
-        let pg = crate::postgres_auth::PostgresConfig::default();
-        let conn_schema = &schema["definitions"]["pgConnection"];
-        for (name, value, block) in [
-            (
-                "connection",
-                serde_json::to_value(&conn).unwrap(),
-                conn_schema,
-            ),
-            (
-                "accounting_database",
-                serde_json::to_value(&acct).unwrap(),
-                &props["accounting_database"],
-            ),
-            (
-                "postgres",
-                serde_json::to_value(&pg).unwrap(),
-                &props["postgres"],
-            ),
-        ] {
-            assert_eq!(keys(&block["properties"]), keys(&value), "{name}");
-        }
-        // deny_unknown_fields on both connection and accounting_database.
-        assert_eq!(conn_schema["additionalProperties"], false);
-        assert_eq!(props["accounting_database"]["additionalProperties"], false);
-        assert_eq!(props["postgres"]["not"]["required"][0], "url");
-        assert!(props.get("accounting_database_url").is_none());
-        assert_eq!(schema["additionalProperties"], false);
-
-        for example in ["config.example.json", "examples/configs/postgres.json"] {
-            for key in keys(&read(example)) {
-                assert!(props.get(&key).is_some(), "{example}: {key} not in schema");
-            }
         }
     }
 

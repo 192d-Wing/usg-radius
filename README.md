@@ -169,6 +169,8 @@ A complete JSON Schema is provided in [`config.schema.json`](config.schema.json)
 }
 ```
 
+The server refuses unknown keys, so a misspelled setting stops the start with an error that names it. Keys that start with `_` are comments. Check a file with `usg-radius --validate config.json`; see [Unknown keys and comments](docs/docs/configuration/server.md#unknown-keys-and-comments).
+
 ### Key Configuration Options
 
 **Server Settings:**

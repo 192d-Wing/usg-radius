@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
 
-    let config: Config = serde_json::from_str(&config_data)?;
+    let config: Config = radius_server::strict_json::from_str(&config_data)?;
 
     println!("✓ Configuration loaded");
     println!(

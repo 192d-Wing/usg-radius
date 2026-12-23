@@ -38,7 +38,7 @@
   ],
 
   "verbose": false,
-  "log_level": "${LOG_LEVEL:-info}",
+  "log_level": "info",
   "audit_log_path": "/var/log/radius/audit.log",
   "strict_rfc_compliance": true,
   "request_cache_ttl": 60,
