@@ -48,6 +48,9 @@ fn load_policy() -> (
             Ok(s) => match radius_server::PolicyConfig::from_json(&s) {
                 Ok(p) => {
                     info!("Loaded authorization policy from {path}");
+                    if let Some(warning) = p.warning() {
+                        warn!("POLICY_FILE {path}: {warning}");
+                    }
                     p
                 }
                 Err(e) => {
@@ -100,7 +103,13 @@ fn check_policy_files(config: &Config) -> bool {
             "POLICY_FILE",
             &path,
             "; the server would start with an empty policy",
-            &|text| radius_server::PolicyConfig::from_json(text).map(|_| ()),
+            &|text| {
+                let policy = radius_server::PolicyConfig::from_json(text)?;
+                if let Some(warning) = policy.warning() {
+                    eprintln!("⚠️  WARNING: POLICY_FILE {path}: {warning}");
+                }
+                Ok(())
+            },
         );
     }
     ok

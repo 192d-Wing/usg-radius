@@ -588,7 +588,7 @@ fn validate_checks_the_contents_of_the_policy_files() {
         ),
         (b"\xff\xfe", "mgmt.access_policy_file"),
     ];
-    let bad_policy: [(&[u8], &str); 5] = [
+    let bad_policy: [(&[u8], &str); 7] = [
         (
             br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"attr","attribute":"NAS-Identifer","operator":"equals","value":"x"}}]}"#,
             "unknown attribute 'NAS-Identifer'",
@@ -604,6 +604,14 @@ fn validate_checks_the_contents_of_the_policy_files() {
         (
             br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"always","value":"x"}}]}"#,
             "does not take `value`",
+        ),
+        (
+            br#"{"policy_sets":[{"id":"s","name":"s","rules":[],"condition":{"type":"present","attribute":"NAS-Port-Typ"}}]}"#,
+            "unknown attribute 'NAS-Port-Typ'",
+        ),
+        (
+            br#"{"authz_profiles":[{"id":"p","name":"p","effect":"accept","attributes":[{"name":"Session-Timeout","value":"1h"}]}]}"#,
+            "attribute 'Session-Timeout' = '1h' is not a whole number",
         ),
         (b"{", "POLICY_FILE"),
     ];
@@ -633,6 +641,53 @@ fn assert_refused(out: &Output, expected: &str) {
     assert!(stderr.contains(expected), "{expected}: not reported");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("validated successfully"), "{expected}");
+}
+
+const NOT_APPLIED: &str = "neither a policy set nor a default_profile, so it is not applied";
+const PROFILE_ONLY: &str = r#"{"authz_profiles":[{"id":"p","name":"p","effect":"reject"}]}"#;
+
+/// Profiles that nothing refers to: valid, but every user is accepted.
+#[test]
+fn validate_warns_about_a_policy_that_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    for (contents, warned) in [(PROFILE_ONLY, true), ("{}", false)] {
+        std::fs::write(&policy, contents).unwrap();
+        let out = validate_with(dir.path(), None, Some(&policy));
+        assert_eq!(out.status.code(), Some(0), "{contents}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.contains(NOT_APPLIED), warned, "{contents}");
+    }
+}
+
+/// The same warning in the log of a start, which ends at the taken port.
+#[test]
+fn start_warns_about_a_policy_that_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    std::fs::write(&policy, PROFILE_ONLY).unwrap();
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "secret": runtime_secret("not-applied"), "transport": "udp-insecure",
+            "listen_address": "127.0.0.1", "listen_port": taken.local_addr().unwrap().port(),
+            "accounting_port": "disabled",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .arg(&config)
+        .env("RUST_LOG", "info")
+        .env("POLICY_FILE", &policy)
+        .env("HEALTH_PORT", "0")
+        .env("METRICS_PORT", "0")
+        .env("MGMT_PORT", "0")
+        .output()
+        .expect("run usg-radius");
+    assert!(all_output(&out).contains(NOT_APPLIED));
 }
 
 /// A policy file that cannot be read here may exist on the server, so
@@ -835,6 +890,19 @@ fn policy_files_are_refused_alike_at_start_and_by_validate() {
             open,
             set(serde_json::json!({"condition": {"type": "always", "value": value}})),
             "a condition of type `always` does not take `value`",
+        ),
+        (
+            serde_json::json!({"statements": []}),
+            serde_json::json!({"authz_profiles": [{
+                "id": "p", "name": "p", "effect": "accept",
+                "attributes": [{"name": "Session-Timeout", "value": "1h"}],
+            }]}),
+            "attribute 'Session-Timeout' = '1h' is not a whole number",
+        ),
+        (
+            serde_json::json!({"statements": []}),
+            set(serde_json::json!({"condition": {"type": "present", "attribute": "NAS-Port-Typ"}})),
+            "unknown attribute 'NAS-Port-Typ'",
         ),
         (
             dead("*", "StringEquals", "identity:group", "x"),

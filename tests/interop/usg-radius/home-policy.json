@@ -1,0 +1,23 @@
+{
+  "_comment": "usg-radius as an EAP-TLS home server with an authorization policy (scenarios 36a-36e): compose.yaml mounts policy-station.json and names it in POLICY_FILE. The certificate and the CA are those of home.json; there is no TEAP and no revocation checking. An eap block refuses PAP, so the PAP checks use home-policy-pap.json.",
+  "listen_address": "0.0.0.0",
+  "listen_port": 1812,
+  "accounting_port": 1813,
+  "transport": "udp-insecure",
+  "secret": "unused-default-secret",
+  "clients": [
+    { "name": "nas (eapol_test)", "address": "10.77.0.40/32", "secret": "nas-usghome-secret-3" }
+  ],
+  "verbose": true,
+  "log_level": "debug",
+  "strict_rfc_compliance": true,
+  "eap": {
+    "enable_tls": true,
+    "tls": {
+      "cert_path": "/certs/usg-home-server.crt",
+      "key_path": "/certs/usg-home-server.key",
+      "ca_path": "/certs/ca.crt",
+      "require_client_cert": true
+    }
+  }
+}

@@ -11,6 +11,8 @@
 #     --[nas-usghome-secret-3]--> usg-home  10.77.0.30:1813  (Accounting-Request, Status-Server -> Accounting-Response)
 #     --[nas-usghome-secret-3]--> usg-home-badcrl 10.77.0.31  (EAP-TLS, static CRL signed by the wrong key)
 #     --[nas-usghome-secret-3]--> usg-home-teapcert 10.77.0.32  (EAP-TEAP, Phase 1 client certificate, anonymous outer identity)
+#     --[nas-usghome-secret-3]--> usg-home-policy 10.77.0.39  (EAP-TLS, authorization policy, scenarios 36a-36e)
+#     --[nas-usghome-secret-3]--> usg-home-policy-pap 10.77.0.41, usg-home-policy-default 10.77.0.42  (PAP, authorization policy, 36f and 36g)
 #
 #   pg-probe (pg_tls_probe) 10.77.0.52                                    (scenario 18, PostgreSQL TLS bridge)
 #     --[TLS 1.3, ML-KEM-1024, AES-256-GCM, SCRAM-SHA-256]--> postgres         10.77.0.50:5432  (pg.interop.test)
@@ -29,7 +31,7 @@
 #   usg-pg-acct-priv   10.77.0.37 --[must fail at startup: role in the owner role]--> postgres 10.77.0.50:5432
 #   usg-pg-acct-optout 10.77.0.38 --[same role, allow_privileged_role: starts with a warning]--> postgres
 #
-# Fixed host numbers (.10 .20 .30-.38 .40 .50-.54): the servers' client lists and the
+# Fixed host numbers (.10 .20 .30-.42 .50-.54): the servers' client lists and the
 # proxy's home-server entry are plain IPs, which keeps the configs free of DNS
 # and of compose internals. The 10.77.0 prefix is the default only: run.sh
 # gives every run its own project name, /24 (INTEROP_NET), test PKI
@@ -131,6 +133,57 @@ services:
     depends_on:
       - usg-proxy
 
+  # Scenarios 36a-36e: EAP-TLS with an authorization policy (POLICY_FILE).
+  # Same image and server certificate as usg-home; runs as nobody.
+  usg-home-policy:
+    image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
+    command: ["/etc/radius/home-policy.json"]
+    user: "65534:65534"
+    networks:
+      radius:
+        ipv4_address: ${INTEROP_NET:-10.77.0}.39
+    volumes:
+      - ${INTEROP_CONF:-.}/usg-radius/home-policy.json:/etc/radius/home-policy.json:ro
+      - ${INTEROP_CONF:-.}/usg-radius/policy-station.json:/etc/radius/policy.json:ro
+      - ${INTEROP_CERTS:-./certs}:/certs:ro
+    environment:
+      POLICY_FILE: /etc/radius/policy.json
+    depends_on:
+      - usg-proxy
+
+  # Scenario 36f: the same policy for PAP, which a server with an eap block
+  # refuses.
+  usg-home-policy-pap:
+    image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
+    command: ["/etc/radius/home-policy-pap.json"]
+    user: "65534:65534"
+    networks:
+      radius:
+        ipv4_address: ${INTEROP_NET:-10.77.0}.41
+    volumes:
+      - ${INTEROP_CONF:-.}/usg-radius/home-policy-pap.json:/etc/radius/home-policy-pap.json:ro
+      - ${INTEROP_CONF:-.}/usg-radius/policy-station.json:/etc/radius/policy.json:ro
+    environment: &policy-pap-env
+      POLICY_FILE: /etc/radius/policy.json
+      POLICY_USER_PASSWORD: ${POLICY_USER_PASSWORD:-}
+    depends_on:
+      - usg-proxy
+
+  # Scenario 36g: PAP with a policy that is only a default profile.
+  usg-home-policy-default:
+    image: usg-radius-interop/usg-radius:${INTEROP_PROJECT:-latest}
+    command: ["/etc/radius/home-policy-pap.json"]
+    user: "65534:65534"
+    networks:
+      radius:
+        ipv4_address: ${INTEROP_NET:-10.77.0}.42
+    volumes:
+      - ${INTEROP_CONF:-.}/usg-radius/home-policy-pap.json:/etc/radius/home-policy-pap.json:ro
+      - ${INTEROP_CONF:-.}/usg-radius/policy-default.json:/etc/radius/policy.json:ro
+    environment: *policy-pap-env
+    depends_on:
+      - usg-proxy
+
   nas:
     build: ./eapol_test
     image: usg-radius-interop/eapol_test:${INTEROP_PROJECT:-latest}
@@ -145,6 +198,11 @@ services:
       USG_HOME: ${INTEROP_NET:-10.77.0}.30
       USG_HOME_BADCRL: ${INTEROP_NET:-10.77.0}.31
       USG_HOME_TEAPCERT: ${INTEROP_NET:-10.77.0}.32
+      # Authorization policy scenarios (36): the PAP user's per-run password.
+      USG_HOME_POLICY: ${INTEROP_NET:-10.77.0}.39
+      USG_HOME_POLICY_PAP: ${INTEROP_NET:-10.77.0}.41
+      USG_HOME_POLICY_DEFAULT: ${INTEROP_NET:-10.77.0}.42
+      POLICY_USER_PASSWORD: ${POLICY_USER_PASSWORD:-}
       # Backend scenarios (backend-tests.sh): the users' per-run passwords.
       USG_HOME_LDAP: ${INTEROP_NET:-10.77.0}.33
       USG_HOME_PG: ${INTEROP_NET:-10.77.0}.34
@@ -157,6 +215,9 @@ services:
       - usg-home
       - usg-home-badcrl
       - usg-home-teapcert
+      - usg-home-policy
+      - usg-home-policy-pap
+      - usg-home-policy-default
 
   # Scenario 18: PostgreSQL 18 with the CNSA TLS profile radius-server's
   # PostgreSQL TLS bridge requires (postgres/entrypoint.sh: TLS 1.3 only,
