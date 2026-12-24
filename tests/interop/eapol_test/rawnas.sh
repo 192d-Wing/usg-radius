@@ -1,6 +1,6 @@
 #!/bin/bash
 # Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
-# (scenario 15), proxy-tests.sh (scenarios 32 to 34) and backend-tests.sh
+# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39) and backend-tests.sh
 # (scenarios 29 and 30). radclient and
 # eapol_test never resend a request that was answered and cannot put
 # arbitrary octets in a string attribute, so these build, sign and send the

@@ -39,7 +39,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **Client Authorization**: IP/CIDR-based client validation
 - **Request Deduplication**: Replay attack prevention with caching
 - **Rate Limiting**: Per-client and global token-bucket rate limiting on UDP and RadSec, bounded source tracking (fails closed), in-flight request caps (UDP) and connection caps with handshake, idle and write timeouts (RadSec)
-- **Message-Authenticator**: HMAC-MD5 integrity protection (RFC 2869), required on EAP requests (RFC 3579, Blast-RADIUS mitigation)
+- **Message-Authenticator**: HMAC-MD5 integrity protection (RFC 2869), required on EAP requests and on replies from UDP home servers, sent on every Access reply (RFC 3579, Blast-RADIUS mitigation)
 - **Management API Auth**: Mutual TLS plus IAM-style attribute-based access policy for `/api/v1/*`
 - **Audit Logging**: JSON audit trail for compliance and forensics (file or stdout)
 - **Structured Logging**: Configurable log levels with tracing framework

@@ -216,13 +216,13 @@ else
 fi
 
 # The proxy's own RFC 5997 probes against real home servers: proxy.json enables
-# health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS and to
-# usg-home every 5 s, and to FreeRADIUS again inside the RadSec connection (the
+# health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
+# usg-home and to usg-home-policy-pap (usg-home-pap in proxy.json) every 5 s, and to FreeRADIUS again inside the RadSec connection (the
 # RFC 5997 probe is the application-layer watchdog of that TCP/TLS link). The only observable is the
 # proxy's debug line, which the nas container cannot see, so it is scraped from
 # the proxy's log here. Polled for up to 20 s in case the last probe interval
 # has not elapsed yet.
-echo "== checking the proxy's Status-Server probes were answered by all three home servers"
+echo "== checking the proxy's Status-Server probes were answered by all four home servers"
 probe_answered() { # <home server name>: the proxy logged a verified reply from it
     # Captured first, then grepped: with pipefail a grep -q that exits early would
     # SIGPIPE the compose/ssh pipeline and turn a match into a failure.
@@ -230,7 +230,7 @@ probe_answered() { # <home server name>: the proxy logged a verified reply from 
     log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
     grep -q "Status-Server check successful.*server=$1" <<<"$log"
 }
-for home in freeradius freeradius-radsec usg-home; do
+for home in freeradius freeradius-radsec usg-home usg-home-pap; do
     i=0
     until probe_answered "$home"; do
         i=$((i + 1))
@@ -530,8 +530,8 @@ host_check "usg-home-policy denied one login because Called-Station-Id was repea
     denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id repeated)"
 host_check "usg-home-policy's undecided lines carry no Called-Station-Id value" \
     undecided_hides_values "$policy_log"
-host_check "usg-home-policy-pap authenticated two logins and its policy denied one (scenario 36f)" \
-    authenticated_and_denied "$policy_pap_log" 2 1
+host_check "usg-home-policy-pap authenticated three logins and its policy denied one (scenarios 36f and 39)" \
+    authenticated_and_denied "$policy_pap_log" 3 1
 host_check "usg-home-policy-pap denied it because Called-Station-Id was missing (scenario 36f)" \
     denied_undecided_once "$policy_pap_log" "$RULE_BLOCKED (Called-Station-Id missing)"
 host_check "usg-home-policy-default authenticated one login and its policy denied it (scenario 36g)" \

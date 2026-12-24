@@ -4,12 +4,15 @@ use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_p
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
 use crate::proxy::identifiers::IdentifierLease;
+use crate::server::{
+    MessageAuthenticatorCheck, add_message_authenticator, check_message_authenticator,
+};
 use radius_proto::attributes::{Attribute, AttributeType, VendorSpecific};
 use radius_proto::auth::{
     calculate_response_authenticator, rekey_user_password, verify_response_authenticator,
 };
 use radius_proto::mppe::{MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY, generate_salts};
-use radius_proto::{MppeKeys, Packet, TunnelPassword, calculate_message_authenticator};
+use radius_proto::{Code, MppeKeys, Packet, TunnelPassword};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -246,7 +249,9 @@ impl ProxyHandler {
     /// 1. Extract our Proxy-State attribute (last one added)
     /// 2. Look up original request in cache
     /// 3. Check that the Identifier is the forwarded request's, then validate
-    ///    the Response Authenticator (with home server secret)
+    ///    the Response Authenticator and the Message-Authenticator (with home
+    ///    server secret). A reply that fails is dropped and the request stays
+    ///    pending
     /// 4. Remove our Proxy-State attribute and restore the NAS's Identifier
     /// 5. Re-encrypt MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4) and
     ///    Tunnel-Password (RFC 2868 §3.5) from the home server secret to the
@@ -273,7 +278,7 @@ impl ProxyHandler {
     /// link's home server by `Arc` identity instead of by source address,
     /// because the TLS peer — not an IP:port — is what authenticated it.
     /// `generation` is the link connection the frame was read on
-    /// (`LinkResponse::generation`): a Response Authenticator failure closes
+    /// (`LinkResponse::generation`): a reply that fails authentication closes
     /// that connection and not a successor (RFC 6613 §2.6.4).
     pub async fn handle_link_response(
         &self,
@@ -354,43 +359,44 @@ impl ProxyHandler {
             return Err(ProxyError::CorrelationFailed);
         }
 
-        // RFC 2865 §3 / RFC 5080 §2.2.2: authenticate the reply under the
-        // home server's secret and the NAS's Request Authenticator *before*
-        // the entry is consumed, so a datagram with a guessed Proxy-State and
-        // a garbage Response Authenticator (the UDP origin's address is
-        // spoofable) cannot evict a live entry. `rewrite_response_for_nas`
-        // checks it again on the removed entry; the check is cheap.
-        if !verify_response_authenticator(
-            &response,
-            &entry.original_request.authenticator,
-            entry.home_server.secret(),
-        ) {
+        // Authenticate the reply and rewrite it for the NAS *before* the entry
+        // is consumed (RFC 2865 §3, RFC 3579 §3.2, RFC 5080 §2.2.2): a forged
+        // datagram with a known Proxy-State (the UDP origin's address is
+        // spoofable) is dropped as if it had never arrived, and the genuine
+        // reply or the retry manager still answers the NAS.
+        let identifier = response.identifier;
+        let response = rewrite_response_for_nas(response, &entry).inspect_err(|e| {
             warn!(
                 home_server = %entry.home_server.name,
                 origin = %origin,
-                identifier = response.identifier,
-                "Response authenticator from home server is invalid; dropping response"
+                identifier,
+                error = %e,
+                "Response from home server not accepted; dropping it"
             );
-            // RFC 6613 §2.6.4: on a TCP connection a failed Response
-            // Authenticator MUST close the connection — the one the frame was
-            // read on; if the link has moved on since, the reset is dropped.
-            // The entry stays; the retry manager resends it on the next
-            // connection.
+            // RFC 6613 §2.6.4: "silently discard" means "silently discard and
+            // close the connection" on TCP, and a failed Response
+            // Authenticator or Message-Authenticator MUST close it — the
+            // connection the frame was read on; if the link has moved on
+            // since, the reset is dropped. The entry stays; the retry manager
+            // resends it on the next connection.
             #[cfg(feature = "tls")]
-            if let ResponseOrigin::Link {
-                home_server,
-                generation,
-            } = &origin
+            if e.closes_connection()
+                && let ResponseOrigin::Link {
+                    home_server,
+                    generation,
+                } = &origin
                 && let Some(link) = home_server.link()
             {
                 link.reset(
                     *generation,
-                    "response failed the Response Authenticator check (RFC 6613 §2.6.4)",
+                    "response failed authentication (RFC 6613 §2.6.4)",
                 );
             }
-            return Err(ProxyError::InvalidResponseAuthenticator);
-        }
+        })?;
+        let response_data = response.encode()?;
 
+        // `None`: another copy of this reply, or the retry manager's
+        // Access-Reject, answered the NAS in the meantime.
         let entry = self
             .cache
             .remove(&proxy_state)
@@ -402,10 +408,7 @@ impl ProxyHandler {
         // Record statistics
         entry.home_server.stats().record_response();
 
-        let response = rewrite_response_for_nas(response, &entry)?;
-
         // Forward response to original NAS, from the address it sent to.
-        let response_data = response.encode()?;
         self.nas_socket()
             .send_to(&response_data, entry.original_source)
             .await?;
@@ -492,8 +495,10 @@ impl std::fmt::Display for ResponseOrigin {
 ///    which is also why the Request Authenticator must not change.
 /// 3. Recompute Message-Authenticator (RFC 3579 §3.2) under the home server
 ///    secret, zeroing it first and hashing with Authenticator = Request
-///    Authenticator. One is added when absent but the request carries
-///    EAP-Message, as RFC 3579 requires of every hop.
+///    Authenticator. An Access-Request without one gets one, as its first
+///    attribute: RFC 3579 requires it with EAP-Message, and on any other
+///    Access-Request it stops Blast-RADIUS (CVE-2024-3596) and lets the home
+///    server see that this client supports the attribute.
 pub(crate) fn rewrite_request_for_home_server(
     mut request: Packet,
     proxy_state: ProxyStateKey,
@@ -540,11 +545,11 @@ pub(crate) fn rewrite_request_for_home_server(
 /// 16 octets (`entry.original_request.authenticator`) serve both sides and only
 /// the secret changes.
 ///
-/// 1. Verify the Identifier and the Response Authenticator with the home
-///    server secret — before touching anything, since the authenticator covers
-///    the packet as received.
+/// 1. [`authenticate_home_response`] with the home server secret — before
+///    touching anything, since the authenticators cover the packet as received.
 /// 2. Restore the NAS's Identifier, which both authenticators computed below
-///    cover, and remove the Proxy-State we appended.
+///    cover, and remove the Proxy-State we appended and the home server's
+///    Message-Authenticator, which has done its work.
 /// 3. MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4.2) are encrypted with
 ///    `MD5(secret || Request-Authenticator || Salt)`, so they are opaque to the
 ///    NAS unless re-encrypted: decrypt under the home server secret, re-encrypt
@@ -554,8 +559,9 @@ pub(crate) fn rewrite_request_for_home_server(
 ///    octet in front: each one is decrypted under the home server secret and
 ///    re-encrypted under the client secret with a fresh salt, keeping its Tag
 ///    and position. Passwords that do not decrypt are dropped.
-/// 5. Recompute Message-Authenticator (RFC 3579 §3.2) under the client secret
-///    if present — or add one when the response carries EAP-Message.
+/// 5. Message-Authenticator (RFC 3579 §3.2) under the client secret, as the
+///    first attribute wherever the home server had it (see
+///    [`add_message_authenticator`]).
 /// 6. Recompute the Response Authenticator under the client secret.
 pub(crate) fn rewrite_response_for_nas(
     mut response: Packet,
@@ -564,26 +570,15 @@ pub(crate) fn rewrite_response_for_nas(
     let request_authenticator = &entry.original_request.authenticator;
 
     // 1. Authenticate the home server's reply.
-    if response.identifier != entry.original_request.identifier
-        || !verify_response_authenticator(
-            &response,
-            request_authenticator,
-            entry.home_server.secret(),
-        )
-    {
-        warn!(
-            home_server = %entry.home_server.name,
-            identifier = response.identifier,
-            "Response authenticator from home server is invalid; dropping response"
-        );
-        return Err(ProxyError::InvalidResponseAuthenticator);
-    }
+    authenticate_home_response(&response, entry)?;
 
-    // 2. The NAS's Identifier back, our Proxy-State out.
+    // 2. The NAS's Identifier back, our Proxy-State and the verified
+    // Message-Authenticator out.
     response.identifier = entry.nas_identifier;
     let proxy_state = entry.proxy_state;
     response.attributes.retain(|attr| {
         !(attr.attr_type == AttributeType::ProxyState as u8 && attr.value == proxy_state)
+            && attr.attr_type != AttributeType::MessageAuthenticator as u8
     });
 
     // 3. Re-key MS-MPPE attributes from the home server secret to the client secret.
@@ -600,6 +595,77 @@ pub(crate) fn rewrite_response_for_nas(
         calculate_response_authenticator(&response, request_authenticator, &entry.client_secret);
 
     Ok(response)
+}
+
+/// Check that `response`, as received, is the home server's answer to the
+/// forwarded request, under the home server's secret and the Request
+/// Authenticator of that request:
+///
+/// 1. Identifier and Response Authenticator (RFC 2865 §3).
+/// 2. A Message-Authenticator that does not verify, is not 16 octets long or
+///    occurs more than once fails (RFC 3579 §3.2 MUST, RFC 2869 §5.14).
+/// 3. An Access-Request is answered by an Access-Accept, Access-Reject or
+///    Access-Challenge (RFC 2865 §4.2 to §4.4); any other code is dropped, so
+///    it cannot be a way around rule 4.
+/// 4. A missing Message-Authenticator fails:
+///    - beside EAP-Message (RFC 3579 §3.1);
+///    - over UDP, if the *request* had EAP-Message: a man in the middle can
+///      replace that request by one without EAP and forge a reply without
+///      EAP-Message, so the reply alone does not show an EAP login;
+///    - on every reply, if the home server is required to send it
+///      ([`HomeServer::requires_message_authenticator`]).
+///
+///    The Response Authenticator alone is a plain MD5 digest that a man in the
+///    middle can make fit a forged reply (Blast-RADIUS, CVE-2024-3596).
+///
+/// Rules 2 to 4 are for replies to an Access-Request only. RFC 3579 §3.3
+/// excludes the attribute from Accounting-Requests, and no RFC asks for it in
+/// the Accounting-Response, which has no outcome to forge.
+fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> ProxyResult<()> {
+    let request = &entry.original_request;
+    let secret = entry.home_server.secret();
+
+    if response.identifier != request.identifier
+        || !verify_response_authenticator(response, &request.authenticator, secret)
+    {
+        return Err(ProxyError::InvalidResponseAuthenticator);
+    }
+
+    if request.code != Code::AccessRequest {
+        return Ok(());
+    }
+    let check = check_message_authenticator(response, &request.authenticator, secret)?;
+    if matches!(check, MessageAuthenticatorCheck::Invalid) {
+        return Err(ProxyError::InvalidMessageAuthenticator);
+    }
+    if !matches!(
+        response.code,
+        Code::AccessAccept | Code::AccessReject | Code::AccessChallenge
+    ) {
+        return Err(ProxyError::UnexpectedResponseCode(response.code.as_u8()));
+    }
+
+    match check {
+        MessageAuthenticatorCheck::Valid => Ok(()),
+        MessageAuthenticatorCheck::Invalid => Err(ProxyError::InvalidMessageAuthenticator),
+        MessageAuthenticatorCheck::Absent => {
+            let has_eap = |packet: &Packet| {
+                packet
+                    .find_attribute(AttributeType::EapMessage as u8)
+                    .is_some()
+            };
+            let forgeable_eap_login =
+                entry.home_server.transport() == HomeServerTransport::Udp && has_eap(request);
+            if has_eap(response)
+                || forgeable_eap_login
+                || entry.home_server.requires_message_authenticator()
+            {
+                Err(ProxyError::MissingMessageAuthenticator)
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Decrypt the RFC 2548 MS-MPPE keys under the home server pair and re-encrypt
@@ -773,52 +839,23 @@ fn fresh_salts(count: usize, in_use: &[[u8; 2]]) -> Vec<[u8; 2]> {
 
 /// Recompute Message-Authenticator (RFC 3579 §3.2) over the rewritten packet
 /// with the secret of the hop it is going to and the NAS's Request
-/// Authenticator. One is added when absent but the packet carries EAP-Message,
-/// as RFC 3579 requires.
+/// Authenticator. An Access-* packet without one gets one, in front of the
+/// other attributes. Other codes are left without (RFC 3579 §3.3 excludes it
+/// from Accounting-Requests).
 fn recompute_message_authenticator(
-    response: &mut Packet,
+    packet: &mut Packet,
     request_authenticator: &[u8; 16],
     secret: &[u8],
 ) -> ProxyResult<()> {
-    let has_ma = response
-        .attributes
-        .iter()
-        .any(|a| a.attr_type == AttributeType::MessageAuthenticator as u8);
-    let has_eap = response
-        .attributes
-        .iter()
-        .any(|a| a.attr_type == AttributeType::EapMessage as u8);
-    if !has_ma && !has_eap {
-        return Ok(());
-    }
-    if !has_ma {
-        response.add_attribute(Attribute::new(
-            AttributeType::MessageAuthenticator as u8,
-            vec![0u8; 16],
-        )?);
-    }
-
-    // HMAC input: the packet with Authenticator = Request Authenticator and the
-    // Message-Authenticator value zeroed.
-    for ma in response
-        .attributes
-        .iter_mut()
-        .filter(|a| a.attr_type == AttributeType::MessageAuthenticator as u8)
-    {
-        ma.value = vec![0u8; 16];
-    }
-    let original_auth = response.authenticator;
-    response.authenticator = *request_authenticator;
-    let packet_bytes = response.encode()?;
-    response.authenticator = original_auth;
-
-    let mac = calculate_message_authenticator(&packet_bytes, secret);
-    if let Some(ma) = response
-        .attributes
-        .iter_mut()
-        .find(|a| a.attr_type == AttributeType::MessageAuthenticator as u8)
-    {
-        ma.value = mac.to_vec();
+    let is_access = matches!(
+        packet.code,
+        Code::AccessRequest | Code::AccessAccept | Code::AccessReject | Code::AccessChallenge
+    );
+    let has_ma = packet
+        .find_attribute(AttributeType::MessageAuthenticator as u8)
+        .is_some();
+    if is_access || has_ma {
+        add_message_authenticator(packet, request_authenticator, secret)?;
     }
     Ok(())
 }
@@ -828,8 +865,8 @@ mod tests {
     use super::*;
     use crate::proxy::home_server::HomeServerConfig;
     use crate::proxy::identifiers::test_lease;
-    use radius_proto::Code;
     use radius_proto::auth::{decrypt_user_password, encrypt_user_password};
+    use radius_proto::calculate_message_authenticator;
     use radius_proto::mppe::encrypt_key;
     use std::time::Duration;
 
@@ -874,14 +911,21 @@ mod tests {
         }
     }
 
-    /// Finalize a home server reply: zero Message-Authenticator (the proxy does
-    /// not verify it), echo our Proxy-State, sign with the home server secret.
+    /// Finalize a home server reply: echo our Proxy-State, then compute both
+    /// authenticators under the home server secret.
     fn finalize_home_response(mut response: Packet) -> Packet {
         response.add_attribute(
             Attribute::new(AttributeType::ProxyState as u8, PROXY_STATE.to_vec()).unwrap(),
         );
-        response.authenticator =
-            calculate_response_authenticator(&response, &REQUEST_AUTH, HOME_SECRET);
+        recompute_message_authenticator(&mut response, &REQUEST_AUTH, HOME_SECRET).unwrap();
+        sign_as_is(response, HOME_SECRET)
+    }
+
+    /// Only the Response Authenticator, over whatever `response` holds. With a
+    /// bad or missing Message-Authenticator this is what a Blast-RADIUS
+    /// forgery looks like to the proxy: the MD5 digest verifies.
+    fn sign_as_is(mut response: Packet, secret: &[u8]) -> Packet {
+        response.authenticator = calculate_response_authenticator(&response, &REQUEST_AUTH, secret);
         response
     }
 
@@ -1010,16 +1054,12 @@ mod tests {
             &REQUEST_AUTH,
             CLIENT_SECRET
         ));
-        assert_eq!(relayed.attributes.len(), 1);
         assert_eq!(
-            relayed.attributes[0].attr_type,
-            AttributeType::SessionTimeout as u8
-        );
-        // No EAP-Message, so no Message-Authenticator is invented.
-        assert!(
-            relayed
-                .find_attribute(AttributeType::MessageAuthenticator as u8)
-                .is_none()
+            attribute_types(&relayed),
+            [
+                AttributeType::MessageAuthenticator as u8,
+                AttributeType::SessionTimeout as u8
+            ]
         );
     }
 
@@ -1229,6 +1269,7 @@ mod tests {
         assert_eq!(
             relayed_types,
             vec![
+                AttributeType::MessageAuthenticator as u8,
                 64,
                 AttributeType::TunnelPassword as u8,
                 AttributeType::SessionTimeout as u8
@@ -1493,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_request_without_password_or_authenticator_only_sets_identifier_and_proxy_state() {
+    fn rewrite_request_adds_a_message_authenticator_in_front_when_the_nas_sent_none() {
         // CHAP: CHAP-Password is MD5(ident || password || challenge) and involves
         // no shared secret, so the proxy must forward it (and the challenge it is
         // bound to) untouched.
@@ -1523,7 +1564,18 @@ mod tests {
         expected.add_attribute(
             Attribute::new(AttributeType::ProxyState as u8, PROXY_STATE.to_vec()).unwrap(),
         );
-        assert_eq!(forwarded.encode().unwrap(), expected.encode().unwrap());
+        assert_eq!(
+            forwarded.attributes[0].attr_type,
+            AttributeType::MessageAuthenticator as u8
+        );
+        assert!(message_authenticator_valid(
+            &forwarded,
+            &REQUEST_AUTH,
+            HOME_SECRET
+        ));
+        let mut rest = forwarded;
+        rest.attributes.remove(0);
+        assert_eq!(rest.encode().unwrap(), expected.encode().unwrap());
     }
 
     #[test]
@@ -1551,9 +1603,18 @@ mod tests {
     /// User-Password that is not UTF-8 and ends in a zero octet.
     #[test]
     fn both_legs_match_the_known_answer_vector() {
-        let mut lines = include_str!("../../testdata/proxy-hop.txt")
-            .lines()
-            .filter(|l| !l.starts_with('#'));
+        check_known_answer_vector(include_str!("../../testdata/proxy-hop.txt"), true);
+    }
+
+    /// The same when neither the NAS nor the home server sends a
+    /// Message-Authenticator: the proxy adds one on both legs.
+    #[test]
+    fn both_legs_match_the_known_answer_vector_without_message_authenticators() {
+        check_known_answer_vector(include_str!("../../testdata/proxy-hop-unsigned.txt"), false);
+    }
+
+    fn check_known_answer_vector(vector: &str, require_message_authenticator: bool) {
+        let mut lines = vector.lines().filter(|l| !l.starts_with('#'));
         let mut text = || lines.next().expect("vector line").as_bytes().to_vec();
         let (client_secret, home_secret) = (text(), text());
         let mut octets = || hex::decode(text()).unwrap();
@@ -1578,10 +1639,13 @@ mod tests {
             nas_identifier,
             identifier: test_lease(identifier),
             home_server: Arc::new(
-                HomeServer::new(HomeServerConfig::udp(
-                    "127.0.0.1:11812",
-                    String::from_utf8(home_secret).unwrap(),
-                ))
+                HomeServer::new(HomeServerConfig {
+                    require_message_authenticator: Some(require_message_authenticator),
+                    ..HomeServerConfig::udp(
+                        "127.0.0.1:11812",
+                        String::from_utf8(home_secret).unwrap(),
+                    )
+                })
                 .unwrap(),
             ),
             proxy_state,
@@ -1615,6 +1679,7 @@ mod tests {
     fn answer(request: &Packet, code: Code, secret: &[u8]) -> Packet {
         let mut reply = Packet::new(code, request.identifier, [0u8; 16]);
         reply.add_attribute(request.attributes.last().unwrap().clone());
+        recompute_message_authenticator(&mut reply, &request.authenticator, secret).unwrap();
         reply.authenticator =
             calculate_response_authenticator(&reply, &request.authenticator, secret);
         reply
@@ -2069,6 +2134,320 @@ mod tests {
         );
     }
 
+    // ---- Message-Authenticator of the home server's reply (RFC 3579 §3.2) ---
+
+    fn attribute(attr_type: AttributeType, value: &[u8]) -> Attribute {
+        Attribute::new(attr_type as u8, value.to_vec()).unwrap()
+    }
+
+    /// A reply with a valid Response Authenticator and no Message-Authenticator.
+    fn unsigned_reply(code: Code, eap: bool) -> Packet {
+        let mut reply = Packet::new(code, UPSTREAM_IDENTIFIER, [0u8; 16]);
+        if eap {
+            reply.add_attribute(attribute(AttributeType::EapMessage, &[3, 1, 0, 4]));
+        }
+        reply.add_attribute(attribute(AttributeType::ProxyState, &PROXY_STATE));
+        sign_as_is(reply, HOME_SECRET)
+    }
+
+    /// `unsigned_reply` with these Message-Authenticator values in front.
+    fn reply_with(code: Code, eap: bool, values: &[&[u8]]) -> Packet {
+        let mut reply = unsigned_reply(code, eap);
+        for value in values {
+            reply
+                .attributes
+                .insert(0, attribute(AttributeType::MessageAuthenticator, value));
+        }
+        sign_as_is(reply, HOME_SECRET)
+    }
+
+    /// The Message-Authenticator the reply above should have under `secret`.
+    fn reply_mac(code: Code, eap: bool, secret: &[u8]) -> Vec<u8> {
+        let mut reply = unsigned_reply(code, eap);
+        recompute_message_authenticator(&mut reply, &REQUEST_AUTH, secret).unwrap();
+        reply.attributes[0].value.clone()
+    }
+
+    fn home_server_requiring(require: Option<bool>) -> Arc<HomeServer> {
+        Arc::new(
+            HomeServer::new(HomeServerConfig {
+                require_message_authenticator: require,
+                ..HomeServerConfig::udp(
+                    "127.0.0.1:11812",
+                    String::from_utf8(HOME_SECRET.to_vec()).unwrap(),
+                )
+            })
+            .unwrap(),
+        )
+    }
+
+    async fn assert_nothing_received(socket: &UdpSocket, case: &str) {
+        let mut buf = [0u8; 4096];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "{case}: the NAS got a packet"
+        );
+    }
+
+    /// Every refused reply has a valid Response Authenticator, so only the
+    /// Message-Authenticator rules can stop it. The request stays pending,
+    /// nothing reaches the NAS, and the genuine reply is still relayed.
+    #[tokio::test]
+    async fn a_reply_failing_message_authenticator_is_dropped_and_the_genuine_one_accepted() {
+        let codes = [
+            Code::AccessAccept,
+            Code::AccessReject,
+            Code::AccessChallenge,
+        ];
+        for code in codes {
+            for eap in [true, false] {
+                let good = reply_mac(code, eap, HOME_SECRET);
+                let other_key = reply_mac(code, eap, CLIENT_SECRET);
+                let mut flipped = good.clone();
+                flipped[15] ^= 1;
+                let long = [good.as_slice(), &[0]].concat();
+                let bad: [(&str, Vec<&[u8]>); 9] = [
+                    ("wrong", vec![&flipped]),
+                    ("zero", vec![&[0; 16]]),
+                    ("under the NAS's secret", vec![&other_key]),
+                    ("15 octets", vec![&good[..15]]),
+                    ("17 octets", vec![&long]),
+                    ("empty", vec![&[]]),
+                    ("valid twice", vec![&good, &good]),
+                    ("valid, then wrong", vec![&flipped, &good]),
+                    ("missing", vec![]),
+                ];
+
+                let handler = test_handler().await;
+                let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let entry = create_test_entry(nas.local_addr().unwrap());
+                let home_server = Arc::clone(&entry.home_server);
+                handler.cache().insert(entry).unwrap();
+
+                for (name, values) in bad {
+                    let case = format!("{code:?}, eap {eap}, {name}");
+                    let reply = reply_with(code, eap, &values);
+                    assert!(
+                        verify_response_authenticator(&reply, &REQUEST_AUTH, HOME_SECRET),
+                        "{case}"
+                    );
+                    let err = handler
+                        .handle_response(reply, home_server.address)
+                        .await
+                        .expect_err(&case);
+                    let expected = if values.is_empty() {
+                        matches!(err, ProxyError::MissingMessageAuthenticator)
+                    } else {
+                        matches!(err, ProxyError::InvalidMessageAuthenticator)
+                    };
+                    assert!(expected, "{case}: {err}");
+                    assert!(handler.cache().get(&PROXY_STATE).is_some(), "{case}");
+                    assert_eq!(home_server.stats().responses_received(), 0, "{case}");
+                }
+                let case = format!("{code:?}, eap {eap}");
+                assert_nothing_received(&nas, &case).await;
+
+                handler
+                    .handle_response(reply_with(code, eap, &[&good]), home_server.address)
+                    .await
+                    .expect(&case);
+                assert!(handler.cache().get(&PROXY_STATE).is_none(), "{case}");
+                assert_eq!(home_server.stats().responses_received(), 1, "{case}");
+                let relayed = receive(&nas).await;
+                assert_eq!(relayed.code, code);
+                assert!(
+                    message_authenticator_valid(&relayed, &REQUEST_AUTH, CLIENT_SECRET)
+                        && verify_response_authenticator(&relayed, &REQUEST_AUTH, CLIENT_SECRET),
+                    "{case}: relayed reply"
+                );
+            }
+        }
+    }
+
+    /// `require_message_authenticator = false` lets a reply without the
+    /// attribute through, except beside EAP-Message, and never a wrong one.
+    /// The NAS still gets one, as the first attribute.
+    #[tokio::test]
+    async fn the_opt_out_accepts_only_a_non_eap_reply_without_message_authenticator() {
+        let handler = test_handler().await;
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut entry = create_test_entry(nas.local_addr().unwrap());
+        entry.home_server = home_server_requiring(Some(false));
+        let home_addr = entry.home_server.address;
+        handler.cache().insert(entry).unwrap();
+
+        let err = handler
+            .handle_response(unsigned_reply(Code::AccessAccept, true), home_addr)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProxyError::MissingMessageAuthenticator),
+            "{err}"
+        );
+        let err = handler
+            .handle_response(
+                reply_with(Code::AccessAccept, false, &[&[0; 16]]),
+                home_addr,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProxyError::InvalidMessageAuthenticator),
+            "{err}"
+        );
+        assert!(handler.cache().get(&PROXY_STATE).is_some());
+
+        handler
+            .handle_response(unsigned_reply(Code::AccessAccept, false), home_addr)
+            .await
+            .unwrap();
+        let relayed = receive(&nas).await;
+        assert_eq!(relayed.code, Code::AccessAccept);
+        assert_eq!(
+            relayed.attributes[0].attr_type,
+            AttributeType::MessageAuthenticator as u8
+        );
+        assert!(message_authenticator_valid(
+            &relayed,
+            &REQUEST_AUTH,
+            CLIENT_SECRET
+        ));
+    }
+
+    /// The opt-out does not reach EAP logins: a man in the middle can strip
+    /// EAP from the request to an opted-out home server and forge an
+    /// Access-Accept without EAP-Message, which must not answer the NAS.
+    #[tokio::test]
+    async fn the_opt_out_does_not_let_an_eap_login_be_answered_without_message_authenticator() {
+        let handler = test_handler().await;
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut entry = create_test_entry(nas.local_addr().unwrap());
+        entry.home_server = home_server_requiring(Some(false));
+        entry
+            .original_request
+            .add_attribute(attribute(AttributeType::EapMessage, &[2, 1, 0, 6, 1, b'a']));
+        let home_addr = entry.home_server.address;
+        handler.cache().insert(entry).unwrap();
+
+        let err = handler
+            .handle_response(unsigned_reply(Code::AccessAccept, false), home_addr)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProxyError::MissingMessageAuthenticator),
+            "{err}"
+        );
+        assert!(handler.cache().get(&PROXY_STATE).is_some());
+        assert_nothing_received(&nas, "stripped EAP").await;
+
+        // The genuine reply, with its Message-Authenticator last, as
+        // usg-radius 0.13.0 sends it. The NAS gets it first.
+        let mut genuine = Packet::new(Code::AccessAccept, UPSTREAM_IDENTIFIER, [0u8; 16]);
+        genuine.add_attribute(attribute(AttributeType::EapMessage, &[3, 1, 0, 4]));
+        genuine.add_attribute(attribute(AttributeType::ProxyState, &PROXY_STATE));
+        genuine.add_attribute(attribute(AttributeType::MessageAuthenticator, &[0; 16]));
+        recompute_message_authenticator(&mut genuine, &REQUEST_AUTH, HOME_SECRET).unwrap();
+        handler
+            .handle_response(sign_as_is(genuine, HOME_SECRET), home_addr)
+            .await
+            .unwrap();
+        let relayed = receive(&nas).await;
+        assert_eq!(
+            attribute_types(&relayed),
+            [
+                AttributeType::MessageAuthenticator as u8,
+                AttributeType::EapMessage as u8
+            ]
+        );
+        assert!(message_authenticator_valid(
+            &relayed,
+            &REQUEST_AUTH,
+            CLIENT_SECRET
+        ));
+    }
+
+    /// A code that cannot answer an Access-Request is no way around the
+    /// Message-Authenticator rules, with or without the attribute.
+    #[tokio::test]
+    async fn a_reply_with_another_code_does_not_answer_an_access_request() {
+        let handler = test_handler().await;
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let home_addr = entry.home_server.address;
+        handler.cache().insert(entry).unwrap();
+        for code in [
+            Code::AccountingResponse,
+            Code::AccessRequest,
+            Code::CoaAck,
+            Code::DisconnectAck,
+        ] {
+            let mac = reply_mac(Code::AccessAccept, false, CLIENT_SECRET);
+            for (reply, wrong_mac) in [
+                (unsigned_reply(code, false), false),
+                (reply_with(code, false, &[&mac]), true),
+            ] {
+                let err = handler.handle_response(reply, home_addr).await.unwrap_err();
+                // A wrong Message-Authenticator comes first: it must close a
+                // RadSec connection whatever the code (RFC 6613 §2.6.4).
+                let expected = if wrong_mac {
+                    matches!(err, ProxyError::InvalidMessageAuthenticator)
+                } else {
+                    matches!(err, ProxyError::UnexpectedResponseCode(c) if c == code.as_u8())
+                };
+                assert!(expected, "{code:?}: {err}");
+                assert!(handler.cache().get(&PROXY_STATE).is_some());
+            }
+        }
+    }
+
+    /// The rules are for Access-Requests: an Accounting-Response needs no
+    /// Message-Authenticator and gets none. (The server forwards no
+    /// accounting; `forward_request` is library API.)
+    #[test]
+    fn an_accounting_response_needs_and_gets_no_message_authenticator() {
+        let mut entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        entry.original_request.code = Code::AccountingRequest;
+        let relayed =
+            rewrite_response_for_nas(unsigned_reply(Code::AccountingResponse, false), &entry)
+                .unwrap();
+        assert!(relayed.attributes.is_empty(), "only Proxy-State, removed");
+
+        let request = Packet::new(Code::AccountingRequest, NAS_IDENTIFIER, REQUEST_AUTH);
+        let forwarded = rewrite_request_for_home_server(
+            request,
+            PROXY_STATE,
+            UPSTREAM_IDENTIFIER,
+            CLIENT_SECRET,
+            HOME_SECRET,
+        )
+        .unwrap();
+        assert_eq!(
+            attribute_types(&forwarded),
+            [AttributeType::ProxyState as u8]
+        );
+    }
+
+    /// Two copies of the genuine reply: one is relayed, the other finds no
+    /// pending request.
+    #[tokio::test]
+    async fn a_repeated_genuine_reply_is_relayed_once() {
+        let handler = test_handler().await;
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let entry = create_test_entry(nas.local_addr().unwrap());
+        let home_server = Arc::clone(&entry.home_server);
+        handler.cache().insert(entry).unwrap();
+        let reply = || finalize_home_response(Packet::new(Code::AccessAccept, 7, [0u8; 16]));
+        let (a, b) = tokio::join!(
+            handler.handle_response(reply(), home_server.address),
+            handler.handle_response(reply(), home_server.address),
+        );
+        assert!(a.is_ok() != b.is_ok());
+        assert_eq!(home_server.stats().responses_received(), 1);
+        receive(&nas).await;
+        assert_nothing_received(&nas, "second copy").await;
+    }
+
     #[tokio::test]
     async fn udp_response_for_another_server_at_a_different_address_is_rejected() {
         let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
@@ -2155,6 +2534,7 @@ mod tests {
     mod radsec {
         use super::*;
         use crate::proxy::home_server::HomeServerTlsConfig;
+        use crate::proxy::radsec_client::{LinkResponse, RadsecLinkHandle};
         use crate::radsec_frame::RADSEC_SECRET;
 
         /// A RadSec home server with no link attached (the link is down).
@@ -2187,9 +2567,8 @@ mod tests {
             response.add_attribute(
                 Attribute::new(AttributeType::ProxyState as u8, PROXY_STATE.to_vec()).unwrap(),
             );
-            response.authenticator =
-                calculate_response_authenticator(&response, &REQUEST_AUTH, RADSEC_SECRET);
-            response
+            recompute_message_authenticator(&mut response, &REQUEST_AUTH, RADSEC_SECRET).unwrap();
+            sign_as_is(response, RADSEC_SECRET)
         }
 
         #[test]
@@ -2459,12 +2838,13 @@ mod tests {
             assert_eq!(cache.len(), 1);
         }
 
-        #[tokio::test]
-        async fn bad_response_authenticator_over_the_link_resets_the_connection() {
-            // RFC 6613 §2.6.4: a response on the TCP connection whose Response
-            // Authenticator fails validation MUST close the connection. The
-            // entry stays cached (the retry manager resends it on the new
-            // connection) and the link reconnects.
+        /// A RadSec home server at a fake TLS peer that never answers by
+        /// itself, with its link up on connection 1.
+        async fn connected_home_server() -> (
+            Arc<HomeServer>,
+            RadsecLinkHandle,
+            tokio::sync::mpsc::Receiver<LinkResponse>,
+        ) {
             use crate::proxy::radsec_client::{LinkParams, spawn_link};
             use crate::test_pki::{FakeAction, gen_chain, spawn_fake_tls_home};
 
@@ -2488,7 +2868,7 @@ mod tests {
                 })
                 .unwrap(),
             );
-            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
             let params = LinkParams {
                 connect_timeout: Duration::from_secs(2),
                 initial_backoff: Duration::from_millis(40),
@@ -2497,14 +2877,95 @@ mod tests {
             };
             let link = spawn_link(Arc::clone(&hs), tx, params).unwrap();
             hs.attach_link(link.clone());
-            async fn wait_for(mut cond: impl FnMut() -> bool) {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !cond() && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
             wait_for(|| link.is_connected()).await;
             assert_eq!(link.connections(), 1);
+            (hs, link, rx)
+        }
+
+        async fn wait_for(mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// RFC 3579 §3.2 with RFC 6613 §2.6.4: over the link a wrong
+        /// Message-Authenticator, or none beside EAP-Message, drops the reply
+        /// and closes the connection; an unexpected code only drops it. TLS
+        /// protects the hop, so a non-EAP reply needs none.
+        #[tokio::test]
+        async fn message_authenticator_rules_over_the_link() {
+            let (hs, link, _rx) = connected_home_server().await;
+            let handler = test_handler().await;
+            let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut entry = create_test_entry(nas.local_addr().unwrap());
+            entry.home_server = Arc::clone(&hs);
+            handler.cache().insert(entry).unwrap();
+
+            let odd = sign_as_is(
+                unsigned_reply(Code::AccountingResponse, false),
+                RADSEC_SECRET,
+            );
+            let err = handler
+                .handle_link_response(odd, Arc::clone(&hs), 1)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ProxyError::UnexpectedResponseCode(_)),
+                "{err}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(link.connections(), 1, "an unexpected code must not reset");
+
+            let bad = [
+                reply_with(Code::AccessAccept, false, &[&[0; 16]]),
+                unsigned_reply(Code::AccessAccept, true),
+            ];
+            for (generation, reply) in (1u64..).zip(bad) {
+                let err = handler
+                    .handle_link_response(
+                        sign_as_is(reply, RADSEC_SECRET),
+                        Arc::clone(&hs),
+                        generation,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        (generation, &err),
+                        (1, ProxyError::InvalidMessageAuthenticator)
+                            | (2, ProxyError::MissingMessageAuthenticator)
+                    ),
+                    "{err}"
+                );
+                assert!(handler.cache().get(&PROXY_STATE).is_some());
+                wait_for(|| link.connections() == generation + 1 && link.is_connected()).await;
+                assert_eq!(link.connections(), generation + 1, "{err}: not closed");
+            }
+
+            handler
+                .handle_link_response(
+                    sign_as_is(unsigned_reply(Code::AccessAccept, false), RADSEC_SECRET),
+                    Arc::clone(&hs),
+                    3,
+                )
+                .await
+                .unwrap();
+            let relayed = receive(&nas).await;
+            assert!(message_authenticator_valid(
+                &relayed,
+                &REQUEST_AUTH,
+                CLIENT_SECRET
+            ));
+        }
+
+        #[tokio::test]
+        async fn bad_response_authenticator_over_the_link_resets_the_connection() {
+            // RFC 6613 §2.6.4: a response on the TCP connection whose Response
+            // Authenticator fails validation MUST close the connection. The
+            // entry stays cached (the retry manager resends it on the new
+            // connection) and the link reconnects.
+            let (hs, link, _rx) = connected_home_server().await;
 
             let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())

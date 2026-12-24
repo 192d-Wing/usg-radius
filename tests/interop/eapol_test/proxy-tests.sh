@@ -1,8 +1,9 @@
 #!/bin/bash
-# Scenarios 32 to 34, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34 and 39, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
 # UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
-# UTF-8 is re-keyed (34). The packets are built by hand (rawnas.sh). Prints
+# UTF-8 is re-keyed (34). A NAS that sends no Message-Authenticator (39), which
+# radclient always adds. The packets are built by hand (rawnas.sh). Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -10,6 +11,7 @@
 # second one arrives. Under one shared Identifier FreeRADIUS would call that a
 # conflicting packet over UDP, give up on the first and answer only the second.
 set -u
+[ -n "${POLICY_USER_PASSWORD:-}" ] || { echo "ERROR: POLICY_USER_PASSWORD is not set" >&2; exit 2; }
 
 SERVER=${PROXY:-10.77.0.20}
 SECRET=${NAS_PROXY_SECRET:-nas-proxy-secret-1}
@@ -70,5 +72,25 @@ auth=$(random_hex 16)
 send_twice "$(pap 78 "$auth" octets@freeradius.test "6ee9742dff$(hex 'utf8-0123456789')" octets-nas)" octets
 check "FreeRADIUS accepts the re-keyed octets" code_is octets 02
 check "the reply verifies" verified "$(cat "$WORK/octets.1")" "$auth"
+
+# FreeRADIUS drops a request without the attribute
+# (require_message_authenticator = yes in clients.conf), and the proxy drops a
+# reply without it, so an answer shows it was there on both legs.
+printf '\n== %s ==\n' "39. PAP without Message-Authenticator -> usg-radius proxy -> FreeRADIUS and usg-radius over UDP (RFC 3579 3.2, CVE-2024-3596)"
+# The usg-radius home server has no eap block: one that has would start an EAP
+# conversation, whose replies are not the PAP case. Its policy wants a
+# Called-Station-Id.
+unsigned_pap() { # <name> <user> <password hex>
+    local auth attrs reply
+    auth=$(random_hex 16)
+    attrs="$(attr 1 "$(hex "$2")")$(user_password "$auth" "$3")$(attr 32 "$(hex unsigned-nas)")$(attr 30 "$(hex staff)")"
+    send_twice "$(printf '014f%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" "$1"
+    reply=$(cat "$WORK/$1.1")
+    check "$1: Access-Accept" code_is "$1" 02
+    check "$1: both authenticators of the reply verify" verified "$reply" "$auth"
+    check "$1: Message-Authenticator is the first attribute" [ "${reply:40:4}" = 5012 ]
+}
+unsigned_pap freeradius papuser@freeradius.test "$GOOD"
+unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
 
 exit "$failures"

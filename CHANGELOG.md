@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The proxy verifies the Message-Authenticator of home server replies
+  (RFC 3579 §3.2, Blast-RADIUS, CVE-2024-3596; breaking).** It checked only
+  the Response Authenticator, an MD5 digest that a man in the middle between
+  the proxy and a UDP home server can make fit a forged Access-Accept, and
+  then signed the forged reply for the NAS. A reply to an Access-Request is
+  now dropped if its Message-Authenticator is wrong, malformed or repeated,
+  if it is missing beside EAP-Message, or if the reply is not an
+  Access-Accept, Access-Reject or Access-Challenge. From a UDP home server it
+  is also dropped if the attribute is missing without EAP; see *Changed* for
+  the setting and the upgrade order. The request stays pending, so the
+  genuine reply is still accepted. On RadSec a reply that fails
+  authentication closes the connection (RFC 6613 §2.6.4).
+- **Every Access-Accept, Access-Reject and Access-Challenge carries a
+  Message-Authenticator, and so does every Access-Request the proxy
+  forwards.** Before, only packets with EAP-Message were sure to have one. An
+  added attribute is the first one in the packet. This lets clients and home
+  servers require it, and covers the Access-Reject the proxy sends when a
+  home server does not answer.
 - **The UI passes on the user that oauth2-proxy signed in, and no other
   (CWE-290; breaking).** With the manifests in `deploy/ui`, the signed-in
   user did not reach the management API, and the UI's BFF passed on
@@ -1023,6 +1041,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Access-Reject for a home server that does not answer returns the
+  request's Proxy-State attributes (RFC 2865 §5.33).** Without them another
+  proxy in front of this one could not match the reply and dropped it.
 - **EAP-TLS and EAP-TEAP accept client messages over 4096 octets.** Only the
   first 4096 octets of a reassembled client message reached the TLS stack, so
   a supplicant with a long certificate chain or large RSA certificates could
@@ -1181,6 +1202,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **UDP home servers must send a Message-Authenticator in every reply
+  (breaking).** The new key `require_message_authenticator` of
+  `proxy.pools[].servers[]` is `true` when omitted. Logins without EAP (PAP,
+  CHAP) through a home server that does not send the attribute now time out
+  with an Access-Reject, and the log has `No Message-Authenticator in response
+  from home server`. This includes usg-radius 0.13.0 and earlier as the home
+  server. To upgrade:
+  1. Upgrade the home servers first, to releases with the Blast-RADIUS fixes
+     (FreeRADIUS 3.0.27 or 3.2.5, or later) or to this release.
+  2. Then upgrade the proxies.
+  3. For a home server that cannot be upgraded, set
+     `"require_message_authenticator": false` on it, or reach it over RadSec.
+     With `false` its replies to logins without EAP can be forged, and the
+     server logs a warning at startup. Replies to EAP logins still need the
+     attribute.
+
+  The health check does not test this: a home server without the attribute
+  still counts as up. The key is refused on a RadSec home server, which TLS
+  protects.
+- **Replies to PAP and CHAP logins grow by 18 octets** for the
+  Message-Authenticator. A NAS may ignore an attribute it does not know (RFC
+  2865 §5), but a few old clients are reported to drop a reply that has this
+  one, and there is no setting to leave it out. Test old NASes before you
+  upgrade.
 - **The UI needs a secret shared with oauth2-proxy to know who is signed in
   (breaking).** To upgrade: set `newTag` in `deploy/ui/kustomization.yaml` to
   the new release (`kubectl apply -k` installs the image named there), add the
@@ -2086,6 +2131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Known-answer vector for a proxied login in which neither the NAS nor the
+  home server sends a Message-Authenticator
+  (`crates/radius-server/testdata/proxy-hop-unsigned.txt`), and interop
+  scenario 39: the same through FreeRADIUS and usg-radius home servers that
+  must send or receive one.
 - **CI runs the tests of the UI's BFF.** The new job `UI BFF` checks the
   format, runs clippy and runs the `ui/bff` tests with default and all
   features. Before, CI only audited its dependencies.

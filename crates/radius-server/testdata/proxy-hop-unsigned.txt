@@ -1,0 +1,13 @@
+# As proxy-hop.txt, for a NAS and a home server that send no
+# Message-Authenticator (require_message_authenticator = false): the proxy adds
+# one, as the first attribute, to the forwarded request and to the relayed
+# reply. Computed outside this codebase (Python hashlib and hmac) from RFC 2865
+# sections 3 and 5.2 and RFC 3579 section 3.2. Same line order.
+nas-side-secret
+home-side-secret
+50505050505050505050505050505050
+07
+012a0043a0a1a2a3a4a5a6a7a8a9aaabacadaeaf010d7540686f6d652e7465737402224c5004ab8199e3ba0191b41d85c504b6b501b2527e277229f58968d7d49915bd
+01070067a0a1a2a3a4a5a6a7a8a9aaabacadaeaf501230690b60637558ccda3e9f176a866137010d7540686f6d652e7465737402223c5517a079ca7ed1a6f3aed5bb5d4949d6f565b0418e7423da27feb9c8be4c81211250505050505050505050505050505050
+0207002f2cf2786212f4131525b97143f67a3b58120977656c636f6d65211250505050505050505050505050505050
+022a002f2d4333625e8259b8f91df5ec8c8647d850124aa8f095b1b97b6b4280f93d09a7b003120977656c636f6d65

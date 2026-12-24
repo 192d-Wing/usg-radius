@@ -637,6 +637,11 @@
                       "enum": ["udp", "radsec"],
                       "default": "udp"
                     },
+                    "require_message_authenticator": {
+                      "type": ["boolean", "null"],
+                      "description": "Drop every Access-Accept, Access-Reject and Access-Challenge of this home server that has no Message-Authenticator (Blast-RADIUS, CVE-2024-3596). Only with transport 'udp', where omitted means true; refused with 'radsec'. Set false only for a home server that cannot send the attribute: its replies to logins without EAP can then be forged",
+                      "default": null
+                    },
                     "tls": {
                       "type": ["object", "null"],
                       "description": "TLS client settings of a home server with transport 'radsec'. Required for 'radsec' and refused with 'udp'",

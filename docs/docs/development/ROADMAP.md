@@ -22,7 +22,8 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
 - ⚠️ RADIUS authorization policy (fails safe since the unreleased change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
 - ⚠️ Reply-Message is sent beside EAP-Message (RFC 3579 §2.6.5), and the Access-Reject of a failed EAP login has no EAP-Failure if the first EAP-Message has only one octet
-- ⚠️ The proxy runs only under the `udp-insecure` NAS listener and does not verify the home server's Message-Authenticator on a proxied response
+- ⚠️ The proxy runs only under the `udp-insecure` NAS listener
+- ⚠️ Message-Authenticator (unreleased: verified on home server replies, and on every reply sent): not required from a NAS on a login without EAP, and a home server that never sends it still passes the health check
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
@@ -315,8 +316,12 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [x] Re-encrypt a proxied User-Password as octets, so that passwords that are
   not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
   (unreleased; interop scenario 34)
-- [ ] Verify the home server's Message-Authenticator on proxied responses
-  before re-signing them (RFC 3579 §3.2)
+- [x] Verify the home server's Message-Authenticator on proxied responses
+  before re-signing them (RFC 3579 §3.2, CVE-2024-3596), require it from UDP
+  home servers unless `require_message_authenticator` is `false`, and send it
+  on every Access-* packet (unreleased; interop scenario 39)
+- [ ] A per-client setting that requires a Message-Authenticator on
+  Access-Requests without EAP
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
   key held in `Zeroizing` instead of SHA-256(user, password)
 - [ ] Readiness tied to backend health (today the backend is checked only at
