@@ -290,9 +290,12 @@ warning at startup and after a `PUT`, and `--validate` prints it.
   alone to restrict a user; restrict the account in the directory.
 - **Replies are compared as they are written.** `Default` and `0` for
   `Termination-Action` count as different replies.
-- **`reply_message` is for logins without EAP.** With EAP the server sends it
-  beside the EAP-Message, which RFC 3579 §2.6.5 forbids, and the NAS may discard
-  it or show it in an unexpected way.
+- **`reply_message` is for logins without EAP.** *(unreleased)* RFC 3579 §2.6.5
+  forbids Reply-Message beside EAP-Message, so an EAP login never gets it, nor a
+  `Reply-Message` in `attributes`. The rest of the profile is sent. The server
+  logs at debug level that it left the text out. The dry-run still shows it, and
+  two accept profiles that differ only in the text still count as different
+  replies.
 - If a profile lists `Session-Timeout`, `Idle-Timeout`, `Termination-Action` or a
   tunnel attribute twice, only the last one is sent.
 - A reply longer than 4096 octets is not sent, so the user gets no access.

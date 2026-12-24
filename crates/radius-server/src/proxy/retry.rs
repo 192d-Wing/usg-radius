@@ -12,6 +12,7 @@
 //! - Configurable scan interval (default: every 5 seconds)
 //! - Removes expired entries and triggers retries
 
+use crate::eap_reply::{has_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::handler::ProxyHandler;
@@ -304,6 +305,8 @@ impl RetryManager {
                 ProxyError::Configuration(format!("Failed to create Reply-Message: {}", e))
             })?,
         );
+
+        remove_reply_message(&mut reject, has_eap_message(&entry.original_request));
 
         // Sign under the NAS's shared secret: the NAS verifies the Response
         // Authenticator with the secret it shares with us, so a reject signed
@@ -785,5 +788,38 @@ mod tests {
             !verify_response_authenticator(&reject, &REQUEST_AUTH, b""),
             "reject must not be signed with an empty secret"
         );
+        assert_eq!(
+            reject
+                .find_all_attributes(AttributeType::ReplyMessage as u8)
+                .len(),
+            1
+        );
+    }
+
+    /// RFC 3579 §2.6.5: no text for a NAS that waits in an EAP conversation.
+    #[tokio::test]
+    async fn send_reject_to_an_eap_request_has_no_reply_message() {
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut entry = create_test_entry(nas.local_addr().unwrap());
+        entry.original_request.add_attribute(
+            Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 1, b'a']).unwrap(),
+        );
+
+        RetryManager::send_reject(&proxy, &entry).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
+            .await
+            .expect("reject within 5s")
+            .unwrap();
+        let reject = Packet::decode(&buf[..len]).unwrap();
+        assert_eq!(reject.code, Code::AccessReject);
+        assert!(reject.attributes.is_empty());
+        assert!(verify_response_authenticator(
+            &reject,
+            &REQUEST_AUTH,
+            CLIENT_SECRET
+        ));
     }
 }

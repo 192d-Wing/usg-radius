@@ -20,6 +20,8 @@ LOGDIR=${LOGDIR:-/tmp/interop}
 
 # Log lines and identities that several scenarios assert on.
 TLS13_NEGOTIATED='Using TLS version TLSv1.3'
+# sed script that indents the log lines shown under a scenario.
+SED_INDENT='s/^/    /'
 ANON_IDENTITY_SENT='EAP: using anonymous identity'
 ANON_IDENTITY_CHECK="wpa_supplicant sent its anonymous identity"
 SAN_USER='sanuser@usg.test'
@@ -65,7 +67,7 @@ wait_ready() { # wait_ready <name> <ip> <secret>
 # and for TEAP the version, Compound MAC algorithm and Phase 2 outcome.
 summarize_eapol() {
     grep -E '^(SUCCESS|FAILURE)$|SSL: SSL3 alert|MPPE keys OK|Using TLS version|EAP: Status notification|EAP-Key-Name|PMK mismatch|MS-MPPE-(Send|Recv)-Key|EAP-TLS: Derived key|PMK from (EAPOL|AS)|RADIUS message: code=|EAP-TEAP: (Using TEAP version|TLS cipher suite|MAC algorithm|Crypto-Binding TLV: Version|Authentication completed|Server rejected|Result:|Intermediate Result:|No username|.*did not match|Invalid)' "$1" |
-        sed 's/^/    /'
+        sed "$SED_INDENT"
 }
 
 # Check labels and the log pattern shared by the rejected-conversation scenarios.
@@ -118,6 +120,37 @@ check_no_tls_alert() { # check_no_tls_alert <log>
     _cnta_log=$1
     check "$MSG_NO_TLS_ALERT" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$_cnta_log'"
 }
+
+# RADIUS attribute types.
+ATTR_REPLY_MESSAGE=18
+ATTR_VENDOR=26
+ATTR_CALLED_STATION=30
+ATTR_EAP_MESSAGE=79
+ATTR_TUNNEL_GROUP=81
+
+# Values of attribute <type> in the messages with code <code> of an eapol_test
+# log, one per line as dumped: text in quotes, octets as hex digits.
+radius_attr_values() { # radius_attr_values <log> <code> <type>
+    _rav_log=$1 _rav_code=$2 _rav_type=$3
+    awk -v want="$_rav_code" -v attr="Attribute $_rav_type (" '
+        /RADIUS message: code=/ { inmsg = index($0, "code=" want " "); hit = 0; next }
+        inmsg && index($0, attr) { hit = 1; next }
+        hit && /Value: / { v = $0; sub(/.*Value: /, "", v); sub(/[ \t\r]+$/, "", v); print v }
+        { hit = 0 }
+    ' "$_rav_log"
+}
+# Every message with code <code> has exactly <count> attributes <type>, and
+# there is at least one such message.
+attr_count_is() { # attr_count_is <log> <code> <type> <count>
+    _aci_log=$1 _aci_code=$2 _aci_type=$3 _aci_count=$4
+    awk -v want="$_aci_code" -v attr="Attribute $_aci_type (" -v count="$_aci_count" '
+        function flush() { if (inmsg) { n++; if (cnt != count) bad = 1 } }
+        /RADIUS message: code=/ { flush(); inmsg = index($0, "code=" want " "); cnt = 0; next }
+        inmsg && index($0, attr) { cnt++ }
+        END { flush(); exit !(n > 0 && !bad) }
+    ' "$_aci_log"
+}
+MSG_NO_REPLY_MESSAGE='no Reply-Message in the reply to an EAP login (RFC 3579 2.6.5)'
 
 # User-Name values of the RADIUS messages with code <code> in an eapol_test
 # log, one per line. eapol_test dumps every message it sends and receives
@@ -177,6 +210,7 @@ check_anon_rejected() { # check_anon_rejected <log> <rc>
     check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$_car_log' && ! grep -qx 'SUCCESS' '$_car_log'"
     check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$_car_log"
     check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$_car_log'"
+    check "$MSG_NO_REPLY_MESSAGE (Access-Reject)" attr_count_is "$_car_log" 3 $ATTR_REPLY_MESSAGE 0
 }
 
 # PAP Access-Request with the interop password through the proxy; prints the
@@ -187,7 +221,7 @@ pap_via_proxy() { # pap_via_proxy <log> <user-name>
         "$_pvp_user" "$PAP_PASSWORD" |
         radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$_pvp_log" 2>&1
     _pvp_rc=$?
-    grep -E 'Received|Reply-Message|Sent|No reply' "$_pvp_log" | sed 's/^/    /'
+    grep -E 'Received|Reply-Message|Sent|No reply' "$_pvp_log" | sed "$SED_INDENT"
     return $_pvp_rc
 }
 
@@ -225,7 +259,7 @@ LOG=$LOGDIR/pap-via-proxy.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "pap-password-123"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 rc=$?
-grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed "$SED_INDENT"
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "Access-Accept received" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message relayed" grep -q 'PAP via usg-radius proxy OK' "$LOG"
@@ -233,7 +267,7 @@ check "FreeRADIUS Reply-Message relayed" grep -q 'PAP via usg-radius proxy OK' "
 LOG=$LOGDIR/pap-wrong-password-via-proxy.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
-grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|No reply' "$LOG" | sed "$SED_INDENT"
 check "wrong password: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 LOG=$LOGDIR/pap-direct-with-nas-secret.log
@@ -519,7 +553,7 @@ LOG=$LOGDIR/pap-via-proxy-radsec.log
 printf 'User-Name = "papuser@radsec.test"\nUser-Password = "pap-password-123"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 rc=$?
-grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed "$SED_INDENT"
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "Access-Accept received (User-Password re-encrypted to the RadSec secret, RFC 6614 2.3)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message from the RadSec realm relayed" grep -q 'PAP via usg-radius proxy over RadSec OK' "$LOG"
@@ -527,7 +561,7 @@ check "FreeRADIUS Reply-Message from the RadSec realm relayed" grep -q 'PAP via 
 LOG=$LOGDIR/pap-wrong-password-via-proxy-radsec.log
 printf 'User-Name = "papuser@radsec.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
-grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|No reply' "$LOG" | sed "$SED_INDENT"
 check "wrong password over RadSec: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 # ---------------------------------------------------------------------------
@@ -950,33 +984,6 @@ check "the server sent no NewSessionTicket" sh -c "! grep -qF '$PAT_TICKET' '$LO
 # is an Access-Reject (RFC 2865 4.3). eapol_test sends no Called-Station-Id
 # of its own. run.sh checks the reasons in the servers' logs.
 POLICY_USER='policyuser@usg.test'
-ATTR_VENDOR=26
-ATTR_CALLED_STATION=30
-ATTR_EAP_MESSAGE=79
-ATTR_TUNNEL_GROUP=81
-
-# Values of attribute <type> in the messages with code <code> of an eapol_test
-# log, one per line as dumped: text in quotes, octets as hex digits.
-radius_attr_values() { # radius_attr_values <log> <code> <type>
-    _rav_log=$1 _rav_code=$2 _rav_type=$3
-    awk -v want="$_rav_code" -v attr="Attribute $_rav_type (" '
-        /RADIUS message: code=/ { inmsg = index($0, "code=" want " "); hit = 0; next }
-        inmsg && index($0, attr) { hit = 1; next }
-        hit && /Value: / { v = $0; sub(/.*Value: /, "", v); sub(/[ \t\r]+$/, "", v); print v }
-        { hit = 0 }
-    ' "$_rav_log"
-}
-# Every message with code <code> has exactly <count> attributes <type>, and
-# there is at least one such message.
-attr_count_is() { # attr_count_is <log> <code> <type> <count>
-    _aci_log=$1 _aci_code=$2 _aci_type=$3 _aci_count=$4
-    awk -v want="$_aci_code" -v attr="Attribute $_aci_type (" -v count="$_aci_count" '
-        function flush() { if (inmsg) { n++; if (cnt != count) bad = 1 } }
-        /RADIUS message: code=/ { flush(); inmsg = index($0, "code=" want " "); cnt = 0; next }
-        inmsg && index($0, attr) { cnt++ }
-        END { flush(); exit !(n > 0 && !bad) }
-    ' "$_aci_log"
-}
 policy_eap() { # policy_eap <log> <eapol_test -N options...>: sets rc
     LOG=$1; shift
     eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME_POLICY" -p 1812 \
@@ -992,6 +999,8 @@ check_policy_accept() { # check_policy_accept <log> <rc> <VLAN> <hex of tag 1 an
         grep -q 'MPPE keys OK: 1  mismatch: 0' "$_cpa_log"
     check "the Access-Accept carries Tunnel-Private-Group-Id $_cpa_vlan" \
         test "$(radius_attr_values "$_cpa_log" 2 $ATTR_TUNNEL_GROUP)" = "$_cpa_hex"
+    check "$MSG_NO_REPLY_MESSAGE (Access-Accept)" attr_count_is "$_cpa_log" 2 $ATTR_REPLY_MESSAGE 0
+    check "$MSG_NO_REPLY_MESSAGE (Access-Challenge)" attr_count_is "$_cpa_log" 11 $ATTR_REPLY_MESSAGE 0
 }
 check_policy_reject() { # check_policy_reject <log> <rc>
     _cpr_log=$1 _cpr_rc=$2
@@ -1007,10 +1016,11 @@ check_policy_reject() { # check_policy_reject <log> <rc>
 }
 # PAP with the correct password. The transcript is kept without the password.
 policy_pap() { # policy_pap <log> <server> [attribute line]
+    _pp_log=$1 _pp_server=$2 _pp_line=${3:-}
     printf 'User-Name = "%s"\nUser-Password = "%s"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n%s\n' \
-        "$POLICY_USER" "$POLICY_USER_PASSWORD" "${3:-}" |
-        radclient -x -t 5 -r 1 "$2" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$1"
-    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$1" | sed 's/^/    /'
+        "$POLICY_USER" "$POLICY_USER_PASSWORD" "$_pp_line" |
+        radclient -x -t 5 -r 1 "$_pp_server" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$_pp_log"
+    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$_pp_log" | sed "$SED_INDENT"
 }
 check_policy_pap_reject() { # check_policy_pap_reject <log>
     _cppr_log=$1
@@ -1047,10 +1057,14 @@ LOG=$LOGDIR/policy-pap-staff.log
 policy_pap "$LOG" "$USG_HOME_POLICY_PAP" 'Called-Station-Id = "staff"'
 check "Called-Station-Id staff: Access-Accept received" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "the Access-Accept carries Tunnel-Private-Group-Id 10" grep -qF 'Tunnel-Private-Group-Id:1 = "10"' "$LOG"
+check "control: without EAP the Access-Accept carries the profile's Reply-Message" \
+    grep -qF 'Reply-Message = "welcome to VLAN 10"' "$LOG"
 # The same user and password, so only the missing attribute can cause the reject.
 LOG=$LOGDIR/policy-pap-missing.log
 policy_pap "$LOG" "$USG_HOME_POLICY_PAP"
 check_policy_pap_reject "$LOG"
+check "control: without EAP the Access-Reject carries the profile's Reply-Message" \
+    grep -qF 'Reply-Message = "refused by the station rule"' "$LOG"
 
 section "36g. Authorization policy, PAP: a default profile without policy sets -> usg-radius (rejected)"
 LOG=$LOGDIR/policy-pap-default.log
@@ -1129,6 +1143,21 @@ check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
 check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
 check "MS-MPPE keys match the supplicant MSK" grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+
+# RFC 3579 3.1: an EAP packet may be split over several EAP-Message attributes.
+# An EAP-Success from the peer is rejected; the EAP-Failure must carry its
+# Identifier, 0x2a, which only the second attribute holds.
+section "38. EAP-Message with one octet in the first attribute -> usg-radius (rejected, EAP-Failure with the peer's Identifier)"
+LOG=$LOGDIR/eap-split.log
+printf 'User-Name = "%s"\nNAS-Identifier = "interop-nas"\nEAP-Message = 0x03\nEAP-Message += 0x2a0004\nMessage-Authenticator = 0x00\n' \
+    "$POLICY_USER" | radclient -x -t 5 -r 1 "$USG_HOME_POLICY" auth "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
+grep -E 'Sent|Received|EAP-Message|Reply-Message|No reply' "$LOG" | sed "$SED_INDENT"
+sed -n '/^Received /,$p' "$LOG" >"$LOG.reply"
+check "control: the Access-Request carries two EAP-Messages" \
+    test "$(sed '/^Received /,$d' "$LOG" | grep -c 'EAP-Message')" -eq 2
+check "Access-Reject received (radclient verified its authenticators)" grep -q "$PAT_ACCESS_REJECT" "$LOG.reply"
+check "the Access-Reject carries EAP-Failure with Identifier 0x2a" grep -qE 'EAP-Message = 0x042a0004$' "$LOG.reply"
+check "the Access-Reject carries no Reply-Message (RFC 3579 2.6.5)" sh -c "! grep -q 'Reply-Message' '$LOG.reply'"
 
 # ---------------------------------------------------------------------------
 section "result"

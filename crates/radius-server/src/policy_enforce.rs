@@ -2,6 +2,7 @@
 //! [`RequestContext`] from an Access-Request, evaluates the policy, and encodes
 //! the reply attributes of the decision.
 
+use crate::eap_reply::eap_message;
 use crate::policy::{Decision, Effect, PolicyConfig, ReplyAttribute, RequestContext};
 use radius_proto::{Attribute, AttributeType, Packet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -68,13 +69,6 @@ fn eap_type_name(t: u8) -> String {
         55 => "EAP-TEAP".into(),
         other => format!("EAP-Type-{other}"),
     }
-}
-
-/// The EAP packet of a request: its EAP-Message attributes joined in order
-/// (RFC 3579 §3.1). `None` if it has none; empty if all of them are.
-pub(crate) fn eap_message(request: &Packet) -> Option<Vec<u8>> {
-    let parts = request.find_all_attributes(AttributeType::EapMessage as u8);
-    (!parts.is_empty()).then(|| parts.iter().flat_map(|a| &a.value).copied().collect())
 }
 
 /// The method type of an EAP packet (code, id, length(2), type, ...). Only a
