@@ -94,8 +94,9 @@ Follow-ups:
         the places
       - CRL and OCSP material fetched ahead of the handshake, so that no
         handshake waits
-    - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
-      handshakes too (RFC 7627 §5.4)
+    - ~~Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
+      handshakes too (RFC 7627 §5.4)~~ — **done** *(unreleased)* for EAP-TLS
+      and EAP-TEAP, without a setting to turn it off (interop scenario 37)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
     **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a

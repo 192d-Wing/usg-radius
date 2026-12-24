@@ -392,7 +392,8 @@ its TLS alert. Policy and attributes are evaluated on every authentication.
   checks are waiting ([below](#slow-crl-server-or-ocsp-responder)) discards
   the session, also with fail-open. OCSP answers that do not echo the
   nonce are not cached, so with such a responder every resumption asks again.
-- **TLS 1.2** sessions without Extended Master Secret (RFC 7627) are not stored.
+- **TLS 1.2** needs Extended Master Secret for a resumption as for a full
+  handshake ([below](#tls-12-needs-extended-master-secret)).
   Resumption over TLS 1.2 has no forward secrecy: whoever steals a stored
   session from the server's memory and has recorded its logins can derive their
   keys. Use TLS 1.3 where the supplicants allow it.
@@ -528,6 +529,7 @@ EAP-Response/Identity starts a new conversation.)
 | No certificate although `require_client_cert` is on | `certificate_required` (116) |
 | CertificateVerify signature wrong | `decrypt_error` (51) |
 | No common TLS version, cipher suite or group | `handshake_failure` (40) or `protocol_version` (70) |
+| TLS 1.2 without Extended Master Secret | `handshake_failure` (40) |
 
 - The table lists the common cases; rustls picks the alert. Over TLS 1.2 it
   also sends `certificate_required`, which RFC 5246 does not define.
@@ -544,9 +546,38 @@ EAP-Response/Identity starts a new conversation.)
 - The server logs `continue_eap_tls: TLS processing error` with the cause and the
   escaped User-Name at error level, and `sent TLS alert before EAP-Failure` with
   `alert="from_tls_stack"` at debug level (`alert="access_denied"` for an
-  identity reject).
+  identity reject). A client without Extended Master Secret gets its own
+  warning instead of the error line ([below](#tls-12-needs-extended-master-secret)).
 - EAP-TEAP does the same for a failed Phase 1 handshake (RFC 9930 §3.9.2). TLS
   errors in Phase 2 send no alert.
+
+### TLS 1.2 needs Extended Master Secret
+
+*(unreleased)* The server refuses a TLS 1.2 handshake if the supplicant does not
+offer the Extended Master Secret extension (RFC 7627), for EAP-TLS and
+EAP-TEAP. Without the extension an attacker in the middle can make two TLS
+sessions share one master secret, so RFC 7627 §5.4 forbids deriving EAP keys
+from it. TLS 1.3 does not have this problem and does not use the extension.
+
+- **Who is affected.** Only supplicants that use TLS 1.2 with a TLS library
+  from before the extension, or with the extension turned off. OpenSSL offers it
+  since version 1.1.0. There is no setting to accept the others: update
+  the TLS library, or enable TLS 1.3 on the supplicant.
+- **What the supplicant sees.** The fatal alert `handshake_failure` and,
+  when it answers the alert, EAP-Failure. No keys are exported.
+- **What the server logs.** One warning per refused login, with
+  `reason="extended_master_secret_missing"`, the session ID and the method
+  (`EAP-TLS` or `EAP-TEAP`). The User-Name is not in this line. The
+  `auth_failure` audit record has it, but is written only when the supplicant
+  answers the alert. wpa_supplicant 2.12 does so for EAP-TLS and not for
+  EAP-TEAP, so its refused EAP-TEAP logins have no audit record, and the
+  warning identifies them only by session ID.
+
+To find affected supplicants before an upgrade, capture EAP traffic and look for
+a ClientHello without extension type 23 (`extended_master_secret`) whose
+`supported_versions` extension (type 43) is absent or does not list TLS 1.3
+(0x0304). The version field alone does not tell: TLS 1.3 clients also put
+0x0303 there.
 
 ### Slow CRL server or OCSP responder
 

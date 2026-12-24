@@ -11,7 +11,7 @@
 # second one arrives. Under one shared Identifier FreeRADIUS would call that a
 # conflicting packet over UDP, give up on the first and answer only the second.
 set -u
-[ -n "${POLICY_USER_PASSWORD:-}" ] || { echo "ERROR: POLICY_USER_PASSWORD is not set" >&2; exit 2; }
+[[ -n "${POLICY_USER_PASSWORD:-}" ]] || { echo "ERROR: POLICY_USER_PASSWORD is not set" >&2; exit 2; }
 
 SERVER=${PROXY:-10.77.0.20}
 SECRET=${NAS_PROXY_SECRET:-nas-proxy-secret-1}
@@ -81,14 +81,14 @@ printf '\n== %s ==\n' "39. PAP without Message-Authenticator -> usg-radius proxy
 # conversation, whose replies are not the PAP case. Its policy wants a
 # Called-Station-Id.
 unsigned_pap() { # <name> <user> <password hex>
-    local auth attrs reply
+    local name=$1 user=$2 password=$3 auth attrs reply
     auth=$(random_hex 16)
-    attrs="$(attr 1 "$(hex "$2")")$(user_password "$auth" "$3")$(attr 32 "$(hex unsigned-nas)")$(attr 30 "$(hex staff)")"
-    send_twice "$(printf '014f%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" "$1"
-    reply=$(cat "$WORK/$1.1")
-    check "$1: Access-Accept" code_is "$1" 02
-    check "$1: both authenticators of the reply verify" verified "$reply" "$auth"
-    check "$1: Message-Authenticator is the first attribute" [ "${reply:40:4}" = 5012 ]
+    attrs="$(attr 1 "$(hex "$user")")$(user_password "$auth" "$password")$(attr 32 "$(hex unsigned-nas)")$(attr 30 "$(hex staff)")"
+    send_twice "$(printf '014f%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" "$name"
+    reply=$(cat "$WORK/$name.1")
+    check "$name: Access-Accept" code_is "$name" 02
+    check "$name: both authenticators of the reply verify" verified "$reply" "$auth"
+    check "$name: Message-Authenticator is the first attribute" [ "${reply:40:4}" = 5012 ]
 }
 unsigned_pap freeradius papuser@freeradius.test "$GOOD"
 unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
