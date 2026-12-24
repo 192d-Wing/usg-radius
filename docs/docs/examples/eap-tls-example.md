@@ -471,13 +471,13 @@ server authorizes as (the RADIUS User-Name). The client certificate generated
 above carries `testuser@test.local` only in its Subject CN, which is matched
 because the certificate has no SubjectAltName. A certificate with an
 rfc822Name, UPN or dNSName SAN is matched by its SAN only, and its CN is then
-ignored *(unreleased)*. See
+ignored *(v0.14.0)*. See
 [Peer Identity Binding](../protocol/EAP-TLS.md#peer-identity-binding) for the
 rules and the reason codes.
 
 ### Anonymous Outer Identity (RFC 9190 §2.1.8)
 
-*(unreleased)* With `eap.tls.allow_anonymous_identity: true` (and
+*(v0.14.0)* With `eap.tls.allow_anonymous_identity: true` (and
 `require_client_cert: true`, `ca_path` set), a TLS 1.3 supplicant can send
 `@test.local` as its outer identity. The certificate must then name exactly
 one mailbox in that realm as an rfc822Name or UPN SAN, for example

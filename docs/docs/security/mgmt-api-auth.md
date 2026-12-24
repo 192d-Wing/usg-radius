@@ -48,9 +48,9 @@ Add an `mgmt` block to `config.json`:
   verified (true mTLS). Absent ⇒ server-only TLS.
 * `tls` needs a binary with the `tls` feature (the default). A binary built with
   `observability` but without `tls` **refuses to start** when `mgmt.tls` is set
-  *(unreleased)*; it used to serve plain HTTP.
+  *(v0.14.0)*; it used to serve plain HTTP.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
-* `trust_forwarded_identity` (default `false` *(unreleased; `true` in 0.13.0 and
+* `trust_forwarded_identity` (default `false` *(v0.14.0; `true` in 0.13.0 and
   earlier)*): also honor the forwarded OIDC headers **when no client certificate
   authenticated the peer**. With `client_ca_path` set, leave it out: the headers are
   honored over the verified certificate whatever this says. (A certificate that passes
@@ -62,14 +62,14 @@ Add an `mgmt` block to `config.json`:
 **Whatever connects to the listener must not pass on `X-Auth-Request-*` headers that a
 client sent.** The server cannot tell them apart, and it adds up the groups of all
 `X-Auth-Request-Groups` headers, so a header that a client slipped in can add a group that
-an `Allow` names. The UI's BFF never copies a header of the client *(unreleased)*. If you
+an `Allow` names. The UI's BFF never copies a header of the client *(v0.14.0)*. If you
 use something else in front of the listener, check this for it.
 
 ### Access policy without client certificates
 
 Without `client_ca_path` no request has a `tls:*` key. Without `trust_forwarded_identity`
 as well, none has an `identity:*` key. What happens at startup depends on the policy
-*(unreleased)*:
+*(v0.14.0)*:
 
 | `trust_forwarded_identity` | Policy | At startup |
 |---|---|---|
@@ -100,7 +100,7 @@ refused even if no `Allow` could grant what it blocks.
 `SIGHUP` applies the same refusals, and those [listed below](#statements-that-are-refused):
 the server keeps the current policy and logs an error.
 The warnings are logged only at startup. `usg-radius --validate` reads the access policy
-file *(unreleased)* and reports the refusals, but not these warnings. It exits 1 if the
+file *(v0.14.0)* and reports the refusals, but not these warnings. It exits 1 if the
 policy is invalid or refused. If it cannot read the file it only prints a warning that the
 file `was not checked`.
 
@@ -109,7 +109,7 @@ server refuses to run rather than enforce a partially-parsed policy).
 
 ### Unknown keys and comments in the policy files
 
-*(unreleased, breaking)* An unknown key makes the access policy file invalid, and likewise
+*(v0.14.0, breaking)* An unknown key makes the access policy file invalid, and likewise
 the authorization policy file (`POLICY_FILE`). The error names the key by its path, for
 example `statements[0].contition`. Before, a misspelled `condition` on an `Allow` was
 ignored and the statement applied to every caller.
@@ -122,9 +122,9 @@ delete it.
 `POST /api/v1/policy/dry-run` still ignore unknown keys. A policy set sent with a
 misspelled `condition` is stored without it and matches every request, so check the policy
 that the `PUT` response returns. Both answer `422` if a condition has a field that belongs to
-another condition type (for example `value` on `always`) *(unreleased; it was dropped)*.
+another condition type (for example `value` on `always`) *(v0.14.0; it was dropped)*.
 
-The other checks are the same as for the file *(unreleased)*: both answer `400` with the
+The other checks are the same as for the file *(v0.14.0)*: both answer `400` with the
 same text to a policy that the server would refuse at startup for its content, such as an
 unknown attribute in a condition or a reply value that cannot be encoded. The dry-run used
 to accept these. Its answer is the decision that the server would take, and it lists
@@ -216,7 +216,7 @@ String comparisons ignore case. For letters outside ASCII only `StringLike` and
 `StringNotLike` do. If a key has several values (for example groups), a positive operator
 matches if **any** value matches; a negative operator requires that **none** match.
 
-`Bool` is refused *(unreleased)*, because no key is true or false. Use `StringEquals`.
+`Bool` is refused *(v0.14.0)*, because no key is true or false. Use `StringEquals`.
 
 ### Condition keys
 
@@ -238,7 +238,7 @@ To get the fingerprint of a certificate:
 openssl x509 -in client.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :
 ```
 
-* **All CNs and OUs of a certificate count** *(unreleased; 0.13.0 and earlier read only
+* **All CNs and OUs of a certificate count** *(v0.14.0; 0.13.0 and earlier read only
   the first)*. A `Deny` on any of them applies, and an `Allow` for one also admits a
   certificate that has it as its second or third.
 * **The policy does not see a UPN** (`otherName`, as on smart cards), nor a directory name
@@ -247,7 +247,7 @@ openssl x509 -in client.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :
 
 ### A key that the request does not have
 
-*(unreleased)* The server cannot tell "in no group" from "the group list was lost on the
+*(v0.14.0)* The server cannot tell "in no group" from "the group list was lost on the
 way". A condition on a key that the request does not have therefore counts against the
 caller: a `Deny` treats it as met, an `Allow` as not met. This holds for every operator.
 Before, a contractor whose groups were not forwarded passed a `Deny` on `contractors`.
@@ -285,7 +285,7 @@ To write policies that avoid this:
 
 ### Statements that are refused
 
-*(unreleased, breaking)* The server refuses a policy with a statement that can never do
+*(v0.14.0, breaking)* The server refuses a policy with a statement that can never do
 what it says. It does so at startup, on `SIGHUP` and in `--validate`. The error names the
 statement by its `sid`, or by its position, and says what to change. Before an upgrade, run
 `usg-radius --validate` with the **new** binary.
@@ -316,7 +316,7 @@ Programs that embed `create_mgmt_server` must call `AccessPolicy::validate` them
 ### The caller's IP address
 
 `request:SourceIp` and `client_ip` in the audit record are the address of the TCP
-connection, on the plain HTTP and the TLS listener alike *(unreleased; 0.13.0 and
+connection, on the plain HTTP and the TLS listener alike *(v0.14.0; 0.13.0 and
 earlier do not have it over plain HTTP)*.
 
 * **Behind a proxy, load balancer or service mesh it is the address of that hop**, not
@@ -324,7 +324,7 @@ earlier do not have it over plain HTTP)*.
   mesh proxy in front of the listener. The server does not read `X-Forwarded-For`,
   `Forwarded` or `X-Real-IP`, because any caller can set them. If several callers share
   a hop, an IP condition cannot tell them apart.
-* An IPv4 caller is `a.b.c.d`, although the listener binds `[::]` *(unreleased; 0.13.0
+* An IPv4 caller is `a.b.c.d`, although the listener binds `[::]` *(v0.14.0; 0.13.0
   and earlier use `::ffff:a.b.c.d` on the TLS listener, which no IPv4 range matches)*.
   `IpAddress` and `NotIpAddress` also accept an IPv4-mapped range such as
   `::ffff:10.0.0.0/104`. The range `::/0` holds IPv4 addresses too. The string operators
@@ -337,7 +337,7 @@ earlier do not have it over plain HTTP)*.
 
 ## The signed-in user of the UI
 
-*(unreleased)* The UI's BFF accepts the user only from oauth2-proxy. The two share a
+*(v0.14.0)* The UI's BFF accepts the user only from oauth2-proxy. The two share a
 secret. oauth2-proxy sends the user in `X-Forwarded-User`, `-Email` and `-Groups`, and proves
 it with `Authorization: Basic`, which holds the user and the secret. The BFF checks both and
 passes neither the secret nor any header of the client on.
@@ -357,9 +357,9 @@ A user without groups has no `identity:Group` key, which
 The files are in `deploy/ui`. If something other than oauth2-proxy is in front of the UI,
 first change the pod label in `networkpolicy.yaml`.
 
-1. In `deploy/ui/kustomization.yaml`, set `newTag` to a release newer than 0.13.0.
+1. In `deploy/ui/kustomization.yaml`, set `newTag` to release 0.14.0 or later.
    **`kubectl apply -k` always installs the image that is named there**, and older images
-   ignore the secret without a warning. Use a server newer than 0.13.0 as well: older ones
+   ignore the secret without a warning. Use server 0.14.0 or later as well: older ones
    do not count missing groups against the caller.
 
 2. Add the key `proxy-secret` to the Secret `radius-ui-oidc`. This command sets it without
@@ -460,7 +460,7 @@ Authorization denials are logged at `WARN` and written to the JSON audit log
 resource, and the reason (which statement denied and which condition keys the request
 lacked, or implicit default-deny).
 
-Both say where the principal came from *(unreleased)*. `identity_source` is set by
+Both say where the principal came from *(v0.14.0)*. `identity_source` is set by
 the server, never by the caller:
 
 | Request | `principal` (log) / `username` (audit) | `identity_source` | Other field |
@@ -490,7 +490,7 @@ ignored by the access policy and is not recorded either. In the audit record eac
 bytes, and a cut name ends in `...[truncated]`.
 
 In the log line the names and `reason` are quoted and escaped, so a certificate CN
-with a line break or `key=value` text cannot forge a line or a field *(unreleased)*:
+with a line break or `key=value` text cannot forge a line or a field *(v0.14.0)*:
 
 ```plain
 WARN radius_server::mgmt: mgmt access DENIED action="radius:GetStatus" resource="arn:usgradius:mgmt:::status" principal="usg-radius-bff" identity_source="client_certificate_cn" forwarded_user="alice" reason="implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)"
@@ -508,7 +508,7 @@ The audit record of the same request (one line in the file):
   "forwarded_user": "alice",
   "client_ip": "192.0.2.7",
   "details": "mgmt radius:GetStatus on arn:usgradius:mgmt:::status: implicit Deny (no statement allows radius:GetStatus on arn:usgradius:mgmt:::status)",
-  "server_version": "0.13.0"
+  "server_version": "0.14.0"
 }
 ```
 

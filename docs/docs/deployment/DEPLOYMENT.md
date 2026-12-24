@@ -191,7 +191,7 @@ fields; an unset or empty variable stops the start.
 ## What the Base Ships
 
 `deploy/base` is a starting point, not a deployable production configuration
-*(unreleased changes)*:
+*(v0.14.0 changes)*:
 
 - **It does not start as shipped.** The `radius-config` Secret carries
   `CHANGE_ME_…` shared secrets, and the server refuses to load any shared secret, user
@@ -207,7 +207,7 @@ fields; an unset or empty variable stops the start.
   protected only by MD5 and the shared secret. **Production must use RadSec**; see the
   next section.
 - **Accounting goes to a per-pod file.** The base sets `"accounting_backend": "file"`
-  with `accounting_log_path` `/var/log/radius/accounting/accounting.jsonl` *(unreleased)*.
+  with `accounting_log_path` `/var/log/radius/accounting/accounting.jsonl` *(v0.14.0)*.
   The file is on the pod's `logs` emptyDir: it is **lost with the pod**, the volume has
   a 2 GiB `sizeLimit` (past it the kubelet evicts the pod, taking the file with it),
   and nothing rotates it in the pod. Ship it off the pod (a sidecar or node log agent)

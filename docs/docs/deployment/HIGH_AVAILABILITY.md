@@ -55,7 +55,7 @@ number of pods running and reschedules them on node or pod failure.
 
 ## Accounting
 
-*(unreleased)* Each replica records the Accounting-Requests that reach it, and ECMP sends
+*(v0.14.0)* Each replica records the Accounting-Requests that reach it, and ECMP sends
 a NAS's packets to whichever pod its flow hashes to:
 
 - **`file`** (the base): every pod writes its own file on its `logs` emptyDir. The

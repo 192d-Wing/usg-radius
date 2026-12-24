@@ -298,7 +298,7 @@ Based on internal testing and RFC recommendations:
 
 ### Slow CRL Servers and OCSP Responders
 
-*(unreleased)*
+*(v0.14.0)*
 
 - Only EAP conversations, RadSec handshakes and home-server links that need the
   answer wait. Other logins go on. On one RadSec connection requests run one

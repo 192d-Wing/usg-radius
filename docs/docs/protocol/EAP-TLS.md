@@ -311,7 +311,7 @@ The first byte of EAP-TLS Type-Data contains flags:
 
 ## Peer Identity Binding
 
-*(unreleased)* During a full TLS handshake, again after every handshake, and
+*(v0.14.0)* During a full TLS handshake, again after every handshake, and
 always before the TLS 1.3 commitment
 message (RFC 9190 §2.5) and key export, the server checks that the client
 certificate identifies the RADIUS User-Name it will authorize and account by
@@ -326,7 +326,7 @@ The matcher is `match_peer_identity` in
 [peer_identity.rs](../../../crates/radius-proto/src/eap/peer_identity.rs).
 `TlsIdentityRule` in
 [tls_identity_verifier.rs](../../../crates/radius-proto/src/eap/tls_identity_verifier.rs)
-applies it to the User-Name, and runs at two points. *(unreleased)* First
+applies it to the User-Name, and runs at two points. *(v0.14.0)* First
 it runs inside the handshake, through a per-session rustls client
 verifier, when the client's Certificate message arrives (see
 [TLS alert on an identity reject](#tls-alert-on-an-identity-reject)). After
@@ -354,7 +354,7 @@ rule to the stored one before it agrees to resume, and again afterwards (see
 
 ### Session resumption
 
-*(unreleased)* A supplicant that reauthenticates can resume its TLS session and
+*(v0.14.0)* A supplicant that reauthenticates can resume its TLS session and
 skip the certificate exchange, for EAP-TLS over TLS 1.3 and TLS 1.2, and for
 the EAP-TEAP tunnel over TLS 1.3. rustls itself re-checks nothing on a
 resumption, so the server checks the stored session first:
@@ -429,7 +429,7 @@ the Access-Accept User-Name accounts as `@realm`; the Peer-Id crosses the
 RADIUS hops in the Access-Accept (in clear on UDP) and appears in the server's
 success log line and audit record, so privacy covers the access link only; do
 not set `strip_realm` on a proxy route that carries anonymous NAIs. EAP-TEAP
-has its own opt-in, `eap.teap_tls.allow_anonymous_identity` *(unreleased)*:
+has its own opt-in, `eap.teap_tls.allow_anonymous_identity` *(v0.14.0)*:
 there the authorized identity is the inner (Phase 2) identity, which must be
 in the outer realm, and a Phase 1 client certificate must name it, using the
 same SubjectAltName/CN matcher as above. See
@@ -457,7 +457,7 @@ The certificate for this supplicant needs `subjectAltName = email:alice@example.
 This section covers the identity check. For every other failed handshake see
 [TLS alert on other handshake failures](#tls-alert-on-other-handshake-failures).
 
-*(unreleased)* When the identity check rejects a full handshake, TLS 1.3 or
+*(v0.14.0)* When the identity check rejects a full handshake, TLS 1.3 or
 TLS 1.2, named or anonymous, the server ends the handshake with a fatal
 `access_denied` alert (RFC 5216 §2.1.3, RFC 9190 §2.1.4 and Figure 6):
 
@@ -512,7 +512,7 @@ Limits:
 
 ### TLS alert on other handshake failures
 
-*(unreleased)* When the TLS stack itself refuses a full handshake, the server
+*(v0.14.0)* When the TLS stack itself refuses a full handshake, the server
 sends the fatal alert rustls queued, in the same exchange as above: the alert
 in an EAP-TLS Request, one Response of any kind, then Access-Reject with
 EAP-Failure. (As always, a Response with a stale Identifier is discarded, and an
@@ -553,7 +553,7 @@ EAP-Response/Identity starts a new conversation.)
 
 ### TLS 1.2 needs Extended Master Secret
 
-*(unreleased)* The server refuses a TLS 1.2 handshake if the supplicant does not
+*(v0.14.0)* The server refuses a TLS 1.2 handshake if the supplicant does not
 offer the Extended Master Secret extension (RFC 7627), for EAP-TLS and
 EAP-TEAP. Without the extension an attacker in the middle can make two TLS
 sessions share one master secret, so RFC 7627 §5.4 forbids deriving EAP keys
@@ -581,7 +581,7 @@ a ClientHello without extension type 23 (`extended_master_secret`) whose
 
 ### Slow CRL server or OCSP responder
 
-*(unreleased)* With `crl.fetch` or an OCSP mode, the certificate check may need
+*(v0.14.0)* With `crl.fetch` or an OCSP mode, the certificate check may need
 network requests. Static CRLs and cached answers need none.
 
 - **Who waits.** Only conversations whose certificate check needs the answer.

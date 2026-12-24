@@ -4,7 +4,7 @@ USG RADIUS supports multiple authentication backends, allowing you to choose the
 
 ## Selecting the Backend (`auth_backend`)
 
-The top-level key `auth_backend` selects **exactly one** credential backend *(unreleased)*:
+The top-level key `auth_backend` selects **exactly one** credential backend *(v0.14.0)*:
 
 | `auth_backend` | Block | Serves |
 |----------------|-------|--------|
@@ -24,7 +24,7 @@ Rules, all enforced when the configuration loads (`usg-radius --validate` and at
 
 ## Accounting Store (`accounting_backend`)
 
-Accounting is selected separately from authentication *(unreleased)*. `accounting_backend` picks exactly one store; the server answers an Accounting-Request only after the store has durably recorded it (RFC 2866 §2), and sends **no** Accounting-Response when it could not, so the NAS retransmits.
+Accounting is selected separately from authentication *(v0.14.0)*. `accounting_backend` picks exactly one store; the server answers an Accounting-Request only after the store has durably recorded it (RFC 2866 §2), and sends **no** Accounting-Response when it could not, so the NAS retransmits.
 
 | `accounting_backend` | Needs | Durability | Use |
 |----------------------|-------|------------|-----|
@@ -168,7 +168,7 @@ Authenticate against LDAP or Active Directory servers. Best for:
 }
 ```
 
-`${LDAP_BIND_PASSWORD}` is expanded from the environment when the configuration loads *(unreleased)*; supply it from a Kubernetes Secret. See [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
+`${LDAP_BIND_PASSWORD}` is expanded from the environment when the configuration loads *(v0.14.0)*; supply it from a Kubernetes Secret. See [LDAP Integration](LDAP_INTEGRATION.md). Active Directory over LDAPS needs a CNSA 2.0 (TLS 1.3, ML-KEM-1024) TLS-terminating proxy in front of the domain controllers; see the directory server requirements there.
 
 ### Features
 
@@ -244,7 +244,7 @@ Stored passwords must be PBKDF2-HMAC-SHA-512 PHC verifiers (`$pbkdf2-sha512$i=21
 ✅ PBKDF2-HMAC-SHA-512 stored passwords (210000 iterations)
 ⚠️ PAP only (CHAP gets Access-Reject, any `eap` block refused)
 ✅ Audit logging support
-✅ TLS 1.3 / ML-KEM-1024 transport, CA-only trust, fail closed (unreleased)
+✅ TLS 1.3 / ML-KEM-1024 transport, CA-only trust, fail closed (v0.14.0)
 
 ### Use Cases
 

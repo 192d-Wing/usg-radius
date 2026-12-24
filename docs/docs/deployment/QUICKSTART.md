@@ -179,7 +179,7 @@ the EAP certificates as an additional Secret in your overlay (`deploy/overlays/u
 
 ## Accounting
 
-*(unreleased)* The base records accounting to a per-pod file:
+*(v0.14.0)* The base records accounting to a per-pod file:
 
 ```json
 {
