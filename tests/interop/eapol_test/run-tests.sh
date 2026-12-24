@@ -20,6 +20,8 @@ LOGDIR=${LOGDIR:-/tmp/interop}
 
 # Log lines and identities that several scenarios assert on.
 TLS13_NEGOTIATED='Using TLS version TLSv1.3'
+# sed script that indents the log lines shown under a scenario.
+SED_INDENT='s/^/    /'
 ANON_IDENTITY_SENT='EAP: using anonymous identity'
 ANON_IDENTITY_CHECK="wpa_supplicant sent its anonymous identity"
 SAN_USER='sanuser@usg.test'
@@ -65,7 +67,7 @@ wait_ready() { # wait_ready <name> <ip> <secret>
 # and for TEAP the version, Compound MAC algorithm and Phase 2 outcome.
 summarize_eapol() {
     grep -E '^(SUCCESS|FAILURE)$|SSL: SSL3 alert|MPPE keys OK|Using TLS version|EAP: Status notification|EAP-Key-Name|PMK mismatch|MS-MPPE-(Send|Recv)-Key|EAP-TLS: Derived key|PMK from (EAPOL|AS)|RADIUS message: code=|EAP-TEAP: (Using TEAP version|TLS cipher suite|MAC algorithm|Crypto-Binding TLV: Version|Authentication completed|Server rejected|Result:|Intermediate Result:|No username|.*did not match|Invalid)' "$1" |
-        sed 's/^/    /'
+        sed "$SED_INDENT"
 }
 
 # Check labels and the log pattern shared by the rejected-conversation scenarios.
@@ -219,7 +221,7 @@ pap_via_proxy() { # pap_via_proxy <log> <user-name>
         "$_pvp_user" "$PAP_PASSWORD" |
         radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$_pvp_log" 2>&1
     _pvp_rc=$?
-    grep -E 'Received|Reply-Message|Sent|No reply' "$_pvp_log" | sed 's/^/    /'
+    grep -E 'Received|Reply-Message|Sent|No reply' "$_pvp_log" | sed "$SED_INDENT"
     return $_pvp_rc
 }
 
@@ -257,7 +259,7 @@ LOG=$LOGDIR/pap-via-proxy.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "pap-password-123"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 rc=$?
-grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed "$SED_INDENT"
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "Access-Accept received" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message relayed" grep -q 'PAP via usg-radius proxy OK' "$LOG"
@@ -265,7 +267,7 @@ check "FreeRADIUS Reply-Message relayed" grep -q 'PAP via usg-radius proxy OK' "
 LOG=$LOGDIR/pap-wrong-password-via-proxy.log
 printf 'User-Name = "papuser@freeradius.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
-grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|No reply' "$LOG" | sed "$SED_INDENT"
 check "wrong password: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 LOG=$LOGDIR/pap-direct-with-nas-secret.log
@@ -551,7 +553,7 @@ LOG=$LOGDIR/pap-via-proxy-radsec.log
 printf 'User-Name = "papuser@radsec.test"\nUser-Password = "pap-password-123"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
 rc=$?
-grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|Reply-Message|Sent|No reply' "$LOG" | sed "$SED_INDENT"
 check "radclient exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "Access-Accept received (User-Password re-encrypted to the RadSec secret, RFC 6614 2.3)" grep -q "$PAT_ACCESS_ACCEPT" "$LOG"
 check "FreeRADIUS Reply-Message from the RadSec realm relayed" grep -q 'PAP via usg-radius proxy over RadSec OK' "$LOG"
@@ -559,7 +561,7 @@ check "FreeRADIUS Reply-Message from the RadSec realm relayed" grep -q 'PAP via 
 LOG=$LOGDIR/pap-wrong-password-via-proxy-radsec.log
 printf 'User-Name = "papuser@radsec.test"\nUser-Password = "not-the-password"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 3 -r 1 "$PROXY" auth "$NAS_PROXY_SECRET" >"$LOG" 2>&1
-grep -E 'Received|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Received|No reply' "$LOG" | sed "$SED_INDENT"
 check "wrong password over RadSec: Access-Reject received (not a timeout, not an accept)" grep -q "$PAT_ACCESS_REJECT" "$LOG"
 
 # ---------------------------------------------------------------------------
@@ -1017,7 +1019,7 @@ policy_pap() { # policy_pap <log> <server> [attribute line]
     printf 'User-Name = "%s"\nUser-Password = "%s"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n%s\n' \
         "$POLICY_USER" "$POLICY_USER_PASSWORD" "${3:-}" |
         radclient -x -t 5 -r 1 "$2" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$1"
-    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$1" | sed 's/^/    /'
+    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$1" | sed "$SED_INDENT"
 }
 check_policy_pap_reject() { # check_policy_pap_reject <log>
     _cppr_log=$1
@@ -1148,7 +1150,7 @@ section "38. EAP-Message with one octet in the first attribute -> usg-radius (re
 LOG=$LOGDIR/eap-split.log
 printf 'User-Name = "%s"\nNAS-Identifier = "interop-nas"\nEAP-Message = 0x03\nEAP-Message += 0x2a0004\nMessage-Authenticator = 0x00\n' \
     "$POLICY_USER" | radclient -x -t 5 -r 1 "$USG_HOME_POLICY" auth "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
-grep -E 'Sent|Received|EAP-Message|Reply-Message|No reply' "$LOG" | sed 's/^/    /'
+grep -E 'Sent|Received|EAP-Message|Reply-Message|No reply' "$LOG" | sed "$SED_INDENT"
 sed -n '/^Received /,$p' "$LOG" >"$LOG.reply"
 check "control: the Access-Request carries two EAP-Messages" \
     test "$(sed '/^Received /,$d' "$LOG" | grep -c 'EAP-Message')" -eq 2
