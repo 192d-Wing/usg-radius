@@ -1016,10 +1016,11 @@ check_policy_reject() { # check_policy_reject <log> <rc>
 }
 # PAP with the correct password. The transcript is kept without the password.
 policy_pap() { # policy_pap <log> <server> [attribute line]
+    _pp_log=$1 _pp_server=$2 _pp_line=${3:-}
     printf 'User-Name = "%s"\nUser-Password = "%s"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n%s\n' \
-        "$POLICY_USER" "$POLICY_USER_PASSWORD" "${3:-}" |
-        radclient -x -t 5 -r 1 "$2" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$1"
-    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$1" | sed "$SED_INDENT"
+        "$POLICY_USER" "$POLICY_USER_PASSWORD" "$_pp_line" |
+        radclient -x -t 5 -r 1 "$_pp_server" auth "$NAS_USGHOME_SECRET" 2>&1 | grep -v 'Password = ' >"$_pp_log"
+    grep -E 'Received|Reply-Message|Tunnel-|No reply' "$_pp_log" | sed "$SED_INDENT"
 }
 check_policy_pap_reject() { # check_policy_pap_reject <log>
     _cppr_log=$1
