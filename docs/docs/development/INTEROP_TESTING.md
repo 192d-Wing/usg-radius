@@ -785,8 +785,8 @@ Proven inside the `nas` container (41 assertions):
   `MPPE keys OK: 1  mismatch: 0`; every Access-Request carries User-Name
   `@usg.test` and none the inner identity; the Access-Accept carries exactly
   one User-Name, `sanuser@usg.test`, the inner identity (RFC 2865 §5.1).
-- **24b**, **24c** (seven and six): non-zero exit, `FAILURE`, an EAP-Failure and
-  no Access-Accept; the peer saw the server's Result TLV (Failure) inside the
+- **24b**, **24c** (eight and seven): non-zero exit, `FAILURE`, an EAP-Failure,
+  no Access-Accept and no Reply-Message in the Access-Reject; the peer saw the server's Result TLV (Failure) inside the
   tunnel (`EAP-TEAP: Server rejected authentication`); no `MS-MPPE-` key. In
   24b the peer also logged no TLS alert: the certificate mismatch is a Phase 2
   decision, signalled only by the protected Result=Failure (RFC 9930 §3.6.6),
@@ -795,7 +795,7 @@ Proven inside the `nas` container (41 assertions):
   re-keyed by the proxy match the supplicant's TEAP MSK; every Access-Request
   carries `anonymous@usg.test` and none the inner identity; the relayed
   Access-Accept carries exactly one User-Name, `teapuser@usg.test`.
-- **24e** (seven): as 24c, plus "anonymous identity sent". usg-home requires
+- **24e** (eight): as 24c, plus "anonymous identity sent". usg-home requires
   no certificate, and the user exists with the password the peer sends, so
   only the realm rule can refuse the conversation. 24c cannot show that on
   its own, because its certificate also fails the binding.

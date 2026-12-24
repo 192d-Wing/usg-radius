@@ -715,8 +715,9 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
   binary does not combine with EAP). It does so for every request with an
   EAP-Message, also if the reply has none. The text is not sent as an EAP
   Notification. A debug-level log line says that it was left out, without the
-  text. Replies to other logins keep it. The proxy removes it from a relayed reply that carries EAP-Message, after it has
-  checked the home server's Response Authenticator and before it signs for the
+  text. Replies to other logins keep it. The proxy removes it from a relayed
+  reply that carries EAP-Message, after it has checked the home server's
+  Response Authenticator and before it signs for the
   NAS (RFC 2865 §2.3 lets a proxy change any attribute but Proxy-State, State
   and Class), and does not put its own text in the Access-Reject for an EAP
   request that no home server answered. A relayed reply without EAP-Message is
@@ -740,7 +741,9 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
   [retry.rs](../../../crates/radius-server/src/proxy/retry.rs); existed before)
 - ⚠️ RFC 2865 §2.3, §5.33 (MUST): that Access-Reject of the proxy does not echo
   the Proxy-State attributes of the request either, so a proxy between it and
-  the NAS may drop it. It rejects, so access is not affected; existed before
+  the NAS may drop it. It also has no Message-Authenticator, so a NAS that
+  requires one discards it. It rejects, so access is not affected; existed
+  before
 
 ---
 
