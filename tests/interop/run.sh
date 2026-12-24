@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-37 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-39 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -217,9 +217,10 @@ fi
 
 # The proxy's own RFC 5997 probes against real home servers: proxy.json enables
 # health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
-# usg-home and to usg-home-policy-pap (usg-home-pap in proxy.json) every 5 s, and to FreeRADIUS again inside the RadSec connection (the
-# RFC 5997 probe is the application-layer watchdog of that TCP/TLS link). The only observable is the
-# proxy's debug line, which the nas container cannot see, so it is scraped from
+# usg-home and to usg-home-policy-pap (usg-home-pap in proxy.json) every
+# 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
+# is the application-layer watchdog of that TCP/TLS link). The only observable
+# is the proxy's debug line, which the nas container cannot see, so it is scraped from
 # the proxy's log here. Polled for up to 20 s in case the last probe interval
 # has not elapsed yet.
 echo "== checking the proxy's Status-Server probes were answered by all four home servers"

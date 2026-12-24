@@ -1,5 +1,6 @@
 //! Proxy handler for request forwarding and response routing
 
+use crate::eap_reply::{has_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
@@ -256,11 +257,12 @@ impl ProxyHandler {
     /// 5. Re-encrypt MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4) and
     ///    Tunnel-Password (RFC 2868 §3.5) from the home server secret to the
     ///    client secret
-    /// 6. Recalculate Message-Authenticator and Response-Authenticator (with
+    /// 6. Remove Reply-Message beside EAP-Message (RFC 3579 §2.6.5)
+    /// 7. Recalculate Message-Authenticator and Response-Authenticator (with
     ///    client secret)
-    /// 7. Forward to original NAS
+    /// 8. Forward to original NAS
     ///
-    /// Steps 3–6 are [`rewrite_response_for_nas`].
+    /// Steps 3–7 are [`rewrite_response_for_nas`].
     ///
     /// Note: This method should be called from a background task that listens
     /// for responses on the proxy socket.
@@ -559,10 +561,13 @@ pub(crate) fn rewrite_request_for_home_server(
 ///    octet in front: each one is decrypted under the home server secret and
 ///    re-encrypted under the client secret with a fresh salt, keeping its Tag
 ///    and position. Passwords that do not decrypt are dropped.
-/// 5. Message-Authenticator (RFC 3579 §3.2) under the client secret, as the
+/// 5. Remove Reply-Message from a reply that carries EAP-Message: RFC 3579
+///    §2.6.5 forbids the pair in any RADIUS message, and RFC 2865 §2.3 lets a
+///    proxy change every attribute but Proxy-State, State and Class.
+/// 6. Message-Authenticator (RFC 3579 §3.2) under the client secret, as the
 ///    first attribute wherever the home server had it (see
 ///    [`add_message_authenticator`]).
-/// 6. Recompute the Response Authenticator under the client secret.
+/// 7. Recompute the Response Authenticator under the client secret.
 pub(crate) fn rewrite_response_for_nas(
     mut response: Packet,
     entry: &ProxyCacheEntry,
@@ -587,10 +592,14 @@ pub(crate) fn rewrite_response_for_nas(
     // 4. Re-key Tunnel-Password attributes the same way.
     rekey_tunnel_passwords(&mut response, entry);
 
-    // 5. Message-Authenticator under the client secret.
+    // 5. No Reply-Message beside EAP-Message. A reply without EAP-Message is
+    //    the home server's own answer and allowed, so it is relayed as it is.
+    remove_reply_message(&mut response, false);
+
+    // 6. Message-Authenticator under the client secret.
     recompute_message_authenticator(&mut response, request_authenticator, &entry.client_secret)?;
 
-    // 6. Response Authenticator under the client secret.
+    // 7. Response Authenticator under the client secret.
     response.authenticator =
         calculate_response_authenticator(&response, request_authenticator, &entry.client_secret);
 
@@ -649,14 +658,9 @@ fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> Pro
         MessageAuthenticatorCheck::Valid => Ok(()),
         MessageAuthenticatorCheck::Invalid => Err(ProxyError::InvalidMessageAuthenticator),
         MessageAuthenticatorCheck::Absent => {
-            let has_eap = |packet: &Packet| {
-                packet
-                    .find_attribute(AttributeType::EapMessage as u8)
-                    .is_some()
-            };
-            let forgeable_eap_login =
-                entry.home_server.transport() == HomeServerTransport::Udp && has_eap(request);
-            if has_eap(response)
+            let forgeable_eap_login = entry.home_server.transport() == HomeServerTransport::Udp
+                && has_eap_message(request);
+            if has_eap_message(response)
                 || forgeable_eap_login
                 || entry.home_server.requires_message_authenticator()
             {
@@ -1037,6 +1041,67 @@ mod tests {
                 .map(|k| k != Some(test_keys()))
                 .unwrap_or(true)
         );
+    }
+
+    /// RFC 3579 §2.6.5: Reply-Message is not relayed beside EAP-Message, and
+    /// the NAS can verify what is left. Other replies are relayed as they are.
+    #[test]
+    fn rewrite_removes_reply_message_only_beside_eap_message() {
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        for code in [
+            Code::AccessAccept,
+            Code::AccessReject,
+            Code::AccessChallenge,
+        ] {
+            for eap in [true, false] {
+                let mut response = Packet::new(code, UPSTREAM_IDENTIFIER, [0u8; 16]);
+                let mut add = |ty: AttributeType, value: &[u8]| {
+                    response.add_attribute(Attribute::new(ty as u8, value.to_vec()).unwrap());
+                };
+                add(AttributeType::ReplyMessage, b"one");
+                if eap {
+                    add(AttributeType::EapMessage, &[4, 1, 0, 4]);
+                }
+                add(AttributeType::MessageAuthenticator, &[0; 16]);
+                add(AttributeType::Class, b"class");
+                add(AttributeType::ReplyMessage, b"two");
+                let mac = {
+                    let mut signed = response.clone();
+                    signed.add_attribute(
+                        Attribute::new(AttributeType::ProxyState as u8, PROXY_STATE.to_vec())
+                            .unwrap(),
+                    );
+                    signed.authenticator = REQUEST_AUTH;
+                    calculate_message_authenticator(&signed.encode().unwrap(), HOME_SECRET)
+                };
+                for a in &mut response.attributes {
+                    if a.attr_type == AttributeType::MessageAuthenticator as u8 {
+                        a.value = mac.to_vec();
+                    }
+                }
+
+                let relayed =
+                    rewrite_response_for_nas(finalize_home_response(response), &entry).unwrap();
+
+                let types: Vec<_> = relayed.attributes.iter().map(|a| a.attr_type).collect();
+                let expected: &[u8] = if eap {
+                    &[80, 79, 25]
+                } else {
+                    &[80, 18, 25, 18]
+                };
+                assert_eq!(types, expected, "{code:?}, EAP: {eap}");
+                assert!(verify_response_authenticator(
+                    &relayed,
+                    &REQUEST_AUTH,
+                    CLIENT_SECRET
+                ));
+                assert!(message_authenticator_valid(
+                    &relayed,
+                    &REQUEST_AUTH,
+                    CLIENT_SECRET
+                ));
+            }
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
 - ⚠️ RADIUS authorization policy (fails safe since the unreleased change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
-- ⚠️ Reply-Message is sent beside EAP-Message (RFC 3579 §2.6.5), and the Access-Reject of a failed EAP login has no EAP-Failure if the first EAP-Message has only one octet
+- ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3)
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener
 - ⚠️ Message-Authenticator (unreleased: verified on home server replies, and on every reply sent): not required from a NAS on a login without EAP, and a home server that never sends it still passes the health check
 - ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
@@ -350,10 +350,13 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   matched instead of the User-Name as typed
 - [ ] `PUT /api/v1/policy` and `POST /api/v1/policy/dry-run`: refuse unknown keys
   as the file loader does
-- [ ] Leave Reply-Message out of every reply that carries EAP-Message (RFC 3579
-  §2.6.5)
-- [ ] Read the EAP identifier of the Access-Reject for a failed login from the
-  joined EAP-Messages (RFC 3579 §3.1), as the policy reject does
+- [x] Leave Reply-Message out of every reply that carries EAP-Message (RFC 3579
+  §2.6.5) (unreleased; interop scenarios 23, 24, 31, 36, 37a and 38)
+- [x] Read the EAP identifier of the Access-Reject for a failed login from the
+  joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (unreleased;
+  interop scenario 38)
+- [ ] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
+  home server answered (RFC 3579 §2.6.3)
 
 ### Completed Features (v0.1.0 through v0.13.0)
 
@@ -487,7 +490,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 #### Certificate Revocation for EAP-TLS & RadSec (v0.12.0)
 
 - ✅ CRL (static files + Distribution Points) and OCSP (RFC 9654 nonce) checking of EAP-TLS supplicant and RadSec NAS certificates via the `revocation` block, fail-closed by default; `revocation` cargo feature built into the release binary and images
-- ✅ EAP-Failure attached to every EAP Access-Reject (RFC 3579 §2.6.3)
+- ✅ EAP-Failure attached to EAP Access-Rejects (RFC 3579 §2.6.3; exceptions: see [RFC-COMPLIANCE](../protocol/RFC-COMPLIANCE.md))
 - ✅ Interop harness (FreeRADIUS 3.2 + eapol_test, 24 assertions including a revoked supplicant) running in CI
 - ✅ RustCrypto / rand major migration with no wire-format or key-derivation change; `ui/bff` under `cargo audit` gating
 

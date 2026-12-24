@@ -12,6 +12,7 @@
 //! - Configurable scan interval (default: every 5 seconds)
 //! - Removes expired entries and triggers retries
 
+use crate::eap_reply::{has_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::handler::ProxyHandler;
@@ -314,6 +315,8 @@ impl RetryManager {
         }) {
             reject.add_attribute(attr.clone());
         }
+        // Before the Message-Authenticator, which covers what is sent.
+        remove_reply_message(&mut reject, has_eap_message(&entry.original_request));
         add_message_authenticator(
             &mut reject,
             &entry.original_request.authenticator,
@@ -820,6 +823,53 @@ mod tests {
         assert!(matches!(
             check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
             Ok(MessageAuthenticatorCheck::Valid)
+        ));
+        assert_eq!(
+            reject
+                .find_all_attributes(AttributeType::ReplyMessage as u8)
+                .len(),
+            1
+        );
+    }
+
+    /// RFC 3579 §2.6.5: no text for a NAS that waits in an EAP conversation.
+    #[tokio::test]
+    async fn send_reject_to_an_eap_request_has_no_reply_message() {
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut entry = create_test_entry(nas.local_addr().unwrap());
+        entry.original_request.add_attribute(
+            Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 1, b'a']).unwrap(),
+        );
+        entry
+            .original_request
+            .add_attribute(Attribute::new(AttributeType::ProxyState as u8, vec![1, 1]).unwrap());
+
+        RetryManager::send_reject(&proxy, &entry).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
+            .await
+            .expect("reject within 5s")
+            .unwrap();
+        let reject = Packet::decode(&buf[..len]).unwrap();
+        assert_eq!(reject.code, Code::AccessReject);
+        let types: Vec<u8> = reject.attributes.iter().map(|a| a.attr_type).collect();
+        assert_eq!(
+            types,
+            [
+                AttributeType::MessageAuthenticator as u8,
+                AttributeType::ProxyState as u8
+            ]
+        );
+        assert!(matches!(
+            check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
+            Ok(MessageAuthenticatorCheck::Valid)
+        ));
+        assert!(verify_response_authenticator(
+            &reject,
+            &REQUEST_AUTH,
+            CLIENT_SECRET
         ));
     }
 }

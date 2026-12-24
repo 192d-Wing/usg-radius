@@ -5,6 +5,7 @@ use crate::cache::{
     Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
 };
 use crate::config::{AccountingPort, AccountingPortMode, Config};
+use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
 use crate::log_escape::LogEscaped;
 use crate::proxy::ProxyConfig;
 use crate::proxy::error::ProxyError;
@@ -211,6 +212,29 @@ pub(crate) fn add_message_authenticator(
     if let Some(ma_attr) = packet.attributes.iter_mut().find(|a| is_ma(a)) {
         ma_attr.value = mac.to_vec();
     }
+    Ok(())
+}
+
+/// The last step of every Access-Accept, Access-Challenge and Access-Reject
+/// that this server builds for the Access-Request `request`. Nothing may change
+/// `response` after it. The proxy finishes its replies itself (`crate::proxy`).
+///
+/// Reply-Message is removed here, whatever added it, because RFC 3579 §2.6.5
+/// forbids it beside EAP-Message. The Message-Authenticator follows, with or
+/// without EAP (CVE-2024-3596), and covers the attributes as they are sent. The
+/// Response Authenticator comes last: it covers the Message-Authenticator (RFC
+/// 3579 §3.2).
+fn sign_access_reply(
+    request: &Packet,
+    response: &mut Packet,
+    secret: &[u8],
+) -> Result<(), ServerError> {
+    copy_proxy_state(request, response);
+    remove_reply_message(response, has_eap_message(request));
+    add_message_authenticator(response, &request.authenticator, secret)
+        .map_err(|_| ServerError::AuthFailed)?;
+    response.authenticator =
+        calculate_response_authenticator(response, &request.authenticator, secret);
     Ok(())
 }
 
@@ -2288,23 +2312,12 @@ impl RadiusServer {
                                 )
                                 .await;
 
-                            // Build the reject, preserving EAP semantics: if this
-                            // was an EAP conversation the reject carries an
-                            // EAP-Failure EAP-Message (RFC 3579 §2.6.3), else the
-                            // supplicant sees a malformed/again-Success state. The
-                            // Message-Authenticator is added below.
+                            // RFC 3579 §2.6.3: a reject of an EAP login
+                            // carries an EAP-Failure.
                             response =
                                 Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
-                            if let Some(eap_id) = crate::policy_enforce::eap_message(request)
-                                .and_then(|eap| eap.get(1).copied())
-                            {
-                                let failure =
-                                    radius_proto::eap::EapPacket::failure(eap_id).to_bytes();
-                                if let Ok(a) =
-                                    Attribute::new(AttributeType::EapMessage as u8, failure)
-                                {
-                                    response.add_attribute(a);
-                                }
+                            if let Some(eap) = reject_eap_message(request)? {
+                                response.add_attribute(eap);
                             }
                             for attr in outcome.attributes {
                                 response.add_attribute(attr);
@@ -2333,22 +2346,11 @@ impl RadiusServer {
                     response.add_attribute(attr);
                 }
 
-                copy_proxy_state(request, &mut response);
-
-                // Message-Authenticator, BEFORE the Response Authenticator so that
-                // the latter covers it.
-                add_message_authenticator(&mut response, &request.authenticator, secret)
-                    .map_err(|_| ServerError::AuthFailed)?;
-
-                // Calculate and set Response Authenticator using client-specific secret
-                let response_auth =
-                    calculate_response_authenticator(&response, &request.authenticator, secret);
-                response.authenticator = response_auth;
+                sign_access_reply(request, &mut response, secret)?;
 
                 // RFC 9427 §3: only now is it certain that this ends in
                 // EAP-Success. A reply too long to encode has failed above,
-                // where an EAP reply was encoded for its
-                // Message-Authenticator.
+                // where it was encoded for its Message-Authenticator.
                 if response.code == Code::AccessAccept {
                     accept_decision.accept();
                 }
@@ -2377,7 +2379,7 @@ impl RadiusServer {
                         .map_err(|_| ServerError::AuthFailed)?,
                 );
 
-                // Add Reply-Message if provided
+                // Add Reply-Message if provided (removed again under EAP)
                 if let Some(msg) = message {
                     response.add_attribute(
                         Attribute::string(AttributeType::ReplyMessage as u8, &msg)
@@ -2395,17 +2397,7 @@ impl RadiusServer {
                     response.add_attribute(attr);
                 }
 
-                copy_proxy_state(request, &mut response);
-
-                // Message-Authenticator, BEFORE the Response Authenticator so that
-                // the latter covers it.
-                add_message_authenticator(&mut response, &request.authenticator, secret)
-                    .map_err(|_| ServerError::AuthFailed)?;
-
-                // Calculate and set Response Authenticator using client-specific secret
-                let response_auth =
-                    calculate_response_authenticator(&response, &request.authenticator, secret);
-                response.authenticator = response_auth;
+                sign_access_reply(request, &mut response, secret)?;
 
                 Ok(response)
             }
@@ -2452,15 +2444,10 @@ impl RadiusServer {
 
     /// The Access-Reject for `request`, signed with `secret` (RFC 2865 §4.3).
     ///
-    /// RFC 3579 §2.6.3: an Access-Reject that ends an EAP conversation
-    /// carries an EAP-Failure EAP-Message (Identifier = the peer's last
-    /// EAP-Response), so the supplicant terminates the method cleanly instead
-    /// of retrying or waiting for a timeout. The method may fail deep inside
-    /// the TLS handshake (bad chain, revoked certificate), where the handler
-    /// only returns `Reject`, so the EAP-Failure is attached here for every
-    /// EAP reject. RFC 3579 §2.6.2: an Access-Request encapsulating an
-    /// EAP-Request (role reversal) is rejected with an EAP-Response/Nak
-    /// offering no method instead.
+    /// A method may fail deep inside the TLS handshake (bad chain, revoked
+    /// certificate), where the handler only returns `Reject`, so the
+    /// EAP-Failure is attached here for every EAP reject
+    /// ([`reject_eap_message`]).
     fn build_access_reject(
         request: &Packet,
         config: &ServerConfig,
@@ -2469,23 +2456,8 @@ impl RadiusServer {
     ) -> Result<Packet, ServerError> {
         let mut response = Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
 
-        if let Some((code, eap_id)) = request
-            .find_attribute(AttributeType::EapMessage as u8)
-            .and_then(|a| Some((*a.value.first()?, *a.value.get(1)?)))
-        {
-            let eap = if code == radius_proto::eap::EapCode::Request as u8 {
-                radius_proto::eap::EapPacket::new(
-                    radius_proto::eap::EapCode::Response,
-                    eap_id,
-                    Some(radius_proto::eap::EapType::Nak),
-                    vec![0],
-                )
-            } else {
-                radius_proto::eap::EapPacket::failure(eap_id)
-            };
-            if let Ok(a) = Attribute::new(AttributeType::EapMessage as u8, eap.to_bytes()) {
-                response.add_attribute(a);
-            }
+        if let Some(eap) = reject_eap_message(request)? {
+            response.add_attribute(eap);
         }
 
         // Add attributes from auth handler
@@ -2493,17 +2465,7 @@ impl RadiusServer {
             response.add_attribute(attr);
         }
 
-        copy_proxy_state(request, &mut response);
-
-        // Message-Authenticator, BEFORE the Response Authenticator so that
-        // the latter covers it.
-        add_message_authenticator(&mut response, &request.authenticator, secret)
-            .map_err(|_| ServerError::AuthFailed)?;
-
-        // Calculate and set Response Authenticator using client-specific secret
-        let response_auth =
-            calculate_response_authenticator(&response, &request.authenticator, secret);
-        response.authenticator = response_auth;
+        sign_access_reply(request, &mut response, secret)?;
 
         Ok(response)
     }
@@ -3645,6 +3607,298 @@ mod tests {
                 .is_some(),
             "a reply carrying EAP-Message needs a Message-Authenticator"
         );
+    }
+
+    // --- Reply-Message beside EAP-Message (RFC 3579 §2.6.5) ---
+
+    /// Answers with `result`, adding `eap` as EAP-Message to the answer of an
+    /// EAP request, and returns a Reply-Message wherever a handler can.
+    struct TalkativeHandler {
+        result: AuthResult,
+        eap: Option<Vec<u8>>,
+        attributes_unavailable: bool,
+    }
+
+    fn text(value: &str) -> Attribute {
+        Attribute::string(AttributeType::ReplyMessage as u8, value).unwrap()
+    }
+
+    impl AuthHandler for TalkativeHandler {
+        fn authenticate(&self, _username: &str, _password: &str) -> bool {
+            false
+        }
+
+        fn authenticate_request_from(
+            &self,
+            request: &Packet,
+            _secret: &[u8],
+            _client: IpAddr,
+        ) -> AuthResult {
+            let mut result = self.result.clone();
+            if let AuthResult::Accept { attributes, .. } | AuthResult::Challenge { attributes, .. } =
+                &mut result
+                && has_eap_message(request)
+                && let Some(eap) = &self.eap
+            {
+                attributes
+                    .push(Attribute::new(AttributeType::EapMessage as u8, eap.clone()).unwrap());
+            }
+            result
+        }
+
+        fn get_accept_attributes(&self, _username: &str) -> Vec<Attribute> {
+            vec![
+                text("backend"),
+                Attribute::string(AttributeType::Class as u8, "class").unwrap(),
+            ]
+        }
+
+        fn try_accept_attributes(
+            &self,
+            username: &str,
+        ) -> Result<Vec<Attribute>, AttributeLookupError> {
+            if self.attributes_unavailable {
+                return Err(AttributeLookupError);
+            }
+            Ok(self.get_accept_attributes(username))
+        }
+
+        fn get_challenge_attributes(&self, _username: &str) -> Vec<Attribute> {
+            vec![text("handler")]
+        }
+    }
+
+    /// The reply to an Access-Request with these EAP-Messages, its Response
+    /// Authenticator and any Message-Authenticator checked.
+    async fn talkative_reply(
+        handler: TalkativeHandler,
+        policy: Option<&str>,
+        eap: &[&[u8]],
+    ) -> Packet {
+        let config = Config {
+            strict_rfc_compliance: false,
+            ..Config::default()
+        };
+        let mut cfg = ServerConfig::from_config(config, Arc::new(handler)).unwrap();
+        if let Some(policy) = policy {
+            let policy = crate::policy::PolicyConfig::from_json(policy).unwrap();
+            cfg = cfg.with_policy(Arc::new(std::sync::RwLock::new(policy)));
+        }
+        let secret = random_secret();
+        let mut attributes = vec![
+            Attribute::string(AttributeType::UserName as u8, "user").unwrap(),
+            Attribute::new(AttributeType::ProxyState as u8, b"hop".to_vec()).unwrap(),
+        ];
+        if eap.is_empty() {
+            // Not a login that the handler checks, only a request without EAP.
+            attributes
+                .push(Attribute::new(AttributeType::UserPassword as u8, random_secret()).unwrap());
+        }
+        for value in eap {
+            attributes
+                .push(Attribute::new(AttributeType::EapMessage as u8, value.to_vec()).unwrap());
+        }
+        let data = signed_access_request_bytes(attributes, &secret);
+        let request = Packet::decode(&data).unwrap();
+        let reply = RadiusServer::process_request(
+            &data,
+            NAS.parse().unwrap(),
+            &secret,
+            PortRole::Auth,
+            &Arc::new(cfg),
+        )
+        .await
+        .expect("a normal reply")
+        .expect("a reply is sent");
+        let reply = Packet::decode(&reply).unwrap();
+        assert!(verify_response_authenticator(
+            &reply,
+            &request.authenticator,
+            &secret
+        ));
+        // With and without EAP (RFC 3579 §3.2, CVE-2024-3596).
+        assert_eq!(
+            reply.attributes[0].attr_type,
+            AttributeType::MessageAuthenticator as u8
+        );
+        assert!(reply_message_authenticator_valid(
+            &reply,
+            &request.authenticator,
+            &secret
+        ));
+        assert_eq!(values(&reply, AttributeType::ProxyState), [b"hop"]);
+        reply
+    }
+
+    fn values(reply: &Packet, ty: AttributeType) -> Vec<Vec<u8>> {
+        reply
+            .find_all_attributes(ty as u8)
+            .iter()
+            .map(|a| a.value.clone())
+            .collect()
+    }
+
+    /// Every source of Reply-Message, with and without EAP.
+    #[tokio::test]
+    async fn reply_message_is_never_sent_to_an_eap_login() {
+        const DEFAULT_PROFILE: &str = r#"{"default_profile":"p","authz_profiles":[{"id":"p",
+            "name":"p","effect":"EFFECT","reply_message":"policy","attributes":[ATTRIBUTES]}]}"#;
+        let policy = |effect: &str, attributes: &str| {
+            Some(
+                DEFAULT_PROFILE
+                    .replace("EFFECT", effect)
+                    .replace("ATTRIBUTES", attributes),
+            )
+        };
+        let accept = || AuthResult::Accept {
+            attributes: vec![text("result")],
+            msk: None,
+            authorized_identity: None,
+        };
+        let challenge = AuthResult::Challenge {
+            message: Some("message".into()),
+            state: vec![1; 16],
+            attributes: vec![text("result")],
+        };
+        const SUCCESS: &[u8] = &[3, 1, 0, 4];
+        const FAILURE: &[u8] = &[4, 1, 0, 4];
+        const REQUEST: &[u8] = &[1, 2, 0, 5, 1];
+
+        // Result, lookup fails, policy, code, EAP-Message, texts without EAP.
+        type Case<'a> = (
+            AuthResult,
+            bool,
+            Option<String>,
+            Code,
+            &'a [u8],
+            &'a [&'a str],
+        );
+        let cases: [Case; 6] = [
+            (
+                accept(),
+                false,
+                None,
+                Code::AccessAccept,
+                SUCCESS,
+                &["backend", "result"],
+            ),
+            (
+                accept(),
+                false,
+                policy("accept", r#"{"name":"Reply-Message","value":"attribute"}"#),
+                Code::AccessAccept,
+                SUCCESS,
+                &["backend", "result", "attribute", "policy"],
+            ),
+            (
+                accept(),
+                false,
+                policy("reject", ""),
+                Code::AccessReject,
+                FAILURE,
+                &["policy"],
+            ),
+            (
+                accept(),
+                true,
+                None,
+                Code::AccessReject,
+                FAILURE,
+                &["Authentication failed"],
+            ),
+            (
+                AuthResult::Reject,
+                false,
+                None,
+                Code::AccessReject,
+                FAILURE,
+                &["Authentication failed"],
+            ),
+            (
+                challenge,
+                false,
+                None,
+                Code::AccessChallenge,
+                REQUEST,
+                &["message", "result", "handler"],
+            ),
+        ];
+        for (case, (result, attributes_unavailable, policy, code, eap, texts)) in
+            cases.into_iter().enumerate()
+        {
+            let handler = || TalkativeHandler {
+                result: result.clone(),
+                eap: Some(eap.to_vec()),
+                attributes_unavailable,
+            };
+            let class: &[&[u8]] = if code == Code::AccessAccept {
+                &[b"class"]
+            } else {
+                &[]
+            };
+
+            let reply =
+                talkative_reply(handler(), policy.as_deref(), &[&[2, 1, 0, 6, 1, b'a']]).await;
+            assert_eq!(reply.code, code, "case {case}");
+            assert_eq!(
+                values(&reply, AttributeType::EapMessage),
+                [eap],
+                "case {case}"
+            );
+            assert!(
+                values(&reply, AttributeType::ReplyMessage).is_empty(),
+                "case {case}: Reply-Message beside EAP-Message"
+            );
+            assert_eq!(values(&reply, AttributeType::Class), class, "case {case}");
+
+            let reply = talkative_reply(handler(), policy.as_deref(), &[]).await;
+            assert_eq!(reply.code, code, "case {case}");
+            assert!(!has_eap_message(&reply), "case {case}");
+            let expected: Vec<_> = texts.iter().map(|t| t.as_bytes().to_vec()).collect();
+            assert_eq!(
+                values(&reply, AttributeType::ReplyMessage),
+                expected,
+                "case {case}: without EAP every text is sent, in order"
+            );
+            assert_eq!(values(&reply, AttributeType::Class), class, "case {case}");
+        }
+    }
+
+    /// RFC 3579 §3.1, §2.6.3: the reject answers the joined EAP-Message. One
+    /// without an Identifier gets neither an EAP-Failure nor a text.
+    #[tokio::test]
+    async fn access_reject_reads_the_identifier_from_every_fragment() {
+        type Case<'a> = (&'a [&'a [u8]], &'a [&'a [u8]]);
+        let cases: [Case; 8] = [
+            (&[&[2], &[9, 0, 6, 1, b'a']], &[&[4, 9, 0, 4]]),
+            (&[&[], &[2, 9, 0, 6, 1, b'a']], &[&[4, 9, 0, 4]]),
+            (&[&[2, 9, 0], &[6, 1, b'a']], &[&[4, 9, 0, 4]]),
+            // Role reversal (RFC 3579 §2.6.2).
+            (&[&[1], &[9, 0, 5, 1]], &[&[2, 9, 0, 6, 3, 0]]),
+            // Malformed: shorter than its Length says.
+            (&[&[2], &[9, 0xff, 0xff]], &[&[4, 9, 0, 4]]),
+            (&[&[2]], &[]),
+            (&[&[]], &[]),
+            (&[&[], &[]], &[]),
+        ];
+        for (request, expected) in cases {
+            let handler = TalkativeHandler {
+                result: AuthResult::Reject,
+                eap: None,
+                attributes_unavailable: false,
+            };
+            let reply = talkative_reply(handler, None, request).await;
+            assert_eq!(reply.code, Code::AccessReject);
+            assert_eq!(
+                values(&reply, AttributeType::EapMessage),
+                expected,
+                "{request:?}"
+            );
+            assert!(
+                values(&reply, AttributeType::ReplyMessage).is_empty(),
+                "{request:?}"
+            );
+        }
     }
 
     #[tokio::test]

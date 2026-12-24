@@ -172,9 +172,11 @@ image build (default 2).
 
 ## What is checked
 
-377 assertions inside the `nas` container across scenarios 1–17, 19–24, 31–37 and 39
-(114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 45 in scenario 35; 42 in scenario 36; 23 in scenario 37; 6 in scenario 39), plus 60
+402 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–39
+(114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
+19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
+scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
+scenario 39), plus 60
 host-side checks in `run.sh` (the proxy's probes to its four home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
@@ -191,7 +193,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 612 in all.
+startup of over-privileged roles and the not-stored metric: 637 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -207,8 +209,11 @@ and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (
 tree merged with all of the above: 481/0 on 2026-12-22. With the
 reauthentication scenarios 35a–35e: 527/0 on 2026-12-22. With the
 authorization policy scenarios 36a–36g: 578/0 on 2026-12-23. With the Extended
-Master Secret scenarios 37a–37d: 605/0 on 2026-12-23. With scenario 39, before
-the merge with those: 585/0 the same day.
+Master Secret scenarios 37a–37d: 605/0 on 2026-12-23. With the Reply-Message
+checks (scenarios 23, 24, 31, 36 and 37a) and scenario 38, on the tree merged
+with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
+before the merge with scenarios 37 and 38, and
+637/0 the same day after it.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -746,7 +751,7 @@ message dump, so the User-Name checks are made by an independent decoder.
   (`@usg.test` with the CN-only `client-usg`) and **23c** (`@usg.test` with
   `tls_disable_tlsv1_3=1`): each exits non-zero, prints `FAILURE`, receives an
   EAP-Failure and no Access-Accept, and runs the four TLS-alert checks of
-  scenario 20 (eight assertions each, plus "TLS 1.2 negotiated" in 23c). In
+  scenario 20 (nine assertions each, plus "TLS 1.2 negotiated" in 23c). In
   23c the alert is the plaintext TLS 1.2 record, sent before the server's
   ChangeCipherSpec.
 
@@ -796,15 +801,15 @@ identity only inside the tunnel.
 | 24d | nas → usg-proxy → usg-home | `anonymous@usg.test` / `teapuser@usg.test` | none | Accept |
 | 24e | nas → usg-home | `@usg.test` / `realmuser@other.test` (correct password) | none | Reject: inner identity outside the outer realm |
 
-Proven inside the `nas` container (38 assertions):
+Proven inside the `nas` container (41 assertions):
 
 - **24a** (ten): exit 0, `SUCCESS`, TLS 1.3, wpa_supplicant used its
   anonymous identity, `EAP-TEAP: Authentication completed successfully`,
   `MPPE keys OK: 1  mismatch: 0`; every Access-Request carries User-Name
   `@usg.test` and none the inner identity; the Access-Accept carries exactly
   one User-Name, `sanuser@usg.test`, the inner identity (RFC 2865 §5.1).
-- **24b**, **24c** (seven and six): non-zero exit, `FAILURE`, an EAP-Failure and
-  no Access-Accept; the peer saw the server's Result TLV (Failure) inside the
+- **24b**, **24c** (eight and seven): non-zero exit, `FAILURE`, an EAP-Failure,
+  no Access-Accept and no Reply-Message in the Access-Reject; the peer saw the server's Result TLV (Failure) inside the
   tunnel (`EAP-TEAP: Server rejected authentication`); no `MS-MPPE-` key. In
   24b the peer also logged no TLS alert: the certificate mismatch is a Phase 2
   decision, signalled only by the protected Result=Failure (RFC 9930 §3.6.6),
@@ -813,7 +818,7 @@ Proven inside the `nas` container (38 assertions):
   re-keyed by the proxy match the supplicant's TEAP MSK; every Access-Request
   carries `anonymous@usg.test` and none the inner identity; the relayed
   Access-Accept carries exactly one User-Name, `teapuser@usg.test`.
-- **24e** (seven): as 24c, plus "anonymous identity sent". usg-home requires
+- **24e** (eight): as 24c, plus "anonymous identity sent". usg-home requires
   no certificate, and the user exists with the password the peer sends, so
   only the realm rule can refuse the conversation. 24c cannot show that on
   its own, because its certificate also fails the binding.
@@ -858,7 +863,7 @@ and that no server trusts.
 | 31d | nas → usg-home-teapcert (EAP-TEAP) | Required Phase 1 certificate missing | `unknown` (see below) |
 | 31e | nas → usg-home-teapcert (EAP-TEAP) | Phase 1 certificate from the untrusted CA | `unknown CA` |
 
-Every scenario (44 assertions) checks a non-zero exit, `FAILURE`, no
+Every scenario (49 assertions) checks a non-zero exit, `FAILURE`, no
 Access-Accept, no `MS-MPPE-` key, the alert description in OpenSSL's own log
 line, and that the alert came before the EAP-Failure. 31a and 31b also check
 that the client flight really was fragmented. In 31c rustls answers
@@ -917,19 +922,23 @@ cannot decide would accept 36c, 36d and the second login of 36f.
 | 36f | PAP, station `staff`, then no station | Access-Accept with VLAN 10, then Access-Reject |
 | 36g | PAP, correct password, policy with only a default profile | Access-Reject with that profile's Reply-Message |
 
-The 42 assertions check that the MS-MPPE keys match on each EAP accept. On each
+The 51 assertions check that the MS-MPPE keys match on each EAP accept. On each
 EAP reject they check that the EAP-TLS login itself succeeded, that the
 Access-Reject carries exactly one EAP-Message, an EAP-Failure, and that it
 carries no vendor attribute, so no key. 36c, 36d and 36e also check how many
 Called-Station-Ids the requests carry.
+
+The profiles for VLAN 10 and for the reject have a `reply_message`. No reply to
+an EAP login may carry a Reply-Message (RFC 3579 §2.6.5); the PAP logins of 36f
+get the text, as a control.
 
 Nine host-side checks read the servers' logs: the number of successful logins and
 policy denials, the rule and the cause (`missing`, `repeated`) of each undecided
 denial, no Called-Station-Id value in those lines, and no user password.
 
 Limits: the EAP-Failure identifier and the attributes Tunnel-Type and
-Tunnel-Medium-Type are not compared here. Attributes of a wrong length and split
-EAP-Messages are covered by unit tests only.
+Tunnel-Medium-Type are not compared here. Attributes of a wrong length are
+covered by unit tests only.
 
 ### 37 — TLS 1.2 without Extended Master Secret (RFC 7627 §5.4)
 
@@ -945,7 +954,7 @@ ClientHello. Those three scenarios are the controls with the extension.
 | 37c (control) | nas → usg-proxy → FreeRADIUS, EAP-TLS, TLS 1.2 | Accepted: FreeRADIUS does not require the extension |
 | 37d | nas → usg-home, EAP-TLS, TLS 1.3 | Accepted, matching keys |
 
-23 assertions. 37a and 37b also check that no Access-Accept and no `MS-MPPE-`
+24 assertions. 37a and 37b also check that no Access-Accept and no `MS-MPPE-`
 key arrived. Four host-side checks require exactly two
 `extended_master_secret_missing` lines in usg-home's log, one for each method
 and none with a User-Name.
@@ -956,6 +965,15 @@ reads the alert and never answers it, so the server, which can only reply to an
 Access-Request, sends no EAP-Failure. `eap_teap_tls12_requires_the_extension`
 covers the reject after an answer, and `eap_access_reject_carries_eap_failure`
 the EAP-Failure in the Access-Reject.
+
+### 38 — EAP-Message split after its first octet (RFC 3579 §3.1, §2.6.3)
+
+radclient sends the policy server of 36a an EAP-Success in two EAP-Message
+attributes, `03` and `2a0004`. The server refuses an EAP-Success from the peer.
+The four assertions check that the request has two EAP-Messages, that an
+Access-Reject arrives (radclient verifies its authenticators), that it carries
+the EAP-Failure `042a0004`, whose Identifier is only in the second attribute, and
+that it has no Reply-Message.
 
 ### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
 

@@ -1294,7 +1294,7 @@ impl EapAuthHandler {
                     identifier, "start_eap_tls: sending EAP-TLS Start"
                 );
                 AuthResult::Challenge {
-                    message: Some("EAP-TLS authentication".to_string()),
+                    message: None,
                     state: Self::state_for(session_id),
                     attributes: eap_attrs,
                 }
@@ -1341,7 +1341,7 @@ impl EapAuthHandler {
                     identifier, "start_eap_teap: sending EAP-TEAP Start"
                 );
                 AuthResult::Challenge {
-                    message: Some("EAP-TEAP authentication".to_string()),
+                    message: None,
                     state: Self::state_for(session_id),
                     attributes: eap_attrs,
                 }
