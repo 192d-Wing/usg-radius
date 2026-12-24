@@ -273,6 +273,11 @@ let attr = Attribute::string(18, "Welcome to the network!")?;
 !!! tip
     Multiple Reply-Message attributes can be included. They should be displayed in order.
 
+!!! note
+    The server puts no Reply-Message in its own replies to EAP logins, and the
+    proxy removes it from a home server's reply that carries EAP-Message. RFC 3579
+    §2.6.5 forbids the two together.
+
 #### State (24)
 
 State information for multi-round authentication.

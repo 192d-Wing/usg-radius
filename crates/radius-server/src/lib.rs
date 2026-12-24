@@ -56,6 +56,7 @@ pub mod client_verifier;
 pub mod coa;
 pub mod config;
 pub mod eap_auth;
+mod eap_reply;
 pub mod health;
 pub mod ldap_auth;
 pub mod log_escape;

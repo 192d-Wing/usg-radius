@@ -1177,10 +1177,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A reject by the authorization policy always ends the EAP conversation.** If a
   NAS put only one octet in the first EAP-Message attribute, the Access-Reject had
   no EAP-Failure (RFC 3579 §2.6.3, §3.1), so the supplicant waited for a timeout.
-  The Access-Reject of a failed authentication still has this problem.
+- **So does the reject of a failed EAP login.** It took the EAP Identifier from
+  the first EAP-Message attribute only. All EAP-Message attributes are now joined
+  before the Identifier is read. If they hold fewer than 2 octets in all, there
+  is no Identifier and the Access-Reject still has no EAP-Failure.
 
 ### Changed
 
+- **EAP logins no longer get a Reply-Message (RFC 3579 §2.6.5).** The RFC forbids
+  the attribute in a message that carries EAP-Message, and the server sent both.
+  It now leaves out the texts `EAP-TLS authentication` and `EAP-TEAP
+  authentication` in the first Access-Challenge, `Authentication failed`, the `reply_message` and
+  `Reply-Message` of an authorization profile, and, for users of the library,
+  any Reply-Message from an `AuthHandler`. The proxy also leaves it out of a home
+  server's reply that carries EAP-Message, and out of its own Access-Reject for
+  an EAP request that no home server answered. **If users of
+  EAP logins relied on such a text, they no longer see it**; the server does not
+  send it in another way. PAP and CHAP logins get it as before. No configuration
+  change is needed. With `log_level` `debug` the log says when a text was left
+  out, but not the text.
 - **The UI needs a secret shared with oauth2-proxy to know who is signed in
   (breaking).** To upgrade: set `newTag` in `deploy/ui/kustomization.yaml` to
   the new release (`kubectl apply -k` installs the image named there), add the
@@ -2086,6 +2101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Interop checks that no reply to an EAP login has a Reply-Message, and scenario
+  37: an EAP-Message with one octet in its first attribute.
 - **CI runs the tests of the UI's BFF.** The new job `UI BFF` checks the
   format, runs clippy and runs the `ui/bff` tests with default and all
   features. Before, CI only audited its dependencies.

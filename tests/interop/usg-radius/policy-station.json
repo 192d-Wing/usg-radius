@@ -1,5 +1,5 @@
 {
-  "_comment": "Authorization policy of scenarios 36a-36f. Called-Station-Id 'guest' is refused and every other station gets VLAN 10. A request without the attribute, or with both values, leaves the refusing rule undecided and is refused; if that rule were skipped, the last one would accept it. The NAS named no-station-id is known not to send the attribute and gets VLAN 20 through a presence condition.",
+  "_comment": "Authorization policy of scenarios 36a-36f. Called-Station-Id 'guest' is refused and every other station gets VLAN 10. A request without the attribute, or with both values, leaves the refusing rule undecided and is refused; if that rule were skipped, the last one would accept it. The NAS named no-station-id is known not to send the attribute and gets VLAN 20 through a presence condition. The reply_message texts reach PAP logins only (RFC 3579 2.6.5).",
   "policy_sets": [
     {
       "id": "station",
@@ -38,7 +38,7 @@
     }
   ],
   "authz_profiles": [
-    { "id": "deny", "name": "Deny", "effect": "reject", "attributes": [] },
+    { "id": "deny", "name": "Deny", "effect": "reject", "attributes": [], "reply_message": "refused by the station rule" },
     {
       "id": "vlan10",
       "name": "VLAN 10",
@@ -47,7 +47,8 @@
         { "name": "Tunnel-Type", "value": "13" },
         { "name": "Tunnel-Medium-Type", "value": "6" },
         { "name": "Tunnel-Private-Group-ID", "value": "10" }
-      ]
+      ],
+      "reply_message": "welcome to VLAN 10"
     },
     {
       "id": "vlan20",
