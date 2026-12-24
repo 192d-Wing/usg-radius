@@ -337,6 +337,9 @@ eap {
 
 **Key Differences**:
 - TLS 1.2/1.3 only (TLS 1.0/1.1 deprecated)
+- TLS 1.2 only with the Extended Master Secret extension *(unreleased)*.
+  FreeRADIUS accepts supplicants without it; this server
+  [refuses them](../protocol/EAP-TLS.md#tls-12-needs-extended-master-secret)
 - No DH file needed (modern cipher suites)
 - EAP-TEAP replaces EAP-TTLS/PEAP
 
@@ -691,8 +694,9 @@ wpa_supplicant -c eapol_test.conf -i eth0 -D wired
 ```
 
 **Common Causes**:
-1. **TLS version mismatch**: USG RADIUS requires TLS 1.2+
-   - Solution: Update client to support TLS 1.2
+1. **TLS version mismatch**: USG RADIUS requires TLS 1.3, or TLS 1.2 with
+   [Extended Master Secret](../protocol/EAP-TLS.md#tls-12-needs-extended-master-secret)
+   - Solution: Update the client's TLS library, or enable TLS 1.3 on the client
 2. **Certificate validation**: USG RADIUS enforces strict validation
    - Solution: Ensure certificate SAN matches server hostname
 3. **CRL issues**: CRL check may fail if unreachable

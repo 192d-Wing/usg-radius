@@ -452,6 +452,21 @@ impl EapAuthHandler {
         }
     }
 
+    /// Tell the operator why a TLS 1.2 client was refused and what to change
+    /// (RFC 7627 §5.4). The User-Name is left out: at this point the peer has
+    /// proved nothing, and the client software is at fault, not the user.
+    #[cfg(feature = "tls")]
+    fn log_missing_ems(session_id: &str, method: &'static str) {
+        warn!(
+            session_id,
+            method,
+            reason = "extended_master_secret_missing",
+            "TLS handshake refused: the client negotiates TLS 1.2 without the \
+             Extended Master Secret extension (RFC 7627), which EAP key derivation \
+             requires; update the client's TLS library or enable TLS 1.3 on it"
+        );
+    }
+
     /// Drop the method state of `evicted` sessions, count and log them.
     fn drop_evicted(&self, evicted: Vec<(String, EvictionReason)>) -> usize {
         if evicted.is_empty() {
@@ -1615,6 +1630,8 @@ impl EapAuthHandler {
                 let identity_reject = tls_server.identity_reject_reason();
                 if let Some(reason) = identity_reject {
                     Self::log_identity_reject(session_id, reason, username);
+                } else if matches!(e, radius_proto::eap::EapError::ExtendedMasterSecretRequired) {
+                    Self::log_missing_ems(session_id, "EAP-TLS");
                 } else {
                     error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
                 }
@@ -2094,7 +2111,11 @@ impl EapAuthHandler {
             }
 
             Err(e) => {
-                error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
+                if matches!(e, radius_proto::eap::EapError::ExtendedMasterSecretRequired) {
+                    Self::log_missing_ems(session_id, "EAP-TEAP");
+                } else {
+                    error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: TEAP processing error");
+                }
                 // RFC 9930 §3.9.2: deliver the fatal alert rustls queued for
                 // a failed Phase 1 handshake before the EAP-Failure. Identity
                 // decisions are made in Phase 2 and never get here.
@@ -2126,7 +2147,8 @@ impl EapAuthHandler {
 
 /// The `alert` field of the "sent TLS alert" debug line. rustls does not say
 /// which description it queued for its own errors (in TLS 1.3 the record is
-/// encrypted); the preceding "TLS processing error" line has the error.
+/// encrypted); the preceding line ("TLS processing error", or the one of
+/// `log_missing_ems`) has the error.
 #[cfg(feature = "tls")]
 fn alert_log_value(identity_reject: bool) -> &'static str {
     if identity_reject {
@@ -2747,6 +2769,7 @@ mod eap_tls_mppe_tests {
     use rustls::{AlertDescription, ClientConfig, ClientConnection, RootCertStore};
     use std::io::Write as _;
 
+    mod extended_master_secret;
     mod slow_revocation;
 
     /// The shared secret the fake NAS and the handler agree on: random bytes
@@ -2955,6 +2978,9 @@ mod eap_tls_mppe_tests {
         out_queue: std::collections::VecDeque<EapTlsPacket>,
         /// Fragments sent with the M bit, each of which needs a server ACK.
         fragments_sent: usize,
+        /// Send a ClientHello without Extended Master Secret, which rustls
+        /// always offers.
+        omit_ems: bool,
     }
 
     impl Supplicant {
@@ -3040,6 +3066,7 @@ mod eap_tls_mppe_tests {
                 fragment_size: usize::MAX,
                 out_queue: Default::default(),
                 fragments_sent: 0,
+                omit_ems: false,
             }
         }
 
@@ -3056,8 +3083,11 @@ mod eap_tls_mppe_tests {
             let pkt = EapTlsPacket::from_eap_data(&request.data).unwrap();
 
             if pkt.flags.start() {
-                let client_hello = self.pending_tls();
+                let mut client_hello = self.pending_tls();
                 assert!(!client_hello.is_empty());
+                if self.omit_ems {
+                    client_hello = extended_master_secret::without_ems(&client_hello);
+                }
                 return self.send_message(request.identifier, client_hello);
             }
 
@@ -6832,6 +6862,8 @@ mod eap_tls_mppe_tests {
         inner_username: Option<String>,
         /// The TLS alert the server sent, if any; answered with an empty ACK.
         received_alert: Option<AlertDescription>,
+        /// As [`Supplicant::omit_ems`].
+        omit_ems: bool,
     }
 
     impl TeapPeer {
@@ -6881,6 +6913,7 @@ mod eap_tls_mppe_tests {
                 server_result: None,
                 inner_username: None,
                 received_alert: None,
+                omit_ems: false,
             }
         }
 
@@ -7055,8 +7088,11 @@ mod eap_tls_mppe_tests {
             let pkt = teap.tls;
 
             if pkt.flags.start() {
-                let client_hello = self.pending_tls();
+                let mut client_hello = self.pending_tls();
                 assert!(!client_hello.is_empty());
+                if self.omit_ems {
+                    client_hello = extended_master_secret::without_ems(&client_hello);
+                }
                 return self.send_message(request.identifier, client_hello);
             }
 

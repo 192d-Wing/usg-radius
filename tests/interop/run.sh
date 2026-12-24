@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-36 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-37 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -416,11 +416,11 @@ host_check "usg-home's anonymous-NAI reject lines carry no certificate identity"
 
 # TLS alerts before the EAP-Failure (RFC 5216 2.1.3, RFC 9190 2.1.4, RFC 9930
 # 3.9.2): one debug line per alert. usg-home has exactly four identity rejects
-# (alert="access_denied": scenarios 20, 23a, 23b, 23c) and five handshakes
-# rustls refused itself (alert="from_tls_stack": 5, 7, 31a, 31b, 31c).
+# (alert="access_denied": scenarios 20, 23a, 23b, 23c) and six handshakes
+# rustls refused itself (alert="from_tls_stack": 5, 7, 31a, 31b, 31c, 37a).
 ALERT_SENT_MSG='sent TLS alert before EAP-Failure'
 ALERT_SENT_COUNT=4
-STACK_ALERT_COUNT=5
+STACK_ALERT_COUNT=6
 alerts_sent() { # <log> <method> <alert> <count>: exactly <count> alert lines of that kind
     local log=$1 method=$2 alert=$3 want=$4 lines
     lines=$(grep -F "$method: $ALERT_SENT_MSG" <<<"$log") || return 1
@@ -428,8 +428,21 @@ alerts_sent() { # <log> <method> <alert> <count>: exactly <count> alert lines of
 }
 host_check "usg-home sent an access_denied TLS alert on each EAP-TLS identity reject ($ALERT_SENT_COUNT: scenarios 20, 23a-23c)" \
     alerts_sent "$home_log" continue_eap_tls access_denied "$ALERT_SENT_COUNT"
-host_check "usg-home sent rustls's own TLS alert on each other failed EAP-TLS handshake ($STACK_ALERT_COUNT: scenarios 5, 7, 31a-31c)" \
+host_check "usg-home sent rustls's own TLS alert on each other failed EAP-TLS handshake ($STACK_ALERT_COUNT: scenarios 5, 7, 31a-31c, 37a)" \
     alerts_sent "$home_log" continue_eap_tls from_tls_stack "$STACK_ALERT_COUNT"
+
+# TLS 1.2 without Extended Master Secret (RFC 7627 5.4, scenario 37), from
+# usg-home's side: one line per refused client that names the cause, without
+# the User-Name.
+echo "== checking usg-home's Extended Master Secret refusals (scenario 37)"
+ems_refused=$(grep -E 'reason="?extended_master_secret_missing"?([^a-z0-9_]|$)' <<<"$home_log") || true
+host_check "usg-home logged the missing extension for each refused client (2: scenarios 37a, 37b)" \
+    test "$(grep -c 'Extended Master Secret extension (RFC 7627)' <<<"$ems_refused")" -eq 2
+for method in EAP-TLS EAP-TEAP; do
+    host_check "usg-home named the method $method on one of them" \
+        test "$(grep -cE "method=\"?$method\"?([^A-Z-]|\$)" <<<"$ems_refused")" -eq 1
+done
+host_check "those lines carry no User-Name" not_in_log '@usg.test' "$ems_refused"
 
 # EAP-TEAP identity binding (scenario 24), from the servers' side: the Phase 1
 # certificate bound to the inner identity, the reason for each refusal, and
@@ -460,8 +473,12 @@ host_check "usg-home-teapcert's refusal lines carry no inner or certificate iden
 # (24b, 24c) send none, so the count is exact.
 host_check "usg-home-teapcert sent a TLS alert on its two failed Phase 1 handshakes only (scenarios 31d, 31e; none on 24b, 24c)" \
     alerts_sent "$teapcert_log" continue_eap_teap from_tls_stack 2
-host_check "usg-home sent no TLS alert on EAP-TEAP (scenarios 13, 24e)" \
-    not_in_log "continue_eap_teap: $ALERT_SENT_MSG" "$home_log"
+only_ems_teap_alert() { # <log>: one TEAP alert in all, rustls's own (37b)
+    [[ $(grep -cF "continue_eap_teap: $ALERT_SENT_MSG" <<<"$1") -eq 1 ]] \
+        && alerts_sent "$1" continue_eap_teap from_tls_stack 1
+}
+host_check "usg-home sent one TLS alert on EAP-TEAP, for the refused handshake of 37b (none on scenarios 13, 24e)" \
+    only_ems_teap_alert "$home_log"
 host_check "usg-home authorized the anonymous EAP-TEAP conversation as the inner identity (authorized_identity=teapuser@usg.test, scenario 24d)" \
     accept_authorized_as "$home_log" 'teapuser@usg\.test'
 host_check "usg-home refused an inner identity outside the outer realm without a client certificate (reason anonymous_realm_mismatch, scenario 24e)" \
