@@ -93,8 +93,9 @@ Follow-ups:
         the places
       - CRL and OCSP material fetched ahead of the handshake, so that no
         handshake waits
-    - Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
-      handshakes too (RFC 7627 §5.4)
+    - ~~Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
+      handshakes too (RFC 7627 §5.4)~~ — **done** *(unreleased)* for EAP-TLS
+      and EAP-TEAP, without a setting to turn it off (interop scenario 37)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
     **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a
@@ -345,10 +346,10 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [ ] `PUT /api/v1/policy` and `POST /api/v1/policy/dry-run`: refuse unknown keys
   as the file loader does
 - [x] Leave Reply-Message out of every reply that carries EAP-Message (RFC 3579
-  §2.6.5) (unreleased; interop scenarios 23, 24, 31, 36 and 37)
+  §2.6.5) (unreleased; interop scenarios 23, 24, 31, 36, 37a and 38)
 - [x] Read the EAP identifier of the Access-Reject for a failed login from the
   joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (unreleased;
-  interop scenario 37)
+  interop scenario 38)
 - [ ] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
   home server answered (RFC 3579 §2.6.3), and echo the Proxy-State attributes in
   every such Access-Reject (RFC 2865 §2.3, §5.33)

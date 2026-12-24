@@ -997,7 +997,9 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json`. Behaviour when a CRL server or responder is slow: [below](#slow-crl-servers-and-ocsp-responders) |
 | `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
 
-The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS.
+The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS. A TLS 1.2
+supplicant must offer Extended Master Secret *(unreleased)*; no setting turns
+this off ([details](../protocol/EAP-TLS.md#tls-12-needs-extended-master-secret)).
 
 **Peer identity** *(unreleased)*. With `require_client_cert: true`, a
 conversation is accepted only if the supplicant certificate identifies the

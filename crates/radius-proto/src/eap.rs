@@ -314,6 +314,13 @@ pub enum EapError {
     #[error("TLS error: {0}")]
     TlsError(String),
 
+    /// The peer's ClientHello led to TLS 1.2 without the
+    /// `extended_master_secret` extension (RFC 7627 §5.1). EAP keys must not
+    /// be exported from such a session (§5.4), so the handshake was refused.
+    #[cfg(feature = "tls")]
+    #[error("TLS 1.2 without Extended Master Secret (RFC 7627) refused")]
+    ExtendedMasterSecretRequired,
+
     #[cfg(feature = "tls")]
     #[error("Certificate error: {0}")]
     CertificateError(String),
@@ -1545,9 +1552,25 @@ pub mod eap_tls {
 
         // Enable TLS 1.2 and 1.3
         server_config.alpn_protocols = vec![];
+        require_extended_master_secret(&mut server_config);
         disable_resumption(&mut server_config);
 
         Ok(server_config)
+    }
+
+    /// Refuse a TLS 1.2 handshake, full or abbreviated, whose ClientHello has
+    /// no `extended_master_secret` extension.
+    ///
+    /// RFC 7627 §5.4: without it the server MUST NOT export key material from
+    /// the master secret for application-level authentication, which is what
+    /// the EAP-TLS MSK (RFC 5216 §2.3) and the EAP-TEAP session_key_seed (RFC
+    /// 9930 §6.1) are. rustls answers with a fatal `handshake_failure` alert
+    /// (§5.2) before it looks for a session to resume. rustls's own default is
+    /// off unless the CryptoProvider is a FIPS one. TLS 1.3 does not consult
+    /// the setting.
+    #[cfg(feature = "tls")]
+    fn require_extended_master_secret(config: &mut rustls::ServerConfig) {
+        config.require_ems = true;
     }
 
     /// Turn off every way a rustls server can resume a session: no session
@@ -1861,6 +1884,18 @@ pub mod eap_tls {
         Some(out)
     }
 
+    /// The [`EapError`] for a failed handshake. A peer without Extended Master
+    /// Secret gets its own variant, so that the server can log what to fix.
+    #[cfg(feature = "tls")]
+    fn tls_processing_error(error: &rustls::Error) -> EapError {
+        match error {
+            rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::ExtendedMasterSecretExtensionRequired,
+            ) => EapError::ExtendedMasterSecretRequired,
+            other => EapError::TlsError(format!("TLS processing error: {}", other)),
+        }
+    }
+
     /// Whether `records` is a sequence of whole TLS records that ends with an
     /// alert, so that output rustls queued before an error it raised without
     /// an alert (the peer's own fatal alert, for example) is never forwarded
@@ -1988,6 +2023,9 @@ pub mod eap_tls {
         /// verifier. rustls does not give a configuration's verifier back, so
         /// a session could not be re-checked here. For resumption use an
         /// [`EapTlsConfigTemplate`] with [`Self::with_identity_binding`].
+        ///
+        /// TLS 1.2 without Extended Master Secret is refused, also whatever
+        /// `config` says (RFC 7627 §5.4).
         pub fn new(config: std::sync::Arc<rustls::ServerConfig>) -> Self {
             Self::with_sessions(config, None)
         }
@@ -2000,6 +2038,9 @@ pub mod eap_tls {
             // Copies the configuration (handles, no key material) when the
             // caller keeps it.
             let own = std::sync::Arc::make_mut(&mut config);
+            // Every EAP conversation passes here, also one over a caller's
+            // own configuration.
+            require_extended_master_secret(own);
             disable_resumption(own);
             if let Some(sessions) = &sessions {
                 enable_resumption(own, std::sync::Arc::clone(sessions));
@@ -2158,7 +2199,7 @@ pub mod eap_tls {
                 if let Err(e) = conn.process_new_packets() {
                     let alert = drain_tls(conn);
                     self.abort(alert);
-                    return Err(EapError::TlsError(format!("TLS processing error: {}", e)));
+                    return Err(tls_processing_error(&e));
                 }
                 if unread.is_empty() {
                     break;
@@ -5386,6 +5427,85 @@ mod tests {
             // Should fail before handshake complete
             let result = server.extract_keys();
             assert!(matches!(result, Err(EapError::InvalidState)));
+        }
+
+        /// A TLS 1.2 ClientHello record (RFC 5246 §7.4.1.2), with or without
+        /// `extended_master_secret` (RFC 7627 §5.1).
+        fn tls12_client_hello(with_ems: bool) -> Vec<u8> {
+            let mut extensions = vec![
+                0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17, // groups: secp256r1
+                0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // point formats: uncompressed
+                0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03, // ecdsa_secp256r1_sha256
+            ];
+            if with_ems {
+                extensions.extend([0x00, 0x17, 0x00, 0x00]);
+            }
+            let len = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
+            let mut body = vec![0x03, 0x03];
+            body.extend(rand::random::<[u8; 32]>());
+            body.push(0); // no session ID
+            body.extend([0x00, 0x02, 0xc0, 0x2c]); // ECDHE-ECDSA-AES256-GCM-SHA384
+            body.extend([0x01, 0x00]); // null compression
+            body.extend(len(extensions.len()));
+            body.extend(extensions);
+            let mut record = vec![0x16, 0x03, 0x01];
+            record.extend(len(body.len() + 4));
+            record.extend([0x01, 0x00]);
+            record.extend(len(body.len()));
+            record.extend(body);
+            record
+        }
+
+        /// RFC 7627 §5.4 for a library caller: the caller's `ServerConfig`
+        /// does not require the extension, the handshake is refused all the
+        /// same, and no exporter gives anything afterwards.
+        #[test]
+        fn tls12_without_extended_master_secret_exports_no_keys() {
+            use std::sync::Arc;
+
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["server.test".to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let mut config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                )
+                .unwrap();
+            config.require_ems = false;
+            let config = Arc::new(config);
+
+            let hello = |with_ems| {
+                EapTlsPacket::new(
+                    TlsFlags::new(false, false, false),
+                    None,
+                    tls12_client_hello(with_ems),
+                )
+            };
+
+            // Control: the hello is acceptable once it has the extension.
+            let mut server = EapTlsServer::new(Arc::clone(&config));
+            server.initialize_connection().unwrap();
+            let answer = server.process_client_message(&hello(true)).unwrap();
+            assert_eq!(answer.unwrap()[0], 0x16, "ServerHello");
+
+            let mut server = EapTlsServer::new(config);
+            server.initialize_connection().unwrap();
+            assert_eq!(
+                server.process_client_message(&hello(false)),
+                Err(EapError::ExtendedMasterSecretRequired)
+            );
+            assert!(server.is_aborted());
+            assert_eq!(server.extract_keys(), Err(EapError::InvalidState));
+            assert!(
+                server
+                    .export_keying_material(b"client EAP encryption", None, 64)
+                    .is_err()
+            );
+            assert!(server.session_id().is_none());
         }
 
         #[test]

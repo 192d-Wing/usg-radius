@@ -1070,10 +1070,81 @@ check_policy_pap_reject "$LOG"
 check "the Access-Reject carries the default profile's Reply-Message" \
     grep -qF 'Reply-Message = "refused by the default profile"' "$LOG"
 
+# ---------------------------------------------------------------------------
+# A TLS 1.2 client without the Extended Master Secret extension (RFC 7627 5.4,
+# scenario 37): the supplicants of scenarios 35c, 12 and 4, with an OpenSSL
+# configuration that leaves the extension out. Those scenarios are the controls
+# with the extension; 37c shows that this client is otherwise able to log in.
+# run.sh checks the reason in usg-home's log.
+NO_EMS=/etc/eapol_test/openssl-no-ems.conf
+# The peer read a TLS alert and sent no Access-Request after it.
+no_request_after_alert() { # no_request_after_alert <log>
+    _nra_log=$1
+    awk -v a="$PAT_REMOTE_ALERT" '
+        index($0, a) { alert = 1 }
+        alert && /RADIUS message: code=1 / { bad = 1 }
+        END { exit !(alert && !bad) }
+    ' "$_nra_log"
+}
+PAT_TLS12='Using TLS version TLSv1.2'
+
+section "37a. EAP-TLS: TLS 1.2 client without Extended Master Secret -> usg-radius home server (rejected, RFC 7627 5.4)"
+LOG=$LOGDIR/eap-tls-no-ems-usg-home.log
+OPENSSL_CONF=$NO_EMS eapol_test -c /etc/eapol_test/eap-tls-usg-reauth-tls12.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check_anon_rejected "$LOG" "$rc"
+check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check_eap_tls_alert "$LOG" 'handshake failure'
+
+section "37b. EAP-TEAP: TLS 1.2 client without Extended Master Secret -> usg-radius home server (rejected, RFC 7627 5.4)"
+LOG=$LOGDIR/eap-teap-no-ems-usg-home.log
+OPENSSL_CONF=$NO_EMS eapol_test -c /etc/eapol_test/eap-teap-usg-tls12.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+# wpa_supplicant's EAP-TEAP gives up on an alert that arrives this early and
+# does not answer it, so the server has no Response to send the EAP-Failure to
+# (its EAP-TLS does answer, 37a). Unit tests cover that part:
+# eap_teap_tls12_requires_the_extension the reject after an answer,
+# eap_access_reject_carries_eap_failure the EAP-Failure in the packet.
+check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
+check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
+check "no Access-Accept received" sh -c "! grep -q 'RADIUS message: code=2 ' '$LOG'"
+check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
+check "peer received the server's fatal TLS alert: handshake failure (RFC 9930 3.9.2)" \
+    grep -qF "$PAT_REMOTE_ALERT (param=handshake failure)" "$LOG"
+check "OpenSSL reported the alert as fatal handshake failure" \
+    grep -qxF "$PAT_SSL_FATAL_ALERT:handshake failure" "$LOG"
+check "the peer ended the conversation on the alert, without an answer" \
+    no_request_after_alert "$LOG"
+
+section "37c. Control: the same TLS 1.2 client -> usg-radius proxy -> FreeRADIUS, which does not require the extension (accepted)"
+LOG=$LOGDIR/eap-tls-no-ems-freeradius.log
+OPENSSL_CONF=$NO_EMS eapol_test -c /etc/eapol_test/eap-tls-freeradius-tls12.conf -a "$PROXY" -p 1812 \
+    -s "$NAS_PROXY_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "TLS 1.2 negotiated" grep -q "$PAT_TLS12" "$LOG"
+
+section "37d. EAP-TLS: the same client over TLS 1.3 -> usg-radius home server (accepted, TLS 1.3 needs no extension)"
+LOG=$LOGDIR/eap-tls-no-ems-tls13-usg-home.log
+OPENSSL_CONF=$NO_EMS eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME" -p 1812 \
+    -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
+check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check "MS-MPPE keys match the supplicant MSK" grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+
 # RFC 3579 3.1: an EAP packet may be split over several EAP-Message attributes.
 # An EAP-Success from the peer is rejected; the EAP-Failure must carry its
 # Identifier, 0x2a, which only the second attribute holds.
-section "37. EAP-Message with one octet in the first attribute -> usg-radius (rejected, EAP-Failure with the peer's Identifier)"
+section "38. EAP-Message with one octet in the first attribute -> usg-radius (rejected, EAP-Failure with the peer's Identifier)"
 LOG=$LOGDIR/eap-split.log
 printf 'User-Name = "%s"\nNAS-Identifier = "interop-nas"\nEAP-Message = 0x03\nEAP-Message += 0x2a0004\nMessage-Authenticator = 0x00\n' \
     "$POLICY_USER" | radclient -x -t 5 -r 1 "$USG_HOME_POLICY" auth "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
