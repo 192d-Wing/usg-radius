@@ -1187,11 +1187,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **EAP logins no longer get a Reply-Message (RFC 3579 §2.6.5).** The RFC forbids
   the attribute in a message that carries EAP-Message, and the server sent both.
   It now leaves out the texts `EAP-TLS authentication` and `EAP-TEAP
-  authentication` in the first Access-Challenge, `Authentication failed`, the `reply_message` and
-  `Reply-Message` of an authorization profile, and, for users of the library,
-  any Reply-Message from an `AuthHandler`. The proxy also leaves it out of a home
-  server's reply that carries EAP-Message, and out of its own Access-Reject for
-  an EAP request that no home server answered. **If users of
+  authentication` in the first Access-Challenge, `Authentication failed`, the
+  `reply_message` and `Reply-Message` of an authorization profile, and, for users
+  of the library, any Reply-Message from an `AuthHandler`. The proxy also leaves
+  it out of a home server's reply that carries EAP-Message, and out of its own
+  Access-Reject for an EAP request that no home server answered. **If users of
   EAP logins relied on such a text, they no longer see it**; the server does not
   send it in another way. PAP and CHAP logins get it as before. No configuration
   change is needed. With `log_level` `debug` the log says when a text was left
