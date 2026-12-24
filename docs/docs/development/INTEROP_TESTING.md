@@ -171,16 +171,16 @@ image build (default 2).
 
 ## What is checked
 
-348 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–36
+371 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–37
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 55 in scenarios
-19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 45 in scenario 35; 42 in scenario 36), plus 55
+19–23; 38 in scenario 24; 44 in scenario 31; 10 in scenarios 32–34; 45 in scenario 35; 42 in scenario 36; 23 in scenario 37), plus 59
 host-side checks in `run.sh` (the proxy's probes to its three home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
-the count of TLS alerts it sent, §5, §7, §20–23 and §31; its two resumed
-EAP-TLS logins, §35; the decisions of the three authorization policy servers, §36; and the EAP-TEAP
+the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
+EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; and the EAP-TEAP
 identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
-usg-home-teapcert (§31d and §31e only) and of usg-home (none on EAP-TEAP), and the three checks that usg-home-teapcert runs
+usg-home-teapcert (§31d and §31e only) and of usg-home (on EAP-TEAP only §37b), and the three checks that usg-home-teapcert runs
 unprivileged, §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
 ten host-side checks of the PostgreSQL servers' logs. Scenarios 25–28 add 53:
 27 radclient assertions in the `nas` container (`backend-tests.sh up`), 13
@@ -190,7 +190,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 578 in all.
+startup of over-privileged roles and the not-stored metric: 605 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -205,7 +205,8 @@ and 16): 451/0 on 2026-12-22. With the NAS identity and Acct-Delay-Time checks (
 2026-12-22 on the tree merged with those alerts. With scenarios 32–34, on the
 tree merged with all of the above: 481/0 on 2026-12-22. With the
 reauthentication scenarios 35a–35e: 527/0 on 2026-12-22. With the
-authorization policy scenarios 36a–36g: 578/0 on 2026-12-23.
+authorization policy scenarios 36a–36g: 578/0 on 2026-12-23. With the Extended
+Master Secret scenarios 37a–37d: 605/0 on 2026-12-23.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -848,7 +849,7 @@ fatal alert without a name arrived; the unit test
 `eap_teap_phase1_failures_send_their_alert_then_reject` proves which one.
 
 Host side: usg-home logged exactly four `access_denied` alerts (20, 23a–23c)
-and five of rustls's own (5, 7, 31a–31c) and none on EAP-TEAP; usg-home-teapcert
+and six of rustls's own (5, 7, 31a–31c, 37a), and on EAP-TEAP only that of 37b; usg-home-teapcert
 logged exactly two (31d, 31e).
 
 ### 35 — Reauthentication and TLS session resumption (RFC 9190 §2.1.3, RFC 9427 §4, RFC 9930 §3.5)
@@ -909,6 +910,32 @@ denial, no Called-Station-Id value in those lines, and no user password.
 Limits: the EAP-Failure identifier and the attributes Tunnel-Type and
 Tunnel-Medium-Type are not compared here. Attributes of a wrong length and split
 EAP-Messages are covered by unit tests only.
+
+### 37 — TLS 1.2 without Extended Master Secret (RFC 7627 §5.4)
+
+The supplicants of scenarios 35c, 12 and 4 run again with
+`OPENSSL_CONF=/etc/eapol_test/openssl-no-ems.conf`, whose
+`Options = -ExtendedMasterSecret` (OpenSSL 3.0) removes the extension from the
+ClientHello. Those three scenarios are the controls with the extension.
+
+| Scenario | Path | Expected |
+|----------|------|----------|
+| 37a | nas → usg-home, EAP-TLS, TLS 1.2 | Alert `handshake failure`, then EAP-Failure |
+| 37b | nas → usg-home, EAP-TEAP, TLS 1.2 | Alert `handshake failure`; the peer stops there |
+| 37c (control) | nas → usg-proxy → FreeRADIUS, EAP-TLS, TLS 1.2 | Accepted: FreeRADIUS does not require the extension |
+| 37d | nas → usg-home, EAP-TLS, TLS 1.3 | Accepted, matching keys |
+
+23 assertions. 37a and 37b also check that no Access-Accept and no `MS-MPPE-`
+key arrived. Four host-side checks require exactly two
+`extended_master_secret_missing` lines in usg-home's log, one for each method
+and none with a User-Name.
+
+Limits, covered by unit tests only: resumption without the extension, and the
+EAP-Failure on EAP-TEAP. In 37b wpa_supplicant 2.12 ends the conversation when it
+reads the alert and never answers it, so the server, which can only reply to an
+Access-Request, sends no EAP-Failure. `eap_teap_tls12_requires_the_extension`
+covers the reject after an answer, and `eap_access_reject_carries_eap_failure`
+the EAP-Failure in the Access-Reject.
 
 ### 25–28 — The binary's authentication backends against OpenLDAP and PostgreSQL 18
 

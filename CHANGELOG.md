@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **EAP-TLS and EAP-TEAP refuse TLS 1.2 without Extended Master Secret (RFC
+  7627 §5.4; breaking for old supplicants).** The server used to accept such a
+  handshake and derive the EAP keys from it. A man in the middle can make two
+  such TLS sessions share one master secret, so the RFC forbids that use. The
+  supplicant now gets the TLS alert `handshake_failure` and, when it answers
+  the alert, EAP-Failure. No keys are exported. TLS 1.3 is not affected. See *Changed* for who is
+  affected.
 - **The UI passes on the user that oauth2-proxy signed in, and no other
   (CWE-290; breaking).** With the manifests in `deploy/ui`, the signed-in
   user did not reach the management API, and the UI's BFF passed on
@@ -1181,6 +1188,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Old TLS 1.2 supplicants can no longer log in with EAP-TLS or EAP-TEAP
+  (breaking).** This affects supplicants that use TLS 1.2 and do not offer the
+  Extended Master Secret extension (RFC 7627). There is no setting to accept
+  them. Before the upgrade, update their TLS library (OpenSSL offers the
+  extension since 1.1.0) or enable TLS 1.3 on them. After the upgrade, search
+  the server log for `extended_master_secret_missing`: each refused login
+  writes one warning with the session ID and the EAP method, but not the
+  User-Name. The `auth_failure` audit record names the user, but is written only
+  when the supplicant answers the alert; wpa_supplicant 2.12 does not over
+  EAP-TEAP. Supplicants that use TLS 1.3, or TLS 1.2 with the extension, need
+  no change.
+  - Library: `EapError` has a new variant, `ExtendedMasterSecretRequired`. The
+    rule also applies to a `ServerConfig` that the caller built.
 - **The UI needs a secret shared with oauth2-proxy to know who is signed in
   (breaking).** To upgrade: set `newTag` in `deploy/ui/kustomization.yaml` to
   the new release (`kubectl apply -k` installs the image named there), add the
@@ -2086,6 +2106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Interop scenario 37: a TLS 1.2 client whose OpenSSL does not offer Extended
+  Master Secret is refused for EAP-TLS and EAP-TEAP. FreeRADIUS accepts the same
+  client, and usg-radius accepts it over TLS 1.3.
 - **CI runs the tests of the UI's BFF.** The new job `UI BFF` checks the
   format, runs clippy and runs the `ui/bff` tests with default and all
   features. Before, CI only audited its dependencies.
