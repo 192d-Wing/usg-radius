@@ -170,75 +170,60 @@ pub(crate) fn check_message_authenticator(
     }
 }
 
-/// Sign `response` with a Message-Authenticator. Computed per RFC 2869 §5.14:
+/// Sign `packet` with a Message-Authenticator. Computed per RFC 2869 §5.14:
 /// HMAC-MD5 over the full packet bytes with the Authenticator field set to the
 /// *request* Authenticator and the Message-Authenticator attribute value set to
 /// all zeros.
 ///
-/// Appends a zeroed Message-Authenticator attribute if none exists, computes
-/// the HMAC, and patches the value in place. Must be called BEFORE
-/// calculate_response_authenticator so that Response-Authenticator covers the
-/// final MA bytes.
-fn add_message_authenticator(
-    response: &mut Packet,
+/// RFC 3579 §3.2 demands it beside EAP-Message; every other Access-Accept,
+/// Access-Reject and Access-Challenge gets one as well, so that the client can
+/// tell a genuine reply from a Blast-RADIUS forgery (CVE-2024-3596). If the
+/// packet has none it goes in front of the other attributes: there it also
+/// protects a client that does not check it, because the MD5 collision needs a
+/// prefix the attacker can predict.
+///
+/// Must be called BEFORE calculate_response_authenticator so that the Response
+/// Authenticator covers the final Message-Authenticator.
+pub(crate) fn add_message_authenticator(
+    packet: &mut Packet,
     request_authenticator: &[u8; 16],
     secret: &[u8],
 ) -> Result<(), PacketError> {
-    let already_has_ma = response
-        .attributes
-        .iter()
-        .any(|a| a.attr_type == AttributeType::MessageAuthenticator as u8);
-    if !already_has_ma {
-        response.add_attribute(radius_proto::Attribute::new(
-            AttributeType::MessageAuthenticator as u8,
-            vec![0u8; 16],
-        )?);
+    let is_ma = |a: &Attribute| a.attr_type == AttributeType::MessageAuthenticator as u8;
+    if !packet.attributes.iter().any(is_ma) {
+        packet.attributes.insert(
+            0,
+            Attribute::new(AttributeType::MessageAuthenticator as u8, vec![0u8; 16])?,
+        );
+    }
+    for ma in packet.attributes.iter_mut().filter(|a| is_ma(a)) {
+        ma.value = vec![0u8; 16];
     }
 
     // Build the HMAC input: same as on-wire bytes but with Authenticator =
     // request.authenticator. Packet::encode() writes self.authenticator, so
     // swap it in temporarily.
-    let original_auth = response.authenticator;
-    response.authenticator = *request_authenticator;
-    let packet_bytes = response.encode()?;
-    response.authenticator = original_auth;
+    let original_auth = packet.authenticator;
+    packet.authenticator = *request_authenticator;
+    let packet_bytes = packet.encode()?;
+    packet.authenticator = original_auth;
 
     let mac = calculate_message_authenticator(&packet_bytes, secret);
-
-    // Patch the MA attribute value (it's the last one we added, but search to be
-    // safe in case caller already added other attrs after it).
-    if let Some(ma_attr) = response
-        .attributes
-        .iter_mut()
-        .find(|a| a.attr_type == AttributeType::MessageAuthenticator as u8)
-    {
+    if let Some(ma_attr) = packet.attributes.iter_mut().find(|a| is_ma(a)) {
         ma_attr.value = mac.to_vec();
     }
     Ok(())
 }
 
-/// RFC 3579 §3.2: every Access-Accept / Access-Challenge / Access-Reject that
-/// carries an EAP-Message attribute MUST also include a valid
-/// Message-Authenticator. Gate around [`add_message_authenticator`]: a reply
-/// without EAP-Message is left unchanged.
-fn add_message_authenticator_if_eap(
-    response: &mut Packet,
-    request_authenticator: &[u8; 16],
-    secret: &[u8],
-) -> Result<(), PacketError> {
-    if !has_eap_message(response) {
-        return Ok(());
-    }
-    add_message_authenticator(response, request_authenticator, secret)
-}
-
 /// The last step of every Access-Accept, Access-Challenge and Access-Reject
-/// that this server builds for the Access-Request `request`. Nothing may change `response` after
-/// it. The proxy finishes its replies itself (`crate::proxy`).
+/// that this server builds for the Access-Request `request`. Nothing may change
+/// `response` after it. The proxy finishes its replies itself (`crate::proxy`).
 ///
 /// Reply-Message is removed here, whatever added it, because RFC 3579 §2.6.5
-/// forbids it beside EAP-Message. The Response Authenticator comes last: it
-/// covers the Message-Authenticator (RFC 3579 §3.2).
+/// forbids it beside EAP-Message. The Message-Authenticator follows, with or
+/// without EAP (CVE-2024-3596), and covers the attributes as they are sent. The
+/// Response Authenticator comes last: it covers the Message-Authenticator (RFC
+/// 3579 §3.2).
 fn sign_access_reply(
     request: &Packet,
     response: &mut Packet,
@@ -246,7 +231,7 @@ fn sign_access_reply(
 ) -> Result<(), ServerError> {
     copy_proxy_state(request, response);
     remove_reply_message(response, has_eap_message(request));
-    add_message_authenticator_if_eap(response, &request.authenticator, secret)
+    add_message_authenticator(response, &request.authenticator, secret)
         .map_err(|_| ServerError::AuthFailed)?;
     response.authenticator =
         calculate_response_authenticator(response, &request.authenticator, secret);
@@ -1134,6 +1119,19 @@ impl RadiusServer {
                         format!("Failed to create pool '{}': {}", pool_config.name, e),
                     ))
                 })?;
+            for home_server in &pool.servers {
+                if home_server.transport() == HomeServerTransport::Udp
+                    && !home_server.requires_message_authenticator()
+                {
+                    warn!(
+                        home_server = %home_server.name,
+                        "require_message_authenticator is false: a man in the middle can turn \
+                         this home server's Access-Reject into an Access-Accept for logins \
+                         without EAP (Blast-RADIUS, CVE-2024-3596). Upgrade the home server and \
+                         remove the setting, or use transport \"radsec\""
+                    );
+                }
+            }
             pools.insert(pool_config.name.clone(), Arc::new(pool));
         }
 
@@ -2352,8 +2350,7 @@ impl RadiusServer {
 
                 // RFC 9427 §3: only now is it certain that this ends in
                 // EAP-Success. A reply too long to encode has failed above,
-                // where an EAP reply was encoded for its
-                // Message-Authenticator.
+                // where it was encoded for its Message-Authenticator.
                 if response.code == Code::AccessAccept {
                     accept_decision.accept();
                 }
@@ -3033,6 +3030,22 @@ mod tests {
             Attribute::string(AttributeType::ReplyMessage as u8, "welcome").unwrap(),
         );
         accept.add_attribute(proxy_state);
+        // First without a Message-Authenticator, as in a Blast-RADIUS forgery:
+        // the NAS must get only the signed one below.
+        let mut unsigned = Packet::new(Code::AccessAccept, forwarded.identifier, [0u8; 16]);
+        unsigned.add_attribute(accept.attributes.last().unwrap().clone());
+        unsigned.authenticator =
+            calculate_response_authenticator(&unsigned, &request_auth, home_secret.as_bytes());
+        home.send_to(&unsigned.encode().unwrap(), upstream)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), nas.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "a reply without Message-Authenticator was relayed"
+        );
+        add_message_authenticator(&mut accept, &request_auth, home_secret.as_bytes()).unwrap();
         accept.authenticator =
             calculate_response_authenticator(&accept, &request_auth, home_secret.as_bytes());
         home.send_to(&accept.encode().unwrap(), upstream)
@@ -3136,6 +3149,8 @@ mod tests {
 
         let mut accept = Packet::new(Code::AccessAccept, first.identifier, [0u8; 16]);
         accept.add_attribute(first.attributes.last().unwrap().clone());
+        add_message_authenticator(&mut accept, &first.authenticator, home_secret.as_bytes())
+            .unwrap();
         accept.authenticator =
             calculate_response_authenticator(&accept, &first.authenticator, home_secret.as_bytes());
         home.send_to(&accept.encode().unwrap(), upstream)
@@ -3701,13 +3716,16 @@ mod tests {
             &request.authenticator,
             &secret
         ));
-        let signed = reply
-            .find_attribute(AttributeType::MessageAuthenticator as u8)
-            .is_some();
-        assert_eq!(signed, has_eap_message(&reply), "RFC 3579 §3.2");
-        assert!(
-            !signed || reply_message_authenticator_valid(&reply, &request.authenticator, &secret)
+        // With and without EAP (RFC 3579 §3.2, CVE-2024-3596).
+        assert_eq!(
+            reply.attributes[0].attr_type,
+            AttributeType::MessageAuthenticator as u8
         );
+        assert!(reply_message_authenticator_valid(
+            &reply,
+            &request.authenticator,
+            &secret
+        ));
         assert_eq!(values(&reply, AttributeType::ProxyState), [b"hop"]);
         reply
     }
@@ -3899,6 +3917,67 @@ mod tests {
                 );
             }
             other => panic!("expected Validation rejection, got {other:?}"),
+        }
+    }
+
+    /// Every reply to a login without EAP is signed too, whether or not the
+    /// request was, with the Message-Authenticator in front (CVE-2024-3596).
+    #[tokio::test]
+    async fn pap_replies_carry_a_message_authenticator_as_their_first_attribute() {
+        use radius_proto::auth::encrypt_user_password;
+
+        let secret = random_secret();
+        let password = random_secret_hex();
+        let mut handler = SimpleAuthHandler::new();
+        handler.add_user("alice", &password);
+        let config = Config {
+            strict_rfc_compliance: false,
+            ..Config::default()
+        };
+        let cfg = Arc::new(ServerConfig::from_config(config, Arc::new(handler)).unwrap());
+
+        let wrong = random_secret_hex();
+        for (id, sent, code) in [
+            (1, &password, Code::AccessAccept),
+            (2, &wrong, Code::AccessReject),
+        ] {
+            let request_auth = generate_request_authenticator();
+            let mut request = Packet::new(Code::AccessRequest, id, request_auth);
+            for attribute in [
+                Attribute::string(AttributeType::UserName as u8, "alice"),
+                Attribute::new(
+                    AttributeType::UserPassword as u8,
+                    encrypt_user_password(sent, &secret, &request_auth).unwrap(),
+                ),
+                Attribute::string(AttributeType::NasIdentifier as u8, "nas"),
+            ] {
+                request.add_attribute(attribute.unwrap());
+            }
+            let reply = RadiusServer::process_request(
+                &request.encode().unwrap(),
+                "10.0.0.1:1812".parse().unwrap(),
+                &secret,
+                PortRole::Auth,
+                &cfg,
+            )
+            .await
+            .unwrap()
+            .expect("a reply is sent");
+            let reply = Packet::decode(&reply).unwrap();
+            assert_eq!(reply.code, code);
+            assert_eq!(
+                reply.attributes[0].attr_type,
+                AttributeType::MessageAuthenticator as u8
+            );
+            assert!(matches!(
+                check_message_authenticator(&reply, &request_auth, &secret),
+                Ok(MessageAuthenticatorCheck::Valid)
+            ));
+            assert!(verify_response_authenticator(
+                &reply,
+                &request_auth,
+                &secret
+            ));
         }
     }
 

@@ -125,6 +125,15 @@ pub struct HomeServerConfig {
     /// TLS client settings; required for and only used with `transport = "radsec"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<HomeServerTlsConfig>,
+
+    /// Whether every Access-Accept, Access-Reject and Access-Challenge from
+    /// this server must carry a Message-Authenticator; one without is dropped
+    /// (Blast-RADIUS, CVE-2024-3596). Only for `transport = "udp"`, where it
+    /// is `true` when omitted; refused with `radsec`, which TLS protects.
+    /// `false` still verifies the attribute when present and still requires
+    /// it on replies to EAP logins (more than RFC 3579 §3.1 asks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_message_authenticator: Option<bool>,
 }
 
 fn default_timeout() -> u64 {
@@ -145,6 +154,7 @@ impl Default for HomeServerConfig {
             name: None,
             transport: HomeServerTransport::Udp,
             tls: None,
+            require_message_authenticator: None,
         }
     }
 }
@@ -234,6 +244,13 @@ impl HomeServerConfig {
                     return Err(ProxyError::Configuration(format!(
                         "Home server '{label}': secret must not be set with transport = \
                          \"radsec\" (RFC 6614 §2.3 fixes the hop secret to \"radsec\")"
+                    )));
+                }
+                // TLS protects the replies, so the setting would do nothing.
+                if self.require_message_authenticator.is_some() {
+                    return Err(ProxyError::Configuration(format!(
+                        "Home server '{label}': require_message_authenticator is only used with \
+                         transport = \"udp\""
                     )));
                 }
                 let tls = self.tls.as_ref().ok_or_else(|| {
@@ -373,6 +390,8 @@ pub struct HomeServer {
     transport: HomeServerTransport,
     /// TLS client settings (RadSec only)
     tls: Option<HomeServerTlsConfig>,
+    /// See [`HomeServer::requires_message_authenticator`].
+    require_message_authenticator: bool,
     /// The proxy's Identifiers on the path to this server.
     identifiers: Arc<IdentifierSpace>,
     /// The RadSec link once the server has started it (RadSec only).
@@ -407,6 +426,8 @@ impl HomeServer {
             max_outstanding: config.max_outstanding,
             transport: config.transport,
             tls: config.tls,
+            require_message_authenticator: config.transport == HomeServerTransport::Udp
+                && config.require_message_authenticator.unwrap_or(true),
             identifiers: match config.transport {
                 HomeServerTransport::Udp => IdentifierSpace::udp(),
                 HomeServerTransport::Radsec => IdentifierSpace::radsec(),
@@ -466,6 +487,13 @@ impl HomeServer {
     /// Transport to this server.
     pub fn transport(&self) -> HomeServerTransport {
         self.transport
+    }
+
+    /// Whether a reply to an Access-Request from this server is dropped if it
+    /// has no Message-Authenticator, with or without EAP-Message: over UDP
+    /// unless `require_message_authenticator` is `false`, never over RadSec.
+    pub fn requires_message_authenticator(&self) -> bool {
+        self.require_message_authenticator
     }
 
     /// TLS client settings (RadSec servers only).
@@ -811,6 +839,47 @@ mod tests {
             ..udp_config()
         };
         config.validate().unwrap();
+    }
+
+    /// On by default over UDP, off only when asked; TLS protects a RadSec hop,
+    /// so the key is refused there rather than ignored.
+    #[test]
+    fn require_message_authenticator_is_a_udp_setting_that_defaults_to_true() {
+        for (json, required) in [
+            ("", true),
+            (r#", "require_message_authenticator": null"#, true),
+            (r#", "require_message_authenticator": true"#, true),
+            (r#", "require_message_authenticator": false"#, false),
+        ] {
+            let secret = "x".repeat(16);
+            let config: HomeServerConfig = serde_json::from_str(&format!(
+                r#"{{"address": "192.168.1.1:1812", "secret": "{secret}"{json}}}"#
+            ))
+            .unwrap();
+            let server = HomeServer::new(config).unwrap();
+            assert_eq!(server.requires_message_authenticator(), required, "{json}");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn radsec_rejects_require_message_authenticator() {
+        let config = HomeServerConfig::radsec("192.168.1.1:2083", tls_block());
+        assert!(
+            !HomeServer::new(config.clone())
+                .unwrap()
+                .requires_message_authenticator()
+        );
+        for value in [true, false] {
+            let err = HomeServerConfig {
+                require_message_authenticator: Some(value),
+                ..config.clone()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("require_message_authenticator"), "{err}");
+        }
     }
 
     #[test]

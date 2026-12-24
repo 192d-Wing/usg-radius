@@ -7,6 +7,7 @@
 #                                   --[proxy-freeradius-secret-2]--> freeradius 10.77.0.10:1812  (UDP, realm freeradius.test)
 #                                   --[RadSec, TLS 1.3 ML-KEM-1024, mTLS, secret "radsec"]--> freeradius 10.77.0.10:2083  (realm radsec.test)
 #                                   --[proxy-usghome-secret-4]-->    usg-home   10.77.0.30  (realm usg.test)
+#                                   --[proxy-usghomepap-secret-6]--> usg-home-policy-pap 10.77.0.41  (realm pap.test, scenario 39)
 #     --[nas-usghome-secret-3]--> usg-home  10.77.0.30   (EAP-TLS with CRL checking, no proxy)
 #     --[nas-usghome-secret-3]--> usg-home  10.77.0.30:1813  (Accounting-Request, Status-Server -> Accounting-Response)
 #     --[nas-usghome-secret-3]--> usg-home-badcrl 10.77.0.31  (EAP-TLS, static CRL signed by the wrong key)

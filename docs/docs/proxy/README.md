@@ -165,6 +165,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 |-----|------|---------|---------|
 | `transport` | `"udp"` \| `"radsec"` | `"udp"` | Transport to this home server |
 | `secret` | String | none | UDP: required, non-empty. RadSec: must be absent (the hop secret is the fixed `"radsec"`) |
+| `require_message_authenticator` | Boolean | `true` for `udp` | *(unreleased)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec` |
 | `tls.ca_path` | String | required for RadSec | PEM CA bundle the home server's certificate must chain to |
 | `tls.cert_path` | String | required for RadSec | PEM client certificate chain the proxy presents (leaf first) |
 | `tls.key_path` | String | required for RadSec | PEM private key for `cert_path` |
@@ -177,6 +178,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - `transport: "radsec"` needs a binary built with the `tls` cargo feature (the release binary and the container image are).
 - A RadSec home server needs a `tls` block with all four paths/names non-empty and a `server_name` that parses as a DNS name or IP address; a `tls` block on a UDP home server is an error.
 - `secret` is required for UDP and rejected for RadSec.
+- `require_message_authenticator` is rejected for RadSec.
 - `max_outstanding` must be ≤ 255 for a RadSec home server: one TCP connection carries at most 256 outstanding requests, and Identifier 0 is reserved for the watchdog (RFC 6613 §2.6, §2.6.5).
 - `health_check.enabled` must be `true` when any home server uses RadSec: the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection.
 - `tls.revocation` is validated like the other `revocation` blocks (a binary without the `revocation` feature refuses it).
@@ -185,7 +187,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 
 - **One persistent connection per RadSec home server**, opened at startup by a link task and kept open. The TLS client is the same `usg-fips-tls` provider the RadSec listener uses: TLS 1.3 only, ML-KEM-1024-only key exchange, `TLS_AES_256_GCM_SHA384`, session resumption disabled (every reconnect is a full handshake with full certificate and revocation checks), no ALPN. After every handshake the negotiated version, suite and group are re-checked and the connection is dropped if anything is outside the allow-list. A home server that cannot negotiate these parameters never connects; there is no fallback to UDP.
 - **Mutual authentication**: the proxy presents `tls.cert_path`; the home server's chain is validated against `tls.ca_path` (RFC 5280, EKU serverAuth) and must be valid for `tls.server_name`. With `tls.revocation` the home server's certificate is also checked against static CRLs, CRL Distribution Points or OCSP, fail-closed by default. A stapled OCSP response is ignored; revocation is decided by the block alone. With `crl.fetch` or an OCSP mode the requests run inside the handshake. Only this link waits for them; other links and requests go on *(unreleased)*. `timeout` cannot interrupt a running request, so the handshake can take `timeout` plus the fetch timeout of every CRL and OCSP request the chain needs. With `on_error: fail_open`, a CRL that takes longer than `crl.fetch_timeout_secs` to download is skipped, and a revoked home-server certificate can be accepted. See [Slow CRL servers and OCSP responders](../configuration/server.md#slow-crl-servers-and-ocsp-responders).
-- **Framing**: the RADIUS packets are written as-is and delimited by their `Length` field (RFC 6614 §3.4). The connection is closed, and reopened with backoff, when the home server breaks the protocol (RFC 6613 §2.6.4): a `Length` outside 20..=4096, a packet that does not decode, a response whose Response Authenticator fails, or a probe reply whose Response Authenticator or Message-Authenticator fails. A response that matches no outstanding request is discarded and the connection kept.
+- **Framing**: the RADIUS packets are written as-is and delimited by their `Length` field (RFC 6614 §3.4). The connection is closed, and reopened with backoff, when the home server breaks the protocol (RFC 6613 §2.6.4): a `Length` outside 20..=4096, a packet that does not decode, a response whose Response Authenticator or Message-Authenticator fails or that has EAP-Message without Message-Authenticator, or a probe reply whose Response Authenticator or Message-Authenticator fails. A response that matches no outstanding request is discarded and the connection kept.
 - **Correlation**: responses are matched by Proxy-State exactly as over UDP; the home server is identified by the connection the response arrived on, not by source address, so a UDP datagram can never answer a request sent over RadSec.
 - **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up the retry manager waits for the deadline; if the link is down or has reconnected the request is resent on the new connection. After `retry.max_retries` the NAS receives the signed Access-Reject as today.
 - **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent by the retry manager on its next tick; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down.
@@ -193,6 +195,41 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - **Identifiers**: forwarded requests use Identifiers 1 to 255 of the connection and the probe always uses 0 (RFC 6613 §2.6.5); see [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 - **CoA / Disconnect from the home server** down the connection is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (RFC 6614 §2.5); the proxy does not relay dynamic authorization to the NAS.
 - **Logs**: `RadSec link established` (server, address, TLS version, suite, key-exchange group) and `RadSec link lost` (server, address, reason, frames dropped) at `info`. Neither line carries frame bytes or key material.
+
+#### Message-Authenticator of Home Server Replies
+
+*(Unreleased; before, only the Response Authenticator was checked.)* The
+Response Authenticator is a plain MD5 digest. A man in the middle on a UDP hop
+can turn an Access-Reject into an Access-Accept that still passes it
+(Blast-RADIUS, CVE-2024-3596). So the proxy checks a reply to an
+Access-Request as follows, under the home server's secret:
+
+| Message-Authenticator | EAP login (EAP-Message in the request or the reply) | Login without EAP |
+|-----------------------|------------------|---------------------|
+| Valid | relayed | relayed |
+| Wrong, not 16 octets, or more than one | dropped | dropped |
+| Missing, UDP | dropped | dropped; relayed with `require_message_authenticator: false` |
+| Missing, RadSec | dropped if the reply has EAP-Message | relayed (TLS protects the hop) |
+
+- A reply that is not an Access-Accept, Access-Reject or Access-Challenge is
+  dropped as well.
+- Over UDP, a request with EAP-Message makes it an EAP login even if the reply
+  has none, because a man in the middle can take EAP out of the request. A home
+  server without EAP support that answers with a bare Access-Reject is
+  therefore not heard; the NAS gets the proxy's own Access-Reject later.
+- A dropped reply changes nothing: the request keeps waiting for the genuine
+  reply, is retried, and ends in an Access-Reject to the NAS after
+  `retry.max_retries`. On RadSec the connection is closed too, except for an
+  unexpected code (RFC 6613 §2.6.4).
+- The log has a warning, `Response from home server not accepted; dropping
+  it`, with the home server and the reason. `No Message-Authenticator in
+  response from home server` on every PAP or CHAP login means that the home
+  server does not send the attribute: upgrade it (FreeRADIUS 3.0.27 or 3.2.5,
+  or later; usg-radius later than 0.13.0), use RadSec, or set the key to
+  `false`. **The health check does not show this**: the home server stays up.
+- With `false` the server logs a warning for that home server at startup.
+- Every forwarded Access-Request and every relayed reply gets a
+  Message-Authenticator for its hop, also if the original had none.
 
 #### Identifiers on the Upstream Hop
 
@@ -207,8 +244,8 @@ changed.
 - A home server address on UDP has 256 Identifiers, shared by every pool that
   lists it. A RadSec connection has 255; 0 is for Status-Server.
 - A retransmission by the proxy is the same packet with the same Identifier.
-- A reply must carry the forwarded request's Identifier and a valid Response
-  Authenticator. One with another Identifier is dropped, and the request keeps
+- A reply must carry the forwarded request's Identifier and valid
+  authenticators. One with another Identifier is dropped, and the request keeps
   waiting for the right one.
 - A pool skips a server without a free Identifier if it has another one.
 - **When no server of the pool has one** the request is not forwarded, not

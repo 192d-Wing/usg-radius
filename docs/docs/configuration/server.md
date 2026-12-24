@@ -1331,6 +1331,7 @@ server stops the server before it binds a socket.
 | `tls.revocation` | Object | none | CRL/OCSP checking of the home server's certificate; same fields as `eap.tls.revocation` and `radsec.revocation` (`mode`, `on_error`, `crl`, `ocsp`); needs a binary built with the `revocation` feature. See [Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders) |
 | `timeout` | Integer | `30` | Request timeout in seconds; for `radsec` also the TCP connect and TLS handshake deadline, which cannot interrupt a running CRL or OCSP request. Must be > 0 |
 | `max_outstanding` | Integer | `100` | Requests in flight to this server; ≤ 255 for `radsec` (RFC 6613 §2.6, §2.6.5) |
+| `require_message_authenticator` | Boolean | `true` for `udp` | *(unreleased)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec`. See [Message-Authenticator of Home Server Replies](../proxy/README.md#message-authenticator-of-home-server-replies) |
 | `name` | String | none | Label used in logs and statistics |
 
 ### Validation rules
@@ -1338,6 +1339,7 @@ server stops the server before it binds a socket.
 - `transport: "radsec"` requires a binary built with the `tls` cargo feature (the release binary and the container image are); otherwise the configuration is refused (fail closed).
 - A RadSec home server needs a `tls` block with non-empty `ca_path`, `cert_path`, `key_path` and a `server_name` that parses as a DNS name or IP address. A UDP home server must not have a `tls` block.
 - `secret` is required for `udp` and rejected for `radsec`.
+- `require_message_authenticator` *(unreleased)* is rejected for `radsec`, with either value: TLS protects that hop.
 - `max_outstanding > 255` is rejected for `radsec`: one RadSec connection carries at most 256 outstanding requests, with one Identifier reserved for the Status-Server watchdog.
 - `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two unanswered probes close and reopen it).
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.

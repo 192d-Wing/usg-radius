@@ -56,6 +56,25 @@ pub enum ProxyError {
     #[error("Invalid response authenticator from home server")]
     InvalidResponseAuthenticator,
 
+    /// A home server's reply carries a Message-Authenticator that does not
+    /// verify, is not 16 octets long or occurs more than once (RFC 3579 §3.2)
+    #[error("Invalid Message-Authenticator in response from home server")]
+    InvalidMessageAuthenticator,
+
+    /// A home server's reply has no Message-Authenticator although it carries
+    /// EAP-Message (RFC 3579 §3.1), answers an EAP request over UDP, or comes
+    /// from a home server that is required to send one
+    #[error(
+        "No Message-Authenticator in response from home server (needed for an EAP login, and \
+         by require_message_authenticator)"
+    )]
+    MissingMessageAuthenticator,
+
+    /// A home server answered an Access-Request with a code that is not an
+    /// Access-Accept, Access-Reject or Access-Challenge (RFC 2865 §4.2 to §4.4)
+    #[error("Unexpected code {0} in response from home server to an Access-Request")]
+    UnexpectedResponseCode(u8),
+
     /// User-Password from the NAS could not be decrypted under the client secret
     #[error("User-Password from NAS could not be decrypted under the client secret: {0}")]
     InvalidUserPassword(String),
@@ -86,6 +105,21 @@ pub enum ProxyError {
     /// CA bundle, CRL or server name). Display only; never key material.
     #[error("RadSec TLS error: {0}")]
     Tls(String),
+}
+
+impl ProxyError {
+    /// Whether a home server's reply refused for this reason closes the TCP
+    /// connection it was read on (RFC 6613 §2.6.4): a failed or missing
+    /// authenticator does, an invalid code need not.
+    #[cfg(feature = "tls")]
+    pub(crate) fn closes_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidResponseAuthenticator
+                | Self::InvalidMessageAuthenticator
+                | Self::MissingMessageAuthenticator
+        )
+    }
 }
 
 /// Result type for proxy operations

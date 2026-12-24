@@ -35,6 +35,7 @@ The shared secret differs on every hop, so nothing passes by accident:
 nas 10.77.0.40 ──[nas-proxy-secret-1]──▶ usg-proxy 10.77.0.20 ──[proxy-freeradius-secret-2, UDP 1812]──▶ freeradius 10.77.0.10  (realm freeradius.test)
                                                                ──[RadSec 2083: TLS 1.3, ML-KEM-1024, mTLS, "radsec"]──▶ freeradius 10.77.0.10  (realm radsec.test)
                                                                ──[proxy-usghome-secret-4, UDP 1812]────▶ usg-home 10.77.0.30    (realm usg.test)
+                                                               ──[proxy-usghomepap-secret-6, UDP 1812]─▶ usg-home-policy-pap 10.77.0.41 (realm pap.test)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home 10.77.0.30   (usg-radius as EAP-TLS / EAP-TEAP home server, no proxy)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-badcrl 10.77.0.31 (EAP-TLS home server whose CRL is signed by the wrong key)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-teapcert 10.77.0.32 (EAP-TEAP home server requiring a Phase 1 client certificate; runs as UID/GID 65534)
@@ -171,11 +172,12 @@ image build (default 2).
 
 ## What is checked
 
-396 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–38
+402 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–39
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
-scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38), plus 59
-host-side checks in `run.sh` (the proxy's probes to its three home servers,
+scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
+scenario 39), plus 60
+host-side checks in `run.sh` (the proxy's probes to its four home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
@@ -191,7 +193,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 630 in all.
+startup of over-privileged roles and the not-stored metric: 637 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -209,7 +211,9 @@ reauthentication scenarios 35a–35e: 527/0 on 2026-12-22. With the
 authorization policy scenarios 36a–36g: 578/0 on 2026-12-23. With the Extended
 Master Secret scenarios 37a–37d: 605/0 on 2026-12-23. With the Reply-Message
 checks (scenarios 23, 24, 31, 36 and 37a) and scenario 38, on the tree merged
-with those: 630/0 on 2026-12-23.
+with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
+before the merge with scenarios 37 and 38, and
+637/0 the same day after it.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -452,9 +456,9 @@ attribute dump of the reply (`Message-Authenticator = 0x...` after the
 
 The proxy's own probes are covered from the host side: `proxy.json` runs with
 `health_check` enabled (every 5 s), and after the eapol_test/radclient suite
-`run.sh` asserts that the proxy's Status-Server probes against all three home
+`run.sh` asserts that the proxy's Status-Server probes against all four home
 servers — FreeRADIUS over UDP, FreeRADIUS over RadSec (inside the TLS
-connection, with the fixed `"radsec"` secret) and usg-home — succeeded (the
+connection, with the fixed `"radsec"` secret), usg-home and usg-home-policy-pap — succeeded (the
 `nas` container cannot see the proxy's log, so the assertion runs on the
 host). FreeRADIUS answering the probe is the independent check of what the
 probe puts on the wire — random Request Authenticator and a
@@ -483,6 +487,24 @@ radclient chooses its own Identifiers and takes text passwords.
   (four host checks).
 - **33**: a User-Password of 20 octets that is not UTF-8 (two blocks) is
   accepted by FreeRADIUS after re-keying (two assertions).
+
+### 39 — PAP without Message-Authenticator through the proxy (RFC 3579 §3.2, CVE-2024-3596)
+
+`eapol_test/proxy-tests.sh` sends a PAP Access-Request without a
+Message-Authenticator, which radclient would always add, to a
+`freeradius.test` and to a `pap.test` user (three assertions each): the answer
+is an Access-Accept, both of its authenticators verify with `openssl`, and the
+Message-Authenticator is its first attribute.
+
+- The proxy added the attribute to the request: FreeRADIUS drops an
+  Access-Request without it (`require_message_authenticator = yes` in
+  `clients.conf`).
+- The home server sent it: the proxy drops a UDP reply without it (the
+  default). For `pap.test` this shows that a usg-radius home server signs its
+  PAP replies. That server (usg-home-policy-pap) has no `eap` block: one that
+  has would start an EAP conversation instead.
+
+No scenario forges a reply; the unit tests in `proxy/handler.rs` do.
 
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 

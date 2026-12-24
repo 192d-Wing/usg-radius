@@ -17,6 +17,7 @@ use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::handler::ProxyHandler;
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
+use crate::server::add_message_authenticator;
 use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::calculate_response_authenticator;
 use radius_proto::{Code, Packet};
@@ -306,7 +307,21 @@ impl RetryManager {
             })?,
         );
 
+        // RFC 2865 §5.33: return the Proxy-States of the request, in order and
+        // without the one we added. Another proxy in front of us needs its own
+        // to match the reply, and may require a Message-Authenticator, as we do.
+        for attr in entry.original_request.attributes.iter().filter(|a| {
+            a.attr_type == AttributeType::ProxyState as u8 && a.value != entry.proxy_state
+        }) {
+            reject.add_attribute(attr.clone());
+        }
+        // Before the Message-Authenticator, which covers what is sent.
         remove_reply_message(&mut reject, has_eap_message(&entry.original_request));
+        add_message_authenticator(
+            &mut reject,
+            &entry.original_request.authenticator,
+            &entry.client_secret,
+        )?;
 
         // Sign under the NAS's shared secret: the NAS verifies the Response
         // Authenticator with the secret it shares with us, so a reject signed
@@ -343,6 +358,7 @@ mod tests {
     use super::*;
     use crate::proxy::home_server::HomeServerConfig;
     use crate::proxy::identifiers::test_lease;
+    use crate::server::{MessageAuthenticatorCheck, check_message_authenticator};
     use radius_proto::auth::verify_response_authenticator;
     use std::net::SocketAddr;
     use std::time::Instant;
@@ -766,7 +782,16 @@ mod tests {
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let nas_addr = nas.local_addr().unwrap();
         let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let entry = create_test_entry(nas_addr);
+        let mut entry = create_test_entry(nas_addr);
+        let proxy_state =
+            |value: &[u8]| Attribute::new(AttributeType::ProxyState as u8, value.to_vec()).unwrap();
+        entry
+            .original_request
+            .attributes
+            .retain(|a| a.attr_type != AttributeType::ProxyState as u8);
+        for value in [&[1u8, 1][..], &[2], &entry.proxy_state] {
+            entry.original_request.add_attribute(proxy_state(value));
+        }
 
         RetryManager::send_reject(&proxy, &entry).await.unwrap();
 
@@ -788,6 +813,17 @@ mod tests {
             !verify_response_authenticator(&reject, &REQUEST_AUTH, b""),
             "reject must not be signed with an empty secret"
         );
+        let returned: Vec<Attribute> = reject
+            .attributes
+            .iter()
+            .filter(|a| a.attr_type == AttributeType::ProxyState as u8)
+            .cloned()
+            .collect();
+        assert_eq!(returned, [proxy_state(&[1, 1]), proxy_state(&[2])]);
+        assert!(matches!(
+            check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
+            Ok(MessageAuthenticatorCheck::Valid)
+        ));
         assert_eq!(
             reject
                 .find_all_attributes(AttributeType::ReplyMessage as u8)
@@ -805,6 +841,9 @@ mod tests {
         entry.original_request.add_attribute(
             Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 1, b'a']).unwrap(),
         );
+        entry
+            .original_request
+            .add_attribute(Attribute::new(AttributeType::ProxyState as u8, vec![1, 1]).unwrap());
 
         RetryManager::send_reject(&proxy, &entry).await.unwrap();
 
@@ -815,7 +854,18 @@ mod tests {
             .unwrap();
         let reject = Packet::decode(&buf[..len]).unwrap();
         assert_eq!(reject.code, Code::AccessReject);
-        assert!(reject.attributes.is_empty());
+        let types: Vec<u8> = reject.attributes.iter().map(|a| a.attr_type).collect();
+        assert_eq!(
+            types,
+            [
+                AttributeType::MessageAuthenticator as u8,
+                AttributeType::ProxyState as u8
+            ]
+        );
+        assert!(matches!(
+            check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
+            Ok(MessageAuthenticatorCheck::Valid)
+        ));
         assert!(verify_response_authenticator(
             &reject,
             &REQUEST_AUTH,
