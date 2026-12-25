@@ -2,42 +2,42 @@
 
 This document outlines the development roadmap for the USG RADIUS project, organized by release milestones.
 
-## Current Status: v0.13.0 (EAP-TEAP interop, hardened EAP sessions, RFC 5997 Status-Server, dedicated accounting port)
+## Current Status: v0.14.0 (fail-safe policies, verified proxy hops, LDAP and PostgreSQL in the server, durable accounting)
 
-**Release Date**: October 2026
-**Status**: ✅ Complete - Production-ready with RadSec (RFC 6614) as the default transport, server-originated CoA/Disconnect (RFC 5176), RFC 2548 MS-MPPE key delivery on EAP Access-Accepts, EAP-TEAP (RFC 9930) interoperable with wpa_supplicant, CRL/OCSP revocation checking of EAP-TLS supplicant and RadSec client certificates (fail-closed), RFC 5997 Status-Server, a dedicated 1813/udp accounting socket, a proxy that re-keys both legs, management API mTLS + ABAC, and Kubernetes-only deployment
+**Release Date**: December 2026
+**Status**: ✅ Complete - Production-ready with RadSec (RFC 6614) as the default transport, server-originated CoA/Disconnect (RFC 5176), RFC 2548 MS-MPPE key delivery on EAP Access-Accepts, EAP-TEAP (RFC 9930) interoperable with wpa_supplicant, CRL/OCSP revocation checking of EAP-TLS supplicant and RadSec client certificates (fail-closed), RFC 5997 Status-Server, a dedicated 1813/udp accounting socket with file or PostgreSQL accounting, PAP against LDAP or PostgreSQL, a proxy that re-keys both legs and verifies home server replies, management API mTLS + ABAC, and Kubernetes-only deployment
 
 ### Known Limitations
 
-See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis. Headline gaps at v0.13.0:
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis. Headline gaps at v0.14.0:
 
 - ❌ No DTLS transport; RadSec is TLS 1.3 only
 - ❌ CoA/Disconnect only over RadSec (no UDP/3799 path)
 - ❌ No certificate hot-rotation for RadSec (listener or proxy client certificate) or EAP-TLS
-- ⚠️ Revocation: no delta or Issuing Distribution Point CRLs, static CRLs not hot-reloaded (CRL and OCSP signatures are verified since the unreleased revocation-signature change, for the inbound listeners and the proxy's outbound RadSec link alike)
+- ⚠️ Revocation: no delta or Issuing Distribution Point CRLs, static CRLs not hot-reloaded (CRL and OCSP signatures are verified since the v0.14.0 revocation-signature change, for the inbound listeners and the proxy's outbound RadSec link alike)
 - ⚠️ EAP-TEAP has only the Basic-Password-Auth inner method (zero IMSK); no EAP-MSCHAPv2 or inner EAP-TLS
-- ⚠️ EAP-TEAP (unreleased identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
-- ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (unreleased) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
-- ⚠️ LDAP and PostgreSQL authentication (unreleased in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
-- ⚠️ Accounting (unreleased persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
-- ⚠️ RADIUS authorization policy (fails safe since the unreleased change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
+- ⚠️ EAP-TEAP (v0.14.0 identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
+- ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (v0.14.0) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
+- ⚠️ LDAP and PostgreSQL authentication (v0.14.0 in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
+- ⚠️ Accounting (v0.14.0 persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
+- ⚠️ RADIUS authorization policy (fails safe since the v0.14.0 change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
 - ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3)
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener
-- ⚠️ Message-Authenticator (unreleased: verified on home server replies, and on every reply sent): not required from a NAS on a login without EAP, and a home server that never sends it still passes the health check
-- ⚠️ Proxy realm routing (unreleased case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
+- ⚠️ Message-Authenticator (v0.14.0: verified on home server replies, and on every reply sent): not required from a NAS on a login without EAP, and a home server that never sends it still passes the health check
+- ⚠️ Proxy realm routing (v0.14.0 case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
-Closed since v0.13.0 (unreleased): outbound RadSec (RFC 6614) from the proxy to
+Closed in v0.14.0: outbound RadSec (RFC 6614) from the proxy to
 `transport: "radsec"` home servers with the RFC 6613 connection rules (one
 persistent TLS 1.3 / ML-KEM-1024 connection per home server, fixed `"radsec"`
 hop secret, Status-Server watchdog, home-server certificate revocation).
-Also closed (unreleased): the configured rate limits are enforced on both
+Also closed in v0.14.0: the configured rate limits are enforced on both
 transports. UDP authorizes the client before any limiter state and caps
 in-flight requests per source IP; RadSec gains global and per-peer-IP
 connection caps, handshake, idle and write timeouts and request rate
 limiting; the per-source map is bounded and fails closed; bandwidth
 throttling (`max_bandwidth_bps`) is deprecated. Residual risks are listed
 under Rate Limiting in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
-Also closed (unreleased): PostgreSQL connections (authentication backend and
+Also closed in v0.14.0: PostgreSQL connections (authentication backend and
 accounting store, library API) use TLS 1.3 / `TLS_AES_256_GCM_SHA384` /
 ML-KEM-1024 through an in-process bridge, verified against `ca_path` only,
 with MD5 and cleartext password authentication refused; the URL keys are
@@ -46,7 +46,7 @@ replaced by structured `connection` blocks, and PostgreSQL ≥ 18 with OpenSSL
 the database certificate, an upstream sqlx hook for an injected rustls
 `ClientConfig` (which would retire the bridge), TLS client-certificate
 authentication, and wiring the PostgreSQL handlers into the binary (authentication and accounting done, see below).
-Also closed (unreleased): EAP-TLS binds the User-Name to the client
+Also closed in v0.14.0: EAP-TLS binds the User-Name to the client
 certificate's SubjectAltName (rfc822Name, UPN, dNSName; RFC 5216 §5.2), with
 the Subject CN used only for certificates without such a SAN, fail closed on
 malformed certificates and before key export; and anonymous NAIs (RFC 9190
@@ -62,12 +62,12 @@ Follow-ups:
   treating any non-matching username in a realm as anonymous; today only
   `@realm` and `anonymous@realm` are recognised
 - ~~A TLS alert (in an EAP-Request before the EAP-Failure) when the identity
-  binding rejects a peer~~ — **done** *(unreleased)*: a
+  binding rejects a peer~~ — **done** *(v0.14.0)*: a
   per-session rustls verifier ends the handshake with a fatal `access_denied`
   alert (TLS 1.3 and 1.2), then EAP-Failure. EAP-TEAP sends none by design
   (Result=Failure, RFC 9930 §3.6.6). With it:
   - ~~A TLS alert, and revocation and expiry checks, on **resumed** sessions~~ —
-    **done** *(unreleased)*: the stored chain, revocation status, identity and
+    **done** *(v0.14.0)*: the stored chain, revocation status, identity and
     age are checked before a session is resumed; otherwise the handshake is a
     full one. Open:
     - EAP-TEAP never bypasses Phase 2 after a resumption (RFC 9930 §3.5), and
@@ -78,7 +78,7 @@ Follow-ups:
       session
     - ~~The EAP session maps stay locked while the certificate verifier runs, so
       a slow CRL or OCSP responder delays other conversations of the method~~ —
-      **done** *(unreleased)*: only conversations, handshakes and links that
+      **done** *(v0.14.0)*: only conversations, handshakes and links that
       need the answer are delayed, and the number of waiting checks is limited
       per verifier; further checks are rejected. Open:
       - Concurrent requests on one RadSec connection. They run one after
@@ -86,7 +86,7 @@ Follow-ups:
         Status-Server probes of that connection. Needs an in-flight limit and
         rules for back-pressure and for closing the connection (RFC 6613 §2.6.1)
       - ~~Shared downloads of the same CRL, and a limit on waiting requests per
-        certificate~~ — **done** *(unreleased)*: checks that need the same CRL
+        certificate~~ — **done** *(v0.14.0)*: checks that need the same CRL
         or OCSP answer share one request; 32 requests and 64 waiting checks per
         verifier, 8 per certificate. Bursts above 65 logins for one uncached
         CRL, or of OCSP requests for more than 32 different certificates, are
@@ -95,10 +95,10 @@ Follow-ups:
       - CRL and OCSP material fetched ahead of the handshake, so that no
         handshake waits
     - ~~Refuse TLS 1.2 without Extended Master Secret for EAP keys on full
-      handshakes too (RFC 7627 §5.4)~~ — **done** *(unreleased)* for EAP-TLS
+      handshakes too (RFC 7627 §5.4)~~ — **done** *(v0.14.0)* for EAP-TLS
       and EAP-TEAP, without a setting to turn it off (interop scenario 37)
   - ~~Forward the alerts rustls itself queues on a failed handshake~~ —
-    **done** *(unreleased)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
+    **done** *(v0.14.0)* for EAP-TLS and EAP-TEAP Phase 1 (RFC 9190
     §2.1.4, RFC 9930 §3.9.2), tested through the proxy and after a
     fragmented client flight (interop scenarios 31a–31e)
   - The alert of a TLS-layer error in EAP-TEAP Phase 2 (RFC 9930 §3.9.2
@@ -107,7 +107,7 @@ Follow-ups:
     `ServerConfig` (`configure_tls_with_server_config`,
     `configure_tls_with_client_auth`) get no in-handshake check and no alert;
     the binary always uses a template
-- Log output (CWE-117), after the unreleased escaping of peer-supplied text
+- Log output (CWE-117), after the v0.14.0 escaping of peer-supplied text
   in every module of `radius-server`:
   - Escape or drop log events of dependencies, first the PostgreSQL notices
     that `sqlx` logs as received (`sqlx::postgres::notice`)
@@ -120,7 +120,7 @@ Follow-ups:
   selection by the User-Name realm (EAP-TLS and EAP-TEAP), a switch to
   disable the Subject CN fallback, Unicode (U-label) comparison
 
-Also closed (unreleased): EAP-TEAP authorizes the inner (Phase 2) identity
+Also closed in v0.14.0: EAP-TEAP authorizes the inner (Phase 2) identity
 instead of the outer User-Name, binds a Phase 1 client certificate to it with
 the EAP-TLS SubjectAltName/CN matcher (on the `eap.teap_tls` and `eap.tls`
 fallback paths, before the Crypto-Binding Request), and supports anonymous
@@ -142,7 +142,7 @@ Interop scenarios 24a–24e. Follow-ups:
 - Refusing, or logging, anonymous EAP-TEAP with a client certificate over
   TLS 1.2, where the certificate in clear names the hidden identity
 
-Also closed (unreleased): **authentication backends wired into the binary
+Also closed in v0.14.0: **authentication backends wired into the binary
 (part 1)**. `auth_backend` (`users` | `ldap` | `postgres`) selects exactly one
 backend with no chaining and fail-closed errors; the binary connects at
 startup or exits. LDAP (RFC 4511 / 4513 / 4515) and PostgreSQL serve PAP;
@@ -159,7 +159,7 @@ gained the PostgreSQL socket-directory initContainer and the optional backend
 CA mount, ships no users and does not start until its placeholder secrets are
 replaced. Interop scenarios 25–28 against OpenLDAP 2.6 and PostgreSQL 18.
 
-Also closed (unreleased): **accounting persistence (part 2)**. `accounting_backend`
+Also closed in v0.14.0: **accounting persistence (part 2)**. `accounting_backend`
 selects `memory`, a per-pod JSON Lines file or PostgreSQL; the
 Accounting-Response is sent only after the durable write (RFC 2866 §2), and a
 record that could not be stored gets no response, a log line and a counter,
@@ -173,7 +173,7 @@ could change or erase records. Interop scenarios
 28c, 29 and 30. Limitations are listed under RFC 2866 in
 [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
-Also closed (unreleased): **case-insensitive proxy realm matching**. `exact`,
+Also closed in v0.14.0: **case-insensitive proxy realm matching**. `exact`,
 `suffix` and `regex` rules compare realms ASCII case-insensitively (RFC 7542
 §3 MAY for all-ASCII realms, folding per RFC 4343 §3); realms that are not
 printable ASCII (U-labels, controls, spaces) match no rule and take
@@ -181,7 +181,7 @@ printable ASCII (U-labels, controls, spaces) match no rule and take
 `evilexample.com` no longer reaches the `example.com` pool. The User-Name is
 forwarded unchanged. Configuration load refuses empty, non-ASCII / control
 and `@`-bearing patterns and rules or names that differ only in case.
-Interop scenarios 3a–3b. Also done (unreleased): `default_realm` names a pool
+Interop scenarios 3a–3b. Also done (v0.14.0): `default_realm` names a pool
 in validation and routing; `DOM\user@` is routed and stripped on the same
 split; single-label `suffix` patterns and regex escapes above U+007F are
 refused at load; an unanchored regex is warned about at startup. Follow-ups:
@@ -189,7 +189,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - Optional: U-label realm matching (RFC 7542 §2.6.1 / §3 NFC normalization)
   without Unicode case folding
 
-**Part 2: accounting persistence** (done, unreleased):
+**Part 2: accounting persistence** (done, v0.14.0):
 
 - [x] `accounting_backend: "memory" | "file" | "postgres"` (default `memory`);
   `file` requires `accounting_log_path`, `postgres` requires
@@ -285,7 +285,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [ ] Backend chaining with an explicit `on_not_found: next` (for example
   break-glass local users in front of a directory), never falling through on
   a backend error
-- [x] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` (unreleased): stored
+- [x] Move PBKDF2-HMAC-SHA-512 to `aws_lc_rs::pbkdf2` (v0.14.0): stored
   verifiers and the timing decoy are derived and compared by
   `aws_lc_rs::pbkdf2::verify`, the same library as the TLS stack, with the PHC
   policy check and the known-answer vectors kept and published vectors added.
@@ -303,7 +303,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   iteration count (today it is pinned at 210000, the documented provisioning
   count)
 - [x] Zeroize the `${VAR}` expansion intermediates (the value read and the
-  expanded string) for every secret-bearing key (unreleased). The process
+  expanded string) for every secret-bearing key (v0.14.0). The process
   environment still holds the variables
 - [ ] Wipe the base64 copy of a private key that the `rustls-pki-types` PEM
   decoder frees on every load: upstream, or by decoding with `base64ct` from
@@ -316,11 +316,11 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   the environment, and protect against core dumps and swap
 - [x] Re-encrypt a proxied User-Password as octets, so that passwords that are
   not UTF-8 can be proxied, and enforce the 128-octet maximum (RFC 2865 §5.2)
-  (unreleased; interop scenario 34)
+  (v0.14.0; interop scenario 34)
 - [x] Verify the home server's Message-Authenticator on proxied responses
   before re-signing them (RFC 3579 §3.2, CVE-2024-3596), require it from UDP
   home servers unless `require_message_authenticator` is `false`, and send it
-  on every Access-* packet (unreleased; interop scenario 39)
+  on every Access-* packet (v0.14.0; interop scenario 39)
 - [ ] A per-client setting that requires a Message-Authenticator on
   Access-Requests without EAP
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
@@ -330,18 +330,18 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [ ] A RadSec base or overlay in `deploy/` (certificate Secret, 2083/TCP
   Service); the base runs `udp-insecure` so it starts without certificates
 - [ ] A test seam for the PBKDF2 semaphore timeout
-- [x] Management access policy fails safe (unreleased): a condition on a key
+- [x] Management access policy fails safe (v0.14.0): a condition on a key
   that the request lacks counts against the caller, and statements that can
   never do what they say are refused at load. The RADIUS authorization policy
   refuses unknown attributes and invalid `in_cidr` ranges
 - [x] RADIUS authorization policy: accept a user only if the reply is the same
   whatever a missing, contradictory or malformed attribute was, and read every
-  instance of a repeated attribute (unreleased; interop scenario 36). The new
+  instance of a repeated attribute (v0.14.0; interop scenario 36). The new
   condition `present` tests whether an attribute is there
 - [x] RADIUS authorization policy: apply `default_profile` when `policy_sets` is
-  empty (unreleased; interop scenario 36g)
+  empty (v0.14.0; interop scenario 36g)
 - [x] RADIUS authorization policy: refuse at load a reply value that cannot be
-  encoded, for example `Session-Timeout` = `1h` (unreleased)
+  encoded, for example `Session-Timeout` = `1h` (v0.14.0)
 - [ ] RADIUS authorization policy: refuse at load conditions that can never match
   a well-formed value (a number that has a name, an IPv6 address that is not in
   its short form, `in_cidr` on an attribute that is no address), and complete
@@ -351,14 +351,14 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [ ] `PUT /api/v1/policy` and `POST /api/v1/policy/dry-run`: refuse unknown keys
   as the file loader does
 - [x] Leave Reply-Message out of every reply that carries EAP-Message (RFC 3579
-  §2.6.5) (unreleased; interop scenarios 23, 24, 31, 36, 37a and 38)
+  §2.6.5) (v0.14.0; interop scenarios 23, 24, 31, 36, 37a and 38)
 - [x] Read the EAP identifier of the Access-Reject for a failed login from the
-  joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (unreleased;
+  joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (v0.14.0;
   interop scenario 38)
 - [ ] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
   home server answered (RFC 3579 §2.6.3)
 
-### Completed Features (v0.1.0 through v0.13.0)
+### Completed Features (v0.1.0 through v0.14.0)
 
 
 
@@ -431,9 +431,9 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
 #### Enterprise Features (v0.6.0)
 
-- ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport unreleased; built by the binary through `auth_backend` since the unreleased backend wiring)
-- ✅ Password hashing (Bcrypt and Argon2id in the library; PBKDF2 PHC verifiers (SHA-1, SHA-256 or SHA-512) in v0.13.0, restricted to PBKDF2-HMAC-SHA-512 and derived by aws-lc-rs since the unreleased changes; configuration files accept only PBKDF2-HMAC-SHA-512 since the unreleased backend wiring)
-- ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile unreleased; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
+- ✅ PostgreSQL authentication backend with connection pooling (TLS 1.3 / ML-KEM-1024 transport v0.14.0; built by the binary through `auth_backend` since the v0.14.0 backend wiring)
+- ✅ Password hashing (Bcrypt and Argon2id in the library; PBKDF2 PHC verifiers (SHA-1, SHA-256 or SHA-512) in v0.13.0, restricted to PBKDF2-HMAC-SHA-512 and derived by aws-lc-rs since the v0.14.0 changes; configuration files accept only PBKDF2-HMAC-SHA-512 since the v0.14.0 backend wiring)
+- ✅ LDAP/Active Directory authentication with LDAPS (StartTLS and the TLS 1.3 / ML-KEM-1024 profile v0.14.0; Active Directory unsupported over TLS until SChannel supports ML-KEM-1024)
 - ✅ LDAP connection pooling and failover (multiple servers)
 - ✅ Group membership queries and RADIUS attribute mapping
 - ✅ HTTP health checks (liveness/readiness probes)
@@ -502,6 +502,17 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - ✅ Status-Server per RFC 5997 (Message-Authenticator required and verified, Access-Accept / Accounting-Response by port, Proxy-State echoed) and conformant home-server health probes
 - ✅ Dedicated 1813/udp accounting socket (`accounting_port`: 1813 default / `"shared"` / `"disabled"`, RFC 2866 §2); interop harness at 67 assertions
 
+#### Fail-Safe Policies, Verified Proxy Hops, Backends & Durable Accounting (v0.14.0)
+
+- ✅ Proxy: Message-Authenticator of home server replies verified and required over UDP (RFC 3579 §3.2, CVE-2024-3596), RadSec to home servers (RFC 6614 / RFC 6613), own Identifier per upstream hop, case-insensitive realm matching on label boundaries
+- ✅ EAP-TLS bound to the certificate's SubjectAltName and EAP-TEAP to the inner identity, opt-in anonymous outer identities, TLS alerts on failed handshakes, sessions re-checked before resumption, TLS 1.2 refused without Extended Master Secret (RFC 7627 §5.4)
+- ✅ LDAP and PostgreSQL authentication (PAP) selected by `auth_backend`, over TLS 1.3 / ML-KEM-1024
+- ✅ Accounting to a file or to append-only PostgreSQL tables (`accounting_backend`), with the Accounting-Response only after the durable write
+- ✅ CRL and OCSP signatures verified for the whole chain; a slow responder delays only the handshake that waits for it
+- ✅ RADIUS authorization policy and management access policy fail safe; unknown configuration keys refused
+- ✅ Rate and connection limits enforced on UDP and RadSec; secrets wiped on drop; peer-supplied log text escaped
+- ✅ Interop harness at 637 checks
+
 ## v0.2.0 - Security & Production Hardening (Q4 2025)
 
 **Goal**: Make the server production-ready for basic deployments
@@ -554,12 +565,12 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 
 #### Rate Limiting & DoS Protection ✅ COMPLETED
 
-- ✅ Per-client request rate limiting (UDP and RadSec; RadSec unreleased)
-- ✅ Global request rate limiting (UDP and RadSec; RadSec unreleased)
+- ✅ Per-client request rate limiting (UDP and RadSec; RadSec v0.14.0)
+- ✅ Global request rate limiting (UDP and RadSec; RadSec v0.14.0)
 - ✅ Configurable limits (per-client and global RPS/burst)
-- ✅ Bounded per-source tracking with fail-closed admission (`rate_limit_max_tracked_sources`, unreleased)
-- ✅ Concurrent limits (unreleased): UDP in-flight requests and RadSec connections per source IP, RadSec global connection cap, handshake, idle and write timeouts
-- ⚠️ Bandwidth throttling: never enforced; `max_bandwidth_bps` deprecated (accepted, ignored, warned about at load; unreleased)
+- ✅ Bounded per-source tracking with fail-closed admission (`rate_limit_max_tracked_sources`, v0.14.0)
+- ✅ Concurrent limits (v0.14.0): UDP in-flight requests and RadSec connections per source IP, RadSec global connection cap, handshake, idle and write timeouts
+- ⚠️ Bandwidth throttling: never enforced; `max_bandwidth_bps` deprecated (accepted, ignored, warned about at load; v0.14.0)
 - ❌ RadSec: no TCP keepalive, no rate limit on new connections, no connection-lifetime limit
 
 **Status**: ✅ Complete (bandwidth throttling deprecated)
@@ -679,19 +690,19 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   - ✅ FileAccountingHandler implementation
   - ✅ Async file I/O with Tokio
   - ✅ JSON Lines format (one record per line)
-  - ✅ Auto-creates parent directories (until the unreleased accounting persistence change: the parent must now exist and must not be writable by group or others without the sticky bit)
+  - ✅ Auto-creates parent directories (until the v0.14.0 accounting persistence change: the parent must now exist and must not be writable by group or others without the sticky bit)
   - ✅ Captures all event types and attributes
 - ✅ Database accounting backends
   - ✅ PostgreSQL backend
     - ✅ PostgresAccountingHandler implementation
     - ✅ Schema design (radius_sessions, radius_accounting_events)
     - ✅ Connection pooling with sqlx
-    - ✅ Automatic migrations (replaced by SQL files run by the owner role, unreleased)
+    - ✅ Automatic migrations (replaced by SQL files run by the owner role, v0.14.0)
     - ✅ All accounting event types supported
     - ✅ Session query methods
 - ✅ Accounting data retention policies
-  - ✅ Configurable retention period (`retention_days` in the database; `accounting_retention_days` is refused, unreleased)
-  - ✅ PostgreSQL purge function, run by a separate role (unreleased)
+  - ✅ Configurable retention period (`retention_days` in the database; `accounting_retention_days` is refused, v0.14.0)
+  - ✅ PostgreSQL purge function, run by a separate role (v0.14.0)
   - ✅ Deletes old sessions and events based on age
 
 **Status**: ✅ Complete
@@ -762,13 +773,13 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - **PostgreSQL Backend** (radius-server/accounting/postgres.rs):
   - 1900+ lines of production-ready code
   - Two-table schema: radius_sessions and radius_accounting_events
-  - SQL migrations with comprehensive indexes (run by the owner role, not the server, unreleased)
+  - SQL migrations with comprehensive indexes (run by the owner role, not the server, v0.14.0)
   - Connection pooling with sqlx::PgPool
   - All AccountingHandler trait methods implemented
   - Session query APIs (get_active_sessions, get_session)
   - IP address conversion (IpAddr ↔ INET)
-  - Configuration support via accounting_database_url (replaced by the `accounting_database` block, unreleased)
-  - Data retention (`radius_accounting_purge()` in the database, unreleased; it replaces `cleanup_old_data`)
+  - Configuration support via accounting_database_url (replaced by the `accounting_database` block, v0.14.0)
+  - Data retention (`radius_accounting_purge()` in the database, v0.14.0; it replaces `cleanup_old_data`)
   - Usage aggregation methods:
     - get_user_usage: Total usage by user with time range filtering
     - get_nas_usage: Total usage by NAS device
@@ -843,7 +854,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   - ✅ X.509 certificate chain verification
   - ✅ CA certificate loading and validation
   - ✅ Client certificate support (mutual TLS)
-  - ✅ Client certificate identity verification (SubjectAltName rfc822Name / UPN / dNSName with a strict Subject CN fallback, and opt-in RFC 9190 §2.1.8 anonymous NAI, unreleased; before that, the first Subject CN only)
+  - ✅ Client certificate identity verification (SubjectAltName rfc822Name / UPN / dNSName with a strict Subject CN fallback, and opt-in RFC 9190 §2.1.8 anonymous NAI, v0.14.0; before that, the first Subject CN only)
   - ✅ Integration with RADIUS server (EapAuthHandler implementation)
   - ✅ authenticate_request() method for full packet access
   - ✅ EAP-Message attribute extraction and reassembly
@@ -880,7 +891,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
     - ✅ InnerMethodHandler trait for extensibility
     - ✅ EAP-Identity support
     - ✅ EAP-MD5-Challenge inner method (response verified per RFC 3748 §5.4
-      since an unreleased fix; until then any response was accepted for a
+      since a v0.14.0 fix; until then any response was accepted for a
       matching identity; unit KATs only, not interop-tested)
     - ✅ 13 tests for inner method handlers
   - ✅ **Phase 4: Cryptographic Binding** (Complete)
@@ -1030,8 +1041,8 @@ The following legacy methods will **not** be implemented due to modern alternati
 - ✅ LDAP authentication backend
 - ⚠️ Active Directory integration: AD DS (SChannel) cannot negotiate TLS 1.3 with ML-KEM-1024, so it needs a conformant TLS-terminating proxy (see [LDAP_INTEGRATION.md](../backends/LDAP_INTEGRATION.md#directory-server-requirements))
 - ✅ LDAPS (LDAP over SSL/TLS) support
-- ✅ **Transport hardening** (unreleased): StartTLS (RFC 4511 §4.14), TLS through `usg-fips-tls` (TLS 1.3, AES-256-GCM-SHA384, ML-KEM-1024 only; native-tls removed), `ca_path` trust anchors with host-name check, `verify_tls = false` rejected, cleartext Bind only with `allow_cleartext_bind`, redacted and zeroized `bind_password`, bounded attribute cache filled after a successful Bind, escaped log fields
-  - Open: revocation check of the directory certificate, `allow_cleartext_bind` limited to loopback, user Binds bounded by `max_connections`, group attributes returned with the Accept instead of a User-Name-keyed cache, username canonicalization, authorization for EAP-TLS identities, an Active Directory test (building the handler in the binary and an OpenLDAP interop test are done, unreleased)
+- ✅ **Transport hardening** (v0.14.0): StartTLS (RFC 4511 §4.14), TLS through `usg-fips-tls` (TLS 1.3, AES-256-GCM-SHA384, ML-KEM-1024 only; native-tls removed), `ca_path` trust anchors with host-name check, `verify_tls = false` rejected, cleartext Bind only with `allow_cleartext_bind`, redacted and zeroized `bind_password`, bounded attribute cache filled after a successful Bind, escaped log fields
+  - Open: revocation check of the directory certificate, `allow_cleartext_bind` limited to loopback, user Binds bounded by `max_connections`, group attributes returned with the Accept instead of a User-Name-keyed cache, username canonicalization, authorization for EAP-TLS identities, an Active Directory test (building the handler in the binary and an OpenLDAP interop test are done, v0.14.0)
 - ✅ Flexible search filters and attribute retrieval
 - ✅ Service account binding
 - ✅ Anonymous bind support
@@ -1145,7 +1156,7 @@ The following legacy methods will **not** be implemented due to modern alternati
   - Non-blocking try_get_global_stats_sync() for performance-critical paths
   - Async get_global_stats() with current token count
   - New statistics types: RateLimiterStats, ClientRateLimitConfig, GlobalRateLimitConfig
-  - Real-time monitoring of active connections (bandwidth statistics removed with the deprecation of `max_bandwidth_bps`, unreleased)
+  - Real-time monitoring of active connections (bandwidth statistics removed with the deprecation of `max_bandwidth_bps`, v0.14.0)
   - Configuration introspection support
 - ✅ **Performance benchmarking framework** - Criterion-based benchmarks
   - Packet encoding/decoding benchmarks (existing)
@@ -1588,7 +1599,7 @@ let config = RevocationConfig::disabled();
 - [x] TLS 1.3 support (TLS 1.2 intentionally excluded by the FIPS posture; ML-KEM-1024-only key exchange)
 - [x] Certificate-based authentication (NAS client certificate is the authenticated identity)
 - [x] RADIUS over TLS (RadSec) on 2083/tcp, default transport for config files
-- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (unreleased): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
+- [x] Outbound RadSec from the proxy to `transport: "radsec"` home servers (v0.14.0): one persistent mutually authenticated connection per home server, fixed `"radsec"` hop secret, RFC 6613 connection rules (no retransmission on a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers, `max_outstanding ≤ 255`), home-server certificate revocation via `tls.revocation`; interop scenario 17 against FreeRADIUS 3.2.7 over RadSec
 - [ ] DTLS support (RFC 7360) - **not shipped**
 - [x] Perfect Forward Secrecy (ephemeral ML-KEM key exchange)
 
@@ -1598,7 +1609,7 @@ let config = RevocationConfig::disabled();
 - [ ] Certificate rotation - **not shipped** (rotate by pod restart)
 - [x] Mutual TLS authentication (`radsec.client_ca_path` always required; the proxy always presents `tls.cert_path` to a RadSec home server)
 - [ ] Certificate pinning / fingerprint trust - **not shipped** (inbound and outbound)
-- [x] CRL/OCSP checks on NAS certificates (`radsec.revocation`, v0.12.0) and on home-server certificates (`proxy.pools[].servers[].tls.revocation`, unreleased)
+- [x] CRL/OCSP checks on NAS certificates (`radsec.revocation`, v0.12.0) and on home-server certificates (`proxy.pools[].servers[].tls.revocation`, v0.14.0)
 
 **Deferred follow-ups**: DTLS, certificate hot-rotation/pinning, proxying under the inbound RadSec listener, TCP keepalive on outbound links, concurrent requests on one inbound connection, CRL and OCSP material fetched ahead of the handshake
 
@@ -1710,7 +1721,7 @@ let config = RevocationConfig::disabled();
 
 ## Development Priorities
 
-### Remaining Work (post v0.13.0)
+### Remaining Work (post v0.14.0)
 
 1. EAP-TEAP inner methods with real keying material (EAP-MSCHAPv2)
 2. Administrative enable/disable switch for Status-Server acceptance (RFC 5997 §4.2 SHOULD)
@@ -1757,7 +1768,8 @@ We welcome community contributions! Priority areas:
 | v0.11.0 | Q4 2026 | MS-MPPE keys, RFC 9190 TLS 1.3 keying, proxy re-keying | ✅ Done |
 | v0.11.1 | Q4 2026 | Patch: ships the v0.11.0 binaries the release workflow failed to attach; draft-then-publish release workflow | ✅ Done |
 | v0.12.0 | Q4 2026 | Certificate revocation (CRL/OCSP) for EAP-TLS and RadSec, EAP-Failure on EAP rejects, interop harness in CI | ✅ Done |
-| v0.13.0 | Q4 2026 | EAP-TEAP interop with wpa_supplicant (RFC 9930), bounded EAP session store, RFC 5997 Status-Server, dedicated 1813/udp accounting socket | ✅ Done (current) |
+| v0.13.0 | Q4 2026 | EAP-TEAP interop with wpa_supplicant (RFC 9930), bounded EAP session store, RFC 5997 Status-Server, dedicated 1813/udp accounting socket | ✅ Done |
+| v0.14.0 | Q4 2026 | Home server replies verified (Blast-RADIUS), RadSec to home servers, LDAP / PostgreSQL authentication and durable accounting in the server, certificate and inner-identity binding, fail-safe policies, enforced limits | ✅ Done (current) |
 | v1.0.0 | 2027 | Production Release | 10 |
 
 **Remaining Estimated Development Time**: ~10 weeks for v1.0.0 hardening, plus the deferred RadSec/CoA follow-ups above

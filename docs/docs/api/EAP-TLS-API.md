@@ -495,7 +495,7 @@ println!("Certificate and key are valid!");
 
 ## Peer identity
 
-*(unreleased)* Module `radius_proto::eap::peer_identity` (feature `tls`),
+*(v0.14.0)* Module `radius_proto::eap::peer_identity` (feature `tls`),
 re-exported from `eap_tls`. The rules are in
 [EAP-TLS: Peer Identity Binding](../protocol/EAP-TLS.md#peer-identity-binding).
 

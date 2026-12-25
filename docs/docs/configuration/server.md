@@ -57,7 +57,7 @@ requests with Access-Reject. See [EAP Settings](#eap-settings). The optional
 
 ### Unknown keys and comments
 
-*(unreleased, breaking)* The server refuses a key it does not know, anywhere in
+*(v0.14.0, breaking)* The server refuses a key it does not know, anywhere in
 the file: it prints the error, exits 1 and leaves the file unchanged. Earlier
 versions ignored most unknown keys, so a misspelled `client_ca_path` left the
 management API without client certificates.
@@ -111,7 +111,7 @@ it is set in the environment of the `--validate` command.
 
 ### Checks on the two policy files
 
-*(unreleased, breaking)* Startup and `--validate` also refuse conditions that
+*(v0.14.0, breaking)* Startup and `--validate` also refuse conditions that
 cannot work, because a deny or reject rule with one would have no effect.
 
 - **Management access policy**: unknown condition keys, actions and resources,
@@ -139,7 +139,7 @@ authorization policy that fails these checks. The `PUT` keeps the current one.
 
 ### When a condition cannot be decided
 
-*(unreleased, breaking)* The authorization policy decides on the attributes that
+*(v0.14.0, breaking)* The authorization policy decides on the attributes that
 the NAS sends. The server cannot tell whether a condition is met if the
 attribute it tests is
 
@@ -265,7 +265,7 @@ user is rejected and a condition could not be decided, the answer lists it under
 
 ### Policies without policy sets
 
-*(unreleased, breaking)* `default_profile` also applies if `policy_sets` is
+*(v0.14.0, breaking)* `default_profile` also applies if `policy_sets` is
 empty, so a policy with only a reject profile as default rejects every user. With
 no policy set and no `default_profile` the policy is not applied, and every
 authenticated user is accepted. If such a policy has profiles, the server logs a
@@ -290,7 +290,7 @@ warning at startup and after a `PUT`, and `--validate` prints it.
   alone to restrict a user; restrict the account in the directory.
 - **Replies are compared as they are written.** `Default` and `0` for
   `Termination-Action` count as different replies.
-- **`reply_message` is for logins without EAP.** *(unreleased)* RFC 3579 §2.6.5
+- **`reply_message` is for logins without EAP.** *(v0.14.0)* RFC 3579 §2.6.5
   forbids Reply-Message beside EAP-Message, so an EAP login never gets it, nor a
   `Reply-Message` in `attributes`. The rest of the profile is sent. The server
   logs at debug level that it left the text out. The dry-run still shows it, and
@@ -572,7 +572,7 @@ Request deduplication cache time-to-live in seconds.
 
 Prevents replay attacks by caching request authenticators. Within the TTL a
 byte-identical retransmission of a locally answered Access-Request or
-*(unreleased)* Accounting-Request (a NAS that lost the reply), from the same
+*(v0.14.0)* Accounting-Request (a NAS that lost the reply), from the same
 address and port, gets the cached reply again, unchanged (RFC 5080 §2.2.2), and
 an Accounting-Request is not recorded a second time; other duplicates are
 dropped. An Accounting-Request that got no response (its record could not be
@@ -826,7 +826,7 @@ the previous one.
 
 ### auth_backend
 
-*(unreleased)* Selects the one credential backend.
+*(v0.14.0)* Selects the one credential backend.
 
 - **Type**: `"users"` | `"ldap"` | `"postgres"`
 - **Default**: `"users"` (the in-memory `users` list)
@@ -853,7 +853,7 @@ There is no chaining: a backend error is an Access-Reject, never a fallback to a
 
 ### accounting_backend
 
-*(unreleased)* Selects the one store that records accounting. An
+*(v0.14.0)* Selects the one store that records accounting. An
 Accounting-Response is sent only after the store has recorded the request
 (RFC 2866 §2); when it cannot, the server sends **no** response, logs
 `accounting record not stored; no Accounting-Response (RFC 2866 §2)`,
@@ -883,7 +883,7 @@ group or other permission bit (`run chmod 600`), and the `audit_log_path` file
 under another name. Each line holds `timestamp`, `event` (`start`,
 `interim_update`, `stop`, `accounting_on`, `accounting_off`), `session_id`,
 `username`, `nas_ip` (the packet's source address), `framed_ip` and the
-counters. *(unreleased)* It also holds `nas_id`, the NAS the packet names
+counters. *(v0.14.0)* It also holds `nas_id`, the NAS the packet names
 (`ip:…`, `ipv6:…`, `id:…` or `idhex:…`, left out if it names none),
 `acct_delay_time` as sent, and `event_time`, which is `timestamp` (the
 arrival) minus that delay. Lines written before have none of the three.
@@ -993,15 +993,15 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `cert_path` | String | required | PEM server certificate chain presented to supplicants |
 | `key_path` | String | required | PEM private key for `cert_path` |
 | `ca_path` | String | none | PEM CA bundle used to verify supplicant certificates |
-| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(unreleased)* |
+| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(v0.14.0)* |
 | `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json`. Behaviour when a CRL server or responder is slow: [below](#slow-crl-servers-and-ocsp-responders) |
-| `allow_anonymous_identity` | Boolean | `false` | *(unreleased)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
+| `allow_anonymous_identity` | Boolean | `false` | *(v0.14.0)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
 
 The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS. A TLS 1.2
-supplicant must offer Extended Master Secret *(unreleased)*; no setting turns
+supplicant must offer Extended Master Secret *(v0.14.0)*; no setting turns
 this off ([details](../protocol/EAP-TLS.md#tls-12-needs-extended-master-secret)).
 
-**Peer identity** *(unreleased)*. With `require_client_cert: true`, a
+**Peer identity** *(v0.14.0)*. With `require_client_cert: true`, a
 conversation is accepted only if the supplicant certificate identifies the
 User-Name: an rfc822Name or UPN SAN equal to `local@domain` (local part exact,
 domain case-insensitive), a dNSName SAN equal to a host-name User-Name
@@ -1014,7 +1014,7 @@ The accepted User-Name reaches backends as the NAS sent it, so a backend keyed
 by User-Name should compare case-insensitively. Every CA in `ca_path` can
 assert any user's identity.
 
-**`allow_anonymous_identity`** *(unreleased)*. Off by default. With the option
+**`allow_anonymous_identity`** *(v0.14.0)*. Off by default. With the option
 off, an anonymous outer identity is rejected (`anonymous_identity_disabled`);
 a deployment serving RFC 9190 peers that hide their identity must enable it.
 With it on, a TLS 1.3 conversation whose User-Name is `@realm` or
@@ -1046,14 +1046,14 @@ including its `require_client_cert` but never its `allow_anonymous_identity`
 applies (a `revocation` block needs `require_client_cert: true` and
 `ca_path`).
 
-**Identity** *(unreleased)*. EAP-TEAP authorizes the identity that
+**Identity** *(v0.14.0)*. EAP-TEAP authorizes the identity that
 authenticated inside the tunnel (the Basic-Password-Auth username), not the
 outer User-Name. With a named outer identity the inner username must equal
 the User-Name exactly, octet for octet, including the realm's case
 (`inner_identity_mismatch` otherwise). A refused inner identity fails like a
 wrong password.
 
-**`require_client_cert`** *(unreleased)*. The Phase 1 client certificate
+**`require_client_cert`** *(v0.14.0)*. The Phase 1 client certificate
 must identify the inner username, by the same SubjectAltName and Subject CN
 rules as
 [EAP-TLS peer identity](../protocol/EAP-TLS.md#peer-identity-binding). A
@@ -1063,7 +1063,7 @@ a **machine certificate paired with a user password is rejected**; keep
 without a required certificate is rejected (`no_peer_certificate`). The
 inner method always runs: certificate-only TEAP is not supported.
 
-**`allow_anonymous_identity`** *(unreleased)*. Off by default. With it on,
+**`allow_anonymous_identity`** *(v0.14.0)*. Off by default. With it on,
 an outer User-Name `@realm` or `anonymous@realm` (same forms and realm
 syntax as EAP-TLS) is accepted, and the inner username must be a
 `local@domain` mailbox whose domain equals the realm (ASCII
@@ -1087,7 +1087,7 @@ Outer TLV required).
 
 ### Slow CRL servers and OCSP responders
 
-*(unreleased)* This applies to every `revocation` block: `eap.tls`,
+*(v0.14.0)* This applies to every `revocation` block: `eap.tls`,
 `eap.teap_tls`, `radsec` and the `tls` block of a RadSec home server. It
 matters only when a check needs the network (`crl.fetch`, on by default, or an
 OCSP `mode`). Static CRLs and cached answers need no request.
@@ -1223,7 +1223,7 @@ retry within 30 s; eapol_test within 10 s).
 
 ### eap.tls_session_resumption
 
-*(unreleased)* Whether a supplicant may resume its TLS session when it
+*(v0.14.0)* Whether a supplicant may resume its TLS session when it
 reauthenticates: EAP-TLS over TLS 1.3 and 1.2, and the EAP-TEAP tunnel over
 TLS 1.3.
 
@@ -1331,7 +1331,7 @@ server stops the server before it binds a socket.
 | `tls.revocation` | Object | none | CRL/OCSP checking of the home server's certificate; same fields as `eap.tls.revocation` and `radsec.revocation` (`mode`, `on_error`, `crl`, `ocsp`); needs a binary built with the `revocation` feature. See [Slow CRL servers and OCSP responders](#slow-crl-servers-and-ocsp-responders) |
 | `timeout` | Integer | `30` | Request timeout in seconds; for `radsec` also the TCP connect and TLS handshake deadline, which cannot interrupt a running CRL or OCSP request. Must be > 0 |
 | `max_outstanding` | Integer | `100` | Requests in flight to this server; ≤ 255 for `radsec` (RFC 6613 §2.6, §2.6.5) |
-| `require_message_authenticator` | Boolean | `true` for `udp` | *(unreleased)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec`. See [Message-Authenticator of Home Server Replies](../proxy/README.md#message-authenticator-of-home-server-replies) |
+| `require_message_authenticator` | Boolean | `true` for `udp` | *(v0.14.0)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec`. See [Message-Authenticator of Home Server Replies](../proxy/README.md#message-authenticator-of-home-server-replies) |
 | `name` | String | none | Label used in logs and statistics |
 
 ### Validation rules
@@ -1339,12 +1339,12 @@ server stops the server before it binds a socket.
 - `transport: "radsec"` requires a binary built with the `tls` cargo feature (the release binary and the container image are); otherwise the configuration is refused (fail closed).
 - A RadSec home server needs a `tls` block with non-empty `ca_path`, `cert_path`, `key_path` and a `server_name` that parses as a DNS name or IP address. A UDP home server must not have a `tls` block.
 - `secret` is required for `udp` and rejected for `radsec`.
-- `require_message_authenticator` *(unreleased)* is rejected for `radsec`, with either value: TLS protects that hop.
+- `require_message_authenticator` *(v0.14.0)* is rejected for `radsec`, with either value: TLS protects that hop.
 - `max_outstanding > 255` is rejected for `radsec`: one RadSec connection carries at most 256 outstanding requests, with one Identifier reserved for the Status-Server watchdog.
 - `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two unanswered probes close and reopen it).
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.
-- `proxy.default_realm` *(unreleased)*: `"local"`, or the exact name of a pool to proxy unmatched requests to. Any other value is refused, and so is a pool name that is also the `name` of a realm entry with a different pool; see [Default Realm](../proxy/README.md#default-realm).
-- `proxy.realms[]` *(unreleased)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. A `suffix` pattern needs at least two labels (`edu` is refused, RFC 7542 §3), and a `regex` pattern must not name a code point above U+007F through an escape; a regex not anchored with `^...$` loads with a warning. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
+- `proxy.default_realm` *(v0.14.0)*: `"local"`, or the exact name of a pool to proxy unmatched requests to. Any other value is refused, and so is a pool name that is also the `name` of a realm entry with a different pool; see [Default Realm](../proxy/README.md#default-realm).
+- `proxy.realms[]` *(v0.14.0)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. A `suffix` pattern needs at least two labels (`edu` is refused, RFC 7542 §3), and a `regex` pattern must not name a code point above U+007F through an escape; a regex not anchored with `^...$` loads with a warning. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
 - Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request a `retry.retry_interval` of latency.
 
 Typical errors:
@@ -1541,7 +1541,7 @@ Error: eap.session_idle_timeout_secs must be at least 1
 `eap.max_sessions: 0` is rejected the same way, and `eap.tls.revocation`
 without `require_client_cert: true` and `ca_path` is rejected because there
 would be no supplicant certificate to check. The same goes for
-`eap.tls.allow_anonymous_identity` *(unreleased)*, and
+`eap.tls.allow_anonymous_identity` *(v0.14.0)*, and
 `eap.teap_tls.allow_anonymous_identity` without `eap.enable_teap`, where it
 would have no effect:
 
@@ -1558,16 +1558,16 @@ Environment variable expansion is supported in the fields below using `${VAR_NAM
 
 - `secret` (default shared secret)
 - `clients[].secret` (per-client secrets)
-- `users[].password` *(unreleased)*
-- `proxy.pools[].servers[].secret` (proxy home-server secrets) *(unreleased)*
-- `ldap.bind_password` (LDAP service account) *(unreleased)*
-- `postgres.connection.password` and `accounting_database.connection.password` (PostgreSQL role passwords; see [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) *(unreleased)*
+- `users[].password` *(v0.14.0)*
+- `proxy.pools[].servers[].secret` (proxy home-server secrets) *(v0.14.0)*
+- `ldap.bind_password` (LDAP service account) *(v0.14.0)*
+- `postgres.connection.password` and `accounting_database.connection.password` (PostgreSQL role passwords; see [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) *(v0.14.0)*
 
 Every secret-bearing key now expands; an unset variable, or one that expands to an empty value, stops the load with an error naming the key, never a value. Before this change `users[].password` and `proxy.pools[].servers[].secret` were taken literally, so a `${VAR}` written there (as in the example configurations `small-business.json`, `eap-teap.json` and `docker.json`) was used as the literal password or secret.
 
-**Placeholders refused** *(unreleased)*: after expansion, a value that starts with `CHANGE_ME` in `secret`, `clients[].secret`, `users[].password`, `proxy.pools[].servers[].secret` (disabled pools included), `ldap.bind_password`, `postgres.connection.password` or `accounting_database.connection.password` fails the load with `<key> is still a CHANGE_ME placeholder: …`. The shipped `deploy/base` Secret uses such placeholders, so it does not start until they are replaced.
+**Placeholders refused** *(v0.14.0)*: after expansion, a value that starts with `CHANGE_ME` in `secret`, `clients[].secret`, `users[].password`, `proxy.pools[].servers[].secret` (disabled pools included), `ldap.bind_password`, `postgres.connection.password` or `accounting_database.connection.password` fails the load with `<key> is still a CHANGE_ME placeholder: …`. The shipped `deploy/base` Secret uses such placeholders, so it does not start until they are replaced.
 
-**Rules** *(unreleased)*:
+**Rules** *(v0.14.0)*:
 
 - Only `${NAME}` with `NAME` matching `[A-Za-z_][A-Za-z0-9_]*` is a reference. Any other `${…}` (for example `${1x}` or `${a-b}`), an unterminated `${`, and `$NAME` without braces are kept as literal text.
 - Expansion is a single pass from left to right: the value of a variable is inserted as is and never expanded again, so a secret supplied through the environment may contain any characters, including `${…}`.

@@ -337,7 +337,7 @@ eap {
 
 **Key Differences**:
 - TLS 1.2/1.3 only (TLS 1.0/1.1 deprecated)
-- TLS 1.2 only with the Extended Master Secret extension *(unreleased)*.
+- TLS 1.2 only with the Extended Master Secret extension *(v0.14.0)*.
   FreeRADIUS accepts supplicants without it; this server
   [refuses them](../protocol/EAP-TLS.md#tls-12-needs-extended-master-secret)
 - No DH file needed (modern cipher suites)
@@ -356,7 +356,7 @@ accounting {
 }
 ```
 
-**USG RADIUS** (PostgreSQL accounting store, *unreleased*):
+**USG RADIUS** (PostgreSQL accounting store, *v0.14.0*):
 ```json
 {
   "accounting_backend": "postgres",

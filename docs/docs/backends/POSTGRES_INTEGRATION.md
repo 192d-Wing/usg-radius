@@ -33,13 +33,13 @@ USG RADIUS supports authentication against PostgreSQL databases, enabling:
 - **Connection Pooling**: Efficient connection reuse for better performance
 - **Flexible Queries**: Customize SQL queries to match your schema
 - **Stored passwords**: PBKDF2-HMAC-SHA-512 verifiers in PHC format only (see [Password Hashing](#password-hashing))
-- **Encrypted transport**: Every connection uses TLS 1.3 with ML-KEM-1024 key exchange and `TLS_AES_256_GCM_SHA384`, verified against a CA you configure *(unreleased)*
+- **Encrypted transport**: Every connection uses TLS 1.3 with ML-KEM-1024 key exchange and `TLS_AES_256_GCM_SHA384`, verified against a CA you configure *(v0.14.0)*
 
 ---
 
 ## Availability
 
-Set `"auth_backend": "postgres"` next to the `postgres` block and the `usg-radius` binary authenticates against the database *(unreleased)*. The selection is explicit: a `postgres` block without `auth_backend = "postgres"` is refused at load (including a file that relied on the default `users`), and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback, so a database error is an Access-Reject.
+Set `"auth_backend": "postgres"` next to the `postgres` block and the `usg-radius` binary authenticates against the database *(v0.14.0)*. The selection is explicit: a `postgres` block without `auth_backend = "postgres"` is refused at load (including a file that relied on the default `users`), and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback, so a database error is an Access-Reject.
 
 At startup the server opens one TLS-bridged connection, so a wrong CA, host name, server TLS setting or role password stops the start: the server logs `Authentication backend could not be started: …` without the password and exits 1, and Kubernetes restarts the pod with backoff. `usg-radius --validate` runs the configuration checks without connecting.
 
@@ -51,7 +51,7 @@ What the PostgreSQL backend serves:
 | CHAP | Access-Reject: the database holds verifiers, not the cleartext password CHAP needs (RFC 2865 §5.3) |
 | Any `eap` block (EAP-TLS, EAP-TEAP) | **Refused at load.** EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted: PostgreSQL would not be consulted to authorize the certificate identity. Use `auth_backend = "users"` for EAP. "Check EAP-TLS certificate identities against the PostgreSQL users table" on the [ROADMAP](../development/ROADMAP.md) would lift this |
 
-Set `"accounting_backend": "postgres"` next to an `accounting_database` block and the binary records accounting in PostgreSQL *(unreleased)*; see [Accounting Store](#accounting-store). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)`, followed by `verify_store(false)` for the role check, and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
+Set `"accounting_backend": "postgres"` next to an `accounting_database` block and the binary records accounting in PostgreSQL *(v0.14.0)*; see [Accounting Store](#accounting-store). Applications that embed the `radius_server` library can use `PostgresAccountingHandler::connect(&AccountingDatabaseConfig)`, followed by `verify_store(false)` for the role check, and `PostgresAuthHandler::new(config)` directly; both must run inside a Tokio runtime.
 
 TLS to PostgreSQL needs a build with the `tls` cargo feature (a default feature) on a Unix platform. Other builds refuse every configuration that does not set `allow_cleartext`.
 
@@ -214,7 +214,7 @@ Unknown keys are refused, so a stray `sslmode` or `sslrootcert` fails the load i
 | `max_connections` | integer | 10 | Maximum connections in pool |
 | `timeout` | integer | 10 | Seconds to wait for a pooled connection |
 | `query` | string | see below | SQL query to retrieve user credentials |
-| `password_hash` | string | required | Must be `"pbkdf2"` in a configuration file *(unreleased, breaking: bcrypt, argon2 and plain are refused, and there is no default)*. See [Password Hashing](#password-hashing). |
+| `password_hash` | string | required | Must be `"pbkdf2"` in a configuration file *(v0.14.0, breaking: bcrypt, argon2 and plain are refused, and there is no default)*. See [Password Hashing](#password-hashing). |
 | `attributes_query` | string | null | Optional query for RADIUS attributes; see [RADIUS Attributes](#radius-attributes). |
 
 The `url` key is no longer accepted; see [Migrating from the URL Form](#migrating-from-the-url-form).
@@ -295,7 +295,7 @@ Each row is encoded by the attribute's data type; see [RADIUS Attributes](#radiu
 
 ## Accounting Store
 
-*(unreleased)* `"accounting_backend": "postgres"` makes the binary record every Accounting-Request in PostgreSQL through the same TLS bridge as the authentication backend (TLS 1.3, `TLS_AES_256_GCM_SHA384`, ML-KEM-1024, `ca_path` only).
+*(v0.14.0)* `"accounting_backend": "postgres"` makes the binary record every Accounting-Request in PostgreSQL through the same TLS bridge as the authentication backend (TLS 1.3, `TLS_AES_256_GCM_SHA384`, ML-KEM-1024, `ca_path` only).
 
 ```json
 {
@@ -347,7 +347,7 @@ The server never creates or changes tables. Before the first start, set up the r
 
 ### Roles and Privileges
 
-*(unreleased)* The server's role can add accounting records but cannot change or erase stored events or closed sessions (NIST SP 800-53 AU-9). Three roles share the work:
+*(v0.14.0)* The server's role can add accounting records but cannot change or erase stored events or closed sessions (NIST SP 800-53 AU-9). Three roles share the work:
 
 | Role (name in the examples) | Used by | May do | May not do |
 |------|---------|--------|------------|
@@ -777,7 +777,7 @@ Anything else is a configuration error naming `socket_dir`. The private director
 
 ## Migrating from the URL Form
 
-`postgres.url` and `accounting_database_url` are no longer accepted *(unreleased, breaking)*. A configuration that still has either key fails to load with a message such as:
+`postgres.url` and `accounting_database_url` are no longer accepted *(v0.14.0, breaking)*. A configuration that still has either key fails to load with a message such as:
 
 ```plain
 postgres.url is no longer supported: use postgres.connection { host, port, database, username, password, ca_path } (see CHANGELOG)
@@ -800,7 +800,7 @@ Only for a lab without TLS: set `"allow_cleartext": true` and leave out `ca_path
 
 ## Password Hashing
 
-The binary accepts exactly one stored-password format *(unreleased, breaking)*: a PHC string for PBKDF2-HMAC-SHA-512 (NIST SP 800-132), with `"password_hash": "pbkdf2"`.
+The binary accepts exactly one stored-password format *(v0.14.0, breaking)*: a PHC string for PBKDF2-HMAC-SHA-512 (NIST SP 800-132), with `"password_hash": "pbkdf2"`.
 
 ```text
 $pbkdf2-sha512$i=210000,l=64$<salt>$<key>
@@ -808,15 +808,15 @@ $pbkdf2-sha512$i=210000,l=64$<salt>$<key>
 
 - `<salt>` and `<key>` are standard base64 without `=` padding. The salt is fed to PBKDF2 as the octets its base64 decodes to, not as the base64 text.
 - Accepted: PHC id exactly `pbkdf2-sha512`, 210000 ≤ `i` ≤ 10000000, a salt of at least 16 octets, a derived key of at least 32 octets, and `l` equal to the key length. `i` and `l` may be left out and then mean 600000 and 32; write both. **Provision every user at exactly `i=210000`, `l=64` with a 16-octet random salt.**
-- Refused before any derivation, with Access-Reject and a log line that names the rule but never the verifier: `pbkdf2-sha256`, `pbkdf2` (SHA-1), bcrypt (`$2b$…`), argon2, scrypt, plain text, a count outside the window, a short salt or key, a repeated `i` or `l`, a missing `l` with a key other than 32 octets *(unreleased)*, or a malformed string. An existing bcrypt or argon2 table therefore has to be re-provisioned (users reset their passwords, or you re-hash from a source that holds the cleartext).
+- Refused before any derivation, with Access-Reject and a log line that names the rule but never the verifier: `pbkdf2-sha256`, `pbkdf2` (SHA-1), bcrypt (`$2b$…`), argon2, scrypt, plain text, a count outside the window, a short salt or key, a repeated `i` or `l`, a missing `l` with a key other than 32 octets *(v0.14.0)*, or a malformed string. An existing bcrypt or argon2 table therefore has to be re-provisioned (users reset their passwords, or you re-hash from a source that holds the cleartext).
 
 Why exactly 210000 iterations: an unknown user, and a refused verifier, cost one derivation against a fixed dummy verifier at 210000 iterations, so they take as long as a wrong password for a user stored at 210000. A user stored at a higher count (for example 600000, which also applies when `i` is left out) takes measurably longer, and a party holding a NAS shared secret can then tell existing accounts from missing ones by timing.
 
 Other properties:
 
-- The key is derived and compared by `aws_lc_rs::pbkdf2::verify` *(unreleased)*: AWS-LC derives into a buffer that is zeroized after the derivation and compares it with the stored key in constant time.
+- The key is derived and compared by `aws_lc_rs::pbkdf2::verify` *(v0.14.0)*: AWS-LC derives into a buffer that is zeroized after the derivation and compares it with the stored key in constant time.
 - Derivations run off the async runtime, bounded by a semaphore sized to the CPU count. A request that cannot get a slot within 5 s gets Access-Reject, never an Accept.
-- PBKDF2 and the TLS stack both use aws-lc-rs (AWS-LC) *(unreleased; PBKDF2 used the RustCrypto `pbkdf2` crate before)*. This repository builds aws-lc-rs without its `fips` feature, so neither runs in the FIPS 140-3 validated AWS-LC module. A `fips` build is on the [ROADMAP](../development/ROADMAP.md).
+- PBKDF2 and the TLS stack both use aws-lc-rs (AWS-LC) *(v0.14.0; PBKDF2 used the RustCrypto `pbkdf2` crate before)*. This repository builds aws-lc-rs without its `fips` feature, so neither runs in the FIPS 140-3 validated AWS-LC module. A `fips` build is on the [ROADMAP](../development/ROADMAP.md).
 
 **Generate a verifier** (Python standard library only; the same construction as the project's independent known-answer vectors in [pbkdf2_sha512_phc_vectors.py](../../../tests/vectors/pbkdf2_sha512_phc_vectors.py)):
 
@@ -839,7 +839,7 @@ The password is read from stdin so it does not appear in the process list or she
 
 ## RADIUS Attributes
 
-`attributes_query` rows, and LDAP `group_attribute_mapping` entries, are encoded by the attribute's data type from one allow-list *(unreleased)*. Write every value as text; the server converts it.
+`attributes_query` rows, and LDAP `group_attribute_mapping` entries, are encoded by the attribute's data type from one allow-list *(v0.14.0)*. Write every value as text; the server converts it.
 
 ### Allowed Attributes and Data Types
 

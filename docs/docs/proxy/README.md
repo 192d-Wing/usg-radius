@@ -165,7 +165,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 |-----|------|---------|---------|
 | `transport` | `"udp"` \| `"radsec"` | `"udp"` | Transport to this home server |
 | `secret` | String | none | UDP: required, non-empty. RadSec: must be absent (the hop secret is the fixed `"radsec"`) |
-| `require_message_authenticator` | Boolean | `true` for `udp` | *(unreleased)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec` |
+| `require_message_authenticator` | Boolean | `true` for `udp` | *(v0.14.0)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec` |
 | `tls.ca_path` | String | required for RadSec | PEM CA bundle the home server's certificate must chain to |
 | `tls.cert_path` | String | required for RadSec | PEM client certificate chain the proxy presents (leaf first) |
 | `tls.key_path` | String | required for RadSec | PEM private key for `cert_path` |
@@ -186,7 +186,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 **Behaviour**:
 
 - **One persistent connection per RadSec home server**, opened at startup by a link task and kept open. The TLS client is the same `usg-fips-tls` provider the RadSec listener uses: TLS 1.3 only, ML-KEM-1024-only key exchange, `TLS_AES_256_GCM_SHA384`, session resumption disabled (every reconnect is a full handshake with full certificate and revocation checks), no ALPN. After every handshake the negotiated version, suite and group are re-checked and the connection is dropped if anything is outside the allow-list. A home server that cannot negotiate these parameters never connects; there is no fallback to UDP.
-- **Mutual authentication**: the proxy presents `tls.cert_path`; the home server's chain is validated against `tls.ca_path` (RFC 5280, EKU serverAuth) and must be valid for `tls.server_name`. With `tls.revocation` the home server's certificate is also checked against static CRLs, CRL Distribution Points or OCSP, fail-closed by default. A stapled OCSP response is ignored; revocation is decided by the block alone. With `crl.fetch` or an OCSP mode the requests run inside the handshake. Only this link waits for them; other links and requests go on *(unreleased)*. `timeout` cannot interrupt a running request, so the handshake can take `timeout` plus the fetch timeout of every CRL and OCSP request the chain needs. With `on_error: fail_open`, a CRL that takes longer than `crl.fetch_timeout_secs` to download is skipped, and a revoked home-server certificate can be accepted. See [Slow CRL servers and OCSP responders](../configuration/server.md#slow-crl-servers-and-ocsp-responders).
+- **Mutual authentication**: the proxy presents `tls.cert_path`; the home server's chain is validated against `tls.ca_path` (RFC 5280, EKU serverAuth) and must be valid for `tls.server_name`. With `tls.revocation` the home server's certificate is also checked against static CRLs, CRL Distribution Points or OCSP, fail-closed by default. A stapled OCSP response is ignored; revocation is decided by the block alone. With `crl.fetch` or an OCSP mode the requests run inside the handshake. Only this link waits for them; other links and requests go on *(v0.14.0)*. `timeout` cannot interrupt a running request, so the handshake can take `timeout` plus the fetch timeout of every CRL and OCSP request the chain needs. With `on_error: fail_open`, a CRL that takes longer than `crl.fetch_timeout_secs` to download is skipped, and a revoked home-server certificate can be accepted. See [Slow CRL servers and OCSP responders](../configuration/server.md#slow-crl-servers-and-ocsp-responders).
 - **Framing**: the RADIUS packets are written as-is and delimited by their `Length` field (RFC 6614 §3.4). The connection is closed, and reopened with backoff, when the home server breaks the protocol (RFC 6613 §2.6.4): a `Length` outside 20..=4096, a packet that does not decode, a response whose Response Authenticator or Message-Authenticator fails or that has EAP-Message without Message-Authenticator, or a probe reply whose Response Authenticator or Message-Authenticator fails. A response that matches no outstanding request is discarded and the connection kept.
 - **Correlation**: responses are matched by Proxy-State exactly as over UDP; the home server is identified by the connection the response arrived on, not by source address, so a UDP datagram can never answer a request sent over RadSec.
 - **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up the retry manager waits for the deadline; if the link is down or has reconnected the request is resent on the new connection. After `retry.max_retries` the NAS receives the signed Access-Reject as today.
@@ -198,7 +198,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 
 #### Message-Authenticator of Home Server Replies
 
-*(Unreleased; before, only the Response Authenticator was checked.)* The
+*(v0.14.0; before, only the Response Authenticator was checked.)* The
 Response Authenticator is a plain MD5 digest. A man in the middle on a UDP hop
 can turn an Access-Reject into an Access-Accept that still passes it
 (Blast-RADIUS, CVE-2024-3596). So the proxy checks a reply to an
@@ -225,7 +225,7 @@ Access-Request as follows, under the home server's secret:
   it`, with the home server and the reason. `No Message-Authenticator in
   response from home server` on every PAP or CHAP login means that the home
   server does not send the attribute: upgrade it (FreeRADIUS 3.0.27 or 3.2.5,
-  or later; usg-radius later than 0.13.0), use RadSec, or set the key to
+  or later; usg-radius 0.14.0 or later), use RadSec, or set the key to
   `false`. **The health check does not show this**: the home server stays up.
 - With `false` the server logs a warning for that home server at startup.
 - Every forwarded Access-Request and every relayed reply gets a
@@ -233,7 +233,7 @@ Access-Request as follows, under the home server's secret:
 
 #### Identifiers on the Upstream Hop
 
-*(Unreleased; before, the NAS's Identifier was forwarded unchanged and two
+*(v0.14.0; before, the NAS's Identifier was forwarded unchanged and two
 NASes using the same one collided at the home server.)* A home server tells
 requests from one address and port apart by their Identifier (RFC 2865 §3).
 The proxy sends the requests of many NASes from one UDP socket or RadSec
@@ -292,7 +292,7 @@ match wins. Three match types are supported:
    - Matches: `user@sub.example.com`, `user@SUB.EXAMPLE.COM`
    - Doesn't match: `user@example.com` (no subdomain)
 
-**Case.** *(Unreleased; before, `exact` and `suffix` compared octets and
+**Case.** *(v0.14.0; before, `exact` and `suffix` compared octets and
 were case-sensitive.)* All three types compare realms ASCII
 case-insensitively: RFC 7542 §3 permits case-insensitive matching where the
 realm is entirely ASCII, and only the ASCII letters fold (RFC 4343 §3), so
@@ -308,9 +308,9 @@ anywhere in the realm unless it is anchored, so `example\.com$` also matches
 `"^(.*\\.)?example\\.com$"` for a domain and its subdomains (or use a `suffix`
 rule, which is label-aligned). A pattern that is not anchored at both ends
 still loads and keeps its meaning; the server logs a warning at startup that
-names the realm entry *(unreleased)*. Write patterns in ASCII. One that names a
+names the realm entry *(v0.14.0)*. Write patterns in ASCII. One that names a
 code point above U+007F through an escape, such as `\x{212A}` (KELVIN SIGN),
-is refused *(unreleased)*, because it would match ASCII realms under the regex
+is refused *(v0.14.0)*, because it would match ASCII realms under the regex
 engine's Unicode case rules.
 
 **Non-ASCII realms and IDN.** A realm is compared only if it is 1–253 octets
@@ -320,7 +320,7 @@ a catch-all regex such as `.*`**, and takes the `default_realm` path, which
 is local authentication when `default_realm` is unset or `"local"`. On a
 proxy-only node, set `default_realm` to the pool such realms are meant for (see
 [Default Realm](#default-realm)).
-*(Unreleased; before, a catch-all regex forwarded them.)* Internationalized
+*(v0.14.0; before, a catch-all regex forwarded them.)* Internationalized
 realms are supported as A-labels only (`xn--bcher-kva.example`), in the rule
 and in the User-Name; the proxy does not convert U-labels to A-labels. RFC
 7542 §3 asks for UTF-8 realms to be normalized and matched, so this is a
@@ -329,7 +329,7 @@ LONG S) from folding onto ASCII realms.
 
 **Single-label rules.** RFC 7542 §3 forbids routing on a single label such as
 a top-level domain, so `suffix` patterns need at least two labels: `edu` and
-`.edu` are refused *(unreleased)*. Write the partner's own domain
+`.edu` are refused *(v0.14.0)*. Write the partner's own domain
 (`example.edu`), or send everything else to a roaming federation with
 `default_realm`. `exact` rules may have one label, because they also match the
 `DOMAIN\user` form; such a rule also routes `user@DOMAIN`, which RFC 7542 §3
@@ -370,7 +370,7 @@ or that has no realm:
 - a **pool name**, compared exactly: proxy to that pool, with the User-Name
   unchanged (`strip_realm` belongs to a realm entry, and none matched).
 
-*(Unreleased; before, the value was checked against pool names but looked up
+*(v0.14.0; before, the value was checked against pool names but looked up
 among realm entry names, so a pool without a realm entry of the same name
 rejected every such request.)*
 
@@ -383,7 +383,7 @@ The proxy supports two standard username formats:
 
 The suffix format is tried first. A User-Name that ends in `@` has no suffix
 realm, so `DOM\user@` has the realm `DOM` and the user part `user@`; routing
-and stripping agree on this *(unreleased)*.
+and stripping agree on this *(v0.14.0)*.
 
 ### Realm Stripping
 
@@ -402,7 +402,7 @@ roaming partner or another proxy that routes on the realm.
 
 A User-Name whose user part is empty (`@corp.example.com`, `GUEST\`) is
 forwarded unchanged, because stripping it would leave an empty User-Name,
-which RFC 2865 §5.1 forbids *(unreleased; before, an empty User-Name was
+which RFC 2865 §5.1 forbids *(v0.14.0; before, an empty User-Name was
 forwarded)*. Do not enable `strip_realm` on a realm that carries anonymous
 EAP-TLS identities (RFC 9190 §2.1.8): `anonymous@corp.example.com` would reach
 the home server as `anonymous` and be rejected (`anonymous_realm_missing` when the home server allows anonymous identities).
@@ -835,7 +835,7 @@ Results:
 The proxy implementation follows:
 
 - **RFC 2865**: RADIUS protocol (Proxy-State handling, an Identifier of the proxy's own per forwarded request, User-Password re-encrypted per hop as octets, 128 at most)
-- **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(unreleased)*; U-label realms match no rule, single-label `suffix` rules are refused, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
+- **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(v0.14.0)*; U-label realms match no rule, single-label `suffix` rules are refused, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
 - **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, Tunnel-Password and Message-Authenticator re-keyed per hop
 - **RFC 5997**: Status-Server probes to home servers; Status-Server to the proxy answered locally, never forwarded
 - **RFC 6614**: RadSec to `transport: "radsec"` home servers (TLS 1.3, mutual certificates, fixed `"radsec"` secret, `Length`-delimited packets, CoA/Disconnect NAK with Error-Cause 406)

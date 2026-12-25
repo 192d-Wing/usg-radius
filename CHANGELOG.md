@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+This release closes security gaps on every path into the server, and many
+configurations that 0.13.0 accepted no longer load or behave differently. Read
+*Upgrading* before you install it. The proxy now verifies the
+Message-Authenticator of home server replies (Blast-RADIUS, CVE-2024-3596) and
+reaches home servers over RadSec. LDAP and PostgreSQL authentication, and
+accounting to a file or to PostgreSQL, are wired into the server. EAP-TLS and
+EAP-TEAP bind the login to the certificate or to the inner identity, refuse TLS
+1.2 without Extended Master Secret, and re-check a session before they resume
+it. CRL and OCSP signatures are verified. The two policies, for RADIUS
+authorization and for management access, fail safe when a rule cannot be
+decided, and unknown configuration keys are refused. Rate and connection limits
+are enforced on UDP and RadSec.
+
+### Upgrading from 0.13.0
+
+This is the short list; *Changed* and *Removed* have the details of each point.
+
+**Check the configuration with the new binary first.** Run
+`usg-radius --validate <config>` with the same environment variables as the
+server, `POLICY_FILE` included. Repeat it until it passes, because some errors
+are reported one at a time. It finds:
+
+- unknown or misspelled keys, `CHANGE_ME` placeholders, and policy rules that can
+  never work or cannot be encoded;
+- `accounting_retention_days`, which is removed, and `accounting_log_path`
+  without `"accounting_backend": "file"`. The 0.13.0 example files set these;
+- an `ldap` or `postgres` block without `auth_backend`, together with an `eap`
+  block, or without verified TLS; `postgres.url` and `accounting_database_url`,
+  which are replaced by `connection` blocks;
+- proxy realm rules that are empty, duplicated, non-ASCII or a single label.
+
+**`--validate` does not find these. Check them by hand:**
+
+1. **Order.** Upgrade home servers before proxies. A UDP home server must send
+   a Message-Authenticator in every reply: FreeRADIUS 3.0.27 or 3.2.5 or later,
+   or usg-radius 0.14.0. Otherwise PAP and CHAP logins through it fail. For one
+   that cannot be upgraded, use RadSec or set `require_message_authenticator` to
+   `false`, which leaves its replies to those logins open to forgery.
+2. **Old NASes.** Replies to PAP and CHAP logins grow by 18 octets, with no
+   setting to prevent it. Test old devices first.
+3. **Old supplicants.** TLS 1.2 without Extended Master Secret (OpenSSL before
+   1.1.0) can no longer log in with EAP-TLS or EAP-TEAP. There is no setting to
+   allow it. The log shows `extended_master_secret_missing`.
+4. **Client certificates.** With `require_client_cert`, the rfc822Name, UPN or
+   dNSName of a certificate must equal the User-Name; the CN counts only without
+   them. EAP-TEAP without its own `teap_tls` block now follows
+   `eap.tls.require_client_cert`.
+5. **Authorization policy (`POLICY_FILE`).** A user is rejected if a missing or
+   malformed attribute could change the result. Test each kind of NAS with the
+   policy dry-run, and use the new condition `present` where an attribute is
+   normally absent. A `default_profile` now applies without policy sets: if it
+   rejects, everyone is rejected.
+6. **Management access policy.** A `Deny` on a user, group or certificate field
+   now also blocks callers without that field. `trust_forwarded_identity`
+   defaults to `false`. Conditions on `request:SourceIp` now work as written and
+   can open or close access.
+7. **Limits.** `max_concurrent_connections` (default 100) is now enforced per
+   source address, and RadSec peers are rate limited. Raise the limits for a peer
+   that carries many NASes. With `crl.fetch` or OCSP keep it above 96, or above
+   192 if `eap.teap_tls` has its own `revocation` block. The largest CRL must
+   download within `fetch_timeout_secs` (default 5). Idle RadSec connections
+   close after 300 seconds.
+8. **Accounting.** With `file` or `postgres`, a request gets no reply until the
+   record is stored. The accounting file must have mode 0600. For PostgreSQL, a
+   DBA installs the schema before the first start, and PostgreSQL 18 with OpenSSL
+   3.5 is required, as it is for authentication. Stored passwords must be PHC
+   `pbkdf2-sha512`.
+9. **LDAP.** `search_filter` must match exactly one entry for each user.
+10. **Proxy realms.** `suffix` rules match whole labels only, and a realm that is
+    not ASCII goes to `default_realm`.
+11. **Secrets.** `${VAR}` in `users[].password` and in home server secrets used to
+    be taken literally, so the text `${VAR}` itself was the secret. Rotate the
+    affected credentials.
+12. **UI.** Add `proxy-secret` (at least 32 characters) to the Secret
+    `radius-ui-oidc`, apply `deploy/ui` and `deploy/ui/oauth2-proxy.yaml`, and
+    restart both Deployments. The steps are in
+    `docs/docs/security/mgmt-api-auth.md`. `deploy/ui` now installs the 0.14.0
+    image instead of 0.9.3.
+13. **`deploy/base`.** It starts only after you replace the shared secret, and has
+    no users until you add them.
+14. **Logs.** Text from peers is quoted, so update parsers and alerts. EAP logins
+    no longer get a Reply-Message.
+
+Users of the Rust crates: many public types changed, see *Library API* under
+*Changed*. The minimum Rust version is 1.94.
+
 ### Security
 
 - **The proxy verifies the Message-Authenticator of home server replies
@@ -2023,7 +2111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sticky bit) cannot be used directly: create a `mkdir -m 0700`
   subdirectory in it, or use an image `/tmp` (1777). With
   `readOnlyRootFilesystem` (as in `deploy/base`) a writable mount is
-  needed; the manifests will add one when the binary wires up PostgreSQL.
+  needed; `deploy/base` has one (see *Added*).
   Builds without the `tls` feature, and non-Unix builds, refuse every
   PostgreSQL config that lacks `allow_cleartext`.
 - **PostgreSQL library API (breaking for library users).**

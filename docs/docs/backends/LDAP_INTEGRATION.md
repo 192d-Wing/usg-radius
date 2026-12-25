@@ -32,7 +32,7 @@ USG RADIUS can authenticate users against an LDAP directory with a search follow
 
 ## Availability
 
-Set `"auth_backend": "ldap"` next to the `ldap` block and the `usg-radius` binary authenticates against the directory *(unreleased)*. The selection is explicit: an `ldap` block without `auth_backend = "ldap"` is refused at load, and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback to `users` or any other store, so a directory error is an Access-Reject.
+Set `"auth_backend": "ldap"` next to the `ldap` block and the `usg-radius` binary authenticates against the directory *(v0.14.0)*. The selection is explicit: an `ldap` block without `auth_backend = "ldap"` is refused at load, and so is a non-empty `users` list beside it. Exactly one backend authenticates; there is no fallback to `users` or any other store, so a directory error is an Access-Reject.
 
 At startup the server builds the handler (which validates the configuration and loads the CA bundle) and then connects: TCP, TLS handshake and the service-account Bind. Any failure logs `Authentication backend could not be started: …` without the password and exits 1, so Kubernetes restarts the pod with backoff. `usg-radius --validate` runs the same configuration checks (prefixed `ldap:`) without connecting.
 
@@ -112,7 +112,7 @@ See `examples/configs/ldap.json` and `examples/configs/active-directory.json` fo
 | `attribute_cache_ttl_secs` | integer | `60` | How long a user's attributes stay cached after a successful Bind. Must be ≥ 1. |
 | `attribute_cache_max_entries` | integer | `10000` | Cache size limit. Must be ≥ 1. |
 
-`${VAR}` in `bind_password` is expanded from the environment when the configuration loads *(unreleased)*, with the same single-pass rules as the shared secrets: write `"bind_password": "${LDAP_BIND_PASSWORD}"` and supply the variable from a Kubernetes Secret (`envFrom` / `secretKeyRef`). An unset variable fails the load naming the variable only, and a value that expands to empty is refused (an empty password would be an unauthenticated Bind, RFC 4513 §5.1.2). A value that still starts with `CHANGE_ME` is refused as a published placeholder.
+`${VAR}` in `bind_password` is expanded from the environment when the configuration loads *(v0.14.0)*, with the same single-pass rules as the shared secrets: write `"bind_password": "${LDAP_BIND_PASSWORD}"` and supply the variable from a Kubernetes Secret (`envFrom` / `secretKeyRef`). An unset variable fails the load naming the variable only, and a value that expands to empty is refused (an empty password would be an unauthenticated Bind, RFC 4513 §5.1.2). A value that still starts with `CHANGE_ME` is refused as a published placeholder.
 
 **Authorization attributes.** With `group_attribute_mapping` configured, the user's group attributes are read from the cache the user's own Bind filled. If the entry is missing at Accept time (expired or evicted), or two of the user's groups give different values for a single-valued attribute such as Session-Timeout, the server sends **Access-Reject** rather than an Accept without the group's attributes. A user in no mapped group is accepted with no group attributes.
 
