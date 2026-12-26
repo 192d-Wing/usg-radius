@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The NAS gets one answer when a home server's reply and the proxy's timeout
+  coincide.** The NAS could get an Access-Reject right after the home server's
+  Access-Accept, or an answered request could go back in the queue, be sent again
+  and be rejected later. Now only the first of the two answers the NAS, and an
+  answered request is not queued again. The home server's outstanding and timeout
+  statistics no longer drift when this happens.
+- **An EAP login that no home server answers ends with an EAP-Failure
+  (RFC 3579 §2.6.3).** The proxy's own Access-Reject had no EAP-Message, so the
+  supplicant waited for its own timeout. If the NAS sent an EAP-Request (role
+  reversal), the reject carries an EAP-Response/Nak instead (§2.6.2).
+  Known limit: a request can still expire without any answer when
+  `proxy.cache_ttl` is not above `proxy.proxy_timeout`, and both default to
+  30 seconds. To avoid this, set `cache_ttl` higher than `proxy_timeout` plus
+  `proxy.retry.retry_interval`.
+
 ## [0.14.0] - 2026-12-24
 
 This release closes security gaps on every path into the server, and many

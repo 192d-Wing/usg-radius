@@ -495,15 +495,20 @@ The proxy includes automatic retry logic:
 
 - `max_retries`: Maximum number of retry attempts (default: 3)
 - `retry_interval`: Seconds between retry checks (default: 5)
-- `failover_on_timeout`: Whether to try different server on timeout (default: true)
+- `failover_on_timeout`: Accepted, but has no effect yet: a retry goes to the same server (default: true)
 
 **Behavior**:
 
 1. Request times out after `proxy_timeout` seconds
-2. If `failover_on_timeout` is true, retry with different server from pool
+2. The request is sent again to the same home server
 3. After `max_retries` exhausted, send Access-Reject to NAS
-4. NAS receives reject with message: "Request timed out after maximum retries"
+4. NAS receives reject with message: "Request timed out after maximum retries". An EAP login gets an EAP-Failure instead of the message *(EAP-Failure unreleased)*
 5. Over a RadSec home server a timed-out request is **not** retransmitted on the connection it was sent on (RFC 6613 §2.6.1); it is resent only if the link is down or has since reconnected, and otherwise waits for the reject above
+
+A request that has waited longer than `cache_ttl` since its last attempt is
+dropped without any answer. Both
+`cache_ttl` and `proxy_timeout` are 30 seconds by default, so this can happen
+before the reject. Set `cache_ttl` above `proxy_timeout` plus `retry_interval`.
 
 ### Proxy Loop Detection
 
