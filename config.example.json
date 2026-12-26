@@ -14,7 +14,8 @@
       "secret": "vpn_gateway_secret",
       "name": "VPN Gateway",
       "enabled": true,
-      "nas_identifier": "vpn-gateway.example.com"
+      "nas_identifier": "vpn-gateway.example.com",
+      "require_message_authenticator": true
     },
     {
       "address": "172.16.0.0/16",

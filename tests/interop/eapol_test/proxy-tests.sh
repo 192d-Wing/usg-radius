@@ -1,9 +1,9 @@
 #!/bin/bash
-# Scenarios 32 to 34 and 39, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34, 39 and 40, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
 # UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
 # UTF-8 is re-keyed (34). A NAS that sends no Message-Authenticator (39), which
-# radclient always adds. The packets are built by hand (rawnas.sh). Prints
+# radclient always adds, and one that must send it (40, without the proxy). The packets are built by hand (rawnas.sh). Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -92,5 +92,25 @@ unsigned_pap() { # <name> <user> <password hex>
 }
 unsigned_pap freeradius papuser@freeradius.test "$GOOD"
 unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
+
+# The client entry of this NAS has require_message_authenticator. The two
+# requests differ only in the Identifier, the Request Authenticator, the
+# attribute, and what follows from them (Length, the hidden User-Password), so
+# the Access-Accept rules out every other cause of the silence. run.sh checks
+# the reason in the server's log.
+printf '\n== %s ==\n' "40. PAP from a client that must send a Message-Authenticator, without and with it -> usg-radius (RFC 5080 2.2.2, CVE-2024-3596)"
+SERVER=${USG_HOME_POLICY_PAP:-10.77.0.41}
+SECRET=${NAS_USGHOME_SECRET:-nas-usghome-secret-3}
+required_attrs() { # <request authenticator hex>
+    printf '%s' "$(attr 1 "$(hex policyuser@pap.test)")$(user_password "$1" "$(hex "$POLICY_USER_PASSWORD")")$(attr 32 "$(hex required-nas)")$(attr 30 "$(hex staff)")"
+}
+auth=$(random_hex 16)
+attrs=$(required_attrs "$auth")
+send_twice "$(printf '0150%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" required-unsigned
+check "without Message-Authenticator: no reply" no_reply required-unsigned
+auth=$(random_hex 16)
+send_twice "$(access_request 81 "$auth" "$(required_attrs "$auth")")" required-signed
+check "with Message-Authenticator: Access-Accept" code_is required-signed 02
+check "both authenticators of the reply verify" verified "$(cat "$WORK/required-signed.1")" "$auth"
 
 exit "$failures"

@@ -39,8 +39,14 @@ The IP address or network of the client.
 "address": "10.20.0.0/16"       // /16 network
 ```
 
+The server uses the first enabled entry that matches the source address, so put
+a narrow entry before a wider one that contains it. With
+`transport: "udp-insecure"`, a request from an address that matches no enabled
+entry is dropped.
+
 !!! warning
-    The server currently accepts requests from any IP address. Client validation is planned for a future release.
+    With `transport: "udp-insecure"`, an empty `clients` list accepts requests
+    from every address with the default `secret`.
 
 ### secret
 
@@ -73,6 +79,103 @@ A descriptive name for the client.
 ```json
 "name": "Building A WiFi Access Points"
 ```
+
+### require_message_authenticator
+
+*(unreleased)* Discards every Access-Request from this client that has no
+Message-Authenticator attribute.
+
+- **Type**: Boolean
+- **Required**: No
+- **Default**: not set, which means `false`
+- **Only with**: `transport: "udp-insecure"`
+
+**Example:**
+
+```json
+{
+  "transport": "udp-insecure",
+  "clients": [
+    {
+      "address": "10.0.0.1",
+      "secret": "${VPN_GATEWAY_SECRET}",
+      "name": "VPN Gateway",
+      "require_message_authenticator": true
+    }
+  ]
+}
+```
+
+On UDP, a man in the middle can remove the Message-Authenticator from an
+Access-Request and change the rest. Without this key the server still processes
+the altered request. This is the request side of the Blast-RADIUS attack
+(CVE-2024-3596). With `true` the server drops the request before the duplicate
+cache, the proxy and any user lookup, and sends no reply.
+
+| Access-Request | Not set or `false` | `true` |
+|----------------|--------------------|--------|
+| Valid Message-Authenticator | processed | processed |
+| Wrong Message-Authenticator | dropped | dropped |
+| None, with EAP-Message | dropped | dropped |
+| None, without EAP-Message (PAP, CHAP) | processed | dropped |
+
+- **EAP requests always need the attribute**, whatever the setting. Set the key
+  for clients that use only EAP too: a man in the middle can remove EAP-Message
+  together with the Message-Authenticator, and the request then no longer counts
+  as EAP. These clients already send the attribute, so they are the easiest to
+  switch.
+- **Status-Server and accounting do not use the key.** Status-Server always needs
+  a valid Message-Authenticator (RFC 5997). Accounting-Requests have their own
+  authenticator (RFC 2866 §3).
+- **`transport: "radsec"` refuses the key**, with either value, because TLS
+  protects each packet there. An omitted `transport` means `radsec`, so set
+  `"transport": "udp-insecure"` explicitly. Remove the key when you change to
+  RadSec.
+
+#### Turning it on
+
+1. Check that the client sends the attribute in **every** Access-Request, for
+   each kind of login it does. Look at a packet capture, because the server does
+   not report requests without EAP that lack it while the key is not set. A
+   usg-radius proxy sends it in every Access-Request since v0.14.0.
+2. Set the key to `true` and restart the server. Start with one client.
+3. Watch for discards. A client that does not send the attribute gets no answer,
+   so its logins time out.
+
+| Where | What to look for |
+|-------|------------------|
+| Prometheus | `radius_requests_dropped_total{reason="missing_message_authenticator"}` |
+| Log (`warn`) | `Discarded Access-Request without a Message-Authenticator`, with `client_ip` and `request_id` |
+| Audit log | event type `missing_message_authenticator` |
+
+All three also cover EAP requests without the attribute, from any client. The counter is exact
+but does not say which client. The log and the audit log get at most one record
+per 10 s for all clients together, so one client can hide another. With
+`log_level: "debug"` the server logs every discarded request with its address.
+
+#### Warnings
+
+`--validate` (on stderr) and the start of the server (in the log at `warn`)
+report two things. Neither stops the server or changes the exit status of
+`--validate`, and `log_level: "error"` hides them at startup.
+
+- `Clients not required to send a Message-Authenticator: ...` names each enabled
+  client without `true`. With many clients this is one long line, with the
+  advice at the end. An empty `clients` list has a warning of its own, because
+  there is no entry to set the key on.
+- `"require_message_authenticator": true on client ... has no effect` names an
+  entry that is never used, because an earlier entry without `true` contains all
+  of its addresses. Set the key on the earlier entry, or put this one before it
+  with a secret of its own. The check compares with one earlier entry at a
+  time: it does not report an entry that is covered only in part, or only by
+  several earlier entries together.
+
+!!! warning "Use a separate secret for each client"
+    Another enabled entry with the same secret and without the key undoes the
+    protection. A reply is bound to the secret, not to an address, so an attacker
+    can send the altered request from an address of the other entry and use the
+    reply against the protected client. The warnings name the other entry but do
+    not point out the shared secret.
 
 ## Client Examples
 
@@ -487,6 +590,10 @@ sudo ufw allow out to 192.168.1.100 port 1812 proto udp
    sudo netstat -ulpn | grep 1812
    ```
 
+5. **Look for discarded requests** in the server log. For the reason
+   `missing_message_authenticator`, see
+   [require_message_authenticator](#require_message_authenticator).
+
 ### Authentication Fails
 
 **Problem**: Server responds but rejects authentication
@@ -529,6 +636,7 @@ sudo ufw allow out to 192.168.1.100 port 1812 proto udp
 5. **IP Restrictions**: Use firewall rules to limit client IPs
 6. **Monitoring**: Log all authentication attempts
 7. **Encryption**: Use IPsec or VPN for RADIUS traffic over untrusted networks
+8. **Message-Authenticator**: On UDP, set `require_message_authenticator` for every client that sends the attribute in all its Access-Requests
 
 ## Next Steps
 

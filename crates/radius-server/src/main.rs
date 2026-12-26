@@ -501,6 +501,9 @@ async fn main() {
         } else {
             println!("⚠️  WARNING: No authorized clients configured!");
         }
+        for w in config.message_authenticator_warnings() {
+            eprintln!("⚠️  WARNING: {w}");
+        }
 
         process::exit(0);
     }
@@ -553,6 +556,9 @@ async fn main() {
             let name = client.name.as_deref().unwrap_or("(unnamed)");
             info!("  {} {} - {}", status, client.address, name);
         }
+    }
+    for w in config.message_authenticator_warnings() {
+        warn!("{w}");
     }
 
     // If EAP is configured, wrap the selected backend in an EapAuthHandler so

@@ -172,16 +172,16 @@ image build (default 2).
 
 ## What is checked
 
-402 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–39
+405 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–40
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
 scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
-scenario 39), plus 60
+scenario 39; 3 in scenario 40), plus 62
 host-side checks in `run.sh` (the proxy's probes to its four home servers,
 §14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
-EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; and the EAP-TEAP
+EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; the discard and the startup warning of usg-home-policy-pap, §40; and the EAP-TEAP
 identity decisions of usg-home-teapcert and usg-home, the TLS alerts of
 usg-home-teapcert (§31d and §31e only) and of usg-home (on EAP-TEAP only §37b), and the three checks that usg-home-teapcert runs
 unprivileged, §24). Scenario 18 adds thirty assertions inside the `pg-probe` container and
@@ -193,7 +193,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 637 in all.
+startup of over-privileged roles and the not-stored metric: 642 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -213,7 +213,7 @@ Master Secret scenarios 37a–37d: 605/0 on 2026-12-23. With the Reply-Message
 checks (scenarios 23, 24, 31, 36 and 37a) and scenario 38, on the tree merged
 with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
 before the merge with scenarios 37 and 38, and
-637/0 the same day after it.
+637/0 the same day after it. With scenario 40: 642/0 on 2026-12-26.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -505,6 +505,26 @@ Message-Authenticator is its first attribute.
   has would start an EAP conversation instead.
 
 No scenario forges a reply; the unit tests in `proxy/handler.rs` do.
+
+### 40 — A client that must send a Message-Authenticator (RFC 5080 §2.2.2, CVE-2024-3596)
+
+usg-home-policy-pap has `require_message_authenticator: true` on the `nas`
+client and leaves it unset on `usg-proxy`. `eapol_test/proxy-tests.sh` sends it
+two PAP Access-Requests directly, with the same user, password and attributes
+(three assertions):
+
+- Identifier 80, without a Message-Authenticator: no reply.
+- Identifier 81, with one computed by `openssl`: Access-Accept, and both
+  authenticators of the reply verify. This rules out the secret, the address,
+  the password and the policy as the cause of the silence.
+
+`run.sh` then checks the server's log (two host checks): the reason for
+Identifier 80 is `missing_message_authenticator`, and the startup warning names
+`usg-proxy` but not the `nas` client.
+
+The scenario does not cover CHAP, EAP, a client behind the proxy or the warning
+about an entry behind a wider one; the unit tests in `server.rs` and `config.rs`
+do.
 
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 

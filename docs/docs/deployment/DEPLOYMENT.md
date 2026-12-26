@@ -474,6 +474,11 @@ since the previous line (at most one line per event type per 10 s). The exact co
   connections (they hold a slot until `radsec_handshake_timeout_secs`).
 - `tracker_full`: `rate_limit_max_tracked_sources` source IPs are being tracked; usually a
   spoofed flood inside a broad client CIDR with `rate_limit_global_rps = 0`.
+- `missing_message_authenticator` *(unreleased)*: an Access-Request had no
+  Message-Authenticator and needed one, because it carried EAP-Message or the client sets
+  `require_message_authenticator`. Either the NAS does not send the attribute or someone
+  removes it on the way. See
+  [Client Configuration](../configuration/clients.md#require_message_authenticator).
 - `idle_timeout` on RadSec: the NAS sent nothing for `radsec_idle_timeout_secs`; keep it
   above the NAS's Status-Server watchdog interval.
 

@@ -812,7 +812,9 @@ fails over by its own rules.
 `radius_radsec_frames_delayed_total`). The `warn!` line and the audit record
 (`rate_limit_exceeded`, `unauthorized_client`, `connection_limit_exceeded`)
 are sampled to one per event type per 10 s, with the number suppressed since
-the previous one.
+the previous one. Access-Requests without a needed Message-Authenticator are
+reported the same way, as `missing_message_authenticator` *(unreleased)*; see
+[require_message_authenticator](clients.md#require_message_authenticator).
 
 !!! warning "Upgrading"
     RadSec peers were not rate limited before, and `max_concurrent_connections`

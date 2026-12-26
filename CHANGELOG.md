@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`require_message_authenticator` for each client (Blast-RADIUS,
+  CVE-2024-3596).** With `true` on a `clients` entry, the server silently
+  discards every Access-Request from that client that has no
+  Message-Authenticator, before the duplicate cache, the proxy and any
+  backend. The default does not change: only requests with EAP-Message need
+  the attribute. Set it only for clients that send the attribute in every
+  Access-Request, because their other logins get no answer. The first
+  matching client entry decides. The key is for `transport: "udp-insecure"`;
+  with `radsec`, also when `transport` is omitted, either value is refused.
+  Version 0.14.0 refuses the key as unknown, so remove it before a downgrade.
+- **Two warnings about this setting, at startup and in `--validate`.** One
+  names the enabled UDP clients that do not require the attribute, or says that
+  `clients` is empty. The other names a client whose `true` has no effect
+  because an earlier, wider entry without it matches first. Neither stops the
+  server.
+- **Requests discarded for a missing Message-Authenticator are counted and
+  audited.** The counter is `radius_requests_dropped_total` with
+  `reason="missing_message_authenticator"`, and the audit event is
+  `missing_message_authenticator`.
+
+### Changed
+
+- **EAP requests without a Message-Authenticator are logged at a sampled
+  rate, with a new text.** They were already discarded, with one log line per
+  packet and no counter or audit event. They now share the counter and the
+  audit event above. At most one discard every 10 seconds, over all clients,
+  is logged and audited, with the number suppressed since the last one; the
+  counter is exact. Alerts that match `Rejected EAP Access-Request without
+  required Message-Authenticator` must match `Discarded Access-Request
+  without a Message-Authenticator` instead.
+- **Library API.** `config::Client` has the new public field
+  `require_message_authenticator`, so struct literals need it.
+  `AuditEventType` has the new variant `MissingMessageAuthenticator`, so
+  exhaustive matches need updating.
+
 ## [0.14.0] - 2026-12-24
 
 This release closes security gaps on every path into the server, and many

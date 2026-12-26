@@ -1,3 +1,4 @@
+use crate::log_escape::LogEscaped;
 use crate::strict_json::{StrictJsonError, UnknownKeys};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
@@ -290,6 +291,12 @@ pub struct Client {
     /// Expected NAS-Identifier for this client (if specified, will be validated)
     #[serde(default)]
     pub nas_identifier: Option<String>,
+    /// Discard an Access-Request from this client that has no
+    /// Message-Authenticator (Blast-RADIUS, CVE-2024-3596). Omitted means
+    /// `false`: only requests with EAP-Message need it (RFC 3579 §3.1).
+    /// Only for `transport = "udp-insecure"`; refused with `radsec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_message_authenticator: Option<bool>,
 }
 
 fn default_enabled() -> bool {
@@ -1394,6 +1401,16 @@ impl Config {
             }
             // Validate that address can be parsed
             client.parse_network()?;
+            // RFC 6614 §3.4: TLS protects the integrity of every packet, so
+            // the RadSec path does not read the key.
+            if self.transport == Transport::Radsec && client.require_message_authenticator.is_some()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "Client {}: require_message_authenticator is only used with \
+                     transport = \"udp-insecure\"",
+                    client.address
+                )));
+            }
         }
 
         // A zero cap would deny every source (or, if treated as "unlimited",
@@ -1829,6 +1846,79 @@ impl Config {
         warnings
     }
 
+    /// Warnings about `require_message_authenticator` (Blast-RADIUS,
+    /// CVE-2024-3596): the UDP clients that may send an Access-Request without
+    /// a Message-Authenticator, and each `true` that an earlier entry makes
+    /// ineffective. `main` shows them: `validate()` runs before tracing is
+    /// initialised.
+    pub fn message_authenticator_warnings(&self) -> Vec<String> {
+        if self.transport == Transport::Radsec {
+            return Vec::new();
+        }
+        // EAP-Message is named because its removal also ends the requirement
+        // of RFC 3579 §3.1. Only the request side: every Access reply of this
+        // server carries the attribute.
+        const EXPOSURE: &str = "A man in the middle can remove the attribute, and EAP-Message \
+             with it, and the server still processes the altered request (the request side of \
+             Blast-RADIUS, CVE-2024-3596)";
+        if self.clients.is_empty() {
+            return vec![format!(
+                "clients is empty, so no client is required to send a Message-Authenticator. \
+                 {EXPOSURE}. List the clients and set \"require_message_authenticator\": true on \
+                 each one that sends it in every Access-Request"
+            )];
+        }
+        // `name` is free text from the configuration file (CWE-117).
+        let label = |c: &Client| match &c.name {
+            Some(name) => format!("{} ({})", LogEscaped(name), c.address),
+            None => c.address.clone(),
+        };
+        let required = |c: &Client| c.require_message_authenticator == Some(true);
+        let enabled: Vec<&Client> = self.clients.iter().filter(|c| c.enabled).collect();
+
+        let mut warnings = Vec::new();
+        let not_required: Vec<String> = enabled
+            .iter()
+            .filter(|c| !required(c))
+            .map(|c| label(c))
+            .collect();
+        if !not_required.is_empty() {
+            warnings.push(format!(
+                "Clients not required to send a Message-Authenticator: {}. {EXPOSURE}. Set \
+                 \"require_message_authenticator\": true on each client that sends it in every \
+                 Access-Request",
+                not_required.join(", ")
+            ));
+        }
+        // `find_client` takes the first match, so an entry inside an earlier
+        // one is never used. As there, IPv4 and IPv6 never match each other
+        // and an address that does not parse matches nothing.
+        let networks: Vec<(&Client, IpNetwork)> = enabled
+            .iter()
+            .filter_map(|c| Some((*c, c.parse_network().ok()?)))
+            .collect();
+        for (i, (client, network)) in networks.iter().enumerate() {
+            if !required(client) {
+                continue;
+            }
+            let first = networks[..i].iter().find(|(_, earlier)| {
+                earlier.prefix() <= network.prefix() && earlier.contains(network.network())
+            });
+            if let Some((earlier, _)) = first
+                && !required(earlier)
+            {
+                let (client, earlier) = (label(client), label(earlier));
+                warnings.push(format!(
+                    "\"require_message_authenticator\": true on client {client} has no effect: \
+                     the earlier client {earlier} matches all of its addresses and does not \
+                     require the attribute. Set the key on {earlier}, or put {client} before it \
+                     with a secret of its own"
+                ));
+            }
+        }
+        warnings
+    }
+
     /// Create an example configuration file.
     ///
     /// Every shared secret and password is a [`PLACEHOLDER_PREFIX`] value,
@@ -1848,6 +1938,7 @@ impl Config {
                     name: Some("Internal Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
                 Client {
                     address: "10.0.0.1".to_string(),
@@ -1855,6 +1946,7 @@ impl Config {
                     name: Some("VPN Gateway".to_string()),
                     enabled: true,
                     nas_identifier: Some("vpn-gateway.example.com".to_string()),
+                    require_message_authenticator: None,
                 },
                 Client {
                     address: "2001:db8::/32".to_string(),
@@ -1862,6 +1954,7 @@ impl Config {
                     name: Some("IPv6 Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
                 Client {
                     address: "::1".to_string(),
@@ -1869,6 +1962,7 @@ impl Config {
                     name: Some("IPv6 Localhost".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
             ],
             users: vec![
@@ -1981,6 +2075,7 @@ mod tests {
                 name: None,
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             users: vec![User {
                 username: "u".to_string(),
@@ -2590,6 +2685,7 @@ mod tests {
             name: None,
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         }];
         let mut user = base();
         user.users = vec![User {
@@ -3001,6 +3097,242 @@ mod tests {
 
         assert!(Config::default().deprecation_warnings().is_empty());
         assert!(Config::example().deprecation_warnings().is_empty());
+    }
+
+    /// A configuration file with one client, `extra` added to its entry, and
+    /// `transport` when given.
+    fn client_config(transport: Option<&str>, extra: serde_json::Value) -> serde_json::Value {
+        let secret = hex::encode(rand::random::<[u8; 16]>());
+        let mut client = serde_json::json!({"address": "192.0.2.1", "secret": secret});
+        for (key, value) in extra.as_object().unwrap() {
+            client[key] = value.clone();
+        }
+        let mut config = serde_json::json!({"secret": secret, "clients": [client]});
+        if let Some(transport) = transport {
+            config["transport"] = transport.into();
+        }
+        config
+    }
+
+    #[test]
+    fn client_require_message_authenticator_is_a_udp_setting() {
+        use serde_json::json;
+        const KEY: &str = "require_message_authenticator";
+
+        for (extra, expected) in [
+            (json!({}), None),
+            (json!({KEY: null}), None),
+            (json!({KEY: true}), Some(true)),
+            (json!({KEY: false}), Some(false)),
+        ] {
+            let config: Config =
+                serde_json::from_value(client_config(Some("udp-insecure"), extra)).unwrap();
+            assert!(config.validate().is_ok(), "{expected:?}");
+            let client = &config.clients[0];
+            assert_eq!(client.require_message_authenticator, expected);
+            let written = serde_json::to_value(client).unwrap();
+            assert_eq!(written.get(KEY), expected.map(|v| json!(v)).as_ref());
+        }
+
+        // An omitted `transport` is `radsec`.
+        for transport in [Some("radsec"), None] {
+            for (value, enabled) in [(true, true), (false, true), (true, false)] {
+                let case = format!("{transport:?} {value} {enabled}");
+                let config: Config = serde_json::from_value(client_config(
+                    transport,
+                    json!({KEY: value, "enabled": enabled}),
+                ))
+                .unwrap();
+                let err = config.validate().unwrap_err().to_string();
+                assert!(
+                    err.contains("Client 192.0.2.1: require_message_authenticator is only used"),
+                    "{case}"
+                );
+                assert!(!err.contains(config.clients[0].secret.expose()), "{case}");
+            }
+            let config: Config =
+                serde_json::from_value(client_config(transport, json!({}))).unwrap();
+            assert!(config.validate().is_ok(), "{transport:?} without the key");
+        }
+
+        for wrong in [json!("true"), json!(1)] {
+            let config = client_config(Some("udp-insecure"), json!({KEY: wrong}));
+            assert!(serde_json::from_value::<Config>(config).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn message_authenticator_warning_names_the_clients() {
+        let (mut config, secrets) = config_with_random_secrets();
+        config.transport = Transport::UdpInsecure;
+        let client = |address: &str, name: Option<&str>, enabled, required| Client {
+            address: address.to_string(),
+            name: name.map(str::to_string),
+            enabled,
+            require_message_authenticator: required,
+            ..config.clients[0].clone()
+        };
+        let clients = vec![
+            client("192.168.1.0/24", Some("Unset"), true, None),
+            client("192.0.2.7", Some("Required"), true, Some(true)),
+            client("10.0.0.1", None, true, Some(false)),
+            client("192.0.2.8", Some("Disabled"), false, None),
+        ];
+        config.clients = clients;
+
+        let warnings = config.message_authenticator_warnings();
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert!(warning.starts_with(
+            "Clients not required to send a Message-Authenticator: \
+             Unset (192.168.1.0/24), 10.0.0.1. A man in the middle"
+        ));
+        assert!(warning.contains("and EAP-Message with it"));
+        assert!(warning.contains("Set \"require_message_authenticator\": true on each client"));
+        for absent in ["Required", "192.0.2.7", "Disabled", "192.0.2.8"] {
+            assert!(!warning.contains(absent), "{absent} is named");
+        }
+        assert!(
+            !secrets.iter().any(|s| warning.contains(s.as_str())),
+            "the warning holds a secret"
+        );
+
+        config.transport = Transport::Radsec;
+        assert!(config.message_authenticator_warnings().is_empty(), "RadSec");
+        config.transport = Transport::UdpInsecure;
+
+        // Only the disabled client is left without the setting.
+        for client in &mut config.clients[..3] {
+            client.require_message_authenticator = Some(true);
+        }
+        assert!(
+            config.message_authenticator_warnings().is_empty(),
+            "all set"
+        );
+
+        config.clients.clear();
+        let warnings = config.message_authenticator_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("clients is empty, so no client is required"));
+        config.transport = Transport::Radsec;
+        assert!(config.message_authenticator_warnings().is_empty(), "RadSec");
+    }
+
+    /// CWE-117: a client name cannot start a line of its own.
+    #[test]
+    fn message_authenticator_warnings_escape_client_names() {
+        let (mut config, _) = config_with_random_secrets();
+        config.transport = Transport::UdpInsecure;
+        let client = |address: &str, required| Client {
+            address: address.to_string(),
+            name: Some("a\nWARN\u{1b}[31m\u{202e}b".to_string()),
+            enabled: true,
+            require_message_authenticator: required,
+            ..config.clients[0].clone()
+        };
+        config.clients = vec![client("10.0.0.0/8", None), client("10.0.0.1", Some(true))];
+
+        // One warning names the client, the other is about the order.
+        let warnings = config.message_authenticator_warnings();
+        assert_eq!(warnings.len(), 2);
+        for warning in warnings {
+            assert!(warning.contains(r"a\nWARN\u{1b}[31m\u{202e}b (10.0.0.0/8)"));
+            assert!(!warning.contains(['\n', '\u{1b}', '\u{202e}']));
+        }
+    }
+
+    #[test]
+    fn required_message_authenticator_behind_a_wider_client_is_reported() {
+        let (mut config, _) = config_with_random_secrets();
+        config.transport = Transport::UdpInsecure;
+        let template = config.clients[0].clone();
+        let client = |address: &str, enabled, required| Client {
+            address: address.to_string(),
+            name: None,
+            enabled,
+            require_message_authenticator: required,
+            ..template.clone()
+        };
+        let wide = |required| client("10.0.0.0/8", true, required);
+        let narrow = || client("10.0.0.1", true, Some(true));
+
+        for (case, clients, shadowed) in [
+            ("shadowed", vec![wide(None), narrow()], true),
+            ("explicit false", vec![wide(Some(false)), narrow()], true),
+            (
+                "same network, host bits set",
+                vec![
+                    client("10.1.2.3/8", true, None),
+                    client("10.0.0.0/8", true, Some(true)),
+                ],
+                true,
+            ),
+            ("order reversed", vec![narrow(), wide(None)], false),
+            ("earlier also true", vec![wide(Some(true)), narrow()], false),
+            (
+                "the first match is true",
+                vec![
+                    wide(Some(true)),
+                    client("10.0.0.0/24", true, None),
+                    narrow(),
+                ],
+                false,
+            ),
+            (
+                "earlier disabled",
+                vec![client("10.0.0.0/8", false, None), narrow()],
+                false,
+            ),
+            (
+                "later disabled",
+                vec![wide(None), client("10.0.0.1", false, Some(true))],
+                false,
+            ),
+            (
+                "later one is wider",
+                vec![
+                    client("10.0.0.0/24", true, None),
+                    client("10.0.0.0/8", true, Some(true)),
+                ],
+                false,
+            ),
+            (
+                "IPv6 does not match IPv4",
+                vec![client("::/0", true, None), narrow()],
+                false,
+            ),
+            (
+                "IPv4 does not match IPv6",
+                vec![
+                    client("0.0.0.0/0", true, None),
+                    client("2001:db8::1", true, Some(true)),
+                ],
+                false,
+            ),
+        ] {
+            config.clients = clients;
+            let warnings: Vec<String> = config
+                .message_authenticator_warnings()
+                .into_iter()
+                .filter(|w| w.contains("has no effect"))
+                .collect();
+            assert_eq!(warnings.len(), usize::from(shadowed), "{case}");
+            for warning in warnings {
+                for client in &config.clients {
+                    assert!(warning.contains(&client.address), "{case}");
+                }
+            }
+        }
+
+        config.clients = vec![wide(None), narrow()];
+        assert!(
+            config
+                .message_authenticator_warnings()
+                .iter()
+                .any(|w| w.contains("Set the key on 10.0.0.0/8, or put 10.0.0.1 before it"))
+        );
+        config.transport = Transport::Radsec;
+        assert!(config.message_authenticator_warnings().is_empty(), "RadSec");
     }
 
     #[test]
@@ -3607,6 +3939,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         let network = client.parse_network().unwrap();
@@ -3622,6 +3955,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         let network = client.parse_network().unwrap();
@@ -3638,6 +3972,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         assert!(client.matches("10.1.2.3".parse().unwrap()).unwrap());
@@ -3653,6 +3988,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         assert!(client.parse_network().is_err());
@@ -3668,6 +4004,7 @@ mod tests {
                     name: Some("Network 1".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
                 Client {
                     address: "10.0.0.1".to_string(),
@@ -3675,6 +4012,7 @@ mod tests {
                     name: Some("Single IP".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
             ],
             ..Default::default()
@@ -3713,6 +4051,7 @@ mod tests {
                 name: Some("v4 net".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             ..Default::default()
         };
@@ -3736,6 +4075,7 @@ mod tests {
                 name: Some("Network 1".to_string()),
                 enabled: false, // Disabled
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             ..Default::default()
         };
@@ -3755,6 +4095,7 @@ mod tests {
                 name: Some("Network 1".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             ..Default::default()
         };
@@ -3777,6 +4118,7 @@ mod tests {
                 name: Some("Test".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             ..Default::default()
         };
@@ -3793,6 +4135,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         let network = client.parse_network().unwrap();
@@ -3808,6 +4151,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         let network = client.parse_network().unwrap();
@@ -3824,6 +4168,7 @@ mod tests {
             name: Some("Test".to_string()),
             enabled: true,
             nas_identifier: None,
+            require_message_authenticator: None,
         };
 
         assert!(client.matches("fe80::1".parse().unwrap()).unwrap());
@@ -3841,6 +4186,7 @@ mod tests {
                     name: Some("IPv6 Network".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
                 Client {
                     address: "::1".to_string(),
@@ -3848,6 +4194,7 @@ mod tests {
                     name: Some("IPv6 Localhost".to_string()),
                     enabled: true,
                     nas_identifier: None,
+                    require_message_authenticator: None,
                 },
             ],
             ..Default::default()
@@ -4845,6 +5192,7 @@ mod tests {
                         name: None,
                         enabled: true,
                         nas_identifier: None,
+                        require_message_authenticator: None,
                     },
                     Client {
                         address: "198.51.100.0/24".to_string(),
@@ -4852,6 +5200,7 @@ mod tests {
                         name: None,
                         enabled: false,
                         nas_identifier: None,
+                        require_message_authenticator: None,
                     },
                 ];
             }

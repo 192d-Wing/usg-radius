@@ -13,7 +13,7 @@
 #     --[nas-usghome-secret-3]--> usg-home-badcrl 10.77.0.31  (EAP-TLS, static CRL signed by the wrong key)
 #     --[nas-usghome-secret-3]--> usg-home-teapcert 10.77.0.32  (EAP-TEAP, Phase 1 client certificate, anonymous outer identity)
 #     --[nas-usghome-secret-3]--> usg-home-policy 10.77.0.39  (EAP-TLS, authorization policy, scenarios 36a-36e)
-#     --[nas-usghome-secret-3]--> usg-home-policy-pap 10.77.0.41, usg-home-policy-default 10.77.0.42  (PAP, authorization policy, 36f and 36g)
+#     --[nas-usghome-secret-3]--> usg-home-policy-pap 10.77.0.41, usg-home-policy-default 10.77.0.42  (PAP, authorization policy, 36f, 36g and 40)
 #
 #   pg-probe (pg_tls_probe) 10.77.0.52                                    (scenario 18, PostgreSQL TLS bridge)
 #     --[TLS 1.3, ML-KEM-1024, AES-256-GCM, SCRAM-SHA-256]--> postgres         10.77.0.50:5432  (pg.interop.test)
