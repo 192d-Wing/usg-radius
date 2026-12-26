@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::net::UdpSocket;
 use tokio::time;
 use tracing::{debug, info, warn};
 
@@ -151,20 +150,31 @@ impl RetryManager {
     /// (UDP socket or RadSec link), or reject it to the NAS once `max_retries`
     /// is exhausted.
     ///
-    /// The cache entry (bumped `retry_count`, fresh `sent_at`) is written and
-    /// the request counted as outstanding **before** the resend, so a failed
-    /// send — a RadSec link that is down, a socket error — still counts as an
-    /// attempt and the request still reaches the reject after `max_retries`.
-    /// (The earlier code returned on the send error before updating the
-    /// entry, so a request to an unreachable server was retried forever.)
+    /// `entry` is a copy, and the home server's reply may consume the request
+    /// at any time. So the cache entry is claimed (reject) or updated (resend)
+    /// atomically first, and if it is gone or changed nothing is sent or
+    /// counted: the NAS gets one answer.
+    ///
+    /// The cache entry (bumped `retry_count`, fresh `sent_at`) is updated
+    /// **before** the resend, so a failed send — a RadSec link that is down, a
+    /// socket error — still counts as an attempt and the request still reaches
+    /// the reject after `max_retries`. A reply that arrives between the update
+    /// and the resend is relayed, and the home server gets one copy too many.
     async fn handle_timeout(
         cache: &Arc<ProxyCache>,
         handler: &Arc<ProxyHandler>,
         config: &RetryConfig,
-        mut entry: ProxyCacheEntry,
+        entry: ProxyCacheEntry,
     ) -> ProxyResult<()> {
         // Check if max retries exceeded
         if entry.retry_count >= config.max_retries {
+            // Before the claim: on an error the request stays pending.
+            let reject = Self::build_reject(&entry)?;
+            let Some(entry) = cache.claim_if_unchanged(&entry) else {
+                Self::log_not_pending(&entry);
+                return Ok(());
+            };
+
             warn!(
                 nas = %entry.original_source,
                 identifier = entry.nas_identifier,
@@ -174,28 +184,25 @@ impl RetryManager {
             );
 
             // Send Access-Reject to NAS, from the socket it sent to.
-            Self::send_reject(&handler.nas_socket(), &entry).await?;
-
-            // Remove from cache
-            cache.remove(&entry.proxy_state);
+            if let Err(e) = handler
+                .nas_socket()
+                .send_to(&reject, entry.original_source)
+                .await
+            {
+                Self::return_claim(cache, entry);
+                return Err(e.into());
+            }
+            info!(
+                nas = %entry.original_source,
+                identifier = entry.nas_identifier,
+                "Sent Access-Reject due to timeout"
+            );
 
             // Record timeout in home server stats
             entry.home_server.stats().record_timeout();
 
             return Ok(());
         }
-
-        // Increment retry count
-        entry.retry_count += 1;
-
-        info!(
-            nas = %entry.original_source,
-            identifier = entry.nas_identifier,
-            upstream_identifier = entry.original_request.identifier,
-            retry_count = entry.retry_count,
-            home_server = %entry.home_server.name,
-            "Retrying timed-out request"
-        );
 
         // Determine if we should failover to a different server
         let home_server = if config.failover_on_timeout {
@@ -206,9 +213,6 @@ impl RetryManager {
         } else {
             entry.home_server.clone()
         };
-
-        // Record timeout for old server
-        entry.home_server.stats().record_timeout();
 
         // RFC 6613 §2.6.1: a request MUST NOT be retransmitted over the TCP
         // connection it was sent on; a request on a connection that was
@@ -224,20 +228,35 @@ impl RetryManager {
         // duplicate the home server's duplicate detection absorbs, accepted.
         let resend = Self::may_resend(&home_server, entry.sent_on_connection);
 
-        // Update entry with new home server and timestamp, and re-insert it
-        // before the resend (see the method docs).
-        entry.home_server = home_server.clone();
-        entry.sent_at = std::time::Instant::now();
-        if resend {
-            entry.sent_on_connection = home_server.link_generation();
-        }
         let request_data = entry.original_request.encode()?;
-        let identifier = Arc::clone(&entry.identifier);
-        cache.insert(entry)?;
 
-        // In the cache ⇒ in flight, whatever the send below does (and
-        // whether or not it happens): balances the `record_timeout` above.
-        home_server.stats().record_request();
+        // In the cache ⇒ in flight, whatever the send below does (and whether
+        // or not it happens): one timeout and one request are counted. Counted
+        // under the entry's lock, because a reply right after it releases the
+        // outstanding slot and must find the new one.
+        let updated = cache.update_if_unchanged(&entry, |entry| {
+            entry.retry_count += 1;
+            entry.sent_at = std::time::Instant::now();
+            if resend {
+                entry.sent_on_connection = home_server.link_generation();
+            }
+            entry.home_server.stats().record_timeout();
+            entry.home_server = Arc::clone(&home_server);
+            home_server.stats().record_request();
+        });
+        if !updated {
+            Self::log_not_pending(&entry);
+            return Ok(());
+        }
+
+        info!(
+            nas = %entry.original_source,
+            identifier = entry.nas_identifier,
+            upstream_identifier = entry.original_request.identifier,
+            retry_count = entry.retry_count + 1,
+            home_server = %home_server.name,
+            "Retrying timed-out request"
+        );
 
         if !resend {
             debug!(
@@ -250,7 +269,7 @@ impl RetryManager {
         // Re-forward the same bytes: Identifier, Proxy-State and the re-keying
         // for the home server secret are already in the packet.
         if let Err(e) = handler
-            .send_leased(&request_data, &home_server, &identifier)
+            .send_leased(&request_data, &home_server, &entry.identifier)
             .await
         {
             debug!(
@@ -261,6 +280,25 @@ impl RetryManager {
         }
 
         Ok(())
+    }
+
+    /// Put a claimed entry back whose Access-Reject could not be sent: nobody
+    /// has answered the NAS, and its retransmissions are dropped as duplicates,
+    /// so the next tick tries again until the entry expires. The request stays
+    /// outstanding; if the cache is full it is given up as a timeout.
+    fn return_claim(cache: &ProxyCache, entry: ProxyCacheEntry) {
+        let home_server = Arc::clone(&entry.home_server);
+        if cache.insert(entry).is_err() {
+            home_server.stats().record_timeout();
+        }
+    }
+
+    fn log_not_pending(entry: &ProxyCacheEntry) {
+        debug!(
+            nas = %entry.original_source,
+            identifier = entry.nas_identifier,
+            "Timed-out request was answered or updated in the meantime"
+        );
     }
 
     /// Whether a timed-out request to `home_server`, last written on link
@@ -288,8 +326,8 @@ impl RetryManager {
         }
     }
 
-    /// Send Access-Reject to NAS
-    async fn send_reject(socket: &Arc<UdpSocket>, entry: &ProxyCacheEntry) -> ProxyResult<()> {
+    /// The signed and encoded Access-Reject for the NAS
+    fn build_reject(entry: &ProxyCacheEntry) -> ProxyResult<Vec<u8>> {
         let mut reject = Packet::new(
             Code::AccessReject,
             entry.nas_identifier,
@@ -333,17 +371,7 @@ impl RetryManager {
         );
         reject.authenticator = response_auth;
 
-        // Send to NAS
-        let reject_data = reject.encode()?;
-        socket.send_to(&reject_data, entry.original_source).await?;
-
-        info!(
-            nas = %entry.original_source,
-            identifier = entry.nas_identifier,
-            "Sent Access-Reject due to timeout"
-        );
-
-        Ok(())
+        Ok(reject.encode()?)
     }
 }
 
@@ -362,6 +390,7 @@ mod tests {
     use radius_proto::auth::verify_response_authenticator;
     use std::net::SocketAddr;
     use std::time::Instant;
+    use tokio::net::UdpSocket;
 
     const CLIENT_SECRET: &[u8] = b"test_secret";
     /// The NAS's Identifier; the request goes upstream under 7.
@@ -497,7 +526,7 @@ mod tests {
             RetryManager::handle_timeout(&cache, &handler, &config, entry)
                 .await
                 .unwrap();
-            let entry = cache.get(&proxy_state).expect("entry re-inserted");
+            let entry = cache.get(&proxy_state).expect("entry still cached");
             assert_eq!(
                 entry.retry_count, expected_retry,
                 "retry_count must advance even though the resend failed"
@@ -675,7 +704,7 @@ mod tests {
             0,
             "no retransmission over the connection the request went out on"
         );
-        let entry = cache.get(&proxy_state).expect("entry re-inserted");
+        let entry = cache.get(&proxy_state).expect("entry still cached");
         assert_eq!(entry.retry_count, 1);
         assert_eq!(entry.sent_on_connection, Some(1));
         assert_eq!(home_server.stats().outstanding(), 1);
@@ -776,13 +805,13 @@ mod tests {
         assert_eq!(home_server.identifiers().available(), 256, "given back");
     }
 
-    #[tokio::test]
-    async fn send_reject_signs_with_client_secret() {
-        // A loopback socket stands in for the NAS.
-        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let nas_addr = nas.local_addr().unwrap();
-        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut entry = create_test_entry(nas_addr);
+    fn nas_address() -> SocketAddr {
+        "127.0.0.1:50000".parse().unwrap()
+    }
+
+    #[test]
+    fn reject_is_signed_with_the_client_secret() {
+        let mut entry = create_test_entry(nas_address());
         let proxy_state =
             |value: &[u8]| Attribute::new(AttributeType::ProxyState as u8, value.to_vec()).unwrap();
         entry
@@ -793,15 +822,7 @@ mod tests {
             entry.original_request.add_attribute(proxy_state(value));
         }
 
-        RetryManager::send_reject(&proxy, &entry).await.unwrap();
-
-        let mut buf = [0u8; 4096];
-        let (len, from) = tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
-            .await
-            .expect("reject within 5s")
-            .unwrap();
-        assert_eq!(from, proxy.local_addr().unwrap());
-        let reject = Packet::decode(&buf[..len]).unwrap();
+        let reject = Packet::decode(&RetryManager::build_reject(&entry).unwrap()).unwrap();
 
         assert_eq!(reject.code, Code::AccessReject);
         assert_eq!(reject.identifier, NAS_IDENTIFIER);
@@ -833,11 +854,9 @@ mod tests {
     }
 
     /// RFC 3579 §2.6.5: no text for a NAS that waits in an EAP conversation.
-    #[tokio::test]
-    async fn send_reject_to_an_eap_request_has_no_reply_message() {
-        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut entry = create_test_entry(nas.local_addr().unwrap());
+    #[test]
+    fn reject_of_an_eap_request_has_no_reply_message() {
+        let mut entry = create_test_entry(nas_address());
         entry.original_request.add_attribute(
             Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 1, b'a']).unwrap(),
         );
@@ -845,14 +864,7 @@ mod tests {
             .original_request
             .add_attribute(Attribute::new(AttributeType::ProxyState as u8, vec![1, 1]).unwrap());
 
-        RetryManager::send_reject(&proxy, &entry).await.unwrap();
-
-        let mut buf = [0u8; 4096];
-        let (len, _) = tokio::time::timeout(Duration::from_secs(5), nas.recv_from(&mut buf))
-            .await
-            .expect("reject within 5s")
-            .unwrap();
-        let reject = Packet::decode(&buf[..len]).unwrap();
+        let reject = Packet::decode(&RetryManager::build_reject(&entry).unwrap()).unwrap();
         assert_eq!(reject.code, Code::AccessReject);
         let types: Vec<u8> = reject.attributes.iter().map(|a| a.attr_type).collect();
         assert_eq!(
@@ -871,5 +883,208 @@ mod tests {
             &REQUEST_AUTH,
             CLIENT_SECRET
         ));
+    }
+
+    // ---- The home server's reply against the retry manager ------------------
+
+    /// A forwarded request that is pending at `home`, and the three parties.
+    struct Pending {
+        nas: UdpSocket,
+        home: UdpSocket,
+        cache: Arc<ProxyCache>,
+        handler: Arc<ProxyHandler>,
+        home_server: Arc<HomeServer>,
+        config: RetryConfig,
+    }
+
+    impl Pending {
+        async fn new() -> Self {
+            let socket = async || UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let home = socket().await;
+            let secret = format!("home-{:016x}", rand::random::<u64>());
+            let home_server = Arc::new(
+                HomeServer::new(HomeServerConfig::udp(
+                    home.local_addr().unwrap().to_string(),
+                    secret,
+                ))
+                .unwrap(),
+            );
+            let cache = Arc::new(ProxyCache::new_no_background(Duration::from_secs(60), 1));
+            let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap()
+                .with_nas_socket(Arc::new(socket().await));
+            Self {
+                nas: socket().await,
+                home,
+                cache,
+                handler: Arc::new(handler),
+                home_server,
+                config: create_test_config(),
+            }
+        }
+
+        /// Cache the request as `source`'s after `retry_count` resends and
+        /// return the copy that the retry manager got from the cache.
+        fn time_out(&self, source: SocketAddr, retry_count: u8) -> ProxyCacheEntry {
+            let mut entry = entry_for(source, Arc::clone(&self.home_server));
+            entry.retry_count = retry_count;
+            self.cache.insert(entry.clone()).unwrap();
+            self.home_server.stats().record_request();
+            entry
+        }
+
+        async fn handle_timeout(&self, snapshot: &ProxyCacheEntry) -> ProxyResult<()> {
+            RetryManager::handle_timeout(&self.cache, &self.handler, &self.config, snapshot.clone())
+                .await
+        }
+
+        /// The home server's genuine Access-Accept arrives.
+        async fn reply(&self, entry: &ProxyCacheEntry) -> ProxyResult<()> {
+            let secret = self.home_server.secret();
+            let mut reply = Packet::new(
+                Code::AccessAccept,
+                entry.original_request.identifier,
+                [0u8; 16],
+            );
+            reply.add_attribute(
+                Attribute::new(AttributeType::ProxyState as u8, entry.proxy_state.to_vec())
+                    .unwrap(),
+            );
+            add_message_authenticator(&mut reply, &REQUEST_AUTH, secret).unwrap();
+            reply.authenticator = calculate_response_authenticator(&reply, &REQUEST_AUTH, secret);
+            self.handler
+                .handle_response(reply, self.home_server.address)
+                .await
+        }
+
+        /// The codes of the packets the NAS and the home server got.
+        async fn received(&self) -> (Vec<Code>, Vec<Code>) {
+            (
+                drain(&self.nas, &self.handler.nas_socket()).await,
+                drain(&self.home, &self.handler.socket()).await,
+            )
+        }
+
+        /// (outstanding, timeouts, responses)
+        fn counters(&self) -> (u64, u64, u64) {
+            let stats = self.home_server.stats();
+            (
+                stats.outstanding(),
+                stats.timeouts(),
+                stats.responses_received(),
+            )
+        }
+    }
+
+    /// The codes of all packets `from` has sent to `to`: whatever arrives
+    /// before a last datagram on the same path.
+    async fn drain(to: &UdpSocket, from: &UdpSocket) -> Vec<Code> {
+        const LAST: &[u8] = b"last";
+        from.send_to(LAST, to.local_addr().unwrap()).await.unwrap();
+        let mut codes = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let (len, source) =
+                tokio::time::timeout(Duration::from_secs(5), to.recv_from(&mut buf))
+                    .await
+                    .expect("last datagram within 5 s")
+                    .unwrap();
+            assert_eq!(source, from.local_addr().unwrap());
+            if &buf[..len] == LAST {
+                return codes;
+            }
+            codes.push(Packet::decode(&buf[..len]).unwrap().code);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_before_the_reject_is_the_only_answer() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), p.config.max_retries);
+        p.reply(&snapshot).await.unwrap();
+        p.handle_timeout(&snapshot).await.unwrap();
+        assert_eq!(p.received().await, (vec![Code::AccessAccept], vec![]));
+        assert_eq!(p.counters(), (0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_reply_before_the_resend_ends_the_request() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), 0);
+        p.reply(&snapshot).await.unwrap();
+        p.handle_timeout(&snapshot).await.unwrap();
+        assert!(p.cache.is_empty(), "not brought back");
+        assert_eq!(p.received().await, (vec![Code::AccessAccept], vec![]));
+        assert_eq!(p.counters(), (0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_reply_after_the_reject_is_dropped() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), p.config.max_retries);
+        p.handle_timeout(&snapshot).await.unwrap();
+        assert!(matches!(
+            p.reply(&snapshot).await,
+            Err(ProxyError::CorrelationFailed)
+        ));
+        assert_eq!(p.received().await, (vec![Code::AccessReject], vec![]));
+        assert_eq!(p.counters(), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_reply_after_the_resend_is_relayed() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), 0);
+        p.handle_timeout(&snapshot).await.unwrap();
+        // The copy from before the resend is no longer good for another one.
+        p.handle_timeout(&snapshot).await.unwrap();
+        p.reply(&snapshot).await.unwrap();
+        assert_eq!(
+            p.received().await,
+            (vec![Code::AccessAccept], vec![Code::AccessRequest])
+        );
+        assert_eq!(p.counters(), (0, 1, 1));
+    }
+
+    /// Wherever the two tasks switch, one of them answers.
+    #[tokio::test]
+    async fn a_reply_during_the_reject_leaves_one_answer() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), p.config.max_retries);
+        let (timeout, reply) = tokio::join!(p.handle_timeout(&snapshot), p.reply(&snapshot));
+        timeout.unwrap();
+        let (nas, home) = p.received().await;
+        assert_eq!((nas.len(), home.len()), (1, 0));
+        assert_eq!(reply.is_ok(), nas == [Code::AccessAccept]);
+        assert_eq!(p.counters().0, 0);
+    }
+
+    /// An IPv6 NAS address behind an IPv4 socket: `send_to` fails at once.
+    #[tokio::test]
+    async fn a_reject_that_cannot_be_sent_leaves_the_request_pending() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out("[::1]:50000".parse().unwrap(), p.config.max_retries);
+        for _ in 0..2 {
+            assert!(p.handle_timeout(&snapshot).await.is_err());
+            let entry = p.cache.get(&snapshot.proxy_state).expect("put back");
+            assert_eq!(entry.retry_count, snapshot.retry_count);
+            assert_eq!(entry.sent_at, snapshot.sent_at);
+            assert_eq!(p.counters(), (1, 0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_does_not_fit_back_is_a_timeout() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(nas_address(), p.config.max_retries);
+        let claimed = p.cache.claim_if_unchanged(&snapshot).unwrap();
+        // Another request takes the only place.
+        let mut other = entry_for(nas_address(), Arc::clone(&p.home_server));
+        other.proxy_state = [0x51; 16];
+        p.cache.insert(other).unwrap();
+        RetryManager::return_claim(&p.cache, claimed);
+        assert!(p.cache.get(&snapshot.proxy_state).is_none());
+        assert_eq!(p.counters(), (0, 1, 0));
     }
 }

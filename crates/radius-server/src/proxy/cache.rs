@@ -125,23 +125,8 @@ impl ProxyCache {
                     interval.tick().await;
 
                     let now = Instant::now();
-                    let mut removed = 0;
-
-                    // Collect expired keys
-                    let expired_keys: Vec<ProxyStateKey> = cache_clone
-                        .iter()
-                        .filter(|entry| now.duration_since(entry.value().sent_at) > ttl)
-                        .map(|entry| *entry.key())
-                        .collect();
-
-                    // Remove expired entries
-                    for key in expired_keys {
-                        if let Some((_, entry)) = cache_clone.remove(&key) {
-                            // Record timeout in home server stats
-                            entry.home_server.stats().record_timeout();
-                            removed += 1;
-                        }
-                    }
+                    let expired = expired_keys(&cache_clone, ttl, now);
+                    let removed = remove_expired(&cache_clone, &expired, ttl, now);
 
                     if removed > 0 {
                         debug!(
@@ -165,7 +150,9 @@ impl ProxyCache {
     }
 
     /// Insert a new entry into the cache, or replace the entry with the same
-    /// Proxy-State (the retry manager re-inserts timed-out entries).
+    /// Proxy-State. To change an entry that is already in the cache use
+    /// [`Self::update_if_unchanged`]: inserting a changed copy would bring back
+    /// a request that was answered in the meantime.
     ///
     /// Returns error if cache is full (at max capacity) and the entry is new.
     pub fn insert(&self, entry: ProxyCacheEntry) -> ProxyResult<()> {
@@ -183,6 +170,35 @@ impl ProxyCache {
     /// Returns None if not found or expired
     pub fn remove(&self, proxy_state: &ProxyStateKey) -> Option<ProxyCacheEntry> {
         self.cache.remove(proxy_state).map(|(_, entry)| entry)
+    }
+
+    /// Remove the entry `snapshot` is a copy of, if it is still in the cache
+    /// and was not resent since. Only one caller gets the entry, and only that
+    /// one may answer the NAS.
+    pub fn claim_if_unchanged(&self, snapshot: &ProxyCacheEntry) -> Option<ProxyCacheEntry> {
+        self.cache
+            .remove_if(&snapshot.proxy_state, |_, entry| {
+                is_unchanged(entry, snapshot)
+            })
+            .map(|(_, entry)| entry)
+    }
+
+    /// Apply `update` to the entry `snapshot` is a copy of, if it is still in
+    /// the cache and was not resent since; returns whether it was applied.
+    /// Never inserts. `update` runs under the map's lock: it must not use this
+    /// cache.
+    pub fn update_if_unchanged(
+        &self,
+        snapshot: &ProxyCacheEntry,
+        update: impl FnOnce(&mut ProxyCacheEntry),
+    ) -> bool {
+        match self.cache.get_mut(&snapshot.proxy_state) {
+            Some(mut entry) if is_unchanged(&entry, snapshot) => {
+                update(&mut entry);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Lookup an entry without removing it
@@ -223,6 +239,42 @@ impl ProxyCache {
             ttl_seconds: self.ttl.as_secs(),
         }
     }
+}
+
+/// Every resend changes both fields.
+fn is_unchanged(entry: &ProxyCacheEntry, snapshot: &ProxyCacheEntry) -> bool {
+    entry.retry_count == snapshot.retry_count && entry.sent_at == snapshot.sent_at
+}
+
+fn is_expired(entry: &ProxyCacheEntry, ttl: Duration, now: Instant) -> bool {
+    now.saturating_duration_since(entry.sent_at) > ttl
+}
+
+/// First half of the cleanup: the keys of the entries older than `ttl`.
+fn expired_keys(
+    cache: &DashMap<ProxyStateKey, ProxyCacheEntry>,
+    ttl: Duration,
+    now: Instant,
+) -> Vec<ProxyStateKey> {
+    cache
+        .iter()
+        .filter(|entry| is_expired(entry.value(), ttl, now))
+        .map(|entry| *entry.key())
+        .collect()
+}
+
+/// Second half: remove them and count the timeouts. The age is checked again,
+/// because the retry manager may have resent a request since.
+fn remove_expired(
+    cache: &DashMap<ProxyStateKey, ProxyCacheEntry>,
+    keys: &[ProxyStateKey],
+    ttl: Duration,
+    now: Instant,
+) -> usize {
+    keys.iter()
+        .filter_map(|key| cache.remove_if(key, |_, entry| is_expired(entry, ttl, now)))
+        .inspect(|(_, entry)| entry.home_server.stats().record_timeout())
+        .count()
 }
 
 impl Drop for ProxyCache {
@@ -403,5 +455,53 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert!(cache.is_empty());
+    }
+
+    /// Of two parties with a copy of the same entry, one gets it.
+    #[test]
+    fn an_entry_is_claimed_once_and_only_unchanged() {
+        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let snapshot = create_test_entry(create_test_home_server());
+        cache.insert(snapshot.clone()).unwrap();
+
+        assert!(cache.update_if_unchanged(&snapshot, |entry| entry.retry_count += 1));
+        assert!(cache.claim_if_unchanged(&snapshot).is_none(), "resent");
+        assert!(!cache.update_if_unchanged(&snapshot, |_| panic!("stale snapshot")));
+
+        let resent = cache.get(&snapshot.proxy_state).unwrap();
+        assert_eq!(resent.retry_count, 1);
+        assert!(cache.claim_if_unchanged(&resent).is_some());
+        assert!(cache.claim_if_unchanged(&resent).is_none(), "claimed");
+        assert!(!cache.update_if_unchanged(&resent, |_| panic!("absent entry")));
+        assert!(cache.is_empty(), "an update never inserts");
+    }
+
+    /// The cleanup finds two old entries; the retry manager resends one of
+    /// them before the cleanup removes them.
+    #[test]
+    fn an_entry_resent_before_the_cleanup_removes_it_is_kept() {
+        let ttl = Duration::from_secs(60);
+        let cache = ProxyCache::new_no_background(ttl, 1000);
+        let home_server = create_test_home_server();
+        let resent = create_test_entry(home_server.clone());
+        let expired = create_test_entry(home_server.clone());
+        for entry in [&resent, &expired] {
+            cache.insert(entry.clone()).unwrap();
+            home_server.stats().record_request();
+        }
+
+        let now = Instant::now() + ttl * 2;
+        let keys = expired_keys(&cache.cache, ttl, now);
+        assert_eq!(keys.len(), 2);
+        assert!(cache.update_if_unchanged(&resent, |entry| {
+            entry.retry_count += 1;
+            entry.sent_at = now;
+        }));
+
+        assert_eq!(remove_expired(&cache.cache, &keys, ttl, now), 1);
+        assert!(cache.get(&resent.proxy_state).is_some());
+        assert!(cache.get(&expired.proxy_state).is_none());
+        assert_eq!(home_server.stats().timeouts(), 1);
+        assert_eq!(home_server.stats().outstanding(), 1);
     }
 }
