@@ -1050,10 +1050,11 @@ mod tests {
             )
         }
 
-        /// (outstanding, timeouts, responses)
-        fn counters(&self) -> (u64, u64, u64) {
+        /// (requests sent, outstanding, timeouts, responses)
+        fn counters(&self) -> (u64, u64, u64, u64) {
             let stats = self.home_server.stats();
             (
+                stats.requests_sent(),
                 stats.outstanding(),
                 stats.timeouts(),
                 stats.responses_received(),
@@ -1089,7 +1090,7 @@ mod tests {
         p.reply(&snapshot).await.unwrap();
         p.handle_timeout(&snapshot).await.unwrap();
         assert_eq!(p.received().await, (vec![Code::AccessAccept], vec![]));
-        assert_eq!(p.counters(), (0, 0, 1));
+        assert_eq!(p.counters(), (1, 0, 0, 1));
     }
 
     #[tokio::test]
@@ -1100,7 +1101,7 @@ mod tests {
         p.handle_timeout(&snapshot).await.unwrap();
         assert!(p.cache.is_empty(), "not brought back");
         assert_eq!(p.received().await, (vec![Code::AccessAccept], vec![]));
-        assert_eq!(p.counters(), (0, 0, 1));
+        assert_eq!(p.counters(), (1, 0, 0, 1));
     }
 
     #[tokio::test]
@@ -1113,7 +1114,7 @@ mod tests {
             Err(ProxyError::CorrelationFailed)
         ));
         assert_eq!(p.received().await, (vec![Code::AccessReject], vec![]));
-        assert_eq!(p.counters(), (0, 1, 0));
+        assert_eq!(p.counters(), (1, 0, 1, 0));
     }
 
     #[tokio::test]
@@ -1128,7 +1129,7 @@ mod tests {
             p.received().await,
             (vec![Code::AccessAccept], vec![Code::AccessRequest])
         );
-        assert_eq!(p.counters(), (0, 1, 1));
+        assert_eq!(p.counters(), (2, 0, 1, 1));
     }
 
     /// Wherever the two tasks switch, one of them answers.
@@ -1141,7 +1142,110 @@ mod tests {
         let (nas, home) = p.received().await;
         assert_eq!((nas.len(), home.len()), (1, 0));
         assert_eq!(reply.is_ok(), nas == [Code::AccessAccept]);
-        assert_eq!(p.counters().0, 0);
+        let rejected = u64::from(nas == [Code::AccessReject]);
+        assert_eq!(p.counters(), (1, 0, rejected, 1 - rejected));
+    }
+
+    /// The same two parties on several threads, for the reject and for the
+    /// resend. Which one wins varies; what is checked holds either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_replies_and_timeouts_leave_one_answer_per_request() {
+        let p = Arc::new(Pending::new().await);
+        let nas = p.nas.local_addr().unwrap();
+        for round in 0..400 {
+            let last_try = round % 2 == 0;
+            let retry_count = if last_try { p.config.max_retries } else { 0 };
+            let snapshot = p.time_out(nas, retry_count);
+            let before = p.counters();
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let timeout = tokio::spawn({
+                let (p, start, snapshot) = (p.clone(), start.clone(), snapshot.clone());
+                async move {
+                    start.wait().await;
+                    p.handle_timeout(&snapshot).await
+                }
+            });
+            let reply = tokio::spawn({
+                let (p, snapshot) = (p.clone(), snapshot.clone());
+                async move {
+                    start.wait().await;
+                    p.reply(&snapshot).await
+                }
+            });
+            timeout.await.unwrap().unwrap();
+            let replied = reply.await.unwrap().is_ok();
+
+            let (nas_got, home_got) = p.received().await;
+            let answer = if replied {
+                Code::AccessAccept
+            } else {
+                Code::AccessReject
+            };
+            assert_eq!(nas_got, [answer], "round {round}");
+            assert!(replied || last_try, "a resend never answers the NAS");
+            assert!(p.cache.is_empty(), "round {round}");
+
+            let after = p.counters();
+            let resent = after.0 - before.0;
+            assert_eq!(home_got.len() as u64, resent, "round {round}");
+            assert_eq!(after.1, 0, "round {round}: nothing outstanding");
+            let timeouts = if last_try {
+                u64::from(!replied)
+            } else {
+                resent
+            };
+            assert_eq!(after.2 - before.2, timeouts, "round {round}");
+            assert_eq!(after.3 - before.3, u64::from(replied), "round {round}");
+        }
+    }
+
+    /// The request was resent and has timed out again: the reply comes between
+    /// that resend and the reject for it. Then the same with the reject first.
+    /// Either way the Identifier is free for another request afterwards.
+    #[tokio::test]
+    async fn after_a_resend_one_answer_ends_the_request_and_frees_the_identifier() {
+        for reply_first in [true, false] {
+            let mut p = Pending::new().await;
+            p.config.max_retries = 1;
+            let identifiers = p.home_server.identifiers();
+            let proxy_state = p
+                .handler
+                .forward_request(
+                    Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH),
+                    p.nas.local_addr().unwrap(),
+                    Arc::clone(&p.home_server),
+                    CLIENT_SECRET.to_vec(),
+                )
+                .await
+                .unwrap();
+            let first = p.cache.get(&proxy_state).unwrap();
+            p.handle_timeout(&first).await.unwrap();
+            let second = p.cache.get(&proxy_state).unwrap();
+            assert_eq!(second.retry_count, 1);
+            assert_eq!(p.counters(), (2, 1, 1, 0));
+            assert_eq!(identifiers.available(), 255);
+
+            let (answer, counters) = if reply_first {
+                p.reply(&second).await.unwrap();
+                p.handle_timeout(&second).await.unwrap();
+                (Code::AccessAccept, (2, 0, 1, 1))
+            } else {
+                p.handle_timeout(&second).await.unwrap();
+                assert!(p.reply(&second).await.is_err());
+                (Code::AccessReject, (2, 0, 2, 0))
+            };
+            assert!(p.cache.is_empty());
+            assert_eq!(
+                p.received().await,
+                (vec![answer], vec![Code::AccessRequest; 2])
+            );
+            assert_eq!(p.counters(), counters);
+
+            // Copies hold it too, so that it is not reused under them.
+            assert_eq!(identifiers.available(), 255);
+            drop((first, second));
+            assert_eq!(identifiers.available(), 256);
+        }
     }
 
     /// An IPv6 NAS address behind an IPv4 socket: `send_to` fails at once.
@@ -1154,7 +1258,7 @@ mod tests {
             let entry = p.cache.get(&snapshot.proxy_state).expect("put back");
             assert_eq!(entry.retry_count, snapshot.retry_count);
             assert_eq!(entry.sent_at, snapshot.sent_at);
-            assert_eq!(p.counters(), (1, 0, 0));
+            assert_eq!(p.counters(), (1, 1, 0, 0));
         }
     }
 
@@ -1169,6 +1273,6 @@ mod tests {
         p.cache.insert(other).unwrap();
         RetryManager::return_claim(&p.cache, claimed);
         assert!(p.cache.get(&snapshot.proxy_state).is_none());
-        assert_eq!(p.counters(), (0, 1, 0));
+        assert_eq!(p.counters(), (1, 0, 1, 0));
     }
 }
