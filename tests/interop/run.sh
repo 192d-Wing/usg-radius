@@ -563,14 +563,14 @@ host_check "the PAP policy servers' logs hold no user password" \
 # did not answer, and which clients its start named as not required to send it.
 echo "== checking the required Message-Authenticator (scenario 40)"
 discarded_unsigned_once() { # <log> <Identifier>: one line has both the reason and the Identifier
-    local lines
-    lines=$(grep -F 'missing_message_authenticator' <<<"$1") || return 1
-    [[ $(grep -cF "request_id=Some($2)" <<<"$lines") -eq 1 ]]
+    local log=$1 identifier=$2 lines
+    lines=$(grep -F 'missing_message_authenticator' <<<"$log") || return 1
+    [[ $(grep -cF "request_id=Some($identifier)" <<<"$lines") -eq 1 ]]
 }
 warned_about_only() { # <log> <client> <other client>: the startup warning names the first, not the second
-    local lines
-    lines=$(grep -F 'Clients not required to send a Message-Authenticator' <<<"$1") || return 1
-    grep -qF "$2" <<<"$lines" && ! grep -qF "$3" <<<"$lines"
+    local log=$1 client=$2 other=$3 lines
+    lines=$(grep -F 'Clients not required to send a Message-Authenticator' <<<"$log") || return 1
+    grep -qF "$client" <<<"$lines" && ! grep -qF "$other" <<<"$lines"
 }
 host_check "usg-home-policy-pap discarded Identifier 80 because it had no Message-Authenticator" \
     discarded_unsigned_once "$policy_pap_log" 80

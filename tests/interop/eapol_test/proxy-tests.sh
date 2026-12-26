@@ -19,6 +19,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 failures=0
+heading() { printf '\n== %s ==\n' "$*"; }
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 check() { # check <description> <command...>
@@ -60,13 +61,13 @@ twins() {
     check "$2: its Response Authenticator and Message-Authenticator verify" verified "$reply_a" "$auth_a"
 }
 
-printf '\n== %s ==\n' "32. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
+heading "32. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
 twins papuser@freeradius.test udp
 
-printf '\n== %s ==\n' "33. The same over one RadSec connection (RFC 6613 2.6.5)"
+heading "33. The same over one RadSec connection (RFC 6613 2.6.5)"
 twins papuser@radsec.test radsec
 
-printf '\n== %s ==\n' "34. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
+heading "34. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
 # "n" E9 "t-" FF "utf8-0123456789", as in freeradius/authorize.
 auth=$(random_hex 16)
 send_twice "$(pap 78 "$auth" octets@freeradius.test "6ee9742dff$(hex 'utf8-0123456789')" octets-nas)" octets
@@ -76,7 +77,7 @@ check "the reply verifies" verified "$(cat "$WORK/octets.1")" "$auth"
 # FreeRADIUS drops a request without the attribute
 # (require_message_authenticator = yes in clients.conf), and the proxy drops a
 # reply without it, so an answer shows it was there on both legs.
-printf '\n== %s ==\n' "39. PAP without Message-Authenticator -> usg-radius proxy -> FreeRADIUS and usg-radius over UDP (RFC 3579 3.2, CVE-2024-3596)"
+heading "39. PAP without Message-Authenticator -> usg-radius proxy -> FreeRADIUS and usg-radius over UDP (RFC 3579 3.2, CVE-2024-3596)"
 # The usg-radius home server has no eap block: one that has would start an EAP
 # conversation, whose replies are not the PAP case. Its policy wants a
 # Called-Station-Id.
@@ -98,11 +99,12 @@ unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
 # attribute, and what follows from them (Length, the hidden User-Password), so
 # the Access-Accept rules out every other cause of the silence. run.sh checks
 # the reason in the server's log.
-printf '\n== %s ==\n' "40. PAP from a client that must send a Message-Authenticator, without and with it -> usg-radius (RFC 5080 2.2.2, CVE-2024-3596)"
+heading "40. PAP from a client that must send a Message-Authenticator, without and with it -> usg-radius (RFC 5080 2.2.2, CVE-2024-3596)"
 SERVER=${USG_HOME_POLICY_PAP:-10.77.0.41}
 SECRET=${NAS_USGHOME_SECRET:-nas-usghome-secret-3}
 required_attrs() { # <request authenticator hex>
-    printf '%s' "$(attr 1 "$(hex policyuser@pap.test)")$(user_password "$1" "$(hex "$POLICY_USER_PASSWORD")")$(attr 32 "$(hex required-nas)")$(attr 30 "$(hex staff)")"
+    local auth=$1
+    printf '%s' "$(attr 1 "$(hex policyuser@pap.test)")$(user_password "$auth" "$(hex "$POLICY_USER_PASSWORD")")$(attr 32 "$(hex required-nas)")$(attr 30 "$(hex staff)")"
 }
 auth=$(random_hex 16)
 attrs=$(required_attrs "$auth")
