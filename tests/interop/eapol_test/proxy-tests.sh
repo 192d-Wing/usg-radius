@@ -19,6 +19,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 failures=0
+heading() { local title=$1; printf '\n== %s ==\n' "$title"; }
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 check() { # check <description> <command...>
@@ -60,13 +61,13 @@ twins() {
     check "$2: its Response Authenticator and Message-Authenticator verify" verified "$reply_a" "$auth_a"
 }
 
-printf '\n== %s ==\n' "32. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
+heading "32. Two NASes with the same Identifier at once -> usg-radius proxy -> FreeRADIUS over UDP (RFC 2865 3)"
 twins papuser@freeradius.test udp
 
-printf '\n== %s ==\n' "33. The same over one RadSec connection (RFC 6613 2.6.5)"
+heading "33. The same over one RadSec connection (RFC 6613 2.6.5)"
 twins papuser@radsec.test radsec
 
-printf '\n== %s ==\n' "34. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
+heading "34. User-Password that is not UTF-8, two blocks -> usg-radius proxy -> FreeRADIUS (RFC 2865 5.2: octets)"
 # "n" E9 "t-" FF "utf8-0123456789", as in freeradius/authorize.
 auth=$(random_hex 16)
 send_twice "$(pap 78 "$auth" octets@freeradius.test "6ee9742dff$(hex 'utf8-0123456789')" octets-nas)" octets
@@ -76,7 +77,7 @@ check "the reply verifies" verified "$(cat "$WORK/octets.1")" "$auth"
 # FreeRADIUS drops a request without the attribute
 # (require_message_authenticator = yes in clients.conf), and the proxy drops a
 # reply without it, so an answer shows it was there on both legs.
-printf '\n== %s ==\n' "39. PAP without Message-Authenticator -> usg-radius proxy -> FreeRADIUS and usg-radius over UDP (RFC 3579 3.2, CVE-2024-3596)"
+heading "39. PAP without Message-Authenticator -> usg-radius proxy -> FreeRADIUS and usg-radius over UDP (RFC 3579 3.2, CVE-2024-3596)"
 # The usg-radius home server has no eap block: one that has would start an EAP
 # conversation, whose replies are not the PAP case. Its policy wants a
 # Called-Station-Id.
@@ -97,10 +98,19 @@ unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
 # home server stays up, and discards Access-Requests without an answer. The
 # proxy gives up after proxy_timeout (5 s) twice, each noticed up to
 # retry_interval (2 s) later. Both requests wait at the same time.
-printf '\n== %s ==\n' "40. EAP and PAP -> usg-radius proxy -> a home server that never answers (RFC 3579 2.6.3)"
-lacks() { [ -n "$1" ] && ! find_attr "$1" "$2"; } # <reply hex> <type hex>
-eap_attr_is() { [ "$(find_attr "$1" 4f)" = "$2" ]; }
-only_answer() { [ -n "$1" ] && [ -z "$2" ]; } # <first reply> <second reply>
+heading "40. EAP and PAP -> usg-radius proxy -> a home server that never answers (RFC 3579 2.6.3)"
+lacks() { # <reply hex> <type hex>
+    local reply=$1 type=$2
+    [[ -n "$reply" ]] && ! find_attr "$reply" "$type"
+}
+eap_attr_is() { # <reply hex> <EAP packet hex>
+    local reply=$1 eap=$2
+    [[ "$(find_attr "$reply" 4f)" == "$eap" ]]
+}
+only_answer() { # <first reply> <second reply>
+    local first=$1 second=$2
+    [[ -n "$first" && -z "$second" ]]
+}
 eap_auth=$(random_hex 16); pap_auth=$(random_hex 16)
 # EAP-Response/Identity "a@silent.test", EAP Identifier 0x77, split so that the
 # Identifier is in the second EAP-Message.
