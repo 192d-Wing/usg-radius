@@ -21,7 +21,8 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ LDAP and PostgreSQL authentication (v0.14.0 in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (v0.14.0 persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
 - ⚠️ RADIUS authorization policy (fails safe since the v0.14.0 change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
-- ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3)
+- ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3) (closed since, unreleased; interop scenario 40)
+- ⚠️ Proxy timeouts: with the default timers a request can expire without any answer, proxied replies are not replayed to a retransmitting NAS (RFC 5080 §2.2.2), and resends have no jitter or backoff (§2.2.1)
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener
 - ⚠️ Message-Authenticator (v0.14.0: verified on home server replies, and on every reply sent): required from a NAS on a login without EAP only where the client sets `require_message_authenticator` (unreleased, default off), no "limit Proxy-State" setting, and a home server that never sends it still passes the health check
 - ⚠️ Proxy realm routing (v0.14.0 case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
@@ -323,7 +324,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   on every Access-* packet (v0.14.0; interop scenario 39)
 - [x] A per-client setting that requires a Message-Authenticator on
   Access-Requests without EAP (`require_message_authenticator`, unreleased;
-  interop scenario 40)
+  interop scenario 41)
 - [ ] A per-client "limit Proxy-State" setting for NASes that cannot send a
   Message-Authenticator (draft-ietf-radext-deprecating-radius-10 §4.4)
 - [ ] Key the PostgreSQL password cache with HMAC-SHA-384 under a per-process
@@ -358,8 +359,16 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
 - [x] Read the EAP identifier of the Access-Reject for a failed login from the
   joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (v0.14.0;
   interop scenario 38)
-- [ ] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
-  home server answered (RFC 3579 §2.6.3)
+- [x] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
+  home server answered (RFC 3579 §2.6.3) (unreleased; interop scenario 40)
+- [x] Give the NAS one answer when a home server's reply and the proxy's timeout
+  coincide (unreleased)
+- [ ] Never let a proxied request expire without an answer: today `cache_ttl` and
+  `proxy_timeout` are both 30 s by default, and the expiry sends nothing
+- [ ] Store the replies that the proxy sends, so that a NAS that lost one gets it
+  again (RFC 5080 §2.2.2)
+- [ ] Jitter and backoff for the proxy's resends, and a shorter default time to
+  the Access-Reject, about 120 s today (RFC 5080 §2.2.1)
 
 ### Completed Features (v0.1.0 through v0.14.0)
 

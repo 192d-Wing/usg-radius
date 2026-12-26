@@ -1,9 +1,10 @@
 #!/bin/bash
-# Scenarios 32 to 34, 39 and 40, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34 and 39 to 41, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
 # UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
 # UTF-8 is re-keyed (34). A NAS that sends no Message-Authenticator (39), which
-# radclient always adds, and one that must send it (40, without the proxy). The packets are built by hand (rawnas.sh). Prints
+# radclient always adds. A home server that never answers (40). A NAS that must
+# send one (41, without the proxy). The packets are built by hand (rawnas.sh). Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -19,7 +20,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 failures=0
-heading() { printf '\n== %s ==\n' "$*"; }
+heading() { local title=$1; printf '\n== %s ==\n' "$title"; }
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 check() { # check <description> <command...>
@@ -35,7 +36,7 @@ pap() {
     access_request "$1" "$2" \
         "$(attr 1 "$(hex "$3")")$(user_password "$2" "$4")$(attr 32 "$(hex "$5")")"
 }
-read_reply() { timeout 5 dd bs=4096 count=1 status=none | od -An -tx1 -v | tr -d ' \n'; }
+read_reply() { timeout "${1:-5}" dd bs=4096 count=1 status=none | od -An -tx1 -v | tr -d ' \n'; }
 reply_is() { [ "${1:0:4}" = "$2" ]; } # <reply hex> <code and Identifier hex>
 verified() { response_auth_ok "$1" "$2" && message_auth_ok "$1" "$2"; }
 
@@ -94,12 +95,52 @@ unsigned_pap() { # <name> <user> <password hex>
 unsigned_pap freeradius papuser@freeradius.test "$GOOD"
 unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
 
+# usg-home's accounting port answers the proxy's Status-Server probes, so the
+# home server stays up, and discards Access-Requests without an answer. The
+# proxy gives up after proxy_timeout (5 s) twice, each noticed up to
+# retry_interval (2 s) later. Both requests wait at the same time.
+heading "40. EAP and PAP -> usg-radius proxy -> a home server that never answers (RFC 3579 2.6.3)"
+lacks() { # <reply hex> <type hex>
+    local reply=$1 type=$2
+    [[ -n "$reply" ]] && ! find_attr "$reply" "$type"
+}
+eap_attr_is() { # <reply hex> <EAP packet hex>
+    local reply=$1 eap=$2
+    [[ "$(find_attr "$reply" 4f)" == "$eap" ]]
+}
+only_answer() { # <first reply> <second reply>
+    local first=$1 second=$2
+    [[ -n "$first" && -z "$second" ]]
+}
+eap_auth=$(random_hex 16); pap_auth=$(random_hex 16)
+# EAP-Response/Identity "a@silent.test", EAP Identifier 0x77, split so that the
+# Identifier is in the second EAP-Message.
+eap_user=$(hex a@silent.test)
+unhex "$(access_request 80 "$eap_auth" \
+    "$(attr 1 "$eap_user")$(attr 79 02)$(attr 79 "77001201$eap_user")$(attr 32 "$(hex silent-eap)")")" >"$WORK/a.req"
+unhex "$(pap 81 "$pap_auth" b@silent.test "$WRONG" silent-pap)" >"$WORK/b.req"
+exec 3<>"/dev/udp/$SERVER/1812" 4<>"/dev/udp/$SERVER/1812"
+dd if="$WORK/a.req" bs=4096 count=1 status=none >&3
+dd if="$WORK/b.req" bs=4096 count=1 status=none >&4
+eap_reply=$(read_reply 25 <&3); pap_reply=$(read_reply 25 <&4)
+eap_second=$(read_reply 3 <&3); pap_second=$(read_reply 1 <&4)
+exec 3<&- 4<&-
+check "EAP: the proxy answers with Access-Reject" reply_is "$eap_reply" 0350
+check "EAP: both authenticators of the reject verify" verified "$eap_reply" "$eap_auth"
+check "EAP: it carries EAP-Failure with the Identifier of the EAP-Response" eap_attr_is "$eap_reply" 04770004
+check "EAP: no Reply-Message beside it (RFC 3579 2.6.5)" lacks "$eap_reply" 12
+check "EAP: it is the only answer" only_answer "$eap_reply" "$eap_second"
+check "PAP: the proxy answers with Access-Reject" reply_is "$pap_reply" 0351
+check "PAP: both authenticators of the reject verify" verified "$pap_reply" "$pap_auth"
+check "PAP: no EAP-Message" lacks "$pap_reply" 4f
+check "PAP: it is the only answer" only_answer "$pap_reply" "$pap_second"
+
 # The client entry of this NAS has require_message_authenticator. The two
 # requests differ only in the Identifier, the Request Authenticator, the
 # attribute, and what follows from them (Length, the hidden User-Password), so
 # the Access-Accept rules out every other cause of the silence. run.sh checks
 # the reason in the server's log.
-heading "40. PAP from a client that must send a Message-Authenticator, without and with it -> usg-radius (RFC 5080 2.2.2, CVE-2024-3596)"
+heading "41. PAP from a client that must send a Message-Authenticator, without and with it -> usg-radius (RFC 5080 2.2.2, CVE-2024-3596)"
 SERVER=${USG_HOME_POLICY_PAP:-10.77.0.41}
 SECRET=${NAS_USGHOME_SECRET:-nas-usghome-secret-3}
 required_attrs() { # <request authenticator hex>
@@ -108,10 +149,10 @@ required_attrs() { # <request authenticator hex>
 }
 auth=$(random_hex 16)
 attrs=$(required_attrs "$auth")
-send_twice "$(printf '0150%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" required-unsigned
+send_twice "$(printf '0152%04x%s%s' $((20 + ${#attrs} / 2)) "$auth" "$attrs")" required-unsigned
 check "without Message-Authenticator: no reply" no_reply required-unsigned
 auth=$(random_hex 16)
-send_twice "$(access_request 81 "$auth" "$(required_attrs "$auth")")" required-signed
+send_twice "$(access_request 83 "$auth" "$(required_attrs "$auth")")" required-signed
 check "with Message-Authenticator: Access-Accept" code_is required-signed 02
 check "both authenticators of the reply verify" verified "$(cat "$WORK/required-signed.1")" "$auth"
 

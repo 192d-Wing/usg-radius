@@ -861,9 +861,10 @@ check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 check_tls_alert "$LOG" 'unknown CA'
 
 # ---------------------------------------------------------------------------
-# Scenarios 32 to 34, 39 and 40 (proxy-tests.sh prints their headings): two NASes with the
-# same Identifier at once over UDP and RadSec, and a non-UTF-8 User-Password.
-# Scenario 40 goes to usg-home-policy-pap without the proxy.
+# Scenarios 32 to 34 and 39 to 41 (proxy-tests.sh prints their headings): two NASes with
+# the same Identifier at once over UDP and RadSec, a non-UTF-8 User-Password, a NAS
+# without Message-Authenticator, a home server that never answers, and a NAS that must
+# send a Message-Authenticator (41, to usg-home-policy-pap without the proxy).
 # run.sh checks the Identifiers FreeRADIUS saw.
 PROXY=$PROXY NAS_PROXY_SECRET=$NAS_PROXY_SECRET \
     USG_HOME_POLICY_PAP=$USG_HOME_POLICY_PAP NAS_USGHOME_SECRET=$NAS_USGHOME_SECRET proxy-tests.sh

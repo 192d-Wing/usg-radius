@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-40 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-41 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -217,13 +217,13 @@ fi
 
 # The proxy's own RFC 5997 probes against real home servers: proxy.json enables
 # health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
-# usg-home and to usg-home-policy-pap (usg-home-pap in proxy.json) every
-# 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
+# usg-home, to usg-home-policy-pap (usg-home-pap in proxy.json) and to
+# usg-home's accounting port (silent in proxy.json, scenario 40) every 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
 # is the application-layer watchdog of that TCP/TLS link). The only observable
 # is the proxy's debug line, which the nas container cannot see, so it is scraped from
 # the proxy's log here. Polled for up to 20 s in case the last probe interval
 # has not elapsed yet.
-echo "== checking the proxy's Status-Server probes were answered by all four home servers"
+echo "== checking the proxy's Status-Server probes were answered by all five home servers"
 probe_answered() { # <home server name>: the proxy logged a verified reply from it
     # Captured first, then grepped: with pipefail a grep -q that exits early would
     # SIGPIPE the compose/ssh pipeline and turn a match into a failure.
@@ -231,7 +231,7 @@ probe_answered() { # <home server name>: the proxy logged a verified reply from 
     log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
     grep -q "Status-Server check successful.*server=$1" <<<"$log"
 }
-for home in freeradius freeradius-radsec usg-home usg-home-pap; do
+for home in freeradius freeradius-radsec usg-home usg-home-pap silent; do
     i=0
     until probe_answered "$home"; do
         i=$((i + 1))
@@ -548,7 +548,7 @@ host_check "usg-home-policy denied one login because Called-Station-Id was repea
     denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id repeated)"
 host_check "usg-home-policy's undecided lines carry no Called-Station-Id value" \
     undecided_hides_values "$policy_log"
-host_check "usg-home-policy-pap authenticated four logins and its policy denied one (scenarios 36f, 39 and 40)" \
+host_check "usg-home-policy-pap authenticated four logins and its policy denied one (scenarios 36f, 39 and 41)" \
     authenticated_and_denied "$policy_pap_log" 4 1
 host_check "usg-home-policy-pap denied it because Called-Station-Id was missing (scenario 36f)" \
     denied_undecided_once "$policy_pap_log" "$RULE_BLOCKED (Called-Station-Id missing)"
@@ -559,9 +559,9 @@ host_check "usg-home-policy-default denied it by the default profile (scenario 3
 host_check "the PAP policy servers' logs hold no user password" \
     lacks_secret POLICY_USER_PASSWORD "$policy_pap_log$policy_default_log"
 
-# A client that must send a Message-Authenticator (scenario 40): why the server
+# A client that must send a Message-Authenticator (scenario 41): why the server
 # did not answer, and which clients its start named as not required to send it.
-echo "== checking the required Message-Authenticator (scenario 40)"
+echo "== checking the required Message-Authenticator (scenario 41)"
 discarded_unsigned_once() { # <log> <Identifier>: one line has both the reason and the Identifier
     local log=$1 identifier=$2 lines
     lines=$(grep -F 'missing_message_authenticator' <<<"$log") || return 1
@@ -572,8 +572,8 @@ warned_about_only() { # <log> <client> <other client>: the startup warning names
     lines=$(grep -F 'Clients not required to send a Message-Authenticator' <<<"$log") || return 1
     grep -qF "$client" <<<"$lines" && ! grep -qF "$other" <<<"$lines"
 }
-host_check "usg-home-policy-pap discarded Identifier 80 because it had no Message-Authenticator" \
-    discarded_unsigned_once "$policy_pap_log" 80
+host_check "usg-home-policy-pap discarded Identifier 82 because it had no Message-Authenticator" \
+    discarded_unsigned_once "$policy_pap_log" 82
 host_check "usg-home-policy-pap's startup warning names usg-proxy and not the client that must send it" \
     warned_about_only "$policy_pap_log" 'usg-proxy' 'nas (radclient)'
 }

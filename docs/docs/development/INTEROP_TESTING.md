@@ -36,6 +36,7 @@ nas 10.77.0.40 ──[nas-proxy-secret-1]──▶ usg-proxy 10.77.0.20 ──[p
                                                                ──[RadSec 2083: TLS 1.3, ML-KEM-1024, mTLS, "radsec"]──▶ freeradius 10.77.0.10  (realm radsec.test)
                                                                ──[proxy-usghome-secret-4, UDP 1812]────▶ usg-home 10.77.0.30    (realm usg.test)
                                                                ──[proxy-usghomepap-secret-6, UDP 1812]─▶ usg-home-policy-pap 10.77.0.41 (realm pap.test)
+                                                               ──[proxy-usghome-secret-4, UDP 1813]────▶ usg-home 10.77.0.30    (realm silent.test: no answer)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home 10.77.0.30   (usg-radius as EAP-TLS / EAP-TEAP home server, no proxy)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-badcrl 10.77.0.31 (EAP-TLS home server whose CRL is signed by the wrong key)
 nas 10.77.0.40 ──[nas-usghome-secret-3]─▶ usg-home-teapcert 10.77.0.32 (EAP-TEAP home server requiring a Phase 1 client certificate; runs as UID/GID 65534)
@@ -172,13 +173,13 @@ image build (default 2).
 
 ## What is checked
 
-405 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–40
+414 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–41
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
 scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
-scenario 39; 3 in scenario 40), plus 62
-host-side checks in `run.sh` (the proxy's probes to its four home servers,
-§14; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+scenario 39; 9 in scenario 40; 3 in scenario 41), plus 63
+host-side checks in `run.sh` (the proxy's probes to its five home servers,
+§14 and §40; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
 EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; the discard and the startup warning of usg-home-policy-pap, §40; and the EAP-TEAP
@@ -193,7 +194,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 642 in all.
+startup of over-privileged roles and the not-stored metric: 652 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -213,7 +214,8 @@ Master Secret scenarios 37a–37d: 605/0 on 2026-12-23. With the Reply-Message
 checks (scenarios 23, 24, 31, 36 and 37a) and scenario 38, on the tree merged
 with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
 before the merge with scenarios 37 and 38, and
-637/0 the same day after it. With scenario 40: 642/0 on 2026-12-26.
+637/0 the same day after it. With scenario 40: 647/0 on 2026-12-26.
+With scenario 41: 652/0 the same day.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -456,9 +458,9 @@ attribute dump of the reply (`Message-Authenticator = 0x...` after the
 
 The proxy's own probes are covered from the host side: `proxy.json` runs with
 `health_check` enabled (every 5 s), and after the eapol_test/radclient suite
-`run.sh` asserts that the proxy's Status-Server probes against all four home
+`run.sh` asserts that the proxy's Status-Server probes against all five home
 servers — FreeRADIUS over UDP, FreeRADIUS over RadSec (inside the TLS
-connection, with the fixed `"radsec"` secret), usg-home and usg-home-policy-pap — succeeded (the
+connection, with the fixed `"radsec"` secret), usg-home, usg-home-policy-pap and usg-home's accounting port (scenario 40) — succeeded (the
 `nas` container cannot see the proxy's log, so the assertion runs on the
 host). FreeRADIUS answering the probe is the independent check of what the
 probe puts on the wire — random Request Authenticator and a
@@ -506,20 +508,40 @@ Message-Authenticator is its first attribute.
 
 No scenario forges a reply; the unit tests in `proxy/handler.rs` do.
 
-### 40 — A client that must send a Message-Authenticator (RFC 5080 §2.2.2, CVE-2024-3596)
+### 40 — A home server that never answers (RFC 3579 §2.6.3)
+
+The realm `silent.test` goes to usg-home's accounting port. That port answers
+the proxy's Status-Server probes, so the home server stays up, and discards an
+Access-Request without an answer. `eapol_test/proxy-tests.sh` sends an EAP and a
+PAP Access-Request at the same time; the proxy (`proxy_timeout` 5 s, one resend)
+gives up on both. Nine assertions:
+
+- EAP: an Access-Reject whose two authenticators verify with `openssl`, with the
+  EAP-Failure `04770004`. The Identifier `77` is only in the second EAP-Message
+  of the request. There is no Reply-Message, and no second answer.
+- PAP: an Access-Reject whose two authenticators verify, without EAP-Message, and
+  no second answer.
+
+`run.sh` checks from the proxy's log that this home server answered a probe. The
+scenario does not make a reply and the timeout coincide; the unit tests in
+`proxy/retry.rs` do. `proxy.json` sets `cache_ttl` above `proxy_timeout`, so the
+scenario does not show the default timers, with which a request can expire
+without an answer.
+
+### 41 — A client that must send a Message-Authenticator (RFC 5080 §2.2.2, CVE-2024-3596)
 
 usg-home-policy-pap has `require_message_authenticator: true` on the `nas`
 client and leaves it unset on `usg-proxy`. `eapol_test/proxy-tests.sh` sends it
 two PAP Access-Requests directly, with the same user, password and attributes
 (three assertions):
 
-- Identifier 80, without a Message-Authenticator: no reply.
-- Identifier 81, with one computed by `openssl`: Access-Accept, and both
+- Identifier 82, without a Message-Authenticator: no reply.
+- Identifier 83, with one computed by `openssl`: Access-Accept, and both
   authenticators of the reply verify. This rules out the secret, the address,
   the password and the policy as the cause of the silence.
 
 `run.sh` then checks the server's log (two host checks): the reason for
-Identifier 80 is `missing_message_authenticator`, and the startup warning names
+Identifier 82 is `missing_message_authenticator`, and the startup warning names
 `usg-proxy` but not the `nas` client.
 
 The scenario does not cover CHAP, EAP, a client behind the proxy or the warning
