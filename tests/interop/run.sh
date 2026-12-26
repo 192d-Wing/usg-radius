@@ -217,13 +217,13 @@ fi
 
 # The proxy's own RFC 5997 probes against real home servers: proxy.json enables
 # health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
-# usg-home and to usg-home-policy-pap (usg-home-pap in proxy.json) every
-# 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
+# usg-home, to usg-home-policy-pap (usg-home-pap in proxy.json) and to
+# usg-home's accounting port (silent in proxy.json, scenario 40) every 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
 # is the application-layer watchdog of that TCP/TLS link). The only observable
 # is the proxy's debug line, which the nas container cannot see, so it is scraped from
 # the proxy's log here. Polled for up to 20 s in case the last probe interval
 # has not elapsed yet.
-echo "== checking the proxy's Status-Server probes were answered by all four home servers"
+echo "== checking the proxy's Status-Server probes were answered by all five home servers"
 probe_answered() { # <home server name>: the proxy logged a verified reply from it
     # Captured first, then grepped: with pipefail a grep -q that exits early would
     # SIGPIPE the compose/ssh pipeline and turn a match into a failure.
@@ -231,7 +231,7 @@ probe_answered() { # <home server name>: the proxy logged a verified reply from 
     log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
     grep -q "Status-Server check successful.*server=$1" <<<"$log"
 }
-for home in freeradius freeradius-radsec usg-home usg-home-pap; do
+for home in freeradius freeradius-radsec usg-home usg-home-pap silent; do
     i=0
     until probe_answered "$home"; do
         i=$((i + 1))

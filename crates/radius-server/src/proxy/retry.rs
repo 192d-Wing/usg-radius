@@ -12,7 +12,7 @@
 //! - Configurable scan interval (default: every 5 seconds)
 //! - Removes expired entries and triggers retries
 
-use crate::eap_reply::{has_eap_message, remove_reply_message};
+use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::handler::ProxyHandler;
@@ -344,6 +344,12 @@ impl RetryManager {
                 ProxyError::Configuration(format!("Failed to create Reply-Message: {}", e))
             })?,
         );
+
+        // RFC 3579 §2.6.3: EAP-Failure, or the supplicant waits for its own
+        // timeout.
+        if let Some(eap) = reject_eap_message(&entry.original_request)? {
+            reject.add_attribute(eap);
+        }
 
         // RFC 2865 §5.33: return the Proxy-States of the request, in order and
         // without the one we added. Another proxy in front of us needs its own
@@ -853,27 +859,27 @@ mod tests {
         );
     }
 
-    /// RFC 3579 §2.6.5: no text for a NAS that waits in an EAP conversation.
-    #[test]
-    fn reject_of_an_eap_request_has_no_reply_message() {
+    /// The attributes of the reject for a request with these EAP-Messages and
+    /// another proxy's Proxy-State, without the Message-Authenticator, which
+    /// is checked together with the Response Authenticator.
+    fn reject_attributes(eap_messages: &[&[u8]]) -> Vec<(u8, Vec<u8>)> {
         let mut entry = create_test_entry(nas_address());
-        entry.original_request.add_attribute(
-            Attribute::new(AttributeType::EapMessage as u8, vec![2, 1, 0, 6, 1, b'a']).unwrap(),
-        );
-        entry
-            .original_request
-            .add_attribute(Attribute::new(AttributeType::ProxyState as u8, vec![1, 1]).unwrap());
-
+        let own = entry.proxy_state;
+        let attributes = eap_messages
+            .iter()
+            .map(|value| (AttributeType::EapMessage, *value))
+            .chain([
+                (AttributeType::ProxyState, &[1u8, 1][..]),
+                (AttributeType::ProxyState, &own),
+            ]);
+        for (attr_type, value) in attributes {
+            entry
+                .original_request
+                .add_attribute(Attribute::new(attr_type as u8, value.to_vec()).unwrap());
+        }
         let reject = Packet::decode(&RetryManager::build_reject(&entry).unwrap()).unwrap();
         assert_eq!(reject.code, Code::AccessReject);
-        let types: Vec<u8> = reject.attributes.iter().map(|a| a.attr_type).collect();
-        assert_eq!(
-            types,
-            [
-                AttributeType::MessageAuthenticator as u8,
-                AttributeType::ProxyState as u8
-            ]
-        );
+        assert_eq!(reject.identifier, NAS_IDENTIFIER);
         assert!(matches!(
             check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
             Ok(MessageAuthenticatorCheck::Valid)
@@ -883,6 +889,84 @@ mod tests {
             &REQUEST_AUTH,
             CLIENT_SECRET
         ));
+        reject
+            .attributes
+            .into_iter()
+            .filter(|a| a.attr_type != AttributeType::MessageAuthenticator as u8)
+            .map(|a| (a.attr_type, a.value))
+            .collect()
+    }
+
+    /// RFC 3579 §2.6.3, §2.6.5: EAP-Failure for the peer, and no text for a
+    /// NAS that waits in an EAP conversation. §2.6.2: Nak on role reversal.
+    #[test]
+    fn reject_of_an_eap_request_ends_the_eap_conversation() {
+        let proxy_state = (AttributeType::ProxyState as u8, vec![1, 1]);
+        let eap = |value: &[u8]| (AttributeType::EapMessage as u8, value.to_vec());
+
+        let failure = [eap(&[4, 9, 0, 4]), proxy_state.clone()];
+        assert_eq!(reject_attributes(&[&[2, 9, 0, 6, 1, b'a']]), failure);
+        assert_eq!(reject_attributes(&[&[2], &[9, 0, 6], &[1, b'a']]), failure);
+        assert_eq!(reject_attributes(&[&[2, 9, 0xff, 0xff]]), failure);
+        assert_eq!(
+            reject_attributes(&[&[1, 9, 0, 5, 1]]),
+            [eap(&[2, 9, 0, 6, 3, 0]), proxy_state.clone()]
+        );
+        // No Identifier to answer.
+        let no_eap = std::slice::from_ref(&proxy_state);
+        assert_eq!(reject_attributes(&[&[]]), no_eap);
+        assert_eq!(reject_attributes(&[&[2]]), no_eap);
+
+        let not_eap = reject_attributes(&[]);
+        assert_eq!(not_eap[0].0, AttributeType::ReplyMessage as u8);
+        assert_eq!(not_eap[1..], [proxy_state]);
+    }
+
+    /// The cached request still has the NAS's EAP-Messages: the Identifier in
+    /// the second one is the one answered.
+    #[tokio::test]
+    async fn the_eap_failure_answers_the_request_as_the_nas_sent_it() {
+        let p = Pending::new().await;
+        let mut request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
+        let fragments = [vec![2], vec![0x77, 0, 6], vec![1, b'a']]
+            .map(|value| Attribute::new(AttributeType::EapMessage as u8, value).unwrap());
+        for fragment in &fragments {
+            request.add_attribute(fragment.clone());
+        }
+        add_message_authenticator(&mut request, &REQUEST_AUTH, CLIENT_SECRET).unwrap();
+        let proxy_state = p
+            .handler
+            .forward_request(
+                request,
+                p.nas.local_addr().unwrap(),
+                Arc::clone(&p.home_server),
+                CLIENT_SECRET.to_vec(),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..=p.config.max_retries {
+            let entry = p.cache.get(&proxy_state).unwrap();
+            let cached: Vec<_> = entry
+                .original_request
+                .find_all_attributes(AttributeType::EapMessage as u8)
+                .into_iter()
+                .cloned()
+                .collect();
+            assert_eq!(cached, fragments);
+            p.handle_timeout(&entry).await.unwrap();
+        }
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+            .await
+            .expect("reject within 5 s")
+            .unwrap();
+        let reject = Packet::decode(&buf[..len]).unwrap();
+        assert_eq!(reject.code, Code::AccessReject);
+        let eap = reject.find_all_attributes(AttributeType::EapMessage as u8);
+        assert_eq!(eap.len(), 1);
+        assert_eq!(eap[0].value, [4, 0x77, 0, 4]);
     }
 
     // ---- The home server's reply against the retry manager ------------------
