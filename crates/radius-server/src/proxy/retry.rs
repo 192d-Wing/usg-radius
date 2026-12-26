@@ -284,8 +284,9 @@ impl RetryManager {
 
     /// Put a claimed entry back whose Access-Reject could not be sent: nobody
     /// has answered the NAS, and its retransmissions are dropped as duplicates,
-    /// so the next tick tries again until the entry expires. The request stays
-    /// outstanding; if the cache is full it is given up as a timeout.
+    /// so the next tick tries again unless the entry has expired by then, which
+    /// is likely when `cache_ttl` is not above `proxy_timeout`. The request
+    /// stays outstanding; if the cache is full it is given up as a timeout.
     fn return_claim(cache: &ProxyCache, entry: ProxyCacheEntry) {
         let home_server = Arc::clone(&entry.home_server);
         if cache.insert(entry).is_err() {
@@ -880,6 +881,11 @@ mod tests {
         let reject = Packet::decode(&RetryManager::build_reject(&entry).unwrap()).unwrap();
         assert_eq!(reject.code, Code::AccessReject);
         assert_eq!(reject.identifier, NAS_IDENTIFIER);
+        // First, as a protection for a NAS that does not verify it (CVE-2024-3596).
+        assert_eq!(
+            reject.attributes[0].attr_type,
+            AttributeType::MessageAuthenticator as u8
+        );
         assert!(matches!(
             check_message_authenticator(&reject, &REQUEST_AUTH, CLIENT_SECRET),
             Ok(MessageAuthenticatorCheck::Valid)
