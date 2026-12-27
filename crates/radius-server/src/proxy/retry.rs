@@ -1263,6 +1263,82 @@ mod tests {
         }
     }
 
+    /// The home server's reply, the reject and the NAS's retransmissions at the
+    /// same time, for a request admitted longer than the request cache's TTL
+    /// ago. The NAS gets one answer, a retransmission gets the bytes of that
+    /// answer, and the request is never admitted (forwarded) a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_retransmissions_get_the_one_answer() {
+        use crate::cache::{Admission, RequestCache, RequestFingerprint, request_digest};
+
+        let p = Arc::new(Pending::new().await);
+        let nas = p.nas.local_addr().unwrap();
+        let requests = Arc::new(RequestCache::new(Duration::from_secs(60), 1000));
+        let mut buf = [0u8; 4096];
+        for round in 0..200u8 {
+            let fingerprint = RequestFingerprint::new(nas.ip(), round, &REQUEST_AUTH);
+            let digest = request_digest(CLIENT_SECRET, &[round]);
+            let mut entry = entry_for(nas, Arc::clone(&p.home_server));
+            entry.retry_count = p.config.max_retries;
+            let slot = &entry.reply_slot;
+            let first = requests.admit_with(fingerprint.clone(), nas, digest, slot);
+            assert!(first == Admission::New, "round {round}");
+            slot.defer();
+            requests.backdate(Duration::from_secs(61));
+            p.cache.insert(entry.clone()).unwrap();
+            p.home_server.stats().record_request();
+
+            let start = Arc::new(tokio::sync::Barrier::new(3));
+            let timeout = tokio::spawn({
+                let (p, start, entry) = (p.clone(), start.clone(), entry.clone());
+                async move {
+                    start.wait().await;
+                    p.handle_timeout(&entry).await
+                }
+            });
+            let reply = tokio::spawn({
+                let (p, start) = (p.clone(), start.clone());
+                async move {
+                    start.wait().await;
+                    p.reply(&entry).await
+                }
+            });
+            let retransmissions = tokio::spawn({
+                let requests = requests.clone();
+                async move {
+                    start.wait().await;
+                    loop {
+                        match requests.admit(fingerprint.clone(), nas, digest) {
+                            Admission::Replay(bytes) => return Some(bytes),
+                            Admission::InProgress => tokio::task::yield_now().await,
+                            Admission::New | Admission::Conflict => return None,
+                        }
+                    }
+                }
+            });
+            timeout.await.unwrap().unwrap();
+            let replied = reply.await.unwrap().is_ok();
+            let replayed = tokio::time::timeout(Duration::from_secs(5), retransmissions)
+                .await
+                .expect("an answer is kept")
+                .unwrap()
+                .expect("still remembered");
+
+            let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+                .await
+                .expect("an answer within 5 s")
+                .unwrap();
+            assert!(
+                replayed[..] == buf[..len],
+                "round {round}: not the bytes the NAS got"
+            );
+            let code = Packet::decode(&replayed).unwrap().code;
+            assert_eq!(code == Code::AccessAccept, replied, "round {round}");
+            assert_eq!(p.received().await, (vec![], vec![]), "round {round}");
+            requests.purge_source(nas); // backdated once only
+        }
+    }
+
     /// The request was resent and has timed out again: the reply comes between
     /// that resend and the reject for it. Then the same with the reject first.
     /// Either way the Identifier is free for another request afterwards.

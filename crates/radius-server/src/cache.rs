@@ -442,9 +442,12 @@ impl RequestCache {
     /// `fingerprint` with `digest`, so that a retransmission of it within the
     /// TTL gets it again. Does nothing if the entry has since expired, been
     /// evicted or been replaced by different content, or has a reply already.
-    /// The cache holds at
-    /// most `max_entries` replies, each at most one RADIUS packet (4096
-    /// octets).
+    /// The cache holds at most `max_entries` replies, each at most one RADIUS
+    /// packet (4096 octets).
+    ///
+    /// For callers of [`Self::admit`], which have no slot. It cannot tell two
+    /// admissions of the same bytes apart, so the server uses
+    /// [`Self::admit_with`] and [`ReplySlot::store`] instead.
     pub fn store_reply(
         &self,
         fingerprint: &RequestFingerprint,
@@ -912,6 +915,66 @@ mod tests {
             b.store_at(b"answer to b", now);
             b.store_at(b"second answer", now);
             assert!(replays(&admit(&b, now), b"answer to b"), "{way}");
+        }
+    }
+
+    /// The bounds on replays hold for a proxied reply too: only the address and
+    /// port it went to, at most [`MAX_REPLAYS_PER_REQUEST`] times, and no new
+    /// admission before the TTL from the answer is over.
+    #[test]
+    fn a_proxied_reply_is_replayed_to_one_address_a_bounded_number_of_times() {
+        let t = Timeline::new();
+        let slot = ReplySlot::default();
+        assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+        slot.defer();
+        let answered = TTL * 2;
+        slot.store_at(b"reply", t.start + answered);
+
+        for other in ["192.0.2.1:40001", "192.0.2.2:40000"] {
+            let admission = t.cache.admit_at(
+                fp(1),
+                other.parse().unwrap(),
+                digest(b"req"),
+                &ReplySlot::default(),
+                t.start + answered,
+            );
+            assert_eq!(admission, Admission::InProgress, "to {other}");
+        }
+        for _ in 0..MAX_REPLAYS_PER_REQUEST {
+            assert!(replays(&t.retransmit(answered), b"reply"));
+        }
+        assert_eq!(t.retransmit(answered + TTL), Admission::InProgress);
+        assert_eq!(t.retransmit(answered + TTL + SECOND), Admission::New);
+    }
+
+    /// The proxy stores the answer and drops its slot while the cleanup and a
+    /// retransmission look at an entry admitted longer than the TTL ago. In
+    /// whatever order they run, the request is not forgotten.
+    #[test]
+    fn an_answer_that_arrives_during_the_cleanup_is_not_lost() {
+        for round in 0..2_000 {
+            let t = Timeline::new();
+            let slot = ReplySlot::default();
+            assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+            slot.defer();
+            let answered = TTL * 2;
+            let at = t.start + answered;
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    start.wait();
+                    slot.store_at(b"reply", at);
+                    drop(slot);
+                });
+                threads.spawn(|| {
+                    start.wait();
+                    assert!(t.cleanup(answered), "round {round}: removed");
+                });
+                start.wait();
+                let admission = t.retransmit(answered);
+                assert!(admission != Admission::New, "round {round}: admitted again");
+            });
+            assert!(replays(&t.retransmit(answered), b"reply"), "round {round}");
         }
     }
 
