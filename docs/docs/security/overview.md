@@ -420,9 +420,10 @@ For compliance and forensic analysis, enable JSON audit logging:
 - `rate_limit_exceeded` - Requests dropped by a request rate limit (UDP), or RadSec connections closed because a request could not be admitted
 - `unauthorized_client` - Requests from unauthorized IPs, and management-API authorization denials
 - `connection_limit_exceeded` - UDP requests dropped by the in-flight cap, and RadSec connections refused by the per-peer-IP or global connection cap
+- `missing_message_authenticator` *(unreleased)* - Access-Requests dropped because they had no Message-Authenticator and needed one (they had EAP-Message, or the client sets `require_message_authenticator`)
 - `duplicate_request` - Replay attack attempts
 
-**Sampling of drop events.** `rate_limit_exceeded`, `connection_limit_exceeded` and `unauthorized_client` records for dropped requests and refused connections are sampled so that a flood cannot fill the audit sink: at most one record (and one `warn!` line) per event type per 10 s, each with `details` reporting how many similar events were suppressed since the previous record. Every event is still counted in Prometheus (see [Denial-of-Service Protection](#denial-of-service-protection)). The sampler is per event type, not per source: while one source keeps a sampler busy, another source's events of the same type are counted but not named in the audit trail. Records carry the source IP, the RADIUS Identifier and a reason label, never packet contents or secrets.
+**Sampling of drop events.** `rate_limit_exceeded`, `connection_limit_exceeded`, `unauthorized_client` and `missing_message_authenticator` *(unreleased)* records for dropped requests and refused connections are sampled so that a flood cannot fill the audit sink: at most one record (and one `warn!` line) per event type per 10 s, each with `details` reporting how many similar events were suppressed since the previous record. Every event is still counted in Prometheus (see [Denial-of-Service Protection](#denial-of-service-protection)). The sampler is per event type, not per source: while one source keeps a sampler busy, another source's events of the same type are counted but not named in the audit trail. Records carry the source IP, the RADIUS Identifier and a reason label, never packet contents or secrets.
 
 **Audit Entry Format:**
 
@@ -488,7 +489,7 @@ Monitor for security events:
    - Request rate
 
 4. **Limits being hit** (Prometheus, no IP labels):
-   - `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`)
+   - `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`, `missing_message_authenticator` *(unreleased)*)
    - `radius_radsec_connections_refused_total{reason}` (`connection_limit`, `global_connection_limit`)
    - `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`)
    - `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`, `fips_params`, `no_client_cert`)
@@ -655,7 +656,8 @@ See [Management API Authentication](mgmt-api-auth.md) for the policy schema, con
 - ✅ **EAP-TEAP authorizes the inner identity** *(v0.14.0)*: attribute lookup, policy, audit and the Access-Accept User-Name use the identity that authenticated inside the tunnel, never an unauthenticated outer name. With a named outer identity the inner identity must equal it; an anonymous-form name (`@realm`, `anonymous@realm`) is never itself authenticated or authorized, even if a user record carries it, so a policy rule keyed on `@realm` does not match TEAP users. A refused inner identity fails like a wrong password (one SHA-384 comparison, same Result TLV), and reject lines never name the inner identity or certificate values.
 - ✅ **EAP-TEAP Phase 1 certificate bound to the inner identity** *(v0.14.0)*: with `require_client_cert` (from `eap.teap_tls`, or `eap.tls` when `teap_tls` is absent), or whenever the peer presents a certificate, the certificate must name the inner identity under the EAP-TLS SubjectAltName/CN rules. The check runs before the Crypto-Binding Request and whatever the password result, and a failure ends with Result=Failure and no MSK. A machine certificate paired with a user password is therefore rejected; certificate-only TEAP is not supported.
 - ⚠️ **EAP-TEAP anonymous outer identity** *(v0.14.0)* is opt-in (`eap.teap_tls.allow_anonymous_identity`, default `false`, never inherited from `eap.tls`); the inner identity must be in the outer realm. With a required client certificate, use TLS 1.3: over TLS 1.2 the certificate is sent in clear and names exactly the identity the anonymous NAI hides, and such conversations are not rejected. As with EAP-TLS, the authorized identity crosses RADIUS hops in the Access-Accept (in clear on UDP). No Error TLV tells the peer why a TEAP attempt failed; that is deliberate, so the server is not a realm or certificate oracle.
-- ✅ **Message-Authenticator** is required on every EAP Access-Request (RFC 3579 §3.2, Blast-RADIUS / CVE-2024-3596 mitigation) and added to every Access-Accept, Access-Reject and Access-Challenge *(v0.14.0; before, only to those with EAP-Message)*. ⚠️ A NAS is not required to send it on a login without EAP.
+- ✅ **Message-Authenticator** is required on every EAP Access-Request (RFC 3579 §3.1, §3.2, Blast-RADIUS / CVE-2024-3596 mitigation) and added to every Access-Accept, Access-Reject and Access-Challenge *(v0.14.0; before, only to those with EAP-Message)*.
+- ⚠️ **Message-Authenticator on requests without EAP** *(unreleased)* is required only from UDP clients with `require_message_authenticator: true`; the default is not required. Without the key, a man in the middle can remove the attribute, and EAP-Message with it, and the server processes the altered request. A warning at startup and in `--validate` names the clients without it. Give each client its own secret: another enabled client with the same secret and without the key undoes the protection. See [require_message_authenticator](../configuration/clients.md#require_message_authenticator).
 - ✅ **Home server replies** *(v0.14.0)*: the proxy verifies the Message-Authenticator before it uses or relays a reply, and drops a reply from a UDP home server that has none (CVE-2024-3596). ⚠️ With `require_message_authenticator: false` on a home server, a man in the middle can forge its replies to logins without EAP; prefer RadSec for a home server that cannot send the attribute. See [Message-Authenticator of Home Server Replies](../proxy/README.md#message-authenticator-of-home-server-replies).
 - ❌ EAP-TTLS and PEAP are not planned; use EAP-TLS or EAP-TEAP.
 - ✅ **MS-MPPE-Send-Key / MS-MPPE-Recv-Key** (RFC 2548 §2.4) are attached to the EAP Access-Accept, salt-encrypted under the client secret, so the NAS receives the PMK for the 802.11i 4-way handshake (since v0.11.0). The proxy re-encrypts them (and Tunnel-Password) for the NAS and re-keys User-Password / Message-Authenticator for the home server.
@@ -792,6 +794,7 @@ Before deploying to production:
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set, `mgmt.trust_forwarded_identity` not set to `true`)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
 - [ ] Unique secrets per client
+- [ ] `require_message_authenticator: true` on every `udp-insecure` client that sends the attribute in all its Access-Requests, and no `Message-Authenticator` warning left unexplained in `usg-radius --validate`
 - [ ] Firewall rules restricting access
 - [ ] Network isolation or VPN
 - [ ] File permissions on config (chmod 600)

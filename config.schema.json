@@ -94,6 +94,11 @@
             "type": ["string", "null"],
             "description": "Expected NAS-Identifier for this client (RFC 2865). If specified, incoming requests must include a matching NAS-Identifier attribute for authentication",
             "examples": ["switch01.example.com", "vpn-gateway.example.com", "wireless-controller-01.example.com"]
+          },
+          "require_message_authenticator": {
+            "type": ["boolean", "null"],
+            "description": "Silently discard every Access-Request of this client that has no Message-Authenticator (Blast-RADIUS, CVE-2024-3596). Omitted means not required, except for requests with EAP-Message, which always need it. Only with transport 'udp-insecure'; refused with 'radsec'. Set true only when the client sends the attribute in every Access-Request: its other logins get no answer",
+            "default": null
           }
         },
         "patternProperties": { "^_": {} },

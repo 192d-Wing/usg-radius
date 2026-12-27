@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-39 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-41 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -548,8 +548,8 @@ host_check "usg-home-policy denied one login because Called-Station-Id was repea
     denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id repeated)"
 host_check "usg-home-policy's undecided lines carry no Called-Station-Id value" \
     undecided_hides_values "$policy_log"
-host_check "usg-home-policy-pap authenticated three logins and its policy denied one (scenarios 36f and 39)" \
-    authenticated_and_denied "$policy_pap_log" 3 1
+host_check "usg-home-policy-pap authenticated four logins and its policy denied one (scenarios 36f, 39 and 41)" \
+    authenticated_and_denied "$policy_pap_log" 4 1
 host_check "usg-home-policy-pap denied it because Called-Station-Id was missing (scenario 36f)" \
     denied_undecided_once "$policy_pap_log" "$RULE_BLOCKED (Called-Station-Id missing)"
 host_check "usg-home-policy-default authenticated one login and its policy denied it (scenario 36g)" \
@@ -558,6 +558,24 @@ host_check "usg-home-policy-default denied it by the default profile (scenario 3
     denied_by_default_profile "$policy_default_log"
 host_check "the PAP policy servers' logs hold no user password" \
     lacks_secret POLICY_USER_PASSWORD "$policy_pap_log$policy_default_log"
+
+# A client that must send a Message-Authenticator (scenario 41): why the server
+# did not answer, and which clients its start named as not required to send it.
+echo "== checking the required Message-Authenticator (scenario 41)"
+discarded_unsigned_once() { # <log> <Identifier>: one line has both the reason and the Identifier
+    local log=$1 identifier=$2 lines
+    lines=$(grep -F 'missing_message_authenticator' <<<"$log") || return 1
+    [[ $(grep -cF "request_id=Some($identifier)" <<<"$lines") -eq 1 ]]
+}
+warned_about_only() { # <log> <client> <other client>: the startup warning names the first, not the second
+    local log=$1 client=$2 other=$3 lines
+    lines=$(grep -F 'Clients not required to send a Message-Authenticator' <<<"$log") || return 1
+    grep -qF "$client" <<<"$lines" && ! grep -qF "$other" <<<"$lines"
+}
+host_check "usg-home-policy-pap discarded Identifier 82 because it had no Message-Authenticator" \
+    discarded_unsigned_once "$policy_pap_log" 82
+host_check "usg-home-policy-pap's startup warning names usg-proxy and not the client that must send it" \
+    warned_about_only "$policy_pap_log" 'usg-proxy' 'nas (radclient)'
 }
 
 # Scenario 18: radius-server's PostgreSQL TLS bridge (pg_tls_probe in the

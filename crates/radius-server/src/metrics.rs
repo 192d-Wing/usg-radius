@@ -222,6 +222,10 @@ impl MetricsState {
                     &[("reason", "unauthorized_client")],
                     load(&crate::server::UNAUTHORIZED_CLIENT_DROPS),
                 ),
+                (
+                    &[("reason", "missing_message_authenticator")],
+                    load(&crate::server::MISSING_MESSAGE_AUTHENTICATOR_DROPS),
+                ),
             ],
             "Requests silently discarded before processing, by reason",
         );
@@ -439,6 +443,7 @@ mod tests {
             "tracker_full",
             "inflight",
             "unauthorized_client",
+            "missing_message_authenticator",
         ] {
             assert!(
                 c.contains(&format!(

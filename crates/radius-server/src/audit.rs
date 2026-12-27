@@ -34,6 +34,8 @@ pub enum AuditEventType {
     /// Concurrency limit exceeded (UDP requests in flight, or RadSec
     /// connections, per source IP)
     ConnectionLimitExceeded,
+    /// Access-Request without a Message-Authenticator it needed
+    MissingMessageAuthenticator,
     /// Duplicate request detected
     DuplicateRequest,
     /// Server started
@@ -241,6 +243,7 @@ pub struct AuditLogger {
     rate_limited: EventSampler,
     unauthorized: EventSampler,
     connection_limited: EventSampler,
+    missing_message_authenticator: EventSampler,
 }
 
 impl AuditLogger {
@@ -259,17 +262,18 @@ impl AuditLogger {
             rate_limited: EventSampler::default(),
             unauthorized: EventSampler::default(),
             connection_limited: EventSampler::default(),
+            missing_message_authenticator: EventSampler::default(),
         })
     }
 
     /// Whether to emit (log and audit) one occurrence of `event_type`.
     ///
-    /// `rate_limit_exceeded`, `unauthorized_client` and
-    /// `connection_limit_exceeded` are sampled at one per type per
-    /// [`AUDIT_SAMPLE_WINDOW`], with the number suppressed in between; every
-    /// other type is always emitted. Sampling runs even with no sink, because
-    /// it also gates the matching `warn!` line. Exact totals are kept by the
-    /// Prometheus counters.
+    /// `rate_limit_exceeded`, `unauthorized_client`,
+    /// `connection_limit_exceeded` and `missing_message_authenticator` are
+    /// sampled at one per type per [`AUDIT_SAMPLE_WINDOW`], with the number
+    /// suppressed in between; every other type is always emitted. Sampling
+    /// runs even with no sink, because it also gates the matching `warn!`
+    /// line. Exact totals are kept by the Prometheus counters.
     pub fn sample(&self, event_type: &AuditEventType) -> Sample {
         self.sample_at(event_type, Instant::now())
     }
@@ -279,6 +283,7 @@ impl AuditLogger {
             AuditEventType::RateLimitExceeded => &self.rate_limited,
             AuditEventType::UnauthorizedClient => &self.unauthorized,
             AuditEventType::ConnectionLimitExceeded => &self.connection_limited,
+            AuditEventType::MissingMessageAuthenticator => &self.missing_message_authenticator,
             _ => return Sample::Emit { suppressed: 0 },
         };
         sampler.sample_at(now)
@@ -423,6 +428,7 @@ mod tests {
             AuditEventType::RateLimitExceeded,
             AuditEventType::UnauthorizedClient,
             AuditEventType::ConnectionLimitExceeded,
+            AuditEventType::MissingMessageAuthenticator,
         ] {
             assert_eq!(logger.sample_at(&ev, t0), Sample::Emit { suppressed: 0 });
             assert_eq!(logger.sample_at(&ev, t0), Sample::Suppress);

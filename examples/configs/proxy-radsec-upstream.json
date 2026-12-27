@@ -22,7 +22,8 @@
       "address": "10.20.0.0/16",
       "secret": "${RADIUS_NAS_SECRET}",
       "name": "Access switches",
-      "enabled": true
+      "enabled": true,
+      "require_message_authenticator": true
     }
   ],
 

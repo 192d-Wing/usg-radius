@@ -690,6 +690,69 @@ fn start_warns_about_a_policy_that_is_not_applied() {
     assert!(all_output(&out).contains(NOT_APPLIED));
 }
 
+/// `--validate` and a start both name, once, the UDP clients that need not
+/// send a Message-Authenticator, and a `true` that an earlier client makes
+/// ineffective; they say nothing when every client must send it.
+#[test]
+fn clients_without_required_message_authenticator_are_named_once() {
+    const WARNING: &str = "Clients not required to send a Message-Authenticator: ";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let secret = runtime_secret("message-authenticator");
+    // The start ends at the taken port.
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (switch, warned) in [(serde_json::Value::Null, true), (true.into(), false)] {
+        let config = serde_json::json!({
+            "secret": secret, "transport": "udp-insecure",
+            "listen_address": "127.0.0.1", "listen_port": taken.local_addr().unwrap().port(),
+            "accounting_port": "disabled",
+            "clients": [
+                {"address": "192.0.2.1", "name": "Gateway", "secret": secret,
+                 "require_message_authenticator": true},
+                {"address": "192.0.2.2", "name": "Switch", "secret": secret,
+                 "require_message_authenticator": switch},
+                {"address": "192.0.2.2/32", "name": "Shadowed", "secret": secret,
+                 "require_message_authenticator": true},
+            ],
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        for validate in [true, false] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_usg-radius"));
+            command
+                .arg(&path)
+                .env("RUST_LOG", "info")
+                .env("HEALTH_PORT", "0")
+                .env("METRICS_PORT", "0")
+                .env("MGMT_PORT", "0")
+                .env_remove("POLICY_FILE");
+            if validate {
+                command.arg("--validate");
+            }
+            let out = command.output().expect("run usg-radius");
+            let case = format!("validate {validate}, warned {warned}");
+            assert_eq!(out.status.code(), Some(i32::from(!validate)), "{case}");
+            let all = all_output(&out);
+            assert_eq!(all.matches(WARNING).count(), usize::from(warned), "{case}");
+            assert_eq!(
+                all.contains(&format!("{WARNING}Switch (192.0.2.2). ")),
+                warned,
+                "{case}"
+            );
+            assert_eq!(
+                all.matches("true on client Shadowed (192.0.2.2/32) has no effect")
+                    .count(),
+                usize::from(warned),
+                "{case}"
+            );
+            assert!(!all.contains(&secret), "{case}: output holds a secret");
+            if validate {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(stderr.contains(WARNING), warned, "{case}: stderr");
+            }
+        }
+    }
+}
+
 /// A policy file that cannot be read here may exist on the server, so
 /// `--validate` says that it was not checked and does not fail.
 #[test]

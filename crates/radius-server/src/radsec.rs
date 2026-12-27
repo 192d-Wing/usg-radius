@@ -2621,6 +2621,7 @@ mod tests {
                 name: Some("nas".to_string()),
                 enabled: true,
                 nas_identifier: Some("expected-nas".to_string()),
+                require_message_authenticator: None,
             }];
         });
         let capture = LogCapture::start();

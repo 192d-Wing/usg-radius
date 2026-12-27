@@ -725,7 +725,7 @@
           "refId": "A"
         }
       ],
-      "title": "Dropped Requests (rate and connection limits)",
+      "title": "Dropped Requests (by reason)",
       "type": "timeseries"
     },
     {

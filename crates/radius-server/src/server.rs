@@ -841,6 +841,11 @@ impl ServerConfig {
 /// client (RFC 2865 §3).
 pub static UNAUTHORIZED_CLIENT_DROPS: AtomicU64 = AtomicU64::new(0);
 
+/// Access-Requests silently discarded because they had no
+/// Message-Authenticator and needed one: they carried EAP-Message, or the
+/// client sets `require_message_authenticator`.
+pub static MISSING_MESSAGE_AUTHENTICATOR_DROPS: AtomicU64 = AtomicU64::new(0);
+
 /// Accounting-Requests left unanswered because their record could not be
 /// stored (RFC 2866 §2), exported as
 /// `radius_accounting_records_not_stored_total`.
@@ -875,7 +880,7 @@ struct SessionIdentity {
     username: String,
 }
 
-/// Why a request or connection was dropped before reaching the pipeline.
+/// Why a request or connection was dropped before it was processed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropReason {
     /// UDP source is not a configured client.
@@ -884,6 +889,8 @@ pub(crate) enum DropReason {
     Rate(RateLimitDecision),
     /// UDP source already has `max_concurrent_connections` requests in flight.
     InFlight,
+    /// Access-Request without a Message-Authenticator it needed.
+    MissingMessageAuthenticator,
     /// RadSec peer IP already holds `max_concurrent_connections` connections.
     #[cfg(feature = "tls")]
     RadSecConnectionLimit,
@@ -941,6 +948,13 @@ pub(crate) async fn record_drop(
             AuditEventType::ConnectionLimitExceeded,
             "inflight",
             "Concurrent request limit exceeded",
+        ),
+        DropReason::MissingMessageAuthenticator => (
+            &MISSING_MESSAGE_AUTHENTICATOR_DROPS,
+            AuditEventType::MissingMessageAuthenticator,
+            "missing_message_authenticator",
+            "Discarded Access-Request without a Message-Authenticator (required with \
+             EAP-Message, or by the client's require_message_authenticator)",
         ),
         #[cfg(feature = "tls")]
         DropReason::RadSecConnectionLimit => (
@@ -1663,7 +1677,10 @@ impl RadiusServer {
         let mut status_server_reply = None;
         match request.code {
             Code::AccessRequest => {
-                Self::verify_access_request_message_authenticator(&request, source_ip, secret)?
+                Self::verify_access_request_message_authenticator(
+                    &request, source_ip, secret, role, config,
+                )
+                .await?
             }
             Code::StatusServer => {
                 match Self::handle_status_server(&request, source_ip, secret, role)? {
@@ -1819,16 +1836,20 @@ impl RadiusServer {
         Ok(Some(response_data))
     }
 
-    /// RFC 3579 §3.2 / RFC 5080 / "Blast-RADIUS" (CVE-2024-3596): verify an
-    /// Access-Request's Message-Authenticator whenever present, and refuse an
-    /// EAP-bearing request without one (otherwise an attacker could strip
-    /// the attribute to defeat the integrity check). Runs first in
+    /// RFC 3579 §3.1, §3.2 / RFC 5080 / "Blast-RADIUS" (CVE-2024-3596): verify an
+    /// Access-Request's Message-Authenticator whenever present, and discard a
+    /// request without one if it carries EAP-Message or if its UDP client
+    /// sets `require_message_authenticator` (RFC 5080 §2.2.2); otherwise an
+    /// attacker could strip the attribute to defeat the integrity check. The
+    /// client is the entry that gave `secret`. Runs first in
     /// `process_request`: a packet failing it must not affect the duplicate
     /// cache (RFC 5080 §2.2.2) nor be forwarded, re-signed, to a home server.
-    fn verify_access_request_message_authenticator(
+    async fn verify_access_request_message_authenticator(
         request: &Packet,
         source_ip: std::net::IpAddr,
         secret: &[u8],
+        role: PortRole,
+        config: &ServerConfig,
     ) -> Result<(), ServerError> {
         match check_message_authenticator(request, &request.authenticator, secret)? {
             MessageAuthenticatorCheck::Valid => {
@@ -1849,17 +1870,26 @@ impl RadiusServer {
                 ));
             }
             MessageAuthenticatorCheck::Absent => {
-                if request
+                let eap = request
                     .find_attribute(AttributeType::EapMessage as u8)
-                    .is_some()
-                {
-                    warn!(
-                        client_ip = %source_ip,
-                        request_id = request.identifier,
-                        "Rejected EAP Access-Request without required Message-Authenticator (RFC 3579 / Blast-RADIUS)"
-                    );
+                    .is_some();
+                // `PortRole::Any` is RadSec, where the setting does not apply.
+                let required = role != PortRole::Any
+                    && config
+                        .config
+                        .as_ref()
+                        .and_then(|c| c.find_client(source_ip))
+                        .is_some_and(|c| c.require_message_authenticator == Some(true));
+                if eap || required {
+                    record_drop(
+                        config,
+                        DropReason::MissingMessageAuthenticator,
+                        source_ip,
+                        Some(request.identifier),
+                    )
+                    .await;
                     return Err(ServerError::Validation(
-                        "EAP Access-Request missing required Message-Authenticator".to_string(),
+                        "Access-Request missing required Message-Authenticator".to_string(),
                     ));
                 }
             }
@@ -2799,6 +2829,7 @@ mod tests {
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             proxy: Some(ProxyConfig {
                 enabled: true,
@@ -3999,6 +4030,531 @@ mod tests {
         }
     }
 
+    // --- Per-client require_message_authenticator (CVE-2024-3596) ---
+
+    mod required_message_authenticator {
+        use super::*;
+        use crate::config::Client;
+        use crate::log_escape::test_support::{LogCapture, lines_with};
+        use radius_proto::auth::encrypt_user_password;
+        use radius_proto::chap::compute_chap_response;
+
+        const SETTINGS: [Option<bool>; 3] = [None, Some(false), Some(true)];
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Login {
+            Pap,
+            Chap,
+            Eap,
+        }
+
+        /// One user and the secret of every client in a test, all random. No
+        /// `Debug`, so that no assertion can print them.
+        struct Nas {
+            secret: String,
+            user: String,
+            password: String,
+        }
+
+        impl Nas {
+            fn new() -> Self {
+                Nas {
+                    secret: random_secret_hex(),
+                    user: format!("{}@home.test", random_secret_hex()),
+                    password: random_secret_hex(),
+                }
+            }
+
+            fn client(&self, address: &str, required: Option<bool>) -> Client {
+                Client {
+                    address: address.to_string(),
+                    secret: self.secret.as_str().into(),
+                    name: Some("test-nas".to_string()),
+                    enabled: true,
+                    nas_identifier: None,
+                    require_message_authenticator: required,
+                }
+            }
+
+            fn server(&self, clients: Vec<Client>) -> Arc<ServerConfig> {
+                self.server_with(clients, |_| {})
+            }
+
+            fn server_with(
+                &self,
+                clients: Vec<Client>,
+                tweak: impl FnOnce(&mut Config),
+            ) -> Arc<ServerConfig> {
+                let mut handler = SimpleAuthHandler::new();
+                handler.add_user(self.user.as_str(), self.password.as_str());
+                let mut config = Config {
+                    clients,
+                    ..Config::default()
+                };
+                tweak(&mut config);
+                Arc::new(
+                    ServerConfig::from_config(config, Arc::new(handler))
+                        .unwrap()
+                        .with_accounting_handler(Arc::new(SimpleAccountingHandler::new())),
+                )
+            }
+
+            /// A login with the right password and no Message-Authenticator.
+            fn unsigned(&self, login: Login, id: u8) -> Packet {
+                let request_auth = generate_request_authenticator();
+                let mut p = Packet::new(Code::AccessRequest, id, request_auth);
+                p.add_attribute(
+                    Attribute::string(AttributeType::UserName as u8, self.user.as_str()).unwrap(),
+                );
+                p.add_attribute(
+                    Attribute::string(AttributeType::NasIdentifier as u8, "nas").unwrap(),
+                );
+                match login {
+                    Login::Pap => {
+                        let value = encrypt_user_password(
+                            &self.password,
+                            self.secret.as_bytes(),
+                            &request_auth,
+                        )
+                        .unwrap();
+                        p.add_attribute(
+                            Attribute::new(AttributeType::UserPassword as u8, value).unwrap(),
+                        );
+                    }
+                    Login::Chap => {
+                        // Without CHAP-Challenge the Request Authenticator is
+                        // the challenge.
+                        let mut value = vec![id];
+                        value.extend(compute_chap_response(id, &self.password, &request_auth));
+                        p.add_attribute(
+                            Attribute::new(AttributeType::ChapPassword as u8, value).unwrap(),
+                        );
+                    }
+                    Login::Eap => {
+                        p.add_attribute(eap_identity_attr());
+                    }
+                }
+                p
+            }
+
+            /// `request` with a Message-Authenticator under `secret`.
+            fn signed(&self, request: &Packet, secret: &str) -> Vec<u8> {
+                let mut p = request.clone();
+                p.add_attribute(
+                    Attribute::new(AttributeType::MessageAuthenticator as u8, vec![0u8; 16])
+                        .unwrap(),
+                );
+                let mac = calculate_message_authenticator(&p.encode().unwrap(), secret.as_bytes());
+                p.attributes.last_mut().unwrap().value = mac.to_vec();
+                p.encode().unwrap()
+            }
+
+            async fn send_from(
+                &self,
+                cfg: &Arc<ServerConfig>,
+                source: &str,
+                role: PortRole,
+                data: &[u8],
+            ) -> Outcome {
+                let source = SocketAddr::new(source.parse().unwrap(), 1812);
+                let out =
+                    RadiusServer::process_request(data, source, self.secret.as_bytes(), role, cfg)
+                        .await;
+                Outcome::of(out)
+            }
+
+            async fn send(&self, cfg: &Arc<ServerConfig>, data: &[u8]) -> Outcome {
+                self.send_from(cfg, "10.0.0.1", PortRole::Auth, data).await
+            }
+        }
+
+        /// A pipeline result without any peer data, safe to print.
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Reply(Code),
+            /// Discarded for having no Message-Authenticator.
+            Missing,
+            /// Discarded for an invalid Message-Authenticator.
+            Invalid,
+            Other,
+        }
+
+        impl Outcome {
+            fn of(out: Result<Option<Vec<u8>>, ServerError>) -> Self {
+                match out {
+                    Ok(Some(reply)) => Outcome::Reply(Packet::decode(&reply).unwrap().code),
+                    Err(ServerError::Validation(m))
+                        if m == "Access-Request missing required Message-Authenticator" =>
+                    {
+                        Outcome::Missing
+                    }
+                    Err(ServerError::Validation(m)) if m == "Invalid Message-Authenticator" => {
+                        Outcome::Invalid
+                    }
+                    _ => Outcome::Other,
+                }
+            }
+        }
+
+        const ACCEPT: Outcome = Outcome::Reply(Code::AccessAccept);
+
+        #[tokio::test]
+        async fn unset_or_false_accepts_a_request_without_message_authenticator() {
+            let nas = Nas::new();
+            for required in [None, Some(false)] {
+                let cfg = nas.server(vec![nas.client("10.0.0.1", required)]);
+                for (id, login) in [(1, Login::Pap), (2, Login::Chap)] {
+                    let request = nas.unsigned(login, id).encode().unwrap();
+                    let out = nas.send(&cfg, &request).await;
+                    assert_eq!(out, ACCEPT, "{required:?} {login:?}");
+                }
+            }
+        }
+
+        /// Discarded in the pipeline, counted, and nothing on the wire.
+        #[tokio::test]
+        async fn required_message_authenticator_discards_a_request_without_it() {
+            let nas = Nas::new();
+            let cfg = nas.server(vec![nas.client("127.0.0.1", Some(true))]);
+            let (server, peer) = udp_pair().await;
+            let handle = |data: Vec<u8>| {
+                RadiusServer::handle_request(
+                    data,
+                    peer.local_addr().unwrap(),
+                    PortRole::Auth,
+                    Arc::clone(&cfg),
+                    Arc::clone(&server),
+                )
+            };
+            for (id, login) in [(1, Login::Pap), (2, Login::Chap), (3, Login::Eap)] {
+                let request = nas.unsigned(login, id);
+                let before = load(&MISSING_MESSAGE_AUTHENTICATOR_DROPS);
+                let out = handle(request.encode().unwrap()).await.map(|()| None);
+                assert_eq!(Outcome::of(out), Outcome::Missing, "{login:?}");
+                assert!(load(&MISSING_MESSAGE_AUTHENTICATOR_DROPS) > before);
+                assert!(
+                    recv_reply(&peer, Duration::from_millis(300))
+                        .await
+                        .is_none(),
+                    "{login:?}: a reply was sent"
+                );
+            }
+            // Control: the same path answers a signed request.
+            let signed = nas.signed(&nas.unsigned(Login::Pap, 4), &nas.secret);
+            assert!(handle(signed).await.is_ok());
+            let (reply, _) = recv_reply(&peer, Duration::from_secs(5))
+                .await
+                .expect("a signed request is answered");
+            assert!(Packet::decode(&reply).unwrap().code == Code::AccessAccept);
+        }
+
+        #[tokio::test]
+        async fn message_authenticator_is_verified_whatever_the_setting() {
+            let nas = Nas::new();
+            let wrong_secret = random_secret_hex();
+            for required in SETTINGS {
+                let cfg = nas.server(vec![nas.client("10.0.0.1", required)]);
+                for (id, login) in [(1, Login::Pap), (3, Login::Chap), (5, Login::Eap)] {
+                    let case = format!("{required:?} {login:?}");
+                    let invalid = nas.signed(&nas.unsigned(login, id), &wrong_secret);
+                    assert_eq!(nas.send(&cfg, &invalid).await, Outcome::Invalid, "{case}");
+                    let valid = nas.signed(&nas.unsigned(login, id + 1), &nas.secret);
+                    // No EAP method is configured, so EAP is refused, but only
+                    // after the check.
+                    let expected = match login {
+                        Login::Pap | Login::Chap => ACCEPT,
+                        Login::Eap => Outcome::Reply(Code::AccessReject),
+                    };
+                    assert_eq!(nas.send(&cfg, &valid).await, expected, "{case}");
+                }
+            }
+        }
+
+        /// No value of the setting, not even an explicit `false`, relaxes the
+        /// rules that hold without it: EAP-Message needs the attribute (RFC
+        /// 3579 §3.1) and a bad value is discarded, also one that is not 16
+        /// octets long. None of these discards reaches the duplicate cache.
+        #[tokio::test]
+        async fn no_setting_relaxes_the_eap_rule_or_admits_a_bad_attribute() {
+            let nas = Nas::new();
+            let wrong_secret = random_secret_hex();
+            for required in SETTINGS {
+                let cfg = nas.server(vec![nas.client("10.0.0.1", required)]);
+                let eap = nas.unsigned(Login::Eap, 1).encode().unwrap();
+                let out = nas.send(&cfg, &eap).await;
+                assert_eq!(out, Outcome::Missing, "{required:?}");
+                for (id, login) in [(2, Login::Pap), (3, Login::Chap), (4, Login::Eap)] {
+                    let invalid = nas.signed(&nas.unsigned(login, id), &wrong_secret);
+                    let out = nas.send(&cfg, &invalid).await;
+                    assert_eq!(out, Outcome::Invalid, "{required:?} {login:?}");
+                }
+                for (id, len) in [(5, 0), (6, 15), (7, 17)] {
+                    let mut request = nas.unsigned(Login::Pap, id);
+                    request.add_attribute(
+                        Attribute::new(AttributeType::MessageAuthenticator as u8, vec![0; len])
+                            .unwrap(),
+                    );
+                    let out = nas.send(&cfg, &request.encode().unwrap()).await;
+                    assert_eq!(out, Outcome::Invalid, "{required:?} {len} octets");
+                }
+                assert!(cfg.request_cache.is_empty(), "{required:?}");
+            }
+        }
+
+        /// The setting comes from the entry that also gives the secret: the
+        /// first enabled match.
+        #[tokio::test]
+        async fn required_message_authenticator_follows_the_matching_client() {
+            let nas = Nas::new();
+            let on = |address| nas.client(address, Some(true));
+            let unset = |address| nas.client(address, None);
+            let off = |client: Client| Client {
+                enabled: false,
+                ..client
+            };
+            for (case, clients, source, discarded) in [
+                ("single address", vec![on("10.0.0.1")], "10.0.0.1", true),
+                ("CIDR", vec![on("10.0.0.0/8")], "10.9.8.7", true),
+                ("IPv6", vec![on("2001:db8::1")], "2001:db8::1", true),
+                ("IPv6 CIDR", vec![on("2001:db8::/32")], "2001:db8::9", true),
+                (
+                    "IPv4-mapped",
+                    vec![on("10.0.0.0/8")],
+                    "::ffff:10.0.0.1",
+                    true,
+                ),
+                (
+                    "narrow entry first",
+                    vec![on("10.0.0.1"), unset("10.0.0.0/8")],
+                    "10.0.0.1",
+                    true,
+                ),
+                (
+                    "another address of the wide entry",
+                    vec![on("10.0.0.1"), unset("10.0.0.0/8")],
+                    "10.0.0.2",
+                    false,
+                ),
+                (
+                    "wide entry first",
+                    vec![unset("10.0.0.0/8"), on("10.0.0.1")],
+                    "10.0.0.1",
+                    false,
+                ),
+                (
+                    "disabled entry that requires it",
+                    vec![off(on("10.0.0.1")), unset("10.0.0.0/8")],
+                    "10.0.0.1",
+                    false,
+                ),
+                (
+                    "disabled entry that does not",
+                    vec![off(unset("10.0.0.1")), on("10.0.0.0/8")],
+                    "10.0.0.1",
+                    true,
+                ),
+                ("no clients", vec![], "10.0.0.1", false),
+            ] {
+                let cfg = nas.server(clients);
+                let request = nas.unsigned(Login::Pap, 1).encode().unwrap();
+                let out = nas.send_from(&cfg, source, PortRole::Auth, &request).await;
+                let expected = if discarded { Outcome::Missing } else { ACCEPT };
+                assert_eq!(out, expected, "{case}");
+            }
+        }
+
+        /// RFC 5080 §2.2.2: a discarded request leaves no entry behind, so
+        /// the signed one with its Identifier and Request Authenticator is
+        /// not taken for a duplicate.
+        #[tokio::test]
+        async fn discard_without_message_authenticator_leaves_the_cache_untouched() {
+            let nas = Nas::new();
+            let cfg = nas.server(vec![nas.client("10.0.0.1", Some(true))]);
+            for (id, login) in [(1, Login::Pap), (2, Login::Chap)] {
+                let request = nas.unsigned(login, id);
+                let entries = cfg.request_cache.len();
+                let out = nas.send(&cfg, &request.encode().unwrap()).await;
+                assert_eq!(out, Outcome::Missing, "{login:?}");
+                assert_eq!(cfg.request_cache.len(), entries, "{login:?}");
+                let out = nas.send(&cfg, &nas.signed(&request, &nas.secret)).await;
+                assert_eq!(out, ACCEPT, "{login:?}");
+                assert_eq!(cfg.request_cache.len(), entries + 1, "control: {login:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn proxy_does_not_forward_a_request_without_a_required_message_authenticator() {
+            let nas = Nas::new();
+            for required in [Some(true), None] {
+                let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let home_addr = home.local_addr().unwrap();
+                let mut config = proxy_config(home_addr, 0, &nas.secret, &random_secret_hex());
+                config.clients[0].require_message_authenticator = required;
+                let server = proxy_server(config).await.unwrap();
+                let proxy_addr = server.local_addr().unwrap();
+                tokio::spawn(async move { server.run().await });
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                for (id, login) in [(1, Login::Pap), (2, Login::Chap)] {
+                    let case = format!("{required:?} {login:?}");
+                    let request = nas.unsigned(login, id);
+                    let unsigned = request.encode().unwrap();
+                    peer.send_to(&unsigned, proxy_addr).await.unwrap();
+                    if required == Some(true) {
+                        assert!(
+                            recv_reply(&home, Duration::from_millis(500))
+                                .await
+                                .is_none(),
+                            "{case}: forwarded without a Message-Authenticator"
+                        );
+                        // Control: the same request, signed.
+                        let signed = nas.signed(&request, &nas.secret);
+                        peer.send_to(&signed, proxy_addr).await.unwrap();
+                    }
+                    let Some((forwarded, _)) = recv_reply(&home, Duration::from_secs(5)).await
+                    else {
+                        panic!("{case}: not forwarded");
+                    };
+                    let forwarded = Packet::decode(&forwarded).unwrap();
+                    assert!(forwarded.authenticator == request.authenticator, "{case}");
+                }
+            }
+        }
+
+        /// The same rules in front of a home server, for every setting.
+        #[tokio::test]
+        async fn proxy_forwards_no_eap_without_the_attribute_and_no_bad_attribute() {
+            let nas = Nas::new();
+            let wrong_secret = random_secret_hex();
+            for required in SETTINGS {
+                let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let home_addr = home.local_addr().unwrap();
+                let mut config = proxy_config(home_addr, 0, &nas.secret, &random_secret_hex());
+                config.clients[0].require_message_authenticator = required;
+                let server = proxy_server(config).await.unwrap();
+                let proxy_addr = server.local_addr().unwrap();
+                tokio::spawn(async move { server.run().await });
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let eap = nas.unsigned(Login::Eap, 1);
+                peer.send_to(&eap.encode().unwrap(), proxy_addr)
+                    .await
+                    .unwrap();
+                for (id, login) in [(2, Login::Pap), (3, Login::Chap), (4, Login::Eap)] {
+                    let invalid = nas.signed(&nas.unsigned(login, id), &wrong_secret);
+                    peer.send_to(&invalid, proxy_addr).await.unwrap();
+                }
+                assert!(
+                    recv_reply(&home, Duration::from_millis(500))
+                        .await
+                        .is_none(),
+                    "{required:?}: a request that fails the check was forwarded"
+                );
+
+                // Control: the same EAP request, signed.
+                let signed = nas.signed(&eap, &nas.secret);
+                peer.send_to(&signed, proxy_addr).await.unwrap();
+                let Some((forwarded, _)) = recv_reply(&home, Duration::from_secs(5)).await else {
+                    panic!("{required:?}: the signed request was not forwarded");
+                };
+                let forwarded = Packet::decode(&forwarded).unwrap();
+                assert!(forwarded.authenticator == eap.authenticator, "{required:?}");
+            }
+        }
+
+        /// The setting is for UDP Access-Requests: RFC 5997 always asks
+        /// Status-Server for the attribute, RFC 2866 §3 authenticates
+        /// accounting otherwise, and TLS protects every RadSec packet
+        /// (RFC 6614 §3.4).
+        #[tokio::test]
+        async fn status_server_accounting_and_radsec_ignore_the_client_setting() {
+            let nas = Nas::new();
+            let cfg = nas.server(vec![nas.client("10.0.0.1", Some(true))]);
+            let secret = nas.secret.as_bytes();
+
+            let (accounting, _) = accounting_start_bytes(1, secret);
+            let out = nas
+                .send_from(&cfg, "10.0.0.1", PortRole::Accounting, &accounting)
+                .await;
+            assert_eq!(out, Outcome::Reply(Code::AccountingResponse));
+
+            let (status, _) = signed_status_server_bytes(2, secret, vec![]);
+            assert_eq!(nas.send(&cfg, &status).await, ACCEPT);
+
+            let any = PortRole::Any;
+            let pap = nas.unsigned(Login::Pap, 3).encode().unwrap();
+            assert_eq!(nas.send_from(&cfg, "10.0.0.1", any, &pap).await, ACCEPT);
+            // EAP needs the attribute on every transport.
+            let eap = nas.unsigned(Login::Eap, 4).encode().unwrap();
+            let out = nas.send_from(&cfg, "10.0.0.1", any, &eap).await;
+            assert_eq!(out, Outcome::Missing);
+        }
+
+        #[tokio::test]
+        async fn missing_message_authenticator_discards_are_sampled_and_hide_peer_data() {
+            const REASON: &str = "missing_message_authenticator";
+            let nas = Nas::new();
+            let audit = tempfile::NamedTempFile::new().unwrap();
+            let path = audit.path().to_str().unwrap().to_string();
+            let capture = LogCapture::start();
+            let cfg = nas.server_with(vec![nas.client("10.0.0.1", Some(true))], |c| {
+                c.audit_log_path = Some(path.clone());
+            });
+            let requests = 300;
+            let before = load(&MISSING_MESSAGE_AUTHENTICATOR_DROPS);
+            for n in 0..requests {
+                let login = [Login::Pap, Login::Chap, Login::Eap][n % 3];
+                let request = nas.unsigned(login, 7).encode().unwrap();
+                let source: SocketAddr = NAS.parse().unwrap();
+                let secret = nas.secret.as_bytes();
+                let Err(e) = process_as(&request, secret, PortRole::Auth, &cfg).await else {
+                    panic!("{login:?} was not discarded");
+                };
+                // As `run` does with it.
+                log_request_error(source, &e);
+            }
+            assert!(load(&MISSING_MESSAGE_AUTHENTICATOR_DROPS) - before >= requests as u64);
+
+            // One of each per 10 s window; two if the run crosses a boundary.
+            let audit = std::fs::read_to_string(&path).unwrap();
+            let records: Vec<serde_json::Value> = audit
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!((1..=2).contains(&records.len()), "{}", records.len());
+            assert!(records[0]["event_type"] == REASON);
+            assert!(records[0]["client_ip"] == "10.0.0.1");
+            assert!(records[0]["request_id"] == 7);
+            let details = records[0]["details"].as_str().unwrap();
+            assert!(details.starts_with("reason=missing_message_authenticator; 0 similar"));
+
+            let log = capture.text();
+            let lines = lines_with(&log, REASON);
+            assert!((1..=2).contains(&lines.len()), "{}", lines.len());
+            assert!(lines[0].contains("Discarded Access-Request without a Message-Authenticator"));
+            assert!(lines[0].contains("client_ip=10.0.0.1"));
+            assert!(lines[0].contains("request_id=Some(7)"));
+            // Control: the debug line of every discard was captured.
+            assert_eq!(
+                lines_with(&log, "Error handling request from").len(),
+                requests
+            );
+            for (what, value) in [
+                ("secret", &nas.secret),
+                ("User-Name", &nas.user),
+                ("password", &nas.password),
+            ] {
+                let bytes = format!("{:?}", value.as_bytes());
+                for (sink, text) in [("log", &log), ("audit", &audit)] {
+                    assert!(
+                        !text.contains(value.as_str()) && !text.contains(&bytes),
+                        "the {sink} holds the {what}"
+                    );
+                }
+            }
+        }
+    }
+
     // --- Status-Server (RFC 5997) and per-port admission (RFC 2866 §2) ---
 
     use crate::accounting::SimpleAccountingHandler;
@@ -4358,6 +4914,7 @@ mod tests {
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             strict_rfc_compliance: false,
             ..Config::default()
@@ -4837,6 +5394,7 @@ mod tests {
                 name: Some("test-nas".to_string()),
                 enabled: true,
                 nas_identifier: None,
+                require_message_authenticator: None,
             }],
             strict_rfc_compliance: false,
             ..Config::default()
@@ -6617,6 +7175,7 @@ mod tests {
                 name: Some("nas".to_string()),
                 enabled: true,
                 nas_identifier: Some(EXPECTED_NAS.to_string()),
+                require_message_authenticator: None,
             };
             let cfg = config_with(SimpleAuthHandler::new(), vec![client]);
             let capture = LogCapture::start();
