@@ -1125,6 +1125,21 @@ impl RadiusServer {
         })
     }
 
+    /// In a pool with RadSec and UDP servers a login can go to a UDP server: by
+    /// the pool's strategy, when the RadSec one is down or full, or after a
+    /// timeout. Somebody who blocks the TLS connection can cause it (RFC 6614 §6
+    /// calls this a bidding-down attack). No retry setting prevents it. Allowed,
+    /// but the operator should know.
+    fn warn_about_mixed_pools(pools: &[Arc<HomeServerPool>]) {
+        for pool in pools.iter().filter(|pool| pool.mixes_transports()) {
+            warn!(
+                pool = %pool.name,
+                "The pool has RadSec and UDP home servers: a login can go to a UDP server, where \
+                 only the shared secret protects it. Use one transport for each pool"
+            );
+        }
+    }
+
     /// Initialize proxy components from configuration
     async fn initialize_proxy(
         proxy_config: &ProxyConfig,
@@ -1205,6 +1220,9 @@ impl RadiusServer {
         // Create proxy cache
         let proxy_cache = Arc::new(ProxyCache::new(proxy_config.max_outstanding));
 
+        let all_pools: Vec<_> = pools.values().map(Arc::clone).collect();
+        Self::warn_about_mixed_pools(&all_pools);
+
         // Create the proxy handler. Home servers are reached through a socket of
         // its own on an ephemeral port (binding the listener's address again
         // would fail with EADDRINUSE), and home-server responses are read from
@@ -1225,7 +1243,8 @@ impl RadiusServer {
                         e
                     )))
                 })?
-                .with_nas_socket(Arc::clone(&socket)),
+                .with_nas_socket(Arc::clone(&socket))
+                .with_pools(all_pools.clone()),
         );
 
         // Create retry manager
@@ -1257,11 +1276,9 @@ impl RadiusServer {
             Duration::from_secs(attempt_timeout),
         );
 
-        // Collect all home servers and pools from all pools
+        // Collect all home servers from all pools
         let mut all_servers = Vec::new();
-        let mut all_pools = Vec::new();
         for pool in pools.values() {
-            all_pools.push(Arc::clone(pool));
             for server in &pool.servers {
                 // One UDP socket has 256 Identifiers per home server.
                 if server.transport() == HomeServerTransport::Udp && server.max_outstanding > 256 {
@@ -1963,7 +1980,8 @@ impl RadiusServer {
         // Check if proxy routing is enabled
         if let (Some(router), Some(proxy_handler)) = (&config.router, &config.proxy_handler) {
             // Route the request
-            let routing_decision = router.route_request(request);
+            let remembered = proxy_handler.conversation_server(request, source_ip);
+            let routing_decision = router.route_request_to(request, remembered.as_ref());
 
             match routing_decision {
                 RoutingDecision::Proxy {
@@ -3597,6 +3615,214 @@ mod tests {
         let (second, _) = ProxiedNas::receive(&p.nas).await;
         assert!(second == first, "not the same bytes");
         p.nothing_before_a_new_request(&p.nas, 3).await;
+    }
+
+    /// One warning for each pool with both transports. It names no retry setting:
+    /// none keeps a login away from the UDP server.
+    #[test]
+    fn a_pool_with_both_transports_is_a_warning() {
+        use crate::log_escape::test_support::{capture_logs, lines_with};
+        use crate::proxy::home_server::{HomeServerConfig, HomeServerTlsConfig};
+        use crate::proxy::pool::HomeServerPoolConfig;
+
+        let udp =
+            |port: u16| HomeServerConfig::udp(format!("127.0.0.1:{port}"), random_secret_hex());
+        let radsec = |port: u16| {
+            let tls = HomeServerTlsConfig {
+                ca_path: "/nonexistent/ca.pem".to_string(),
+                cert_path: "/nonexistent/proxy.pem".to_string(),
+                key_path: "/nonexistent/proxy.key".to_string(),
+                server_name: "home.test".to_string(),
+                revocation: None,
+            };
+            HomeServerConfig::radsec(format!("127.0.0.1:{port}"), tls)
+        };
+        let pools: Vec<_> = [
+            ("mixed", vec![radsec(1), udp(2), udp(3)]),
+            ("udp-only", vec![udp(1), udp(2)]),
+            ("tls-only", vec![radsec(1), radsec(2)]),
+        ]
+        .into_iter()
+        .filter(|(_, servers)| servers.iter().all(|s| s.validate().is_ok()))
+        .map(|(name, servers)| {
+            let config = HomeServerPoolConfig {
+                name: name.to_string(),
+                strategy: Default::default(),
+                servers,
+            };
+            Arc::new(HomeServerPool::new(config).unwrap())
+        })
+        .collect();
+        // A binary without `tls` refuses a RadSec server.
+        let mixed = usize::from(cfg!(feature = "tls"));
+        let ((), log) = capture_logs(|| RadiusServer::warn_about_mixed_pools(&pools));
+        assert_eq!(lines_with(&log, "WARN").len(), mixed);
+        assert_eq!(lines_with(&log, "pool=mixed").len(), mixed);
+        assert_eq!(
+            lines_with(&log, "Use one transport for each pool").len(),
+            mixed
+        );
+        assert!(!log.contains("failover_on_timeout"));
+    }
+
+    /// The first home server of the pool is silent: the login moves to the
+    /// second one, which challenges. The next request of the conversation goes
+    /// there at once, though the pool would choose the first server.
+    #[tokio::test]
+    async fn the_running_server_fails_over_and_stays_with_the_conversation() {
+        use crate::proxy::pool::LoadBalanceStrategy;
+
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap().to_string();
+        let p = ProxiedNas::new(|proxy| {
+            let pool = &mut proxy.pools[0];
+            pool.strategy = LoadBalanceStrategy::Failover;
+            let mut first = pool.servers[0].clone();
+            (first.address, first.secret) = (address, random_secret_hex().into());
+            pool.servers.insert(0, first);
+        })
+        .await;
+        let request = ProxiedNas::request(1);
+        p.nas
+            .send_to(&request.encode().unwrap(), p.proxy)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (bytes, _) = ProxiedNas::receive(&silent).await;
+            p.age(&Packet::decode(&bytes).unwrap(), Duration::from_secs(31));
+        }
+        let state = Attribute::new(AttributeType::State as u8, random_secret()).unwrap();
+        p.home_answers(&request, Code::AccessChallenge, vec![state.clone()])
+            .await;
+        let (challenge, _) = ProxiedNas::receive(&p.nas).await;
+        assert_eq!(challenge[0], Code::AccessChallenge.as_u8());
+
+        let mut next = ProxiedNas::request(2);
+        next.add_attribute(state);
+        p.nas
+            .send_to(&next.encode().unwrap(), p.proxy)
+            .await
+            .unwrap();
+        p.home_answers(&next, Code::AccessAccept, vec![]).await;
+        let (accept, _) = ProxiedNas::receive(&p.nas).await;
+        assert_eq!((accept[0], accept[1]), (Code::AccessAccept.as_u8(), 2));
+        let mut buf = [0u8; 4096];
+        assert!(silent.try_recv_from(&mut buf).is_err(), "a third request");
+    }
+
+    /// Every home server is silent: the login goes to the first one twice and
+    /// to the second one once, and the NAS gets one Access-Reject. A
+    /// retransmission is not forwarded while the login waits, before or after
+    /// the move, and gets the reject again. Late replies change nothing.
+    #[tokio::test]
+    async fn the_running_server_rejects_once_when_all_home_servers_are_silent() {
+        use crate::proxy::pool::LoadBalanceStrategy;
+
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = second.local_addr().unwrap().to_string();
+        let p = ProxiedNas::new(|proxy| {
+            let pool = &mut proxy.pools[0];
+            pool.strategy = LoadBalanceStrategy::Failover;
+            let mut other = pool.servers[0].clone();
+            (other.address, other.secret) = (address, random_secret_hex().into());
+            pool.servers.push(other);
+        })
+        .await;
+        let long = Duration::from_secs(31);
+        let holder = |forwarded: &Packet| {
+            let pending = p.config.proxy_handler.as_ref().unwrap().cache();
+            let state = &forwarded.attributes.last().unwrap().value[..];
+            let entry = pending.get(state.try_into().unwrap()).expect("pending");
+            Arc::clone(&entry.home_server)
+        };
+        let request = ProxiedNas::request(1);
+        let bytes = request.encode().unwrap();
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        let at_first = p.home_receives(&request).await;
+        let first_server = holder(&at_first.0);
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        p.age(&at_first.0, long);
+        p.home_receives(&request).await;
+        p.age(&at_first.0, long);
+        let (at_second, _) = ProxiedNas::receive(&second).await;
+        let at_second = Packet::decode(&at_second).unwrap();
+        let second_server = holder(&at_second);
+        assert!(!Arc::ptr_eq(&first_server, &second_server));
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        p.home_sends(&at_first, Code::AccessAccept, vec![]).await;
+        p.age(&at_second, long);
+
+        let (reject, _) = ProxiedNas::receive(&p.nas).await;
+        assert_eq!((reject[0], reject[1]), (Code::AccessReject.as_u8(), 1));
+        p.home_sends(&at_first, Code::AccessAccept, vec![]).await;
+        p.nothing_before_a_new_request(&p.nas, 2).await;
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        let (again, _) = ProxiedNas::receive(&p.nas).await;
+        assert!(again == reject, "not the same bytes");
+        p.nothing_before_a_new_request(&p.nas, 3).await;
+        let mut buf = [0u8; 4096];
+        assert!(second.try_recv_from(&mut buf).is_err(), "a second copy");
+
+        let counters = |server: &crate::proxy::HomeServer| {
+            let stats = server.stats();
+            (
+                stats.requests_sent(),
+                stats.outstanding(),
+                stats.timeouts(),
+                stats.responses_received(),
+            )
+        };
+        // The two control requests were answered by the first server.
+        assert_eq!(counters(&first_server), (4, 0, 2, 2));
+        assert_eq!(counters(&second_server), (1, 0, 1, 0));
+        for server in [first_server, second_server] {
+            assert_eq!(server.identifiers().available(), 256);
+        }
+    }
+
+    /// Round-robin would give each request of a login to another server. The
+    /// conversation stays, also when requests do not move on a timeout.
+    #[tokio::test]
+    async fn the_running_server_keeps_a_conversation_in_a_round_robin_pool() {
+        use crate::proxy::pool::LoadBalanceStrategy;
+
+        for failover_on_timeout in [true, false] {
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = other.local_addr().unwrap().to_string();
+            let p = ProxiedNas::new(|proxy| {
+                proxy.retry.failover_on_timeout = failover_on_timeout;
+                let pool = &mut proxy.pools[0];
+                pool.strategy = LoadBalanceStrategy::RoundRobin;
+                let mut second = pool.servers[0].clone();
+                (second.address, second.secret) = (address, random_secret_hex().into());
+                pool.servers.push(second);
+            })
+            .await;
+            let mut state = None;
+            for id in 1..=5 {
+                let mut request = ProxiedNas::request(id);
+                state.into_iter().for_each(|s| request.add_attribute(s));
+                p.nas
+                    .send_to(&request.encode().unwrap(), p.proxy)
+                    .await
+                    .unwrap();
+                let new = Attribute::new(AttributeType::State as u8, random_secret()).unwrap();
+                p.home_answers(&request, Code::AccessChallenge, vec![new.clone()])
+                    .await;
+                let (challenge, _) = ProxiedNas::receive(&p.nas).await;
+                assert_eq!(challenge[1], id);
+                state = Some(new);
+            }
+            let mut buf = [0u8; 4096];
+            assert!(other.try_recv_from(&mut buf).is_err());
+            // Control: a new login is the other server's turn.
+            let login = ProxiedNas::request(6);
+            p.nas
+                .send_to(&login.encode().unwrap(), p.proxy)
+                .await
+                .unwrap();
+            ProxiedNas::receive(&other).await;
+        }
     }
 
     /// The request cache lost a request that is pending in the proxy (evicted

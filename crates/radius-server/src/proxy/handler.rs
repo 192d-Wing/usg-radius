@@ -3,9 +3,11 @@
 use crate::cache::ReplySlot;
 use crate::eap_reply::{has_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key};
+use crate::proxy::conversations::Conversations;
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
 use crate::proxy::identifiers::IdentifierLease;
+use crate::proxy::pool::HomeServerPool;
 use crate::server::{
     MessageAuthenticatorCheck, add_message_authenticator, check_message_authenticator,
 };
@@ -15,7 +17,7 @@ use radius_proto::auth::{
 };
 use radius_proto::mppe::{MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY, generate_salts};
 use radius_proto::{Code, MppeKeys, Packet, TunnelPassword};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::UdpSocket;
@@ -38,6 +40,11 @@ pub struct ProxyHandler {
     /// embedded NASes) discards datagrams from any other source port. `None`
     /// (tests, embedding) falls back to `socket`.
     nas_socket: Option<Arc<UdpSocket>>,
+    /// Where the retry manager looks for another home server. Empty (tests,
+    /// embedding): a request stays with its home server.
+    pools: Vec<Arc<HomeServerPool>>,
+    /// The home server of each conversation in progress.
+    conversations: Conversations,
 }
 
 impl ProxyHandler {
@@ -54,6 +61,8 @@ impl ProxyHandler {
             cache,
             socket: Arc::new(socket),
             nas_socket: None,
+            pools: Vec::new(),
+            conversations: Conversations::default(),
         })
     }
 
@@ -62,6 +71,32 @@ impl ProxyHandler {
     pub fn with_nas_socket(mut self, socket: Arc<UdpSocket>) -> Self {
         self.nas_socket = Some(socket);
         self
+    }
+
+    /// The pools the router chooses from. A request that times out can move to
+    /// another server of its pool (`retry.failover_on_timeout`).
+    pub fn with_pools(mut self, pools: Vec<Arc<HomeServerPool>>) -> Self {
+        self.pools = pools;
+        self
+    }
+
+    /// The home server that sent `client` the State in `request`, if it is
+    /// remembered: the State goes back there (RFC 2865 §5.24). The State is the
+    /// client's word, but it can only select among what this client was sent.
+    pub(crate) fn conversation_server(
+        &self,
+        request: &Packet,
+        client: IpAddr,
+    ) -> Option<Arc<HomeServer>> {
+        let state = request.find_attribute(AttributeType::State as u8)?;
+        self.conversations.server_for(client, &state.value)
+    }
+
+    /// Another usable server of the pool `from` is in. Two pools can have the
+    /// same address, but every pool has its own `HomeServer`.
+    pub(crate) fn failover_target(&self, from: &Arc<HomeServer>) -> Option<Arc<HomeServer>> {
+        let pool = self.pools.iter().find(|pool| pool.contains(from))?;
+        pool.failover_target(from)
     }
 
     /// Forward a request to a home server
@@ -84,8 +119,9 @@ impl ProxyHandler {
     /// A send failure (a RadSec link that is down, a socket error) is returned
     /// to the caller **with the cache entry left in place and counted as
     /// outstanding**: the retry manager resends it at the first scan after
-    /// `proxy_timeout` and, after `max_retries`, answers the NAS with a signed
-    /// Access-Reject. There is no second queue.
+    /// `proxy_timeout`, to this or to another server of the pool, and, after
+    /// `max_retries`, answers the NAS with a signed Access-Reject. There is no
+    /// second queue.
     ///
     /// The answer, whoever gives it, is also stored in `reply_slot`, so that a
     /// retransmission from the NAS gets it again (RFC 5080 §2.2.2).
@@ -169,6 +205,7 @@ impl ProxyHandler {
             home_server: home_server.clone(),
             sent_at: Instant::now(),
             retry_count: 0,
+            moved_from: None,
             reject_failures: 0,
             proxy_state,
             client_secret,
@@ -257,7 +294,8 @@ impl ProxyHandler {
     /// # Process
     /// 1. Extract our Proxy-State attribute (last one added)
     /// 2. Look up original request in cache
-    /// 3. Check that the Identifier is the forwarded request's, then validate
+    /// 3. Check that the reply is from the home server the request was last
+    ///    sent to and has the forwarded request's Identifier, then validate
     ///    the Response Authenticator and the Message-Authenticator (with home
     ///    server secret). A reply that fails is dropped and the request stays
     ///    pending
@@ -268,7 +306,9 @@ impl ProxyHandler {
     /// 6. Remove Reply-Message beside EAP-Message (RFC 3579 §2.6.5)
     /// 7. Recalculate Message-Authenticator and Response-Authenticator (with
     ///    client secret)
-    /// 8. Store the result for retransmissions and forward it to original NAS
+    /// 8. Remember which home server sent an Access-Challenge
+    ///    (`conversation_server`)
+    /// 9. Store the result for retransmissions and forward it to original NAS
     ///
     /// Steps 3–7 are [`rewrite_response_for_nas`].
     ///
@@ -336,22 +376,9 @@ impl ProxyHandler {
 
         // Verify this response is from the expected home server: for UDP the
         // configured address of a UDP server; for a link, that very server.
-        let from_expected = match &origin {
-            ResponseOrigin::Udp(addr) => {
-                entry.home_server.transport() == HomeServerTransport::Udp
-                    && *addr == entry.home_server.address
-            }
-            ResponseOrigin::Link { home_server, .. } => {
-                Arc::ptr_eq(home_server, &entry.home_server)
-            }
-        };
-        if !from_expected {
-            warn!(
-                expected = %entry.home_server.name,
-                expected_transport = %entry.home_server.transport(),
-                origin = %origin,
-                "Response from unexpected home server"
-            );
+        // After a failover this drops the first server's late reply.
+        if !origin.is_from(&entry.home_server) {
+            log_unexpected_origin(&entry, &origin);
             return Err(ProxyError::CorrelationFailed);
         }
 
@@ -406,10 +433,11 @@ impl ProxyHandler {
         let response_data = response.encode()?;
 
         // `None`: another copy of this reply, or the retry manager's
-        // Access-Reject, answered the NAS in the meantime.
+        // Access-Reject, answered the NAS in the meantime, or the request moved
+        // to another home server, which has it now.
         let entry = self
             .cache
-            .remove(&proxy_state)
+            .claim_same_attempt(&entry)
             .ok_or(ProxyError::CorrelationFailed)?;
 
         // Answered: the Identifier is free once the entry is dropped.
@@ -417,6 +445,10 @@ impl ProxyHandler {
 
         // Record statistics
         entry.home_server.stats().record_response();
+
+        // Before the NAS can have the reply, or its next request could come
+        // first.
+        self.remember_conversation(&response, &entry);
 
         // RFC 5080 §2.2.2: a retransmission gets the same reply. Before the
         // send, because this is the answer even if the send fails.
@@ -437,6 +469,22 @@ impl ProxyHandler {
         );
 
         Ok(())
+    }
+
+    /// The next request with the State of this Access-Challenge goes to the
+    /// home server that sent it. `response` is verified and claimed, `entry` is
+    /// its request.
+    fn remember_conversation(&self, response: &Packet, entry: &ProxyCacheEntry) {
+        if response.code != Code::AccessChallenge {
+            return;
+        }
+        if let Some(state) = response.find_attribute(AttributeType::State as u8) {
+            self.conversations.remember(
+                entry.original_source.ip(),
+                &state.value,
+                &entry.home_server,
+            );
+        }
     }
 
     /// Get the proxy socket for listening to responses
@@ -469,6 +517,39 @@ enum ResponseOrigin {
         home_server: Arc<HomeServer>,
         generation: u64,
     },
+}
+
+impl ResponseOrigin {
+    /// Whether `expected` sent the reply: over UDP by its configured address,
+    /// over a link by identity.
+    fn is_from(&self, expected: &Arc<HomeServer>) -> bool {
+        match self {
+            Self::Udp(addr) => {
+                expected.transport() == HomeServerTransport::Udp && *addr == expected.address
+            }
+            Self::Link { home_server, .. } => Arc::ptr_eq(home_server, expected),
+        }
+    }
+}
+
+/// A reply that is not from the home server the request waits for. From the
+/// server that a failover left it is normal: that one was only slow.
+fn log_unexpected_origin(entry: &ProxyCacheEntry, origin: &ResponseOrigin) {
+    let late = |first: &Arc<HomeServer>| origin.is_from(first);
+    if entry.moved_from.as_ref().is_some_and(late) {
+        debug!(
+            expected = %entry.home_server.name,
+            origin = %origin,
+            "Reply for a request that another home server has now; dropping it"
+        );
+    } else {
+        warn!(
+            expected = %entry.home_server.name,
+            expected_transport = %entry.home_server.transport(),
+            origin = %origin,
+            "Response from unexpected home server"
+        );
+    }
 }
 
 impl std::fmt::Display for ResponseOrigin {
@@ -513,6 +594,8 @@ impl std::fmt::Display for ResponseOrigin {
 ///    attribute: RFC 3579 requires it with EAP-Message, and on any other
 ///    Access-Request it stops Blast-RADIUS (CVE-2024-3596) and lets the home
 ///    server see that this client supports the attribute.
+///
+/// The Identifier and steps 2 and 3 are [`rekey_request`].
 pub(crate) fn rewrite_request_for_home_server(
     mut request: Packet,
     proxy_state: ProxyStateKey,
@@ -520,34 +603,52 @@ pub(crate) fn rewrite_request_for_home_server(
     client_secret: &[u8],
     home_secret: &[u8],
 ) -> ProxyResult<Packet> {
-    // 1. Identifier and Proxy-State.
-    request.identifier = identifier;
     request.add_attribute(
         Attribute::new(AttributeType::ProxyState as u8, proxy_state.to_vec()).map_err(|e| {
             ProxyError::Configuration(format!("Failed to create Proxy-State attribute: {}", e))
         })?,
     );
 
-    // 2. User-Password from the client secret to the home server secret.
+    rekey_request(&mut request, identifier, client_secret, home_secret)?;
+
+    Ok(request)
+}
+
+/// Give an Access-Request whose User-Password is hidden under `from_secret` the
+/// Identifier `identifier`, and hide and sign it under `to_secret`. For the hop
+/// from the NAS to a home server, and for the move from one home server to
+/// another.
+///
+/// The Request Authenticator stays although the Identifier and User-Password
+/// change. RFC 2865 §2.5 and §4.1 ask a client for a new one then; §2.3, for a
+/// forwarding server, only re-encrypts User-Password and sets the Identifier,
+/// and requires the value to stay (or to be copied to CHAP-Challenge) for CHAP.
+/// The reply leg uses it for both hops.
+///
+/// User-Password is the only standard attribute of an Access-Request that
+/// depends on the secret, besides the Message-Authenticator. Vendor attributes
+/// with their own encryption are forwarded as they are. On an error `request`
+/// is of no use.
+pub(crate) fn rekey_request(
+    request: &mut Packet,
+    identifier: u8,
+    from_secret: &[u8],
+    to_secret: &[u8],
+) -> ProxyResult<()> {
+    request.identifier = identifier;
+
     let request_authenticator = request.authenticator;
     for attr in request
         .attributes
         .iter_mut()
         .filter(|a| a.attr_type == AttributeType::UserPassword as u8)
     {
-        attr.value = rekey_user_password(
-            &attr.value,
-            client_secret,
-            home_secret,
-            &request_authenticator,
-        )
-        .map_err(ProxyError::InvalidUserPassword)?;
+        attr.value =
+            rekey_user_password(&attr.value, from_secret, to_secret, &request_authenticator)
+                .map_err(ProxyError::InvalidUserPassword)?;
     }
 
-    // 3. Message-Authenticator under the home server secret.
-    recompute_message_authenticator(&mut request, &request_authenticator, home_secret)?;
-
-    Ok(request)
+    recompute_message_authenticator(request, &request_authenticator, to_secret)
 }
 
 /// Turn a home server's response into the response the NAS expects.
@@ -921,6 +1022,7 @@ mod tests {
             home_server: create_test_home_server(),
             sent_at: Instant::now(),
             retry_count: 0,
+            moved_from: None,
             reject_failures: 0,
             proxy_state: PROXY_STATE,
             client_secret: CLIENT_SECRET.to_vec().into(),
@@ -1734,6 +1836,145 @@ mod tests {
         let relayed =
             rewrite_response_for_nas(Packet::decode(&from_home).unwrap(), &entry).unwrap();
         assert!(relayed.encode().unwrap() == to_nas, "relayed reply");
+    }
+
+    // ---- From one home server to another -----------------------------------
+
+    /// A failover against packets computed outside this codebase, octet for
+    /// octet: from one UDP home server to another and to a RadSec one.
+    #[test]
+    fn a_move_to_another_home_server_matches_the_known_answer_vector() {
+        let vector = include_str!("../../testdata/proxy-failover.txt");
+        let lines: Vec<&str> = vector.lines().filter(|l| !l.starts_with('#')).collect();
+        let [first_secret, at_first, moves @ ..] = &lines[..] else {
+            panic!("vector lines");
+        };
+        assert_eq!(moves.len(), 6);
+        for case in moves.chunks(3) {
+            let mut request = Packet::decode(&hex::decode(at_first).unwrap()).unwrap();
+            let identifier = hex::decode(case[1]).unwrap()[0];
+            let secrets = (first_secret.as_bytes(), case[0].as_bytes());
+            rekey_request(&mut request, identifier, secrets.0, secrets.1).unwrap();
+            assert!(
+                request.encode().unwrap() == hex::decode(case[2]).unwrap(),
+                "request to the second home server"
+            );
+        }
+    }
+
+    /// Every allowed length of the password, and octets that are not text. All
+    /// else but the Identifier and the Message-Authenticator stays.
+    #[test]
+    fn a_move_changes_only_what_depends_on_the_server() {
+        use radius_proto::auth::rekey_user_password;
+        let secrets: [[u8; 16]; 2] = [rand::random(), rand::random()];
+        for blocks in 1..=8usize {
+            let hidden: Vec<u8> = (0..blocks * 16).map(|_| rand::random()).collect();
+            let mut request = nas_eap_request();
+            for (ty, value) in [
+                (AttributeType::UserPassword, hidden.clone()),
+                (AttributeType::ChapPassword, vec![0xc4; 17]),
+                (AttributeType::ProxyState, PROXY_STATE.to_vec()),
+            ] {
+                request.add_attribute(Attribute::new(ty as u8, value).unwrap());
+            }
+            let request = sign_request(request, &secrets[0]);
+            let mut moved = request.clone();
+            rekey_request(&mut moved, 9, &secrets[0], &secrets[1]).unwrap();
+
+            assert_eq!(moved.identifier, 9);
+            assert_eq!(moved.authenticator, request.authenticator);
+            assert!(message_authenticator_valid(
+                &moved,
+                &REQUEST_AUTH,
+                &secrets[1]
+            ));
+            assert_eq!(attribute_types(&moved), attribute_types(&request));
+            for (new, old) in moved.attributes.iter().zip(&request.attributes) {
+                if new.attr_type == AttributeType::UserPassword as u8 {
+                    let back =
+                        rekey_user_password(&new.value, &secrets[1], &secrets[0], &REQUEST_AUTH);
+                    assert!(back.unwrap() == hidden, "{blocks} blocks");
+                    assert!(new.value != hidden, "{blocks} blocks not re-keyed");
+                } else if new.attr_type != AttributeType::MessageAuthenticator as u8 {
+                    assert!(new.value == old.value, "attribute {}", new.attr_type);
+                }
+            }
+        }
+    }
+
+    // ---- The conversation memory -------------------------------------------
+
+    /// A request with `state` from the NAS at `address`.
+    fn remembered(handler: &ProxyHandler, address: &str, state: &[u8]) -> Option<Arc<HomeServer>> {
+        let mut request = Packet::new(Code::AccessRequest, 1, REQUEST_AUTH);
+        request.add_attribute(attribute(AttributeType::State, state));
+        handler.conversation_server(&request, address.parse().unwrap())
+    }
+
+    /// Only the reply that answers the NAS, and only an Access-Challenge.
+    #[tokio::test]
+    async fn only_a_relayed_challenge_is_remembered() {
+        let handler = test_handler().await;
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let entry = create_test_entry(nas.local_addr().unwrap());
+        let address = entry.home_server.address;
+        let state: [u8; 16] = rand::random();
+        let reply = |code, secret: &[u8]| {
+            let mut reply = Packet::new(code, UPSTREAM_IDENTIFIER, [0u8; 16]);
+            reply.add_attribute(attribute(AttributeType::State, &state));
+            reply.add_attribute(attribute(AttributeType::ProxyState, &PROXY_STATE));
+            recompute_message_authenticator(&mut reply, &REQUEST_AUTH, secret).unwrap();
+            sign_as_is(reply, secret)
+        };
+        let known = || remembered(&handler, "127.0.0.1", &state);
+
+        let forged: [u8; 16] = rand::random();
+        handler.cache.insert(entry.clone()).unwrap();
+        let result = handler
+            .handle_response(reply(Code::AccessChallenge, &forged), address)
+            .await;
+        assert!(result.is_err() && known().is_none(), "not verified");
+        let elsewhere = "127.0.0.1:9".parse().unwrap();
+        let result = handler
+            .handle_response(reply(Code::AccessChallenge, HOME_SECRET), elsewhere)
+            .await;
+        assert!(result.is_err() && known().is_none(), "another address");
+        for code in [Code::AccessAccept, Code::AccessReject] {
+            handler
+                .handle_response(reply(code, HOME_SECRET), address)
+                .await
+                .unwrap();
+            assert!(known().is_none(), "{code:?}");
+            handler.cache.insert(entry.clone()).unwrap();
+        }
+
+        let challenge = reply(Code::AccessChallenge, HOME_SECRET);
+        handler
+            .handle_response(challenge.clone(), address)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&known().unwrap(), &entry.home_server));
+        assert!(remembered(&handler, "127.0.0.2", &state).is_none());
+        assert!(remembered(&handler, "127.0.0.1", &forged).is_none());
+        let stateless = Packet::new(Code::AccessRequest, 1, REQUEST_AUTH);
+        let nas = nas.local_addr().unwrap().ip();
+        assert!(handler.conversation_server(&stateless, nas).is_none());
+    }
+
+    /// The copy of the reply that was too late to answer writes nothing.
+    #[tokio::test]
+    async fn a_challenge_for_a_request_that_is_gone_is_not_remembered() {
+        let handler = test_handler().await;
+        let state: [u8; 16] = rand::random();
+        let mut reply = Packet::new(Code::AccessChallenge, UPSTREAM_IDENTIFIER, [0u8; 16]);
+        reply.add_attribute(attribute(AttributeType::State, &state));
+        let address = create_test_home_server().address;
+        let result = handler
+            .handle_response(finalize_home_response(reply), address)
+            .await;
+        assert!(matches!(result, Err(ProxyError::CorrelationFailed)));
+        assert!(remembered(&handler, "127.0.0.1", &state).is_none());
     }
 
     // ---- The proxy's own Identifiers ---------------------------------------

@@ -66,17 +66,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `retry_interval` 5.
   - **Home servers that need more than 15 seconds, for example for an MFA push,
     need a longer `proxy_timeout`.** Above 30, raise `cache_ttl` to the same
-    value. The NAS must wait as long.
+    value. The NAS must wait as long. In a pool of two or more, see
+    `failover_on_timeout` below: there the limit is 10 seconds.
   - **Home servers without duplicate detection get the first resend after 5 to 6
     seconds** (was 30 to 35), which can mean more than one MFA push.
     `max_retries` 0 turns resends off.
   - **A NAS may now get a final reject where it used to time out and try its
     second RADIUS server.** This includes the time until a dead home server is
-    marked down, even if its pool has another one.
+    marked down, if the login cannot move to another one of its pool.
   - **A dead RadSec connection that was not closed is noticed only after about
-    40 to 70 seconds** (calculated, default health checks). Most requests
-    waiting on it are rejected before that. A lower `health_check.interval`
-    shortens this.
+    40 to 70 seconds** (calculated, default health checks). Before that,
+    most requests waiting on it move to another home server or are rejected. A
+    lower `health_check.interval` shortens this.
+- **`proxy.retry.failover_on_timeout` works, and it is on by default.** Until
+  now the key had no effect. A login that its home server does not answer now
+  goes to another usable server of the same pool, so existing configurations
+  with two or more servers in a pool change on upgrade.
+  - **When:** at the second timeout, after 10 to 12 seconds with the default
+    timers (calculated). At the first one if `max_retries` is 1 or the RadSec
+    link is down. `max_retries` 0 means no failover.
+  - **Once for each request, and never with a State,** that is, not in the
+    middle of an EAP or one-time-code login. The time to the Access-Reject does
+    not change.
+  - **Two servers can process the same login,** which can mean two MFA prompts
+    or two failed attempts. This includes a request that the first server
+    discards on purpose, so lockouts and rate limits should be the same on, or
+    shared by, all servers of a pool.
+  - **A slow server can lose logins.** After the move its late answer is
+    dropped. With the default timers this affects a server that needs 10 to 15
+    seconds.
+  - **To go back,** set `failover_on_timeout` to `false`. Or keep it and set
+    `proxy_timeout` to more than half the time that the slowest server needs
+    (more than all of it if `max_retries` is 1).
+- **In a pool with RadSec and UDP home servers, a login can move from TLS to
+  plain UDP,** where only the shared secret protects it. The server logs a
+  warning at startup for every such pool, and one for each such move.
+  `failover_on_timeout: false` does not keep logins off the UDP server, because
+  the pool's strategy can still choose it. Only one transport for each pool does.
 - **`proxy.cache_ttl` is now the upper limit of `proxy.proxy_timeout` and
   `proxy.retry.retry_interval`.** Before, a request that waited longer was
   dropped. Now it is sent again or rejected. 0 means no limit, and
@@ -87,8 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Access-Reject.** With the new default timers this is 15 to 18 seconds. With
   the old ones it is 120 to 140, where the request was often dropped after 30 to
   40. It counts towards `max_outstanding` for that time, also when the home
-  server silently discards the request. Use shorter timers if this limit is
-  reached.
+  server silently discards the request. After a failover it counts for the new
+  home server and no longer for the first one. Use shorter timers if this limit
+  is reached.
 - **`request_cache_ttl` counts from the answer for a proxied request.** The
   request is remembered while it waits in the proxy, so a retransmission is not
   forwarded a second time. For requests answered locally the time still counts
@@ -96,14 +123,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Library API of the proxy and the request cache.** `ProxyCache::new` has no
   `ttl` argument, and the cache no longer expires entries, so a `RetryManager`
   must run on it. `ProxyCacheStats::ttl_seconds` is removed.
-  `ProxyCacheEntry` has the new public fields `reject_failures` and
-  `reply_slot`, and `ProxyHandler::forward_request` takes a `ReplySlot`. New are
-  `ReplySlot`, `RequestCache::admit_with`, `ProxyConfig::attempt_timeout` and
-  `ProxyConfig::scan_interval`. `RequestCache::store_reply` keeps the first reply
-  instead of the last.
+  `ProxyCacheEntry` has the new public fields `reject_failures`, `reply_slot`
+  and `moved_from`, and `ProxyHandler::forward_request` takes a `ReplySlot`. New
+  are `ReplySlot`, `RequestCache::admit_with`, `ProxyConfig::attempt_timeout`,
+  `ProxyConfig::scan_interval` and `ProxyHandler::with_pools`. Code that builds
+  its own `ProxyHandler` gets no failover without `with_pools`.
+  `RequestCache::store_reply` keeps the first reply instead of the last.
 
 ### Fixed
 
+- **EAP and one-time-code logins through a pool stay on the home server that
+  sent the challenge (RFC 2865 §5.24).** With `round_robin`, `random` or a busy
+  `least_outstanding`, the next request could go to another server, which
+  normally does not know the conversation, so the login often failed. The proxy
+  now remembers the server by NAS address and State, for 300 seconds and at most
+  32,768 challenges; a warning says when that is too few. The memory is lost at a
+  restart and not shared between replicas. If the server is marked down, the
+  strategy chooses.
 - **A zero in those two settings no longer stops a background task silently.**
   The server started, but the task that used the value crashed: the duplicate
   cache was not cleaned up, or home servers were not probed.

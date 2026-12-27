@@ -93,7 +93,8 @@ pub enum ProxyError {
 
     /// The RadSec link to a home server is not connected (RFC 6614 upstream
     /// transport). Nothing is queued: the request stays in the proxy cache
-    /// and the retry manager resends it once the link is back.
+    /// and the retry manager resends it once the link is back, or moves it to
+    /// another server of the pool.
     #[error("RadSec link to home server {0} is not connected")]
     LinkDown(String),
 

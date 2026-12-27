@@ -5,12 +5,17 @@
 //! - Least-outstanding: Send to server with fewest pending requests
 //! - Failover: Primary server with fallback to backups
 //! - Random: Random server selection
+//!
+//! The strategy chooses for new logins, and for a request that moves to
+//! another server after a timeout (`failover_target`). The later requests of
+//! a conversation go to the server that holds it (`select_server_for`).
 
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerConfig};
 use crate::proxy::identifiers::UdpIdentifiers;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -75,6 +80,15 @@ pub struct HomeServerPool {
     pub strategy: LoadBalanceStrategy,
     /// Round-robin counter (used for round-robin strategy)
     round_robin_counter: AtomicUsize,
+    /// The same for [`Self::failover_target`]. With one counter for both, a
+    /// failover in a pool of two would send the next login to the server that
+    /// has just not answered.
+    failover_counter: AtomicUsize,
+}
+
+/// `address` with an IPv4-mapped IPv6 address as the IPv4 one.
+fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 impl HomeServerPool {
@@ -117,6 +131,7 @@ impl HomeServerPool {
             servers,
             strategy: config.strategy,
             round_robin_counter: AtomicUsize::new(0),
+            failover_counter: AtomicUsize::new(0),
         })
     }
 
@@ -124,66 +139,83 @@ impl HomeServerPool {
     ///
     /// Returns None if no servers are available or all servers are at capacity.
     pub fn select_server(&self) -> Option<Arc<HomeServer>> {
-        match self.strategy {
-            LoadBalanceStrategy::RoundRobin => self.select_round_robin(),
-            LoadBalanceStrategy::LeastOutstanding => self.select_least_outstanding(),
-            LoadBalanceStrategy::Failover => self.select_failover(),
-            LoadBalanceStrategy::Random => self.select_random(),
+        self.select_where(&self.round_robin_counter, |_| true)
+    }
+
+    /// The server for a request whose conversation `remembered` holds, or for
+    /// a new login if that is `None`.
+    ///
+    /// The State goes back to the server that sent it (RFC 2865 §5.24). So a
+    /// remembered server of this pool that is up gets the request, and if it
+    /// has no room the answer is `None`: the NAS's retransmission may find
+    /// some, and another server normally does not know the State and would end
+    /// the login. If it is not up or not in this pool, the strategy decides:
+    /// servers that share their sessions can go on.
+    pub(crate) fn select_server_for(
+        &self,
+        remembered: Option<&Arc<HomeServer>>,
+    ) -> Option<Arc<HomeServer>> {
+        match remembered.filter(|s| s.is_available() && self.contains(s)) {
+            Some(server) => server.has_capacity().then(|| Arc::clone(server)),
+            None => self.select_server(),
         }
     }
 
-    /// Round-robin selection: distribute requests evenly across all available servers
-    fn select_round_robin(&self) -> Option<Arc<HomeServer>> {
-        let available_servers: Vec<_> = self
+    /// Another server for a request that `from` has not answered, by the
+    /// pool's strategy: up, with room, connected, and not at the address of
+    /// `from`, under whatever name or transport (RFC 6613 §2.6.1 SHOULD NOT).
+    pub(crate) fn failover_target(&self, from: &HomeServer) -> Option<Arc<HomeServer>> {
+        let failed = canonical(from.address);
+        self.select_where(&self.failover_counter, |s| {
+            s.is_connected() && canonical(s.address) != failed
+        })
+    }
+
+    /// Whether the pool has RadSec and plain UDP servers.
+    pub(crate) fn mixes_transports(&self) -> bool {
+        let mut transports = self.servers.iter().map(|s| s.transport());
+        let first = transports.next();
+        transports.any(|transport| Some(transport) != first)
+    }
+
+    /// Whether this very server is in the pool. Another pool can have one with
+    /// the same address.
+    pub(crate) fn contains(&self, server: &Arc<HomeServer>) -> bool {
+        self.servers.iter().any(|s| Arc::ptr_eq(s, server))
+    }
+
+    /// Apply the strategy to the servers that are up, have room and pass
+    /// `filter`. `counter` is the position for round-robin.
+    fn select_where(
+        &self,
+        counter: &AtomicUsize,
+        filter: impl Fn(&HomeServer) -> bool,
+    ) -> Option<Arc<HomeServer>> {
+        let mut usable = self
             .servers
             .iter()
-            .filter(|s| s.is_available() && s.has_capacity())
-            .collect();
-
-        if available_servers.is_empty() {
-            return None;
-        }
-
-        // Increment counter and use modulo to wrap around
-        let counter = self.round_robin_counter.fetch_add(1, Ordering::Relaxed);
-        let index = counter % available_servers.len();
-
-        Some(Arc::clone(available_servers[index]))
-    }
-
-    /// Least-outstanding selection: choose server with fewest pending requests
-    fn select_least_outstanding(&self) -> Option<Arc<HomeServer>> {
-        self.servers
-            .iter()
-            .filter(|s| s.is_available() && s.has_capacity())
-            .min_by_key(|s| s.stats().outstanding())
-            .map(Arc::clone)
-    }
-
-    /// Failover selection: use first server, fall back to others if unavailable
-    fn select_failover(&self) -> Option<Arc<HomeServer>> {
-        // Try each server in order until we find one that's available
-        self.servers
-            .iter()
-            .find(|s| s.is_available() && s.has_capacity())
-            .map(Arc::clone)
-    }
-
-    /// Random selection: randomly choose from available servers
-    fn select_random(&self) -> Option<Arc<HomeServer>> {
-        let available_servers: Vec<_> = self
-            .servers
-            .iter()
-            .filter(|s| s.is_available() && s.has_capacity())
-            .collect();
-
-        if available_servers.is_empty() {
-            return None;
-        }
-
-        // Randomly select an index
-        let index = rand::rng().random_range(0..available_servers.len());
-        Some(Arc::clone(available_servers[index]))
+            .filter(|s| s.is_available() && s.has_capacity() && filter(s));
+        let selected = match self.strategy {
+            LoadBalanceStrategy::RoundRobin => {
+                let usable: Vec<_> = usable.collect();
+                if usable.is_empty() {
+                    return None;
+                }
+                let index = counter.fetch_add(1, Ordering::Relaxed) % usable.len();
+                usable.get(index).copied()
+            }
+            LoadBalanceStrategy::LeastOutstanding => usable.min_by_key(|s| s.stats().outstanding()),
+            LoadBalanceStrategy::Failover => usable.next(),
+            LoadBalanceStrategy::Random => {
+                let usable: Vec<_> = usable.collect();
+                if usable.is_empty() {
+                    return None;
+                }
+                let index = rand::rng().random_range(0..usable.len());
+                usable.get(index).copied()
+            }
+        };
+        selected.map(Arc::clone)
     }
 
     /// Get pool statistics
@@ -400,5 +432,121 @@ mod tests {
         drop(leases);
         let selected = two.select_server().unwrap();
         assert!(Arc::ptr_eq(&selected, &two.servers[0]));
+    }
+
+    const STRATEGIES: [LoadBalanceStrategy; 4] = [
+        LoadBalanceStrategy::RoundRobin,
+        LoadBalanceStrategy::LeastOutstanding,
+        LoadBalanceStrategy::Failover,
+        LoadBalanceStrategy::Random,
+    ];
+
+    fn pool_of(count: usize, strategy: LoadBalanceStrategy) -> HomeServerPool {
+        HomeServerPool::new(create_test_pool_config("pool", count, strategy)).unwrap()
+    }
+
+    fn fill(server: &HomeServer) {
+        for _ in 0..server.max_outstanding {
+            server.stats().record_request();
+        }
+    }
+
+    /// RFC 2865 §5.24: the State goes back to the server that sent it.
+    #[test]
+    fn a_conversation_stays_on_its_server_with_every_strategy() {
+        for strategy in STRATEGIES {
+            let pool = pool_of(3, strategy);
+            for holder in &pool.servers {
+                for _ in 0..20 {
+                    let selected = pool.select_server_for(Some(holder)).unwrap();
+                    assert!(Arc::ptr_eq(&selected, holder), "{strategy:?}");
+                    // Not the server with the fewest requests any more.
+                    selected.stats().record_request();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_server_that_is_full_is_not_replaced_and_one_that_is_down_is() {
+        for strategy in STRATEGIES {
+            let pool = pool_of(2, strategy);
+            let holder = &pool.servers[0];
+            fill(holder);
+            assert!(pool.select_server_for(Some(holder)).is_none());
+            assert!(pool.select_server_for(None).is_some());
+            for state in [
+                crate::proxy::HomeServerState::Down,
+                crate::proxy::HomeServerState::Dead,
+            ] {
+                holder.set_state(state);
+                let selected = pool.select_server_for(Some(holder)).unwrap();
+                assert!(Arc::ptr_eq(&selected, &pool.servers[1]), "{strategy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_server_of_another_pool_is_not_used() {
+        let (pool, other) = (
+            pool_of(1, LoadBalanceStrategy::Failover),
+            pool_of(1, LoadBalanceStrategy::Failover),
+        );
+        let selected = pool.select_server_for(Some(&other.servers[0])).unwrap();
+        assert!(Arc::ptr_eq(&selected, &pool.servers[0]), "same address");
+    }
+
+    #[test]
+    fn a_failover_goes_to_a_usable_server_other_than_the_first() {
+        for strategy in STRATEGIES {
+            let pool = pool_of(4, strategy);
+            let [first, down, full, usable] = &pool.servers[..] else {
+                panic!("four servers");
+            };
+            for _ in 0..20 {
+                let target = pool.failover_target(first).unwrap();
+                assert!(!Arc::ptr_eq(&target, first), "{strategy:?}");
+            }
+            down.mark_down();
+            fill(full);
+            for _ in 0..20 {
+                let target = pool.failover_target(first).unwrap();
+                assert!(Arc::ptr_eq(&target, usable), "{strategy:?}");
+            }
+            let leases: Vec<_> = std::iter::from_fn(|| usable.identifiers().allocate()).collect();
+            assert!(pool.failover_target(first).is_none(), "no Identifier");
+            drop(leases);
+            assert!(pool.failover_target(first).is_some());
+            usable.mark_down();
+            assert!(pool.failover_target(first).is_none());
+        }
+    }
+
+    /// RFC 6613 §2.6.1: not to the same address and port again, however it is
+    /// written and whatever the transport.
+    #[test]
+    fn a_failover_never_goes_to_the_same_address() {
+        let config = HomeServerPoolConfig {
+            name: "pool".to_string(),
+            strategy: LoadBalanceStrategy::Failover,
+            servers: ["10.0.0.1:1812", "10.0.0.1:1812", "[::ffff:10.0.0.1]:1812"]
+                .map(|a| HomeServerConfig::udp(a, format!("{:016x}", rand::random::<u64>())))
+                .to_vec(),
+        };
+        let pool = HomeServerPool::new(config).unwrap();
+        for from in &pool.servers {
+            assert!(pool.failover_target(from).is_none());
+        }
+    }
+
+    /// A lone client in a pool of two whose first server is dead: the failover
+    /// does not turn the next login back to the dead server.
+    #[test]
+    fn a_failover_does_not_move_the_round_robin_position() {
+        let pool = pool_of(2, LoadBalanceStrategy::RoundRobin);
+        let first = pool.select_server().unwrap();
+        let target = pool.failover_target(&first).unwrap();
+        let next = pool.select_server().unwrap();
+        assert!(Arc::ptr_eq(&target, &next));
     }
 }

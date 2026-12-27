@@ -23,7 +23,8 @@ pub enum RoutingDecision {
     },
     /// Authenticate locally (no realm match)
     Local,
-    /// The pool for this request has no server that is up and has room now.
+    /// The pool for this request has no server that is up and has room now, or
+    /// the home server that holds the request's conversation has no room.
     /// Not forwarded and not authenticated locally.
     NoServer,
     /// Reject immediately (no usable User-Name)
@@ -90,6 +91,17 @@ impl Router {
     /// User-Name itself is never case-normalized, so what is forwarded is
     /// what the NAS sent (or its local part, with `strip_realm`).
     pub fn route_request(&self, request: &Packet) -> RoutingDecision {
+        self.route_request_to(request, None)
+    }
+
+    /// [`Self::route_request`] for a request whose conversation `remembered`
+    /// holds, if it is not `None`. The realm chooses the pool in any case, and
+    /// `remembered` is used only within that pool.
+    pub(crate) fn route_request_to(
+        &self,
+        request: &Packet,
+        remembered: Option<&Arc<HomeServer>>,
+    ) -> RoutingDecision {
         // Extract username
         let username = match request
             .find_attribute(AttributeType::UserName as u8)
@@ -115,7 +127,7 @@ impl Router {
 
         let Some(realm_str) = realm else {
             debug!(username = ?LogEscaped(&username), "No realm in username");
-            return self.handle_default_realm();
+            return self.handle_default_realm(remembered);
         };
 
         if !is_matchable_realm(&realm_str) {
@@ -123,30 +135,37 @@ impl Router {
                 realm_len = realm_str.len(),
                 "realm is not printable ASCII; it matches no configured realm"
             );
-            return self.handle_default_realm();
+            return self.handle_default_realm(remembered);
         }
 
         match self.realms.iter().find(|r| r.matches(&realm_str)) {
-            Some(configured_realm) => Self::proxy_to(configured_realm, &username, &realm_str),
+            Some(configured_realm) => {
+                Self::proxy_to(configured_realm, &username, &realm_str, remembered)
+            }
             None => {
                 warn!(
                     realm = ?LogEscaped(&realm_str),
                     "Realm found but no matching configuration"
                 );
-                self.handle_default_realm()
+                self.handle_default_realm(remembered)
             }
         }
     }
 
     /// Select a home server from the matched realm's pool.
-    fn proxy_to(configured_realm: &Realm, username: &str, realm_str: &str) -> RoutingDecision {
+    fn proxy_to(
+        configured_realm: &Realm,
+        username: &str,
+        realm_str: &str,
+        remembered: Option<&Arc<HomeServer>>,
+    ) -> RoutingDecision {
         debug!(
             realm = ?LogEscaped(realm_str),
             configured_realm = %configured_realm.name,
             "Found matching realm"
         );
 
-        let Some(home_server) = configured_realm.pool.select_server() else {
+        let Some(home_server) = configured_realm.pool.select_server_for(remembered) else {
             warn!(
                 realm = ?LogEscaped(realm_str),
                 pool = %configured_realm.name,
@@ -174,12 +193,12 @@ impl Router {
     }
 
     /// Route a request that no realm rule matched.
-    fn handle_default_realm(&self) -> RoutingDecision {
+    fn handle_default_realm(&self, remembered: Option<&Arc<HomeServer>>) -> RoutingDecision {
         let DefaultRoute::Pool(pool) = &self.default_route else {
             debug!("Using default realm: local authentication");
             return RoutingDecision::Local;
         };
-        let Some(home_server) = pool.select_server() else {
+        let Some(home_server) = pool.select_server_for(remembered) else {
             warn!(pool = %pool.name, "No available servers in the default realm's pool");
             return RoutingDecision::NoServer;
         };
@@ -739,6 +758,50 @@ mod tests {
                 lines.iter().all(|l| l.contains(r#"realm="x\"y."#)),
                 "realm not escaped and quoted on its log line: {message}"
             );
+        }
+    }
+
+    /// The realm chooses the pool; the remembered server only counts in it.
+    #[test]
+    fn a_conversation_is_routed_to_its_server_within_the_pool_of_the_realm() {
+        let two = |name: &str| {
+            let servers = ["127.0.0.1:1", "127.0.0.1:2"]
+                .map(|a| HomeServerConfig::udp(a, format!("{:016x}", rand::random::<u64>())));
+            let config = HomeServerPoolConfig {
+                name: name.to_string(),
+                strategy: LoadBalanceStrategy::RoundRobin,
+                servers: servers.to_vec(),
+            };
+            Arc::new(HomeServerPool::new(config).unwrap())
+        };
+        let (matched, default) = (two("matched"), two("default"));
+        let router = Router::new(
+            vec![suffix_realm("a.test", "a.test", matched.clone(), false)],
+            DefaultRoute::Pool(default.clone()),
+        );
+        for (user, pool, other) in [
+            ("u@a.test", &matched, &default),
+            ("u@b.test", &default, &matched),
+        ] {
+            let request = create_test_request(user);
+            let route = |remembered| match router.route_request_to(&request, remembered) {
+                RoutingDecision::Proxy { home_server, .. } => home_server,
+                _ => panic!("expected a home server"),
+            };
+            let holder = &pool.servers[1];
+            for _ in 0..4 {
+                assert!(Arc::ptr_eq(&route(Some(holder)), holder));
+            }
+            for _ in 0..4 {
+                assert!(pool.contains(&route(Some(&other.servers[1]))));
+            }
+            for _ in 0..holder.max_outstanding {
+                holder.stats().record_request();
+            }
+            assert!(matches!(
+                router.route_request_to(&request, Some(holder)),
+                RoutingDecision::NoServer
+            ));
         }
     }
 }

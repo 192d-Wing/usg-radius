@@ -29,3 +29,11 @@ mixedcase@notfreeradius.test  Cleartext-Password := "pap-password-123"
 # for E9 and FF) and takes two blocks; proxy-tests.sh sends it (scenario 34).
 octets@freeradius.test     Cleartext-Password := "n\351t-\377utf8-0123456789"
     Reply-Message = "PAP octets via usg-radius proxy OK"
+
+# Failover (scenario 43): the proxy sends these to a silent server first, whose
+# secret differs from FreeRADIUS's, and then here, over UDP and over RadSec. The
+# password matches only if the proxy re-keyed it from one secret to the other.
+papuser@failover.test         Cleartext-Password := "pap-password-123"
+    Reply-Message = "PAP after a failover OK"
+papuser@failover-radsec.test  Cleartext-Password := "pap-password-123"
+    Reply-Message = "PAP after a failover to RadSec OK"

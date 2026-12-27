@@ -1,5 +1,5 @@
 {
-  "_comment": "usg-radius as the proxy. NAS hop secret differs from the home hop secrets, so every relayed attribute that depends on the secret (User-Password, MS-MPPE-*-Key, Message-Authenticator, Response Authenticator) must be re-keyed. Realm freeradius.test goes to FreeRADIUS over UDP, realm radsec.test to the same FreeRADIUS over RadSec (RFC 6614: TLS 1.3 to 10.77.0.10:2083, mutual certificates from /certs, fixed hop secret \"radsec\" so no secret key here), realm usg.test to the usg-radius home server (which enforces the CRL), realm pap.test to a usg-radius home server without EAP (usg-home-policy-pap, scenario 39), realm silent.test to the accounting port of the usg-radius home server, which answers the Status-Server probes and discards every Access-Request (scenario 40). proxy_timeout and the retry block are left out on purpose: scenario 40 checks the time their defaults take. cache_ttl 5 caps proxy_timeout, so a default above 5 shows only in the unit and schema tests; it stays, so that a server which drops a request at cache_ttl fails the scenario.",
+  "_comment": "usg-radius as the proxy. NAS hop secret differs from the home hop secrets, so every relayed attribute that depends on the secret (User-Password, MS-MPPE-*-Key, Message-Authenticator, Response Authenticator) must be re-keyed. Realm freeradius.test goes to FreeRADIUS over UDP, realm radsec.test to the same FreeRADIUS over RadSec (RFC 6614: TLS 1.3 to 10.77.0.10:2083, mutual certificates from /certs, fixed hop secret \"radsec\" so no secret key here), realm usg.test to the usg-radius home server (which enforces the CRL), realm pap.test to a usg-radius home server without EAP (usg-home-policy-pap, scenario 39), realm silent.test to the accounting port of the usg-radius home server, which answers the Status-Server probes and discards every Access-Request (scenario 40). Scenario 43: in the pools failover and failover-radsec that silent port comes first and FreeRADIUS second, over UDP and over RadSec, with different secrets, so a login that fails over must be re-keyed; the pool roundrobin has FreeRADIUS and the usg-radius home server, which do not know each other's EAP conversations. proxy_timeout and the retry block are left out on purpose: scenario 40 checks the time their defaults take. cache_ttl 5 caps proxy_timeout, so a default above 5 shows only in the unit and schema tests; it stays, so that a server which drops a request at cache_ttl fails the scenario.",
   "listen_address": "0.0.0.0",
   "listen_port": 1812,
   "accounting_port": 1813,
@@ -52,6 +52,30 @@
         "servers": [
           { "name": "silent", "address": "10.77.0.30:1813", "secret": "proxy-usghome-secret-4", "timeout": 5, "max_outstanding": 100 }
         ]
+      },
+      {
+        "name": "failover",
+        "strategy": "failover",
+        "servers": [
+          { "name": "failover-silent", "address": "10.77.0.30:1813", "secret": "proxy-usghome-secret-4", "timeout": 5, "max_outstanding": 100 },
+          { "name": "failover-freeradius", "address": "10.77.0.10:1812", "secret": "proxy-freeradius-secret-2", "timeout": 5, "max_outstanding": 100 }
+        ]
+      },
+      {
+        "name": "failover-radsec",
+        "strategy": "failover",
+        "servers": [
+          { "name": "failover-radsec-silent", "address": "10.77.0.30:1813", "secret": "proxy-usghome-secret-4", "timeout": 5, "max_outstanding": 100 },
+          { "name": "failover-radsec-freeradius", "address": "10.77.0.10:2083", "transport": "radsec", "tls": { "ca_path": "/certs/ca.crt", "cert_path": "/certs/usg-proxy.crt", "key_path": "/certs/usg-proxy.key", "server_name": "freeradius" }, "timeout": 5, "max_outstanding": 100 }
+        ]
+      },
+      {
+        "name": "roundrobin",
+        "strategy": "round_robin",
+        "servers": [
+          { "name": "roundrobin-freeradius", "address": "10.77.0.10:1812", "secret": "proxy-freeradius-secret-2", "timeout": 5, "max_outstanding": 100 },
+          { "name": "roundrobin-usg-home", "address": "10.77.0.30:1812", "secret": "proxy-usghome-secret-4", "timeout": 5, "max_outstanding": 100 }
+        ]
       }
     ],
     "realms": [
@@ -59,7 +83,10 @@
       { "name": "radsec.test", "match": { "type": "suffix", "pattern": "radsec.test" }, "pool": "freeradius-radsec", "strip_realm": false },
       { "name": "usg.test", "match": { "type": "suffix", "pattern": "usg.test" }, "pool": "usg-home", "strip_realm": false },
       { "name": "pap.test", "match": { "type": "suffix", "pattern": "pap.test" }, "pool": "usg-home-pap", "strip_realm": false },
-      { "name": "silent.test", "match": { "type": "suffix", "pattern": "silent.test" }, "pool": "silent", "strip_realm": false }
+      { "name": "silent.test", "match": { "type": "suffix", "pattern": "silent.test" }, "pool": "silent", "strip_realm": false },
+      { "name": "failover.test", "match": { "type": "suffix", "pattern": "failover.test" }, "pool": "failover", "strip_realm": false },
+      { "name": "failover-radsec.test", "match": { "type": "suffix", "pattern": "failover-radsec.test" }, "pool": "failover-radsec", "strip_realm": false },
+      { "name": "roundrobin.test", "match": { "type": "suffix", "pattern": "roundrobin.test" }, "pool": "roundrobin", "strip_realm": false }
     ],
     "health_check": { "enabled": true, "interval": 5, "timeout": 3, "failures_before_down": 3, "successes_before_up": 1 }
   }

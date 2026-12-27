@@ -12,7 +12,9 @@
 //! - [`HomeServer`] - Upstream server configuration and state tracking
 //! - [`HomeServerPool`] - Server groups with load balancing strategies
 //! - [`ProxyCache`] - Request/response correlation via Proxy-State attributes
-//! - [`RetryManager`] - Timeout detection and retry orchestration
+//! - [`RetryManager`] - Timeout detection, retries and failover to another
+//!   server of the pool
+//! - `conversations` - The home server of each conversation, by State
 //!
 //! # Example
 //!
@@ -51,6 +53,7 @@
 //! ```
 
 pub mod cache;
+pub(crate) mod conversations;
 pub mod error;
 pub mod handler;
 pub mod health;

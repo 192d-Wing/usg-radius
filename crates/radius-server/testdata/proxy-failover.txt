@@ -1,0 +1,15 @@
+# One Access-Request at two home servers, computed outside this codebase (Python
+# hashlib and hmac) from RFC 2865 section 5.2 and RFC 3579 section 3.2. The
+# User-Password is 23 octets, is not UTF-8 and ends in a zero octet. The first
+# Proxy-State is another proxy's.
+# Lines: secret of the first home server; the request to it (hex); then for a UDP
+# home server and for a RadSec one (RFC 6614 section 2.3): secret; Identifier
+# (hex); the request to it (hex).
+first-home-side
+01070071c0c1c2c3c4c5c6c7c8c9cacbcccdcecf5012a62bd4ab768a70829ab9641ba2e2e0b4010d7540686f6d652e74657374022207bc7e26c0cbfd265a03e0182d17a0a1e0440739956d6f2fe9af44acd806f4c805060000000921040101211250505050505050505050505050505050
+second-home-side
+c8
+01c80071c0c1c2c3c4c5c6c7c8c9cacbcccdcecf5012389979419aa0d2cf662321b0b6144138010d7540686f6d652e746573740222c8c40a93c43102351d36ae8d6118156344c9dacb1e0a4c06b25bcf6642fac2e105060000000921040101211250505050505050505050505050505050
+radsec
+09
+01090071c0c1c2c3c4c5c6c7c8c9cacbcccdcecf5012e456c83f7017c3092e2bf092cbedbffe010d7540686f6d652e7465737402220d51d04c14213877c562f8bf2a27fd9fb079f1d1cf0c89e9e1f1b6b4a9ad179e05060000000921040101211250505050505050505050505050505050

@@ -2,7 +2,7 @@
 # Generate the throw-away test PKI for the interop run: one CA, two RADIUS
 # server certificates (FreeRADIUS home server, usg-radius home server; the
 # FreeRADIUS one also serves its RadSec listener), one RadSec client certificate
-# for the usg-radius proxy (usg-proxy, EKU clientAuth), three EAP-TLS client
+# for the usg-radius proxy (usg-proxy, EKU clientAuth), four EAP-TLS client
 # certificates whose CN is the EAP identity each run uses, three EAP-TLS client
 # certificates with a SubjectAltName for the peer identity scenarios (19-21:
 # client-usg-san with an rfc822Name equal to the identity and an unrelated CN,
@@ -34,11 +34,12 @@ mkdir -p "$out" && out=$(cd "$out" && pwd)
 days=${INTEROP_CERT_DAYS:-30}
 
 # usg-proxy.crt, ca-wrongkey.crl, pg-server.crt, client-usg-upn.crt,
-# ldap-server.crt and client-usg-untrusted.crt are the newest files in the set: a certs/ dir from before any
+# ldap-server.crt, client-usg-untrusted.crt and client-roundrobin.crt are the newest files in the set: a certs/ dir from before any
 # of them was added is regenerated instead of reused.
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
     && [ -s "$out/pg-server.crt" ] && [ -s "$out/client-usg-upn.crt" ] \
     && [ -s "$out/ldap-server.crt" ] && [ -s "$out/client-usg-untrusted.crt" ] \
+    && [ -s "$out/client-roundrobin.crt" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -145,6 +146,13 @@ issue usg-proxy usg-proxy client
 issue client-freeradius eaptls@freeradius.test client
 issue client-usg        eaptls@usg.test        client
 issue client-usg-revoked revoked@usg.test      client
+# For both home servers (scenario 43d): ECDSA P-384 with SHA-384.
+openssl ecparam -name secp384r1 -genkey -noout -out client-roundrobin.key
+openssl req -new -sha384 -key client-roundrobin.key -out client-roundrobin.csr \
+    -subj "/C=US/O=usg-radius interop/CN=eaptls@roundrobin.test"
+SAN_DNS=unused openssl x509 -req -sha384 -in client-roundrobin.csr -CA ca.crt -CAkey ca.key \
+    -CAcreateserial -out client-roundrobin.crt -days "$days" -extfile ext.cnf -extensions client
+rm -f client-roundrobin.csr
 
 # Client certificates with a SubjectAltName (scenarios 19-21). usg-radius takes
 # the peer identity from the SAN and ignores the CN once an rfc822Name, dNSName

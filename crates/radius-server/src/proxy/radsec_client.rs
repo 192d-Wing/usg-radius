@@ -26,10 +26,11 @@
 //!
 //! **Disconnected ⇒ fail fast, no queue.** [`RadsecLinkHandle::send`] returns
 //! [`LinkSendError::Down`] while the connection is down; the caller's entry
-//! stays in the proxy cache and the retry manager resends it, so the only
-//! queue is the one that already exists and is already bounded. A frame that
-//! was queued for a connection that died is discarded, never written to the
-//! next connection (the retry manager re-sends it there if it is still due).
+//! stays in the proxy cache and the retry manager resends it or moves it to
+//! another server of the pool, so the only queue is the one that already exists
+//! and is already bounded. A frame that was queued for a connection that died is
+//! discarded, never written to the next connection (the retry manager re-sends
+//! it there if it is still due).
 //!
 //! **The connection is closed when the peer breaks the protocol** (RFC 6613
 //! §2.6.4): a frame whose `Length` is out of range or that does not decode as

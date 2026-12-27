@@ -1296,16 +1296,22 @@ server stops the server before it binds a socket.
     "enabled": true,
     "pools": [
       {
-        "name": "home",
+        "name": "branch",
         "strategy": "failover",
         "servers": [
           {
-            "name": "home-udp",
+            "name": "branch-udp",
             "address": "10.0.1.10:1812",
-            "secret": "${HOME_UDP_SECRET}",
+            "secret": "${BRANCH_UDP_SECRET}",
             "timeout": 5,
             "max_outstanding": 100
-          },
+          }
+        ]
+      },
+      {
+        "name": "home",
+        "strategy": "failover",
+        "servers": [
           {
             "name": "home-radsec",
             "address": "10.0.1.11:2083",
@@ -1323,6 +1329,7 @@ server stops the server before it binds a socket.
       }
     ],
     "realms": [
+      { "name": "branch", "match": { "type": "suffix", "pattern": "branch.example.com" }, "pool": "branch" },
       { "name": "home", "match": { "type": "suffix", "pattern": "home.example.com" }, "pool": "home" }
     ],
     "health_check": { "enabled": true, "interval": 20, "timeout": 5, "failures_before_down": 3, "successes_before_up": 2 },
@@ -1330,6 +1337,24 @@ server stops the server before it binds a socket.
   }
 }
 ```
+
+### proxy.retry
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `max_retries` | Integer | `2` *(unreleased; v0.14.0: 3)* | Retries before the NAS gets an Access-Reject, at all home servers together. `0` rejects at the first timeout, without failover |
+| `retry_interval` | Integer | `1` *(unreleased; v0.14.0: 5)* | Seconds between checks for timeouts |
+| `failover_on_timeout` | Boolean | `true` | *(unreleased; before, without effect)* Send a login that its home server does not answer to another usable server of the pool: once, at the second timeout (10 to 12 s with the default timers, calculated), or at the first one if `max_retries` is `1` or the RadSec link is down. A request with a State never moves. `false`: every retry goes to the same server |
+
+- **Existing files change on upgrade**, because the default was already `true`. Set
+  `failover_on_timeout` to `false` to get the old retries back.
+- A slow server and the second one can both process a login: two MFA prompts, two
+  lockout counts. Lockout, throttle and discard rules must be the same on all
+  servers of a pool, or shared by them. See
+  [Failover to Another Home Server](../proxy/README.md#failover-to-another-home-server).
+- Use one transport for each pool. In a pool with `radsec` and `udp` servers a
+  login can go to UDP, also with `failover_on_timeout` `false`. See
+  [RadSec and UDP Home Servers in One Pool](../proxy/README.md#radsec-and-udp-home-servers-in-one-pool).
 
 ### proxy.pools[].servers[]
 

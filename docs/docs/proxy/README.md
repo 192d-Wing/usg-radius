@@ -185,12 +185,12 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 
 **Behaviour**:
 
-- **One persistent connection per RadSec home server**, opened at startup by a link task and kept open. The TLS client is the same `usg-fips-tls` provider the RadSec listener uses: TLS 1.3 only, ML-KEM-1024-only key exchange, `TLS_AES_256_GCM_SHA384`, session resumption disabled (every reconnect is a full handshake with full certificate and revocation checks), no ALPN. After every handshake the negotiated version, suite and group are re-checked and the connection is dropped if anything is outside the allow-list. A home server that cannot negotiate these parameters never connects; there is no fallback to UDP.
+- **One persistent connection per RadSec home server**, opened at startup by a link task and kept open. The TLS client is the same `usg-fips-tls` provider the RadSec listener uses: TLS 1.3 only, ML-KEM-1024-only key exchange, `TLS_AES_256_GCM_SHA384`, session resumption disabled (every reconnect is a full handshake with full certificate and revocation checks), no ALPN. After every handshake the negotiated version, suite and group are re-checked and the connection is dropped if anything is outside the allow-list. A home server that cannot negotiate these parameters never connects; the link does not fall back to UDP. A login can still go to a UDP home server if the pool has one, see [RadSec and UDP Home Servers in One Pool](#radsec-and-udp-home-servers-in-one-pool).
 - **Mutual authentication**: the proxy presents `tls.cert_path`; the home server's chain is validated against `tls.ca_path` (RFC 5280, EKU serverAuth) and must be valid for `tls.server_name`. With `tls.revocation` the home server's certificate is also checked against static CRLs, CRL Distribution Points or OCSP, fail-closed by default. A stapled OCSP response is ignored; revocation is decided by the block alone. With `crl.fetch` or an OCSP mode the requests run inside the handshake. Only this link waits for them; other links and requests go on *(v0.14.0)*. `timeout` cannot interrupt a running request, so the handshake can take `timeout` plus the fetch timeout of every CRL and OCSP request the chain needs. With `on_error: fail_open`, a CRL that takes longer than `crl.fetch_timeout_secs` to download is skipped, and a revoked home-server certificate can be accepted. See [Slow CRL servers and OCSP responders](../configuration/server.md#slow-crl-servers-and-ocsp-responders).
 - **Framing**: the RADIUS packets are written as-is and delimited by their `Length` field (RFC 6614 §3.4). The connection is closed, and reopened with backoff, when the home server breaks the protocol (RFC 6613 §2.6.4): a `Length` outside 20..=4096, a packet that does not decode, a response whose Response Authenticator or Message-Authenticator fails or that has EAP-Message without Message-Authenticator, or a probe reply whose Response Authenticator or Message-Authenticator fails. A response that matches no outstanding request is discarded and the connection kept.
 - **Correlation**: responses are matched by Proxy-State exactly as over UDP; the home server is identified by the connection the response arrived on, not by source address, so a UDP datagram can never answer a request sent over RadSec.
-- **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up the retry manager waits for the deadline; if the link is down or has reconnected the request is resent on the new connection. After `retry.max_retries` the NAS receives the signed Access-Reject as today.
-- **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent by the retry manager at the first scan after `proxy_timeout`; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down. See [Dead Home Servers and Lost Connections](#dead-home-servers-and-lost-connections).
+- **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up it is not written again there; if the link is down or has reconnected the request is resent on the new connection. A new login can also move to another home server of the pool *(unreleased)*, see [Failover to Another Home Server](#failover-to-another-home-server). After `retry.max_retries` the NAS receives the signed Access-Reject as today.
+- **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent, or moved to another home server of the pool *(unreleased)*, at the first scan after `proxy_timeout`; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down. See [Dead Home Servers and Lost Connections](#dead-home-servers-and-lost-connections).
 - **Watchdog**: Status-Server probes travel over the same connection (see [Health Checks](#health-checks)); after two consecutive unanswered probes the link closes the connection and reconnects (RFC 3539 §3.4). There is no TCP keepalive, so this is also how a half-dead peer is detected (`2 × health_check.interval + health_check.timeout`).
 - **Identifiers**: forwarded requests use Identifiers 1 to 255 of the connection and the probe always uses 0 (RFC 6613 §2.6.5); see [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 - **CoA / Disconnect from the home server** down the connection is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (RFC 6614 §2.5); the proxy does not relay dynamic authorization to the NAS.
@@ -409,11 +409,16 @@ the home server as `anonymous` and be rejected (`anonymous_realm_missing` when t
 
 ### Load Balancing Strategies
 
-Four load balancing strategies are available:
+Four load balancing strategies are available. The strategy chooses the home
+server for each new login. The later requests of an EAP or one-time-code login go
+to the server that sent the challenge, with every strategy *(unreleased; before,
+the strategy chose again for each request, so EAP often failed with
+`round_robin`, `random` and a busy `least_outstanding` pool)*. See
+[Conversations Stay on One Server](#conversations-stay-on-one-server).
 
 #### 1. Round Robin (round_robin)
 
-Distributes requests evenly across all available servers in order.
+Distributes new logins evenly across all available servers in order.
 
 **Use case**: Equal distribution when all servers have similar capacity
 
@@ -427,7 +432,7 @@ Distributes requests evenly across all available servers in order.
 
 #### 2. Least Outstanding (least_outstanding)
 
-Sends requests to the server with the fewest pending requests.
+Sends a new login to the server with the fewest pending requests.
 
 **Use case**: Optimal load distribution when servers have different capacities
 
@@ -441,7 +446,11 @@ Sends requests to the server with the fewest pending requests.
 
 #### 3. Failover (failover)
 
-Uses the first server, falls back to subsequent servers if unavailable.
+Uses the first server that is up and has a free place. The next server gets new
+logins when the health check has marked the first one down, or when it is full.
+A login that the first server does not answer can move earlier, see
+[Failover to Another Home Server](#failover-to-another-home-server). That works
+with all four strategies.
 
 **Use case**: Primary/backup server configuration
 
@@ -465,7 +474,7 @@ Uses the first server, falls back to subsequent servers if unavailable.
 
 #### 4. Random (random)
 
-Randomly selects from available servers.
+Randomly selects a server for each new login.
 
 **Use case**: Simple load distribution with unpredictable patterns
 
@@ -496,15 +505,15 @@ The proxy includes automatic retry logic:
 - `proxy_timeout`: Seconds without a reply until an attempt has timed out (default: 5 *(unreleased; v0.14.0: 30)*). A key of the `proxy` block
 - `max_retries`: Maximum number of retry attempts (default: 2 *(unreleased; v0.14.0: 3)*). With 0 the first timeout ends in the Access-Reject
 - `retry_interval`: Seconds between retry checks (default: 1 *(unreleased; v0.14.0: 5)*). Used as 1 to 86400
-- `failover_on_timeout`: Accepted, but has no effect yet: a retry goes to the same server (default: true)
+- `failover_on_timeout`: Move a login that gets no answer to another home server of the pool, once (default: true) *(unreleased; before, accepted without effect)*. With `false` every retry goes to the same server. See [Failover to Another Home Server](#failover-to-another-home-server)
 
 **Behavior**:
 
 1. Request times out after `proxy_timeout` seconds
-2. The request is sent again to the same home server
+2. The request is sent again to the same home server. At the second timeout a new login goes to another usable home server of the pool, if there is one *(unreleased)*
 3. After `max_retries` exhausted, send Access-Reject to NAS
 4. NAS receives reject with message: "Request timed out after maximum retries". An EAP login gets an EAP-Failure instead of the message *(EAP-Failure unreleased)*
-5. Over a RadSec home server a timed-out request is **not** retransmitted on the connection it was sent on (RFC 6613 §2.6.1); it is resent only if the link is down or has since reconnected, and otherwise waits for the reject above
+5. Over a RadSec home server a timed-out request is **not** retransmitted on the connection it was sent on (RFC 6613 §2.6.1); it is resent there only if the link is down or has since reconnected, and otherwise waits for the move to another home server or for the reject above
 6. If the reject cannot be sent, the proxy tries again at the next checks, five times in all, and then gives up *(unreleased)*
 7. A NAS that lost the answer and sends the same request again gets the same answer again, whether it came from the home server or from the proxy *(unreleased)*. See [`request_cache_ttl`](../configuration/server.md#request_cache_ttl)
 
@@ -541,24 +550,28 @@ calculated; one interop run over UDP measured 15.5 s. If the reject cannot be
 sent at once, it can take up to about 22 s.
 
 A reply is relayed until the reject, whichever copy of the request it answers.
-After the reject it is dropped.
+After the reject it is dropped. If the login has moved to another home server,
+only the reply of that server is relayed.
 
 **Places in use**: a request without a reply holds its place in
 `max_outstanding`, of the home server and of the `proxy` block, and its
 Identifier until the reject. This includes requests that a working home server
-silently discards. With the defaults, a steady rate of such requests uses up a
-home server:
+silently discards. With the defaults, and if the requests do not move to another
+home server, a steady rate of such requests uses up a home server:
 
 | Home server | What runs out | Requests per second |
 |-------------|---------------|---------------------|
 | UDP | the 100 places of `max_outstanding` | about 6 |
-| RadSec | the 255 Identifiers, which stay out of use for 60 s after the reject | about 3.3 |
+| RadSec | the 255 Identifiers, which stay out of use for 60 s after the reject or the move | about 3.3 |
 
 The home server still passes its health check, but the proxy forwards nothing
 more to it, and without another server in the pool new logins get no answer.
 Limit the requests of each client with the
 [rate limits](../configuration/server.md#rate_limit_per_client_rps). On UDP a
 higher `max_outstanding` allows more places, up to 256.
+
+A login that moves gives its place back after 10 to 12 s and then holds one at
+the second home server.
 
 **Files that set only some of the timers** *(unreleased)*: the other timers get
 the new defaults, so the time to the reject changes.
@@ -579,14 +592,113 @@ the new defaults, so the time to the reject changes.
 Remove the old keys to get the defaults, or set all three. The old values are
 `proxy_timeout` 30, `max_retries` 3 and `retry_interval` 5.
 
+#### Failover to Another Home Server
+
+*(unreleased; before, `failover_on_timeout` had no effect.)* When a home server
+does not answer a login, the proxy sends the login to another home server of the
+same pool. This works with all four strategies.
+
+| Setting or state | The login moves | Access-Reject if the second server is silent too |
+|------------------|-----------------|--------------------------------------------------|
+| default timers | at the second timeout, after 10 to 12 s | after 15 to 18 s |
+| `max_retries` 1 | at the first timeout, after 5 to 6 s | after 10 to 12 s |
+| the RadSec link of the first server is down | at the first timeout, after 5 to 6 s | after 15 to 18 s |
+| `max_retries` 0 | never | after 5 to 6 s |
+| `failover_on_timeout` false | never | after 15 to 18 s |
+
+These times are calculated. Two interop runs with a silent first server over UDP
+measured 11.0 s until the Access-Accept, and 11.0 s for a complete EAP-TLS login.
+
+- A login moves once, and never back. If two of three home servers are dead, it can
+  still end in the reject.
+- The second server must be up, must have a free place and a free Identifier, and
+  must have another address than the first. A RadSec server must be connected. The
+  strategy of the pool chooses among these servers. If there is none, the request
+  stays, and the next timeout looks again.
+- The move is one of the `max_retries`, so the time to the reject stays the same,
+  and a login is still sent at most `max_retries` + 1 times in all.
+- **A NAS that gives up before the move does not profit.** For a NAS that waits
+  less than about 12 s, set `max_retries` to 1. Then a server that needs more than
+  5 s loses the login to the second one.
+- Every new login that the strategy gives to the dead server waits like this until
+  the health check has marked it down.
+- One dead server passes on at most about 10 logins per second with the default
+  `max_outstanding` of 100, or about 20 with `max_retries` 1 or when its RadSec link
+  is down (calculated). The other servers need room for them.
+
+**After an upgrade**: the default was already `true`, so existing files change
+without an edit. Pools with one home server do not change. In other pools a login
+that waits more than 10 s for its server now moves. A server that needs 10 to 15 s
+can so lose logins that succeeded before. To get the old retries back, set
+`failover_on_timeout` to `false`. A longer `proxy_timeout` moves the login later.
+
+**Two servers can process one login.** The proxy cannot tell a dead server from a
+slow one, or from one that discards the request on purpose.
+
+- The user can get two MFA prompts, and a wrong password can count towards the
+  lockout on both servers. The servers cannot detect the duplicate.
+- A late answer of the first server is dropped, also if it is an Access-Accept.
+- A login that the first server throttles or discards is tried at the second one.
+  Lockouts, throttles and discard rules must be the same on all servers of a pool,
+  or shared by them. Otherwise set `failover_on_timeout` to `false`.
+
+#### Conversations Stay on One Server
+
+*(unreleased)* An EAP or one-time-code login is a conversation of several requests.
+The home server names it in the State attribute of its Access-Challenge, and
+another server normally does not know that State. So the proxy remembers which
+server sent the challenge and sends the next request there. This does not depend
+on `failover_on_timeout`.
+
+- **A conversation never moves.** If its server dies, the login is rejected after 15
+  to 18 s, and the user or device starts again. The new login can move.
+- If the health check has already marked the server down, the strategy chooses
+  another one. That one normally rejects the login at once. Servers that share
+  their sessions can continue it.
+- If the server is up but full, the request is dropped, and the NAS's
+  retransmission is tried again.
+
+Limits:
+
+- The proxy remembers the last 32,768 challenges, for all NASes together, each for
+  300 s. An EAP login has several challenges. When the memory is full, the oldest
+  one is forgotten, and the log has a warning, at most one a minute.
+- The memory belongs to one server process. It is lost at a restart and not shared
+  between replicas.
+- Only a State from an Access-Challenge is remembered. A State from an
+  Access-Accept (used with Termination-Action), a CoA-Request or a
+  Disconnect-Request is not.
+
+A request whose State is not remembered goes to a server that the strategy
+chooses, as before, and does not move either.
+
+#### RadSec and UDP Home Servers in One Pool
+
+**Use one transport for each pool.** In a pool with both, a login can go to a UDP
+server. There only the shared secret protects the password and the reply. An
+attacker who blocks the TLS connection can cause this on purpose. RFC 6614 §6
+describes this as a bidding-down attack.
+
+- With failover, a new login moves to the UDP server after 5 to 6 s when the RadSec
+  link is down, and after 10 to 12 s when the link is up but the server is silent.
+- **`failover_on_timeout` false does not prevent it.** The strategy also gives new
+  logins to the UDP server: always with `round_robin`, `random` and
+  `least_outstanding`, and with `failover` when the RadSec server is marked down
+  or full.
+
+The server logs a warning at startup for each such pool, and a warning for each
+login that moves from a RadSec to a UDP server.
+
 #### Slow Home Servers
 
 A home server that needs more than 15 s, for example for an MFA push or a slow
-directory, can lose the login with the default timers. Over UDP it also gets the
-same request again after 5 to 6 s and after 10 to 12 s. If it does not detect
-duplicates, one login can cause three MFA prompts, or one wrong password can
-count three times towards a lockout. More retries make this worse. Use a longer
-`proxy_timeout` and no retries:
+directory, can lose the login with the default timers. In a pool with another
+usable server this limit is 10 s *(unreleased)*, because the login then moves.
+Over UDP the server also gets the same request again after 5 to 6 s and, if the
+login does not move, after 10 to 12 s. If it does not detect duplicates, one login
+can cause three MFA prompts, or one wrong password can count three times towards a
+lockout. More retries make this worse. Use a longer `proxy_timeout` and no retries,
+which also turns failover off:
 
 ```json
 {
@@ -610,18 +722,21 @@ The reject then comes after 60 to 61 s.
 - The timers apply to all home servers of the proxy.
 - For a RadSec home server raise `max_retries` instead: 11 gives 60 to 72 s. The
   request is sent again only on a new connection, and with 0 retries a lost
-  connection costs the login.
+  connection costs the login. In a pool with more than one server also set
+  `failover_on_timeout` to `false`, or the login moves after 10 to 12 s.
 
 #### Dead Home Servers and Lost Connections
 
 A timeout does not mark a home server as down; only failed health checks do. The
-Access-Reject comes first *(unreleased)*:
+timeouts of a login come first *(unreleased)*. A new login can then
+[move to another home server](#failover-to-another-home-server); a request of a
+conversation cannot:
 
 | Failure | Noticed after | Until then |
 |---------|---------------|------------|
-| Home server dead | about 70 to 100 s (three failed probes) | the pool still selects it, also with a healthy backup, and these logins are rejected |
-| RadSec connection dead, but not closed (for example, a firewall lost its state) | about 40 to 70 s (two unanswered probes) | requests on it are not sent again (RFC 6613 §2.6.1), and most are rejected |
-| RadSec link lost | at once | a waiting login is rejected if the link is not back within about 8 s |
+| Home server dead | about 70 to 100 s (three failed probes) | the pool still selects it. A new login moves after 10 to 12 s; without another usable server it is rejected. Its conversations are rejected |
+| RadSec connection dead, but not closed (for example, a firewall lost its state) | about 40 to 70 s (two unanswered probes) | requests are not sent again on it (RFC 6613 §2.6.1). A new login moves after 10 to 12 s; without another usable server, and in a conversation, most are rejected |
+| RadSec link lost | at once | the pool still selects it. A new login moves at its first timeout, after 5 to 6 s; without another usable server, and in a conversation, it is rejected if the link is not back within about 8 s |
 
 The times are for the default health check. A lower `health_check.interval`
 shortens the first two, and a lower `failures_before_down` the first.
@@ -663,7 +778,7 @@ For a `transport: "radsec"` home server the shared secret is the fixed `"radsec"
 
 - mutual X.509 authentication (the proxy's client certificate, the home server's chain against `tls.ca_path` and `tls.server_name`, optional revocation checking);
 - TLS 1.3 with ML-KEM-1024 and AES-256-GCM-SHA384 only, re-checked after every handshake, resumption disabled;
-- no fallback to UDP: a link that cannot be established stays down and the NAS gets the signed timeout reject;
+- no fallback of the link to UDP: a link that cannot be established stays down. The login then moves to another home server of the pool *(unreleased)* or ends in the signed timeout reject. If the pool also has UDP servers, the login can go there without TLS, see [RadSec and UDP Home Servers in One Pool](#radsec-and-udp-home-servers-in-one-pool);
 - responses attributed to the home server by the authenticated connection, never by source address; the Response Authenticator under `"radsec"` is still verified before any attribute is touched, and a failure closes the connection (RFC 6613 §2.6.4).
 
 Keep the proxy's client key readable by the server process only (`chmod 600`); it is read when the link is built and never logged.
@@ -726,7 +841,7 @@ The proxy respects the main server's client authorization:
 
 **Symptoms**: The home server logs an accepted login; the proxy logs `Max retries exceeded, sending Access-Reject`
 
-**Solution**: The reply came after the reject and was dropped, which the proxy logs only at `debug`. Set longer timers, see [Slow Home Servers](#slow-home-servers)
+**Solution**: The reply came after the reject and was dropped, which the proxy logs only at `debug`. Set longer timers, see [Slow Home Servers](#slow-home-servers). If the proxy logged `Home server did not answer, sending the request to another one` before, the login had moved, and the second home server decided or did not answer; see [Failover to Another Home Server](#failover-to-another-home-server)
 
 ### High Latency
 
@@ -734,7 +849,7 @@ The proxy respects the main server's client authorization:
 
 **Solutions**:
 
-1. Check `proxy_timeout` (default: 5): a lost datagram is sent again only after it
+1. Check `proxy_timeout` (default: 5): a lost datagram is sent again only after it. Logins that take 10 to 12 s point to a home server that does not answer; the log names it in `from=`
 2. Use `least_outstanding` strategy for better load distribution
 3. Add more home servers to pool
 4. Check network latency to home servers
@@ -840,6 +955,8 @@ INFO  Routing decision: Proxy to corporate_pool
 DEBUG Selected home server: corporate-radius-1
 INFO  Request forwarded to home server
 INFO  Response forwarded to NAS
+INFO  Home server did not answer, sending the request to another one from=corporate-radius-1 from_transport=udp home_server=corporate-radius-2 transport=udp
+WARN  Home server did not answer, sending the request to another one, without TLS from=home-radsec from_transport=radsec home_server=home-udp transport=udp
 WARN  Max retries exceeded, sending Access-Reject
 INFO  RadSec link established server=home-radius-1 address=10.0.1.10:2083 version=Some(TLSv1_3) suite=Some(TLS13_AES_256_GCM_SHA384) group=Some(MLKEM1024)
 INFO  RadSec link lost server=home-radius-1 address=10.0.1.10:2083 reason="closed by peer" dropped_frames=0
@@ -958,6 +1075,7 @@ The proxy implementation follows:
 - **RFC 2865**: RADIUS protocol (Proxy-State handling, an Identifier of the proxy's own per forwarded request, User-Password re-encrypted per hop as octets, 128 at most)
 - **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(v0.14.0)*; U-label realms match no rule, single-label `suffix` rules are refused, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
 - **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, Tunnel-Password and Message-Authenticator re-keyed per hop
+- **RFC 2865 §2, §5.24**: a login that gets no answer goes to an alternate server of the pool, and a State goes back to the server that sent it *(unreleased)*
 - **RFC 5997**: Status-Server probes to home servers; Status-Server to the proxy answered locally, never forwarded
 - **RFC 6614**: RadSec to `transport: "radsec"` home servers (TLS 1.3, mutual certificates, fixed `"radsec"` secret, `Length`-delimited packets, CoA/Disconnect NAK with Error-Cause 406)
 - **RFC 6613 / RFC 3539**: connection rules on those links (no retransmission over a connection, close on protocol violation, Status-Server watchdog on the reserved Identifier 0, at most 255 requests in flight)

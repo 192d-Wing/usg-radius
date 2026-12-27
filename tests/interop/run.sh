@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-42 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-43 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -219,11 +219,13 @@ fi
 # health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
 # usg-home, to usg-home-policy-pap (usg-home-pap in proxy.json) and to
 # usg-home's accounting port (silent in proxy.json, scenario 40) every 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
-# is the application-layer watchdog of that TCP/TLS link). The only observable
+# is the application-layer watchdog of that TCP/TLS link), and the same for the
+# six entries of scenario 43's pools: the silent one must count as up, or its
+# logins would go to FreeRADIUS at once. The only observable
 # is the proxy's debug line, which the nas container cannot see, so it is scraped from
 # the proxy's log here. Polled for up to 20 s in case the last probe interval
 # has not elapsed yet.
-echo "== checking the proxy's Status-Server probes were answered by all five home servers"
+echo "== checking the proxy's Status-Server probes were answered by every configured home server"
 probe_answered() { # <home server name>: the proxy logged a verified reply from it
     # Captured first, then grepped: with pipefail a grep -q that exits early would
     # SIGPIPE the compose/ssh pipeline and turn a match into a failure.
@@ -231,7 +233,8 @@ probe_answered() { # <home server name>: the proxy logged a verified reply from 
     log=$(compose logs --no-color usg-proxy 2>/dev/null | strip_ansi) || true
     grep -q "Status-Server check successful.*server=$1" <<<"$log"
 }
-for home in freeradius freeradius-radsec usg-home usg-home-pap silent; do
+for home in freeradius freeradius-radsec usg-home usg-home-pap silent failover-silent failover-freeradius \
+    failover-radsec-silent failover-radsec-freeradius roundrobin-freeradius roundrobin-usg-home; do
     i=0
     until probe_answered "$home"; do
         i=$((i + 1))
@@ -361,6 +364,31 @@ for nas_id in replay-accept replay-reject; do
     count=$(requests_from "$nas_id")
     host_check "FreeRADIUS got the request of $nas_id once (${count})" test "$count" -eq 1
 done
+
+# Failover (scenarios 43a to 43c) and the round-robin pool (43d), from the
+# servers' side. The NAS sees only that the logins succeed.
+echo "== checking which home server got which request (scenario 43)"
+forwarded_to() { # <home server name>: number of the NAS's requests that went there first
+    local server=$1 lines
+    lines=$(grep -F 'Request forwarded to home server' <<<"$proxy_log") || true
+    grep -cE "home_server=$server( |\$)" <<<"$lines" || true
+}
+moved() { # <from> <to>: number of requests moved between them
+    local from=$1 to=$2 lines
+    lines=$(grep -F 'sending the request to another one' <<<"$proxy_log") || true
+    grep -cE " from=$from .* home_server=$to( |\$)" <<<"$lines" || true
+}
+count=$(moved failover-silent failover-freeradius)
+host_check "usg-proxy moved two logins from the silent server to FreeRADIUS (43a, 43b: $count)" test "$count" -eq 2
+count=$(moved failover-radsec-silent failover-radsec-freeradius)
+host_check "usg-proxy moved one login from the silent server to FreeRADIUS over RadSec (43c: $count)" test "$count" -eq 1
+count=$(forwarded_to failover-silent)
+host_check "the silent server got only the first request of each login, none with a State (43a, 43b: $count)" test "$count" -eq 2
+count=$(forwarded_to failover-freeradius)
+host_check "the other requests of the EAP-TLS login went straight to FreeRADIUS (43b: $count)" test "$count" -ge 3
+host_check "papuser@failover.test reached FreeRADIUS on UDP 1812 (43a)" grep -qx 'papuser@failover.test' <<<"$on_1812"
+host_check "papuser@failover-radsec.test reached FreeRADIUS on port 2083 (43c)" grep -qx 'papuser@failover-radsec.test' <<<"$on_2083"
+host_check "papuser@failover-radsec.test never reached FreeRADIUS on UDP 1812" absent 'papuser@failover-radsec.test' "$on_1812"
 
 # Peer identity binding (scenarios 19-21), from usg-home's side: which rule
 # admitted or refused each peer. tracing renders a &str field as
