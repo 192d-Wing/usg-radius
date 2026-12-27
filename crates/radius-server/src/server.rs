@@ -16,7 +16,7 @@ use crate::proxy::pool::HomeServerPool;
 #[cfg(feature = "tls")]
 use crate::proxy::radsec_client::{LinkParams, LinkResponse, spawn_link};
 use crate::proxy::realm::Realm;
-use crate::proxy::retry::RetryManager;
+use crate::proxy::retry::{RetryConfig, RetryManager};
 use crate::proxy::router::{DefaultRoute, Router, RoutingDecision};
 use crate::ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use radius_proto::accounting::{AccountingError, AcctStatusType};
@@ -1192,8 +1192,7 @@ impl RadiusServer {
         let router = Router::new(realms, default_route);
 
         // Create proxy cache
-        let cache_ttl = Duration::from_secs(proxy_config.cache_ttl);
-        let proxy_cache = Arc::new(ProxyCache::new(cache_ttl, proxy_config.max_outstanding));
+        let proxy_cache = Arc::new(ProxyCache::new(proxy_config.max_outstanding));
 
         // Create the proxy handler. Home servers are reached through a socket of
         // its own on an ephemeral port (binding the listener's address again
@@ -1219,12 +1218,32 @@ impl RadiusServer {
         );
 
         // Create retry manager
-        let retry_timeout = Duration::from_secs(proxy_config.proxy_timeout);
+        let attempt_timeout = proxy_config.attempt_timeout();
+        let scan_interval = proxy_config.scan_interval();
+        if proxy_config.cache_ttl == 0
+            || proxy_config.proxy_timeout == 0
+            || attempt_timeout != proxy_config.proxy_timeout
+            || scan_interval != proxy_config.retry.retry_interval
+        {
+            warn!(
+                cache_ttl = proxy_config.cache_ttl,
+                proxy_timeout = proxy_config.proxy_timeout,
+                retry_interval = proxy_config.retry.retry_interval,
+                effective_proxy_timeout = attempt_timeout,
+                effective_retry_interval = scan_interval,
+                "A proxy timer is 0 or above its limit: cache_ttl is the upper limit of \
+                 proxy_timeout and retry.retry_interval (0: no limit), and \
+                 retry.retry_interval is 1 to 86400 seconds"
+            );
+        }
         let retry_manager = RetryManager::new(
             Arc::clone(&proxy_cache),
             Arc::clone(&proxy_handler),
-            proxy_config.retry.clone(),
-            retry_timeout,
+            RetryConfig {
+                retry_interval: scan_interval,
+                ..proxy_config.retry.clone()
+            },
+            Duration::from_secs(attempt_timeout),
         );
 
         // Collect all home servers and pools from all pools
@@ -2981,6 +3000,75 @@ mod tests {
         assert_eq!(
             Packet::decode(&buf[..len]).unwrap().authenticator,
             signed.authenticator
+        );
+    }
+
+    /// The running server uses the capped timers: `cache_ttl` is far below
+    /// `proxy_timeout`, and the NAS still gets the Access-Reject.
+    #[tokio::test]
+    async fn a_request_that_reaches_cache_ttl_is_rejected_not_dropped() {
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let nas_secret = random_secret_hex();
+        let mut config = proxy_config(
+            home.local_addr().unwrap(),
+            0,
+            &nas_secret,
+            &random_secret_hex(),
+        );
+        let proxy = config.proxy.as_mut().unwrap();
+        proxy.cache_ttl = 1;
+        proxy.proxy_timeout = u64::MAX;
+        proxy.retry.retry_interval = 1;
+        proxy.retry.max_retries = 0;
+        let server = proxy_server(config).await.unwrap();
+        let proxy_addr = server.local_addr().unwrap();
+        tokio::spawn(async move { server.run().await });
+
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let request_auth = radius_proto::auth::generate_request_authenticator();
+        let mut request = Packet::new(Code::AccessRequest, 42, request_auth);
+        request.add_attribute(
+            Attribute::string(AttributeType::UserName as u8, "alice@home.test").unwrap(),
+        );
+        let password = random_secret_hex();
+        request.add_attribute(
+            Attribute::new(
+                AttributeType::UserPassword as u8,
+                radius_proto::auth::encrypt_user_password(
+                    &password,
+                    nas_secret.as_bytes(),
+                    &request_auth,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        request
+            .add_attribute(Attribute::string(AttributeType::NasIdentifier as u8, "nas").unwrap());
+        nas.send_to(&request.encode().unwrap(), proxy_addr)
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(20), nas.recv_from(&mut buf))
+            .await
+            .expect("an Access-Reject, not silence")
+            .unwrap();
+        let reject = Packet::decode(&buf[..len]).unwrap();
+        assert_eq!((reject.code, reject.identifier), (Code::AccessReject, 42));
+        assert!(radius_proto::auth::verify_response_authenticator(
+            &reject,
+            &request_auth,
+            nas_secret.as_bytes()
+        ));
+        // It was forwarded, not refused at the door.
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), home.recv_from(&mut buf))
+            .await
+            .expect("the home server got the request")
+            .unwrap();
+        assert_eq!(
+            Packet::decode(&buf[..len]).unwrap().code,
+            Code::AccessRequest
         );
     }
 

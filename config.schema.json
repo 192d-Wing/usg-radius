@@ -566,7 +566,7 @@
         },
         "cache_ttl": {
           "type": "integer",
-          "description": "Seconds a forwarded request is remembered so that its response can be matched",
+          "description": "Upper limit in seconds for proxy_timeout and retry.retry_interval. A request that reaches it is retried or rejected, never dropped",
           "default": 30,
           "minimum": 1
         },
@@ -578,7 +578,7 @@
         },
         "proxy_timeout": {
           "type": "integer",
-          "description": "Seconds to wait for a home server's response before a retry",
+          "description": "Seconds to wait for a home server's response before a retry, at most cache_ttl",
           "default": 30,
           "minimum": 1
         },
@@ -797,7 +797,7 @@
             },
             "retry_interval": {
               "type": "integer",
-              "description": "Seconds between scans for requests that timed out",
+              "description": "Seconds between scans for requests that timed out, at most cache_ttl and at most 86400",
               "default": 5,
               "minimum": 1
             },

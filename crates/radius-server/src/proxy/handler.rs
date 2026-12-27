@@ -164,6 +164,7 @@ impl ProxyHandler {
             home_server: home_server.clone(),
             sent_at: Instant::now(),
             retry_count: 0,
+            reject_failures: 0,
             proxy_state,
             client_secret,
             sent_on_connection: home_server.link_generation(),
@@ -909,6 +910,7 @@ mod tests {
             home_server: create_test_home_server(),
             sent_at: Instant::now(),
             retry_count: 0,
+            reject_failures: 0,
             proxy_state: PROXY_STATE,
             client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
@@ -1370,7 +1372,7 @@ mod tests {
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let nas_addr = nas.local_addr().unwrap();
 
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -1725,7 +1727,7 @@ mod tests {
     // ---- The proxy's own Identifiers ---------------------------------------
 
     async fn test_handler() -> ProxyHandler {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap()
@@ -1905,7 +1907,7 @@ mod tests {
         let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let home_server = home_server_at(home.local_addr().unwrap());
 
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -1982,7 +1984,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_response_replies_from_the_nas_socket() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
@@ -2038,7 +2040,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_handler_creation() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap(); // OS-assigned port
 
         let handler = ProxyHandler::new(cache, bind_addr).await;
@@ -2047,7 +2049,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_forward_request_adds_proxy_state() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2078,7 +2080,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_loop_detection() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2110,7 +2112,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_full_error() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1)); // Max 1 entry
+        let cache = Arc::new(ProxyCache::new(1)); // Max 1 entry
         let handler = ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2153,7 +2155,7 @@ mod tests {
         // address with the right Proxy-State but a Response Authenticator that
         // does not verify is dropped *without* consuming the entry, so the
         // genuine reply (or the retry manager) can still answer the NAS.
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2515,7 +2517,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_response_for_another_server_at_a_different_address_is_rejected() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2538,7 +2540,7 @@ mod tests {
     async fn link_response_for_a_udp_entry_is_rejected() {
         // A RadSec link cannot answer for a UDP home server, even one at the
         // same address: identity is the Arc, not the socket address.
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2561,7 +2563,7 @@ mod tests {
         // The same `Arc<HomeServer>` the entry was forwarded to: accepted,
         // re-keyed and relayed to the NAS.
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+        let cache = Arc::new(ProxyCache::new(1000));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -2743,7 +2745,7 @@ mod tests {
 
         #[tokio::test]
         async fn udp_datagram_cannot_answer_a_radsec_entry() {
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -2764,7 +2766,7 @@ mod tests {
 
         #[tokio::test]
         async fn link_response_for_a_radsec_entry_from_another_server_is_rejected() {
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -2784,7 +2786,7 @@ mod tests {
 
         #[tokio::test]
         async fn forward_request_to_a_down_link_keeps_the_entry_and_counts_it() {
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -2851,7 +2853,7 @@ mod tests {
             // The link delivers any frame carrying a Proxy-State; the handler
             // owns the length check (16 octets, RFC 2865 §5.33 as we encode it)
             // and the cache lookup. None of these may touch the live entry.
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -3032,7 +3034,7 @@ mod tests {
             // connection) and the link reconnects.
             let (hs, link, _rx) = connected_home_server().await;
 
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -3128,7 +3130,7 @@ mod tests {
 
         #[tokio::test]
         async fn send_to_home_server_without_a_link_is_link_down() {
-            let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 1000));
+            let cache = Arc::new(ProxyCache::new(1000));
             let handler = ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();

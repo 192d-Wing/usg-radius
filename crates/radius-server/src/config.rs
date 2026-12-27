@@ -3074,6 +3074,33 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// Existing files keep loading: the proxy timers are corrected when they
+    /// are used, not refused.
+    #[test]
+    fn extreme_proxy_timers_load() {
+        let secret = format!("s-{}", std::process::id());
+        let mut base: serde_json::Value = serde_json::from_str(&proxy_config_json(
+            &serde_json::json!({"address": "10.0.0.1:1812", "secret": secret}).to_string(),
+        ))
+        .unwrap();
+        base["proxy"]["retry"] = serde_json::json!({});
+        let load = |pointer: &str, key: &str, value: u64| {
+            let mut json = base.clone();
+            json.pointer_mut(pointer).unwrap()[key] = value.into();
+            Config::from_json(&json.to_string())
+                .unwrap_or_else(|e| panic!("{key} {value}: {e}"))
+                .proxy
+                .unwrap()
+        };
+        for value in [0, u64::MAX] {
+            assert_eq!(load("/proxy", "cache_ttl", value).cache_ttl, value);
+            assert_eq!(load("/proxy", "proxy_timeout", value).proxy_timeout, value);
+            let proxy = load("/proxy/retry", "retry_interval", value);
+            assert_eq!(proxy.retry.retry_interval, value);
+        }
+        assert_eq!(load("/proxy/retry", "max_retries", 0).retry.max_retries, 0);
+    }
+
     /// A pre-existing file with the rate-limit keys, including the now
     /// deprecated `max_bandwidth_bps`, still loads and validates; the
     /// deprecated key produces a warning, not an error.
