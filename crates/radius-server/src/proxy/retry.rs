@@ -23,11 +23,14 @@ use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::calculate_response_authenticator;
 use radius_proto::{Code, Packet};
 use serde::{Deserialize, Serialize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::time;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Longest time between two scans in seconds (one day), so that a huge
 /// `retry_interval` does not mean that no scan runs again.
@@ -73,6 +76,22 @@ impl Default for RetryConfig {
     }
 }
 
+/// The output of `future`, or `None` if it panicked. It runs in the caller's
+/// task, so aborting that task ends it too.
+async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    std::future::poll_fn(|cx| {
+        // Unwind safe: a future that panicked is not polled again, and what it
+        // shares with others are atomics, and maps and locks that an unwind
+        // releases.
+        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Some),
+            Err(_) => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 /// Retry manager for timeout and retry orchestration
 pub struct RetryManager {
     /// Proxy cache for finding timed-out requests
@@ -108,6 +127,9 @@ impl RetryManager {
     ///
     /// This task periodically scans the cache for timed-out requests
     /// and either retries them or sends Access-Reject if max retries exceeded.
+    ///
+    /// Nothing else frees a pending request that gets no reply, so the task
+    /// goes on after a panic: with the next request, or with the next scan.
     pub fn start(&self) -> tokio::task::JoinHandle<()> {
         let cache = Arc::clone(&self.cache);
         let handler = Arc::clone(&self.handler);
@@ -134,7 +156,10 @@ impl RetryManager {
 
             while running.load(Ordering::Relaxed) {
                 interval.tick().await;
-                Self::scan(&cache, &handler, &config, timeout).await;
+                let scan = Self::scan(&cache, &handler, &config, timeout);
+                if catch_panic(scan).await.is_none() {
+                    error!("Scan for timed-out requests panicked; going on with the next one");
+                }
             }
 
             info!("Retry manager stopped");
@@ -153,6 +178,9 @@ impl RetryManager {
         config: &RetryConfig,
         timeout: Duration,
     ) {
+        #[cfg(test)]
+        assert!(cache.remove(&tests::PANIC_IN_SCAN).is_none(), "injected");
+
         let timed_out = cache.get_timed_out(timeout);
 
         debug!(
@@ -161,8 +189,11 @@ impl RetryManager {
         );
 
         for entry in timed_out {
-            if let Err(e) = Self::handle_timeout(cache, handler, config, entry).await {
-                warn!(error = %e, "Failed to handle timeout");
+            let nas = entry.original_source;
+            match catch_panic(Self::handle_timeout(cache, handler, config, entry)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => warn!(error = %e, "Failed to handle timeout"),
+                None => error!(nas = %nas, "Handling a timed-out request panicked"),
             }
         }
     }
@@ -190,6 +221,9 @@ impl RetryManager {
         config: &RetryConfig,
         entry: ProxyCacheEntry,
     ) -> ProxyResult<()> {
+        #[cfg(test)]
+        assert!(entry.proxy_state != tests::PANIC_IN_REQUEST, "injected");
+
         // Check if max retries exceeded
         if entry.retry_count >= config.max_retries {
             let Some(mut entry) = cache.claim_if_unchanged(&entry) else {
@@ -440,6 +474,11 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Instant;
     use tokio::net::UdpSocket;
+
+    /// An entry with this Proxy-State makes every attempt to handle it panic.
+    pub(super) const PANIC_IN_REQUEST: ProxyStateKey = [0xf1; 16];
+    /// An entry with this Proxy-State is removed by the next scan, which panics.
+    pub(super) const PANIC_IN_SCAN: ProxyStateKey = [0xf2; 16];
 
     const CLIENT_SECRET: &[u8] = b"test_secret";
     /// The NAS's Identifier; the request goes upstream under 7.
@@ -1547,5 +1586,82 @@ mod tests {
             assert!(!task.is_finished());
             task.abort();
         }
+    }
+
+    // ---- A panic does not end the task --------------------------------------
+
+    /// A pending request that is due at the next scan. Added without the
+    /// capacity check, beside the entry that injects the panic.
+    fn add_due(p: &Pending, proxy_state: ProxyStateKey) {
+        let mut entry = entry_for(p.nas.local_addr().unwrap(), Arc::clone(&p.home_server));
+        entry.proxy_state = proxy_state;
+        entry.sent_at -= Duration::from_secs(60);
+        p.home_server.stats().record_request();
+        p.cache.put_back(entry);
+    }
+
+    fn manager(p: &Pending) -> RetryManager {
+        let config = RetryConfig {
+            max_retries: 0,
+            ..create_test_config()
+        };
+        let timeout = Duration::from_secs(30);
+        RetryManager::new(p.cache.clone(), p.handler.clone(), config, timeout)
+    }
+
+    async fn gets_a_reject(p: &Pending) {
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(10), p.nas.recv_from(&mut buf))
+            .await
+            .expect("a reject within 10 s")
+            .unwrap();
+        let code = Packet::decode(&buf[..len]).unwrap().code;
+        assert_eq!(code, Code::AccessReject);
+    }
+
+    /// One request makes every scan panic. The others are answered in the same
+    /// scan and in later ones, and dropping the manager still ends the task.
+    #[tokio::test]
+    async fn a_request_that_panics_does_not_stop_the_others() {
+        let p = Pending::new().await;
+        add_due(&p, PANIC_IN_REQUEST);
+        for id in 1..=8 {
+            add_due(&p, [id; 16]);
+        }
+        let manager = manager(&p);
+        let task = manager.start();
+        for _ in 1..=8 {
+            gets_a_reject(&p).await;
+        }
+        add_due(&p, [9; 16]);
+        gets_a_reject(&p).await;
+        assert!(p.cache.get(&PANIC_IN_REQUEST).is_some(), "it did not panic");
+        assert_eq!(p.cache.len(), 1);
+
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stopped")
+            .unwrap();
+    }
+
+    /// The scan itself panics: the next one runs, not before the next tick.
+    /// Aborting the task leaves nothing behind.
+    #[tokio::test]
+    async fn a_scan_that_panics_is_followed_by_the_next() {
+        let p = Pending::new().await;
+        add_due(&p, PANIC_IN_SCAN);
+        add_due(&p, [1; 16]);
+        let manager = manager(&p);
+        let holders = Arc::strong_count(&p.cache);
+        let started = Instant::now();
+        let task = manager.start();
+        gets_a_reject(&p).await;
+        assert!(started.elapsed() >= Duration::from_millis(900), "no pause");
+        assert!(p.cache.is_empty());
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&p.cache), holders);
     }
 }

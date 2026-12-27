@@ -23,7 +23,7 @@ pub static RETRANSMISSIONS_REPLAYED: AtomicU64 = AtomicU64::new(0);
 /// - Request Identifier (1 byte)
 /// - Request Authenticator (16 bytes)
 ///
-/// Per RFC 2865 Section 2: "The Identifier field aids in matching requests and replies."
+/// RFC 2865 §3: the Identifier field "aids in matching requests and replies".
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct RequestFingerprint {
     /// Source IP address of the request
