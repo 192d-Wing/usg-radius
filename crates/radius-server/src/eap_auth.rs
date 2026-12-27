@@ -323,14 +323,20 @@ impl EapAuthHandler {
     /// `max_sessions` live conversations (least recently used evicted first).
     /// Zero values are raised to one.
     pub fn set_session_limits(&mut self, idle_timeout_secs: u64, max_sessions: usize) {
-        let mut manager = self.session_manager.write().unwrap();
+        let mut manager = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         manager.set_idle_timeout_secs(idle_timeout_secs.max(1));
         manager.set_max_sessions(max_sessions.max(1));
     }
 
     /// `(idle_timeout_secs, max_sessions)` currently enforced.
     pub fn session_limits(&self) -> (u64, usize) {
-        let manager = self.session_manager.read().unwrap();
+        let manager = self
+            .session_manager
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         (manager.idle_timeout_secs(), manager.max_sessions())
     }
 
@@ -343,7 +349,10 @@ impl EapAuthHandler {
 
     /// Number of live EAP conversations.
     pub fn active_session_count(&self) -> usize {
-        self.session_manager.read().unwrap().session_count()
+        self.session_manager
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_count()
     }
 
     /// `(idle, capacity)` eviction counts for this handler since start.
@@ -362,7 +371,10 @@ impl EapAuthHandler {
     /// conversations.
     pub fn reap_at(&self, now_secs: u64) -> usize {
         let evicted = {
-            let mut manager = self.session_manager.write().unwrap();
+            let mut manager = self
+                .session_manager
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             manager.evict_at(now_secs)
         }; // session-manager lock released before touching the method maps
         self.drop_evicted(evicted)
@@ -380,7 +392,10 @@ impl EapAuthHandler {
         #[cfg(feature = "tls")]
         self.purge_tls_sessions_at(now_secs);
         let evicted = {
-            let mut manager = self.session_manager.write().unwrap();
+            let mut manager = self
+                .session_manager
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             manager.evict_idle_at(now_secs)
         }; // session-manager lock released before touching the method maps
         self.drop_evicted(evicted)
@@ -560,7 +575,10 @@ impl EapAuthHandler {
         session_id: &str,
         server: Box<S>,
     ) -> Option<u8> {
-        let mut manager = self.session_manager.write().unwrap();
+        let mut manager = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(session) = manager.get_session_mut(session_id) else {
             debug!(
                 session_id,
@@ -568,8 +586,7 @@ impl EapAuthHandler {
             );
             return None;
         };
-        // A poisoned map rejects instead of poisoning the manager as well.
-        let mut sessions = sessions.write().ok()?;
+        let mut sessions = sessions.write().unwrap_or_else(PoisonError::into_inner);
         sessions.insert(session_id.to_owned(), server);
         Some(session.next_identifier())
     }
@@ -582,7 +599,7 @@ impl EapAuthHandler {
         let completed = self
             .session_manager
             .write()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .remove_session(session_id)
             .is_some();
         if !completed {
@@ -670,7 +687,10 @@ impl EapAuthHandler {
         template: StdArc<EapTlsConfigTemplate>,
         client_cert_required: bool,
     ) {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         configs.insert(
             realm.to_string(),
             TlsRealmConfig {
@@ -727,7 +747,10 @@ impl EapAuthHandler {
         server_config: StdArc<rustls::ServerConfig>,
         client_cert_required: bool,
     ) {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         configs.insert(
             realm.to_string(),
             TlsRealmConfig {
@@ -760,7 +783,10 @@ impl EapAuthHandler {
         realm: &str,
         allow: bool,
     ) -> Result<(), String> {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(config) = configs.get_mut(realm) else {
             return Err("no EAP-TLS configuration registered for this realm".to_string());
         };
@@ -811,7 +837,10 @@ impl EapAuthHandler {
         server_config: StdArc<rustls::ServerConfig>,
         client_cert_required: bool,
     ) {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         configs.insert(
             format!("teap_{}", realm),
             TlsRealmConfig {
@@ -839,7 +868,10 @@ impl EapAuthHandler {
         template: StdArc<EapTlsConfigTemplate>,
         client_cert_required: bool,
     ) {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         configs.insert(
             format!("{TEAP_KEY_PREFIX}{realm}"),
             TlsRealmConfig {
@@ -872,7 +904,10 @@ impl EapAuthHandler {
         realm: &str,
         allow: bool,
     ) -> Result<(), String> {
-        let mut configs = self.tls_configs.write().unwrap();
+        let mut configs = self
+            .tls_configs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(config) = configs.get_mut(&format!("teap_{realm}")) else {
             return Err("no EAP-TEAP configuration registered for this realm".to_string());
         };
@@ -1025,7 +1060,10 @@ impl EapAuthHandler {
     #[cfg(all(test, feature = "tls"))]
     fn resolve_session(&self, state: Option<&[u8]>) -> Option<String> {
         let session_id = Self::session_id_for_state(state)?;
-        let manager = self.session_manager.read().unwrap();
+        let manager = self
+            .session_manager
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         manager.get_session(&session_id)?;
         Some(session_id)
     }
@@ -1051,7 +1089,10 @@ impl EapAuthHandler {
             return None;
         }
         let session_id = Self::session_id_for_state(Some(&state))?;
-        let mut manager = self.session_manager.write().unwrap();
+        let mut manager = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if manager.get_session(&session_id).is_some() {
             error!("EAP: new State collides with a live conversation; refusing");
             return None;
@@ -1073,7 +1114,10 @@ impl EapAuthHandler {
         // lock before calling start_eap_*.
         #[cfg(feature = "tls")]
         let preferred = {
-            let configs = self.tls_configs.read().unwrap();
+            let configs = self
+                .tls_configs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             if configs.keys().any(|k| k.starts_with("teap_")) {
                 Some(EapType::Teap)
             } else if configs.contains_key("") {
@@ -1087,7 +1131,10 @@ impl EapAuthHandler {
 
         // Mutate session state, then drop the lock.
         {
-            let mut manager = self.session_manager.write().unwrap();
+            let mut manager = self
+                .session_manager
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(session) = manager.get_session_mut(session_id) else {
                 warn!(session_id, "handle_identity: session not found");
                 return AuthResult::Reject;
@@ -1129,7 +1176,10 @@ impl EapAuthHandler {
     fn handle_nak(&self, username: &str, session_id: &str, nak: &EapPacket) -> AuthResult {
         // The method just proposed, and whether it has processed any peer data.
         let (declined, method_started) = {
-            let manager = self.session_manager.read().unwrap();
+            let manager = self
+                .session_manager
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(session) = manager.get_session(session_id) else {
                 return AuthResult::Reject;
             };
@@ -1144,13 +1194,13 @@ impl EapAuthHandler {
                 Some(EapType::Teap) => self
                     .teap_sessions
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .get(session_id)
                     .is_none_or(|t| t.is_aborted() || t.negotiated_version().is_some()),
                 Some(EapType::Tls) => self
                     .tls_sessions
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .get(session_id)
                     .is_none_or(|t| {
                         // RFC 9190 §2.5: after a TLS alert only EAP-Failure
@@ -1178,7 +1228,10 @@ impl EapAuthHandler {
         }
 
         let (tls_enabled, teap_enabled) = {
-            let configs = self.tls_configs.read().unwrap();
+            let configs = self
+                .tls_configs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             (
                 configs.contains_key(""),
                 configs.keys().any(|k| k.starts_with("teap_")),
@@ -1208,7 +1261,10 @@ impl EapAuthHandler {
         // Discard the declined method's state and propose the next one.
         self.drop_method_state(std::iter::once(session_id));
         {
-            let mut manager = self.session_manager.write().unwrap();
+            let mut manager = self
+                .session_manager
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(session) = manager.get_session_mut(session_id) else {
                 return AuthResult::Reject;
             };
@@ -1241,7 +1297,10 @@ impl EapAuthHandler {
     /// Start EAP-TLS authentication
     #[cfg(feature = "tls")]
     fn start_eap_tls(&self, username: &str, session_id: &str) -> AuthResult {
-        let configs = self.tls_configs.read().unwrap();
+        let configs = self
+            .tls_configs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         // Never an EAP-TEAP entry: its anonymous flag has TEAP semantics and
         // no client-certificate precondition (RFC 9190 §2.1.8 vs RFC 9930 §2).
         let config = match select_realm_config(&configs, "", |k| !k.starts_with(TEAP_KEY_PREFIX)) {
@@ -1365,7 +1424,10 @@ impl EapAuthHandler {
     /// the password never sits in session memory during Phase 1.
     #[cfg(feature = "tls")]
     fn new_teap_server(&self, username: &str, session_id: &str) -> Option<EapTeapServer> {
-        let configs = self.tls_configs.read().unwrap();
+        let configs = self
+            .tls_configs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         // TODO(gap): the User-Name realm does not select a `teap_<realm>`
         // entry (RFC 7542 §3); only the default, or a sole registration, is
         // used, and several realms without a default fail closed.
@@ -1458,7 +1520,11 @@ impl EapAuthHandler {
         authenticator: &[u8; 16],
     ) -> AuthResult {
         // Taken out of the map, so that no lock is held while it runs.
-        let checked_out = self.tls_sessions.write().unwrap().remove(session_id);
+        let checked_out = self
+            .tls_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
         let Some(mut tls_server) = checked_out else {
             error!(
                 session_id,
@@ -1973,7 +2039,11 @@ impl EapAuthHandler {
         authenticator: &[u8; 16],
     ) -> AuthResult {
         // Taken out of the map, so that no lock is held while it runs.
-        let checked_out = self.teap_sessions.write().unwrap().remove(session_id);
+        let checked_out = self
+            .teap_sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session_id);
         let Some(mut teap_server) = checked_out else {
             error!(
                 session_id,
@@ -2536,7 +2606,7 @@ impl EapAuthHandler {
                 if let Some(session) = self
                     .session_manager
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .get_session_mut(&conversation.session_id)
                 {
                     session.seed_identifier_after(eap_packet.identifier);
@@ -2546,11 +2616,11 @@ impl EapAuthHandler {
             _ => {
                 let claim = match Self::session_id_for_state(state) {
                     Some(id) => {
-                        let claim = self.session_manager.write().unwrap().claim_response(
-                            &id,
-                            &binding,
-                            eap_packet.identifier,
-                        );
+                        let claim = self
+                            .session_manager
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .claim_response(&id, &binding, eap_packet.identifier);
                         (id, claim)
                     }
                     None => (String::new(), ResponseClaim::UnknownSession),
@@ -3416,6 +3486,31 @@ mod eap_tls_mppe_tests {
             handler.authenticate_request(&request, secret()),
             AuthResult::Reject
         ));
+    }
+
+    /// A panic while a lock is held must not end EAP for every later login.
+    #[test]
+    fn eap_tls_login_succeeds_after_every_lock_is_poisoned() {
+        fn poison<T>(lock: &RwLock<T>) {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = lock.write().unwrap();
+                panic!("the test poisons the lock");
+            }));
+            assert!(panicked.is_err() && lock.is_poisoned());
+        }
+
+        let pki = gen_pki();
+        let handler = client_auth_handler(&pki);
+        poison(&handler.session_manager);
+        poison(&handler.tls_configs);
+        poison(&handler.tls_sessions);
+        poison(&handler.teap_sessions);
+
+        let user = user_identity("afterpanic");
+        let (cert, key) = client_cert(&pki, &user, Vec::new());
+        let mut peer = Supplicant::with_client_cert(&pki, cert, key);
+        let result = run_eap_tls_as(&handler, &mut peer, &user);
+        assert!(matches!(result, AuthResult::Accept { .. }), "{result:?}");
     }
 
     #[test]

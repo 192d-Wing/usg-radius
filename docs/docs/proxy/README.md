@@ -494,7 +494,7 @@ The proxy includes automatic retry logic:
 **Parameters**:
 
 - `max_retries`: Maximum number of retry attempts (default: 3)
-- `retry_interval`: Seconds between retry checks (default: 5)
+- `retry_interval`: Seconds between retry checks (default: 5, at least 1)
 - `failover_on_timeout`: Accepted, but has no effect yet: a retry goes to the same server (default: true)
 
 **Behavior**:

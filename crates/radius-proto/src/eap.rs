@@ -899,6 +899,9 @@ pub mod eap_tls {
     /// is sent without L and without a TLS Message Length; a message that
     /// needs more than one packet carries L and the length on its first
     /// fragment only, exactly as under [`LengthFlagPolicy::Always`].
+    ///
+    /// A `max_fragment_size` with no room for data (5 or less with a length
+    /// field, 1 or less without) is exceeded: each packet carries one octet.
     pub fn fragment_tls_message_with(
         tls_data: &[u8],
         max_fragment_size: usize,
@@ -908,8 +911,9 @@ pub mod eap_tls {
         let total_length = tls_data.len() as u32;
         let mut offset = 0;
 
+        // Every fragment carries at least one octet, or the loop would not end.
+        let subsequent_fragment_size = max_fragment_size.saturating_sub(1).max(1);
         // Does the first packet carry L and the four-octet length field?
-        let subsequent_fragment_size = max_fragment_size.saturating_sub(1);
         let length_on_first = match policy {
             LengthFlagPolicy::Always => true,
             LengthFlagPolicy::FragmentedOnly => tls_data.len() > subsequent_fragment_size,
@@ -917,7 +921,7 @@ pub mod eap_tls {
         // Account for flags byte (1) and, when present, length field (4) in
         // the first packet
         let first_fragment_size = if length_on_first {
-            max_fragment_size.saturating_sub(5)
+            max_fragment_size.saturating_sub(5).max(1)
         } else {
             subsequent_fragment_size
         };
@@ -2948,10 +2952,7 @@ pub struct EapSession {
 impl EapSession {
     /// Create a new EAP session
     pub fn new(session_id: String) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = unix_now_secs();
 
         Self {
             session_id,
@@ -3006,10 +3007,7 @@ impl EapSession {
 
     /// Update last activity timestamp
     pub fn update_activity(&mut self) {
-        self.last_activity = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        self.last_activity = unix_now_secs();
     }
 
     /// Check if session has timed out
@@ -3026,12 +3024,8 @@ impl EapSession {
 
     /// Get session age in seconds
     pub fn age(&self) -> u64 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        now - self.created_at
+        // The clock may have been set back since.
+        unix_now_secs().saturating_sub(self.created_at)
     }
 
     /// Increment attempt counter
@@ -5004,6 +4998,20 @@ mod tests {
                     !printed.contains(&format!("{octet}, {octet}")),
                     "key bytes leaked: {printed}"
                 );
+            }
+        }
+
+        /// A size without room for data must still end, with nothing lost.
+        #[test]
+        fn fragmenting_ends_for_every_size() {
+            let data: Vec<u8> = (0..40).collect();
+            for policy in [LengthFlagPolicy::Always, LengthFlagPolicy::FragmentedOnly] {
+                for size in 0..=48 {
+                    let fragments = fragment_tls_message_with(&data, size, policy);
+                    let sent: Vec<u8> = fragments.iter().flat_map(|f| f.tls_data.clone()).collect();
+                    assert_eq!(sent, data, "size {size}");
+                    assert!(fragments.iter().all(|f| !f.tls_data.is_empty()));
+                }
             }
         }
 

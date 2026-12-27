@@ -197,7 +197,6 @@ pub(crate) struct EventSampler {
 }
 
 impl EventSampler {
-    #[cfg(feature = "tls")]
     pub(crate) const fn new() -> Self {
         EventSampler {
             state: std::sync::Mutex::new((None, 0)),
@@ -205,7 +204,6 @@ impl EventSampler {
     }
 
     /// Emit at most once per [`AUDIT_SAMPLE_WINDOW`].
-    #[cfg(feature = "tls")]
     pub(crate) fn sample(&self) -> Sample {
         self.sample_at(Instant::now())
     }

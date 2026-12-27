@@ -195,7 +195,8 @@ impl RequestCache {
         if start_background {
             let cache_clone = Arc::clone(&cache);
             let cleanup_flag = Arc::clone(&cleanup_running);
-            let cleanup_interval = ttl / 4; // Run cleanup 4x per TTL period
+            // 4x per TTL period; a zero period would panic the task.
+            let cleanup_interval = (ttl / 4).max(Duration::from_millis(1));
 
             tokio::spawn(async move {
                 let mut interval = time::interval(cleanup_interval);

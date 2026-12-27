@@ -157,6 +157,24 @@ impl ProxyConfig {
             return Ok(());
         }
 
+        // Each is the period of a background task, which would panic on zero
+        // and leave the proxy running without it.
+        let health_interval = self
+            .health_check
+            .enabled
+            .then_some(self.health_check.interval);
+        for (key, seconds) in [
+            ("cache_ttl", Some(self.cache_ttl)),
+            ("retry.retry_interval", Some(self.retry.retry_interval)),
+            ("health_check.interval", health_interval),
+        ] {
+            if seconds == Some(0) {
+                return Err(ProxyError::Configuration(format!(
+                    "{key} must be at least 1"
+                )));
+            }
+        }
+
         // Validate pools
         if self.pools.is_empty() {
             return Err(ProxyError::Configuration(
@@ -384,6 +402,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.validate().is_ok(), cfg!(feature = "tls"));
+    }
+
+    #[test]
+    fn zero_task_periods_are_refused() {
+        let valid = with_realms(Vec::new());
+        assert!(valid.validate().is_ok());
+
+        type Set = fn(&mut ProxyConfig);
+        let cases: [(&str, Set); 3] = [
+            ("cache_ttl", |c| c.cache_ttl = 0),
+            ("retry.retry_interval", |c| c.retry.retry_interval = 0),
+            ("health_check.interval", |c| c.health_check.interval = 0),
+        ];
+        for (key, set) in cases {
+            let mut config = valid.clone();
+            set(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("{key} must be")), "{key}: {error}");
+        }
+
+        // The interval of a health checker that never runs does not matter.
+        let mut config = valid;
+        config.health_check.enabled = false;
+        config.health_check.interval = 0;
+        assert!(config.validate().is_ok());
     }
 
     fn realm(name: &str, match_type: &str, pattern: &str) -> RealmConfig {

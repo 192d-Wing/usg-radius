@@ -1,5 +1,5 @@
 use crate::accounting::AccountingHandler;
-use crate::audit::{AuditEntry, AuditEventType, AuditLogger, Sample};
+use crate::audit::{AuditEntry, AuditEventType, AuditLogger, EventSampler, Sample};
 use crate::buffer_pool::BufferPool;
 use crate::cache::{
     Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
@@ -837,6 +837,16 @@ impl ServerConfig {
     }
 }
 
+/// Wait after a failed receive on a UDP socket.
+const RECEIVE_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Receive errors in a row (about five seconds of them) that end a listener.
+const MAX_RECEIVE_ERRORS: u32 = 50;
+
+/// One line per window: the OS decides how often a receive fails.
+static RECEIVE_ERROR_LOG: EventSampler = EventSampler::new();
+static PROXY_RECEIVE_ERROR_LOG: EventSampler = EventSampler::new();
+
 /// UDP requests silently discarded because their source is not a configured
 /// client (RFC 2865 §3).
 pub static UNAUTHORIZED_CLIENT_DROPS: AtomicU64 = AtomicU64::new(0);
@@ -1415,7 +1425,7 @@ impl RadiusServer {
 
         // Serve the authentication socket and, when bound, the accounting
         // socket (RFC 2866 §2) from this one task: each future only receives
-        // and spawns, and the first socket error ends `run` as before.
+        // and spawns, and the first socket that fails for good ends `run`.
         let auth = Self::serve_socket(
             Arc::clone(&self.socket),
             PortRole::Auth,
@@ -1435,25 +1445,48 @@ impl RadiusServer {
         Ok(())
     }
 
+    /// The next datagram, received into a pooled buffer and copied out.
+    async fn receive(
+        socket: &UdpSocket,
+        buffer_pool: &Arc<BufferPool>,
+    ) -> std::io::Result<(Vec<u8>, SocketAddr)> {
+        let mut pooled_buf = buffer_pool.acquire().await;
+        let (len, addr) = socket.recv_from(pooled_buf.as_mut()).await?;
+        // Only the received bytes; the buffer goes back to the pool.
+        let data = pooled_buf.as_ref().get(..len).unwrap_or_default();
+        Ok((data.to_vec(), addr))
+    }
+
     /// Receive loop for one UDP listener: every datagram is handed to
     /// `handle_request` with the socket it arrived on (so the reply leaves from
     /// the same port) and that socket's `role`.
+    ///
+    /// A receive error is retried after [`RECEIVE_ERROR_BACKOFF`], because one
+    /// transient error must not take RADIUS down for every NAS. The loop ends
+    /// after [`MAX_RECEIVE_ERRORS`] in a row, so that a socket that no longer
+    /// works still ends the process and gets it restarted.
     async fn serve_socket(
         socket: Arc<UdpSocket>,
         role: PortRole,
         config: Arc<ServerConfig>,
     ) -> Result<(), ServerError> {
+        let mut errors = 0;
         loop {
-            // Acquire a buffer from the pool
-            let mut pooled_buf = config.buffer_pool.acquire().await;
-
-            // Receive packet into pooled buffer
-            let (len, addr) = socket.recv_from(pooled_buf.as_mut()).await?;
-
-            // Copy the received data (only the received bytes, not the full buffer)
-            let data = pooled_buf.as_ref()[..len].to_vec();
-
-            // Buffer is automatically returned to pool when pooled_buf is dropped
+            let (data, addr) = match Self::receive(&socket, &config.buffer_pool).await {
+                Ok(received) => received,
+                Err(e) => {
+                    errors += 1;
+                    if errors >= MAX_RECEIVE_ERRORS {
+                        return Err(e.into());
+                    }
+                    if let Sample::Emit { suppressed } = RECEIVE_ERROR_LOG.sample() {
+                        warn!(suppressed, "Error receiving a request: {e}; retrying");
+                    }
+                    tokio::time::sleep(RECEIVE_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
+            errors = 0;
 
             // Spawn a task to handle this request
             let config = Arc::clone(&config);
@@ -1476,14 +1509,8 @@ impl RadiusServer {
         info!("Proxy response listener started");
 
         loop {
-            // Acquire a buffer from the pool
-            let mut pooled_buf = buffer_pool.acquire().await;
-
-            match socket.recv_from(pooled_buf.as_mut()).await {
-                Ok((len, addr)) => {
-                    // Copy the received data (only the received bytes)
-                    let data = pooled_buf.as_ref()[..len].to_vec();
-                    // Buffer is automatically returned to pool when pooled_buf is dropped
+            match Self::receive(&socket, &buffer_pool).await {
+                Ok((data, addr)) => {
                     let handler = Arc::clone(&proxy_handler);
 
                     // Spawn task to handle response
@@ -1502,8 +1529,11 @@ impl RadiusServer {
                     });
                 }
                 Err(e) => {
-                    warn!("Error receiving proxy response: {}", e);
-                    // Continue listening even after errors
+                    if let Sample::Emit { suppressed } = PROXY_RECEIVE_ERROR_LOG.sample() {
+                        warn!(suppressed, "Error receiving proxy response: {e}; retrying");
+                    }
+                    // Back off so that a persistent error cannot spin.
+                    tokio::time::sleep(RECEIVE_ERROR_BACKOFF).await;
                 }
             }
         }
@@ -5405,6 +5435,39 @@ mod tests {
 
     /// A server-side socket for `handle_request` and the NAS socket it
     /// would answer.
+    /// One receive error does not end the listener: it answers the next
+    /// request. A connected UDP socket reports the ICMP error of an earlier
+    /// send to a closed port as the result of the next receive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_survives_a_receive_error() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        drop(peer);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.connect(peer_addr).await.unwrap();
+        let fail_next_receive = || async {
+            socket.send(b"x").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut buf = [0u8; 16];
+
+        // The premise: the platform does report the error here.
+        fail_next_receive().await;
+        let premise = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf));
+        assert!(premise.await.expect("an error").is_err());
+
+        fail_next_receive().await;
+        let config = Arc::new(ServerConfig::new(
+            socket.local_addr().unwrap(),
+            random_secret_hex().into_bytes(),
+            Arc::new(SimpleAuthHandler::new()),
+        ));
+        let serving = RadiusServer::serve_socket(Arc::clone(&socket), PortRole::Auth, config);
+        let ended = tokio::time::timeout(5 * RECEIVE_ERROR_BACKOFF, serving).await;
+        assert!(ended.is_err(), "the listener ended: {ended:?}");
+    }
+
     async fn udp_pair() -> (Arc<UdpSocket>, UdpSocket) {
         let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();

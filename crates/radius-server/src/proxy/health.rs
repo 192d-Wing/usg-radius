@@ -241,7 +241,7 @@ impl HealthChecker {
         running.store(true, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_secs(config.interval));
+            let mut interval = time::interval(Duration::from_secs(config.interval.max(1)));
 
             info!(
                 interval_secs = config.interval,

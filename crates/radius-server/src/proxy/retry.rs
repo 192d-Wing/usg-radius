@@ -109,7 +109,7 @@ impl RetryManager {
         running.store(true, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_secs(config.retry_interval));
+            let mut interval = time::interval(Duration::from_secs(config.retry_interval.max(1)));
 
             info!(
                 retry_interval = config.retry_interval,
