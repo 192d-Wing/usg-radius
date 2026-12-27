@@ -234,7 +234,8 @@ failed_over "43a, PAP to UDP" "$udp_reply" 0258 "$udp_auth" "$udp_waited" "$udp_
 failed_over "43c, PAP to RadSec" "$radsec_reply" 0259 "$radsec_auth" "$radsec_waited" "$radsec_second" "PAP after a failover to RadSec OK"
 
 eap_tls() { # <config> <log>: exit status of eapol_test
-    eapol_test -c "/etc/eapol_test/$1" -a "$SERVER" -p 1812 -s "$SECRET" -r 0 -t 30 -e >"$2" 2>&1
+    local config=$1 log=$2
+    eapol_test -c "/etc/eapol_test/$config" -a "$SERVER" -p 1812 -s "$SECRET" -r 0 -t 30 -e >"$log" 2>&1
 }
 keys_match() { local log=$1; grep -q 'MPPE keys OK: 1  mismatch: 0' "$log"; }
 log=$LOGDIR/eap-tls-failover.log
