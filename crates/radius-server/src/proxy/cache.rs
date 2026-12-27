@@ -3,6 +3,7 @@
 //! Tracks in-flight proxied requests using Proxy-State attributes for correlation.
 //! Similar to RequestCache but designed specifically for proxy operations.
 
+use crate::cache::ReplySlot;
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::HomeServer;
 use crate::proxy::identifiers::IdentifierLease;
@@ -10,10 +11,7 @@ use dashmap::DashMap;
 use radius_proto::Packet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::time;
-use tracing::debug;
 use zeroize::Zeroizing;
 
 /// Proxy-State key for correlation (16 bytes)
@@ -60,6 +58,8 @@ pub struct ProxyCacheEntry {
     pub sent_at: Instant,
     /// Number of retry attempts
     pub retry_count: u8,
+    /// Attempts to send the NAS its Access-Reject that failed
+    pub reject_failures: u8,
     /// Proxy-State key for correlation
     pub proxy_state: ProxyStateKey,
     /// Client secret for response authentication, wiped on drop
@@ -71,82 +71,36 @@ pub struct ProxyCacheEntry {
     /// the link is on a different connection. `None` for UDP (connectionless)
     /// and for a RadSec server without a link attached.
     pub sent_on_connection: Option<u64>,
+    /// Where the answer goes for the NAS's retransmissions (RFC 5080 §2.2.2).
+    /// Written by whoever took the entry, once the answer is final.
+    pub reply_slot: ReplySlot,
 }
 
 /// Proxy cache for tracking in-flight requests
 ///
 /// Thread-safe cache that stores proxied requests and correlates responses
-/// using Proxy-State attributes. Automatically expires old entries via background task.
+/// using Proxy-State attributes.
+///
+/// Entries do not expire here. A pending request leaves the cache with the home
+/// server's reply or through the retry manager, and whoever takes it answers
+/// the NAS. So a [`RetryManager`](crate::proxy::RetryManager) must run on every
+/// cache that is in use.
 pub struct ProxyCache {
     /// Cache storage (Proxy-State → Entry)
-    cache: Arc<DashMap<ProxyStateKey, ProxyCacheEntry>>,
-    /// Maximum age of cache entries before expiry
-    ttl: Duration,
+    cache: DashMap<ProxyStateKey, ProxyCacheEntry>,
     /// Maximum number of entries
     max_entries: usize,
-    /// Flag to stop background cleanup task
-    cleanup_running: Arc<AtomicBool>,
 }
 
 impl ProxyCache {
     /// Create a new proxy cache
     ///
     /// # Arguments
-    /// * `ttl` - Time-to-live for cache entries (typically 30-60 seconds)
     /// * `max_entries` - Maximum number of in-flight requests (prevents memory exhaustion)
-    ///
-    /// Starts a background task that periodically cleans up expired entries.
-    pub fn new(ttl: Duration, max_entries: usize) -> Self {
-        Self::new_internal(ttl, max_entries, true)
-    }
-
-    /// Create a new proxy cache without background cleanup (for testing)
-    #[cfg(test)]
-    pub fn new_no_background(ttl: Duration, max_entries: usize) -> Self {
-        Self::new_internal(ttl, max_entries, false)
-    }
-
-    /// Internal constructor with optional background task
-    fn new_internal(ttl: Duration, max_entries: usize, start_background: bool) -> Self {
-        let cache: Arc<DashMap<ProxyStateKey, ProxyCacheEntry>> = Arc::new(DashMap::new());
-        let cleanup_running = Arc::new(AtomicBool::new(start_background));
-
-        // Spawn background cleanup task
-        if start_background {
-            let cache_clone = Arc::clone(&cache);
-            let cleanup_flag = Arc::clone(&cleanup_running);
-            // 4x per TTL period; a zero period would panic the task.
-            let cleanup_interval = (ttl / 4).max(Duration::from_millis(1));
-
-            tokio::spawn(async move {
-                let mut interval = time::interval(cleanup_interval);
-                interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
-                while cleanup_flag.load(Ordering::Relaxed) {
-                    interval.tick().await;
-
-                    let now = Instant::now();
-                    let expired = expired_keys(&cache_clone, ttl, now);
-                    let removed = remove_expired(&cache_clone, &expired, ttl, now);
-
-                    if removed > 0 {
-                        debug!(
-                            removed = removed,
-                            remaining = cache_clone.len(),
-                            "Proxy cache cleanup completed (timeouts recorded)"
-                        );
-                    }
-                }
-
-                debug!("Proxy cache cleanup task stopped");
-            });
-        }
-
+    pub fn new(max_entries: usize) -> Self {
         ProxyCache {
-            cache,
-            ttl,
+            cache: DashMap::new(),
             max_entries,
-            cleanup_running,
         }
     }
 
@@ -166,9 +120,16 @@ impl ProxyCache {
         Ok(())
     }
 
+    /// Put a claimed entry back whose request nobody has answered. It is not
+    /// refused when the cache is full: the retry manager holds one claimed
+    /// entry at a time, so the cache exceeds `max_entries` by one at most.
+    pub(crate) fn put_back(&self, entry: ProxyCacheEntry) {
+        self.cache.insert(entry.proxy_state, entry);
+    }
+
     /// Lookup and remove an entry by Proxy-State key
     ///
-    /// Returns None if not found or expired
+    /// Returns None if not found
     pub fn remove(&self, proxy_state: &ProxyStateKey) -> Option<ProxyCacheEntry> {
         self.cache.remove(proxy_state).map(|(_, entry)| entry)
     }
@@ -237,7 +198,6 @@ impl ProxyCache {
         ProxyCacheStats {
             entries: self.cache.len(),
             max_entries: self.max_entries,
-            ttl_seconds: self.ttl.as_secs(),
         }
     }
 }
@@ -247,45 +207,6 @@ fn is_unchanged(entry: &ProxyCacheEntry, snapshot: &ProxyCacheEntry) -> bool {
     entry.retry_count == snapshot.retry_count && entry.sent_at == snapshot.sent_at
 }
 
-fn is_expired(entry: &ProxyCacheEntry, ttl: Duration, now: Instant) -> bool {
-    now.saturating_duration_since(entry.sent_at) > ttl
-}
-
-/// First half of the cleanup: the keys of the entries older than `ttl`.
-fn expired_keys(
-    cache: &DashMap<ProxyStateKey, ProxyCacheEntry>,
-    ttl: Duration,
-    now: Instant,
-) -> Vec<ProxyStateKey> {
-    cache
-        .iter()
-        .filter(|entry| is_expired(entry.value(), ttl, now))
-        .map(|entry| *entry.key())
-        .collect()
-}
-
-/// Second half: remove them and count the timeouts. The age is checked again,
-/// because the retry manager may have resent a request since.
-fn remove_expired(
-    cache: &DashMap<ProxyStateKey, ProxyCacheEntry>,
-    keys: &[ProxyStateKey],
-    ttl: Duration,
-    now: Instant,
-) -> usize {
-    keys.iter()
-        .filter_map(|key| cache.remove_if(key, |_, entry| is_expired(entry, ttl, now)))
-        .inspect(|(_, entry)| entry.home_server.stats().record_timeout())
-        .count()
-}
-
-impl Drop for ProxyCache {
-    fn drop(&mut self) {
-        // Signal background cleanup task to stop
-        self.cleanup_running.store(false, Ordering::Relaxed);
-        debug!("Proxy cache dropped, cleanup task will stop");
-    }
-}
-
 /// Proxy cache statistics
 #[derive(Debug, Clone)]
 pub struct ProxyCacheStats {
@@ -293,8 +214,6 @@ pub struct ProxyCacheStats {
     pub entries: usize,
     /// Maximum capacity
     pub max_entries: usize,
-    /// TTL in seconds
-    pub ttl_seconds: u64,
 }
 
 #[cfg(test)]
@@ -324,9 +243,11 @@ mod tests {
             home_server,
             sent_at: Instant::now(),
             retry_count: 0,
+            reject_failures: 0,
             proxy_state: generate_proxy_state_key(),
             client_secret: b"test_secret".to_vec().into(),
             sent_on_connection: None,
+            reply_slot: ReplySlot::default(),
         }
     }
 
@@ -339,7 +260,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_cache_insert_and_remove() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let home_server = create_test_home_server();
         let entry = create_test_entry(home_server);
         let proxy_state = entry.proxy_state;
@@ -356,7 +277,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_cache_get_without_remove() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let home_server = create_test_home_server();
         let entry = create_test_entry(home_server);
         let proxy_state = entry.proxy_state;
@@ -371,7 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_cache_full() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 2);
+        let cache = ProxyCache::new(2);
         let home_server = create_test_home_server();
 
         // Fill cache
@@ -388,28 +309,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_cache_expiry() {
-        // Use real background task for this test
-        let cache = ProxyCache::new(Duration::from_millis(100), 1000);
-        let home_server = create_test_home_server();
-        let entry = create_test_entry(home_server);
-        let proxy_state = entry.proxy_state;
-
-        cache.insert(entry).unwrap();
-
-        // Should be in cache immediately
-        assert!(cache.get(&proxy_state).is_some());
-
-        // Wait for expiry + cleanup
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // Should be expired and removed
-        assert!(cache.get(&proxy_state).is_none());
-    }
-
-    #[tokio::test]
     async fn test_proxy_cache_get_timed_out() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let home_server = create_test_home_server();
 
         // Add entry with modified sent_at (simulating old entry)
@@ -428,13 +329,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_cache_stats() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let home_server = create_test_home_server();
 
         let stats = cache.stats();
         assert_eq!(stats.entries, 0);
         assert_eq!(stats.max_entries, 1000);
-        assert_eq!(stats.ttl_seconds, 60);
 
         cache.insert(create_test_entry(home_server)).unwrap();
 
@@ -444,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_cache_clear() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let home_server = create_test_home_server();
 
         cache
@@ -461,7 +361,7 @@ mod tests {
     /// Of two parties with a copy of the same entry, one gets it.
     #[test]
     fn an_entry_is_claimed_once_and_only_unchanged() {
-        let cache = ProxyCache::new_no_background(Duration::from_secs(60), 1000);
+        let cache = ProxyCache::new(1000);
         let snapshot = create_test_entry(create_test_home_server());
         cache.insert(snapshot.clone()).unwrap();
 
@@ -477,32 +377,27 @@ mod tests {
         assert!(cache.is_empty(), "an update never inserts");
     }
 
-    /// The cleanup finds two old entries; the retry manager resends one of
-    /// them before the cleanup removes them.
+    /// The retry manager puts an unanswered request back even if another one
+    /// took its place meanwhile. New requests are still refused.
     #[test]
-    fn an_entry_resent_before_the_cleanup_removes_it_is_kept() {
-        let ttl = Duration::from_secs(60);
-        let cache = ProxyCache::new_no_background(ttl, 1000);
+    fn a_claimed_entry_goes_back_into_a_full_cache() {
+        let cache = ProxyCache::new(1);
         let home_server = create_test_home_server();
-        let resent = create_test_entry(home_server.clone());
-        let expired = create_test_entry(home_server.clone());
-        for entry in [&resent, &expired] {
-            cache.insert(entry.clone()).unwrap();
-            home_server.stats().record_request();
+        let snapshot = create_test_entry(home_server.clone());
+        cache.insert(snapshot.clone()).unwrap();
+        let claimed = cache.claim_if_unchanged(&snapshot).unwrap();
+        let other = create_test_entry(home_server.clone());
+        cache.insert(other.clone()).unwrap();
+
+        cache.put_back(claimed);
+        assert!(cache.get(&snapshot.proxy_state).is_some());
+        assert!(cache.get(&other.proxy_state).is_some());
+
+        for _ in 0..2 {
+            let refused = cache.insert(create_test_entry(home_server.clone()));
+            assert!(matches!(refused, Err(ProxyError::CacheFull(_))));
+            cache.remove(&other.proxy_state);
         }
-
-        let now = Instant::now() + ttl * 2;
-        let keys = expired_keys(&cache.cache, ttl, now);
-        assert_eq!(keys.len(), 2);
-        assert!(cache.update_if_unchanged(&resent, |entry| {
-            entry.retry_count += 1;
-            entry.sent_at = now;
-        }));
-
-        assert_eq!(remove_expired(&cache.cache, &keys, ttl, now), 1);
-        assert!(cache.get(&resent.proxy_state).is_some());
-        assert!(cache.get(&expired.proxy_state).is_none());
-        assert_eq!(home_server.stats().timeouts(), 1);
-        assert_eq!(home_server.stats().outstanding(), 1);
+        assert_eq!(cache.len(), 1, "full again without the extra entry");
     }
 }

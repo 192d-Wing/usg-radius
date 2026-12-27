@@ -1,6 +1,6 @@
 #!/bin/bash
 # Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
-# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 41) and backend-tests.sh
+# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 42) and backend-tests.sh
 # (scenarios 29 and 30). radclient and
 # eapol_test never resend a request that was answered and cannot put
 # arbitrary octets in a string attribute, so these build, sign and send the
@@ -26,18 +26,19 @@ ipv4_attr() { # ipv4_attr <type> <dotted quad>: RFC 2865 5 "address", 4 octets
 }
 random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 
-# send_twice <packet hex> <name> [port]: send the packet twice over one
+# send_twice <packet hex> <name> [port] [first wait]: send the packet twice over one
 # socket to $SERVER:<port> (default 1812), a true retransmission (same
 # source port, Identifier, Request Authenticator and bytes), and store each
 # reply's hex in $WORK/<name>.1 and $WORK/<name>.2 (empty when no reply came
-# within 3 s).
+# in time: <first wait> seconds, default 3, for the first and 3 for the second).
 send_twice() {
-    local port=${3:-1812} n
-    unhex "$1" >"$WORK/$2.req"
+    local packet=$1 name=$2 port=${3:-1812} seconds=${4:-3} n
+    unhex "$packet" >"$WORK/$name.req"
     exec 3<>"/dev/udp/$SERVER/$port"
     for n in 1 2; do
-        dd if="$WORK/$2.req" bs=4096 count=1 status=none >&3
-        timeout 3 dd bs=4096 count=1 status=none <&3 | od -An -tx1 -v | tr -d ' \n' >"$WORK/$2.$n"
+        dd if="$WORK/$name.req" bs=4096 count=1 status=none >&3
+        timeout "$seconds" dd bs=4096 count=1 status=none <&3 | od -An -tx1 -v | tr -d ' \n' >"$WORK/$name.$n"
+        seconds=3
     done
     exec 3<&-
 }

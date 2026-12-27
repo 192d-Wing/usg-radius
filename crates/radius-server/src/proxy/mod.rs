@@ -87,7 +87,9 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// Request cache TTL in seconds (for correlation tracking)
+    /// Upper limit in seconds for `proxy_timeout` and `retry.retry_interval`
+    /// (0: no limit). A request that reaches it is retried or rejected, never
+    /// dropped.
     #[serde(default = "default_cache_ttl")]
     pub cache_ttl: u64,
 
@@ -151,28 +153,40 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// Seconds without a reply after which an attempt has timed out:
+    /// `proxy_timeout`, at most `cache_ttl` (0: no limit)
+    pub fn attempt_timeout(&self) -> u64 {
+        self.capped(self.proxy_timeout)
+    }
+
+    /// Seconds between two scans for timed-out requests:
+    /// `retry.retry_interval`, at most `cache_ttl` (0: no limit), and
+    /// 1 to 86400
+    pub fn scan_interval(&self) -> u64 {
+        self.capped(self.retry.retry_interval)
+            .clamp(1, retry::MAX_SCAN_INTERVAL)
+    }
+
+    fn capped(&self, seconds: u64) -> u64 {
+        match self.cache_ttl {
+            0 => seconds,
+            limit => seconds.min(limit),
+        }
+    }
+
     /// Validate proxy configuration
     pub fn validate(&self) -> Result<(), ProxyError> {
         if !self.enabled {
             return Ok(());
         }
 
-        // Each is the period of a background task, which would panic on zero
-        // and leave the proxy running without it.
-        let health_interval = self
-            .health_check
-            .enabled
-            .then_some(self.health_check.interval);
-        for (key, seconds) in [
-            ("cache_ttl", Some(self.cache_ttl)),
-            ("retry.retry_interval", Some(self.retry.retry_interval)),
-            ("health_check.interval", health_interval),
-        ] {
-            if seconds == Some(0) {
-                return Err(ProxyError::Configuration(format!(
-                    "{key} must be at least 1"
-                )));
-            }
+        // The period of the health check task, which would panic on zero and
+        // leave the proxy running without it. The other timers are corrected
+        // where they are used.
+        if self.health_check.enabled && self.health_check.interval == 0 {
+            return Err(ProxyError::Configuration(
+                "health_check.interval must be at least 1".to_string(),
+            ));
         }
 
         // Validate pools
@@ -337,6 +351,54 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    #[test]
+    fn cache_ttl_caps_the_timers() {
+        const MAX: u64 = u64::MAX;
+        const DAY: u64 = 86_400;
+        // cache_ttl, proxy_timeout, retry_interval => attempt_timeout, scan_interval
+        for (cache_ttl, proxy_timeout, retry_interval, expected) in [
+            (30, 30, 5, (30, 5)), // the defaults
+            (30, 0, 0, (0, 1)),
+            (30, 1, 1, (1, 1)),
+            (30, 30, 30, (30, 30)),
+            (30, MAX, MAX, (30, 30)),
+            (1, 0, 0, (0, 1)),
+            (1, 1, 1, (1, 1)),
+            (1, 30, 30, (1, 1)),
+            (1, MAX, MAX, (1, 1)),
+            (0, 0, 0, (0, 1)),
+            (0, 1, 1, (1, 1)),
+            (0, 30, 30, (30, 30)),
+            (0, MAX, MAX, (MAX, DAY)),
+            (MAX, 0, 0, (0, 1)),
+            (MAX, 1, 1, (1, 1)),
+            (MAX, 30, 30, (30, 30)),
+            (MAX, MAX, MAX, (MAX, DAY)),
+        ] {
+            let config = ProxyConfig {
+                cache_ttl,
+                proxy_timeout,
+                retry: RetryConfig {
+                    retry_interval,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                (config.attempt_timeout(), config.scan_interval()),
+                expected,
+                "cache_ttl {cache_ttl}, proxy_timeout {proxy_timeout}, \
+                 retry_interval {retry_interval}"
+            );
+        }
+        let defaults = ProxyConfig::default();
+        assert_eq!(
+            (defaults.attempt_timeout(), defaults.scan_interval()),
+            (defaults.proxy_timeout, defaults.retry.retry_interval),
+            "the defaults are not capped"
+        );
+    }
+
     /// A pool with one RadSec home server and one UDP home server.
     fn mixed_pool() -> HomeServerPoolConfig {
         HomeServerPoolConfig {
@@ -405,27 +467,15 @@ mod tests {
     }
 
     #[test]
-    fn zero_task_periods_are_refused() {
-        let valid = with_realms(Vec::new());
-        assert!(valid.validate().is_ok());
-
-        type Set = fn(&mut ProxyConfig);
-        let cases: [(&str, Set); 3] = [
-            ("cache_ttl", |c| c.cache_ttl = 0),
-            ("retry.retry_interval", |c| c.retry.retry_interval = 0),
-            ("health_check.interval", |c| c.health_check.interval = 0),
-        ];
-        for (key, set) in cases {
-            let mut config = valid.clone();
-            set(&mut config);
-            let error = config.validate().unwrap_err().to_string();
-            assert!(error.contains(&format!("{key} must be")), "{key}: {error}");
-        }
+    fn zero_health_check_interval_is_refused() {
+        let mut config = with_realms(Vec::new());
+        assert!(config.validate().is_ok());
+        config.health_check.interval = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("health_check.interval must be"), "{error}");
 
         // The interval of a health checker that never runs does not matter.
-        let mut config = valid;
         config.health_check.enabled = false;
-        config.health_check.interval = 0;
         assert!(config.validate().is_ok());
     }
 

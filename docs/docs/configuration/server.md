@@ -571,7 +571,7 @@ Request deduplication cache time-to-live in seconds.
 ```
 
 Prevents replay attacks by caching request authenticators. Within the TTL a
-byte-identical retransmission of a locally answered Access-Request or
+byte-identical retransmission of an answered Access-Request or
 *(v0.14.0)* Accounting-Request (a NAS that lost the reply), from the same
 address and port, gets the cached reply again, unchanged (RFC 5080 §2.2.2), and
 an Accounting-Request is not recorded a second time; other duplicates are
@@ -580,6 +580,17 @@ stored) is removed from the cache, so its retransmission is processed again.
 After the TTL a copy is new again: an accounting replay is then recorded
 again. Keep the TTL longer than your NASes' retransmission
 schedule.
+
+*(unreleased)* This includes Access-Requests that the proxy forwarded. For
+these the TTL counts from the answer, not from the request: until the answer
+the request is remembered and its retransmissions are dropped, so that it is not
+forwarded a second time. `request_cache_max_entries` still applies to them.
+
+The cached replies are not encrypted further and not wiped from memory. An
+Access-Accept can carry MS-MPPE keys and Tunnel-Passwords, encrypted under the
+NAS's shared secret. A reply is kept for the TTL and up to a quarter of it more,
+60 to 75 seconds by default; for a proxied request from the answer. A shorter
+TTL shortens this time.
 
 ### request_cache_max_entries
 
@@ -1272,8 +1283,10 @@ Evictions are logged at debug level and counted in the
 
 The optional `proxy` object routes realms to pools of home servers. The full
 reference (realms, pools, strategies, retry, health checks, statistics) is
-[RADIUS Proxy](../proxy/README.md); this section covers the per-home-server
-keys and their validation. The proxy runs only under the `udp-insecure` NAS
+[RADIUS Proxy](../proxy/README.md), with `cache_ttl`, `proxy_timeout` and the
+`retry` keys under
+[Retry and Timeout Handling](../proxy/README.md#retry-and-timeout-handling);
+this section covers the per-home-server keys and their validation. The proxy runs only under the `udp-insecure` NAS
 listener; the block is validated when the configuration loads, so a bad home
 server stops the server before it binds a socket.
 

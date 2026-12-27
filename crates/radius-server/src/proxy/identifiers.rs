@@ -13,7 +13,7 @@
 //! [`IdentifierLease`] is one value held by one request. It lives in the
 //! request's proxy cache entry, so a retransmission keeps its Identifier, and
 //! it is given back when the last copy of the entry is dropped, whichever way
-//! the request ended (reply, Access-Reject after the retries, expiry).
+//! the request ended (reply, or Access-Reject after the retries).
 //! When every value is held, [`IdentifierSpace::allocate`] returns `None` and
 //! the request is not forwarded.
 

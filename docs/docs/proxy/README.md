@@ -493,8 +493,8 @@ The proxy includes automatic retry logic:
 
 **Parameters**:
 
-- `max_retries`: Maximum number of retry attempts (default: 3)
-- `retry_interval`: Seconds between retry checks (default: 5, at least 1)
+- `max_retries`: Maximum number of retry attempts (default: 3). With 0 the first timeout ends in the Access-Reject
+- `retry_interval`: Seconds between retry checks (default: 5). Used as 1 to 86400
 - `failover_on_timeout`: Accepted, but has no effect yet: a retry goes to the same server (default: true)
 
 **Behavior**:
@@ -504,18 +504,54 @@ The proxy includes automatic retry logic:
 3. After `max_retries` exhausted, send Access-Reject to NAS
 4. NAS receives reject with message: "Request timed out after maximum retries". An EAP login gets an EAP-Failure instead of the message *(EAP-Failure unreleased)*
 5. Over a RadSec home server a timed-out request is **not** retransmitted on the connection it was sent on (RFC 6613 §2.6.1); it is resent only if the link is down or has since reconnected, and otherwise waits for the reject above
+6. If the reject cannot be sent, the proxy tries again at the next checks, five times in all, and then gives up *(unreleased)*
+7. A NAS that lost the answer and sends the same request again gets the same answer again, whether it came from the home server or from the proxy *(unreleased)*. See [`request_cache_ttl`](../configuration/server.md#request_cache_ttl)
 
-A request that has waited longer than `cache_ttl` since its last attempt is
-dropped without any answer. Both
-`cache_ttl` and `proxy_timeout` are 30 seconds by default, so this can happen
-before the reject. Set `cache_ttl` above `proxy_timeout` plus `retry_interval`.
+**`cache_ttl`** *(changed, unreleased)*: the upper limit in seconds for
+`proxy_timeout` and `retry_interval` (default: 30). A request that reaches it is
+sent again or rejected. Before, it was dropped without an answer, and
+`cache_ttl` had to be above `proxy_timeout` plus `retry_interval`; that is no
+longer needed.
+
+| Setting | Effect |
+|---------|--------|
+| `cache_ttl` below `proxy_timeout` or `retry_interval` | that timer is shortened to `cache_ttl` |
+| `cache_ttl` 0 | no upper limit |
+| `proxy_timeout` 0 | every check counts as a timeout |
+| `retry_interval` 0 | checked every second. Before, no request was retried or rejected |
+| `proxy_timeout` and `cache_ttl` both very large, or `cache_ttl` 0 with a very large `proxy_timeout` | a request without a reply waits as long as configured |
+
+These values load, and the server logs a warning at startup when a timer is 0
+or is shortened.
+
+**Time to the reject**: about (`max_retries` + 1) × `proxy_timeout`, plus up to
+`retry_interval` for each of these waits. With the defaults this is 120 to 140
+seconds. Most NASes have given up by then (RFC 5080 §2.2.2 says about 30
+seconds), so set shorter timers if your home servers answer quickly.
+
+**Places in use**: a request without a reply holds its place in
+`max_outstanding`, of the home server and of the `proxy` block, and its
+Identifier until the reject. This includes requests that a working home server
+silently discards. With the defaults, 100 places per home server and about 130
+seconds each, about 0.8 such requests per second keep all places in use
+(calculated, not measured). The home server still passes its health check, but
+the proxy forwards nothing more to it, and without another server in the pool
+new logins get no answer. Shorter timers free the places sooner; a higher
+`max_outstanding` allows more of them, up to the 256 (UDP) or 255 (RadSec)
+Identifiers.
+
+**No answer at all**: a request that the proxy refuses to forward (five or more
+Proxy-States, a User-Password of invalid length, or a packet that gets larger
+than 4096 octets) is dropped, and so are its retransmissions until
+`request_cache_ttl` has passed. For a full proxy see
+[Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 
 ### Proxy Loop Detection
 
 The proxy implements RFC 2865 loop detection using Proxy-State attributes:
 
-- Maximum 5 Proxy-State attributes allowed
-- Exceeding limit triggers ProxyLoop error
+- A request that already has 5 or more Proxy-State attributes is not forwarded and not answered
+- The log has `Proxy loop detected`
 - Prevents infinite forwarding loops in proxy chains
 
 ## Security Considerations
@@ -549,7 +585,7 @@ Requests are correlated using Proxy-State attributes:
 
 - Unique 16-byte key (timestamp + counter)
 - Prevents response spoofing
-- Timeout protection via TTL
+- A request without a reply ends in a timeout (see [Retry and Timeout Handling](#retry-and-timeout-handling))
 
 ### Client Authorization
 
@@ -615,7 +651,7 @@ The proxy respects the main server's client authorization:
 **Solutions**:
 
 1. Increase `max_outstanding` setting
-2. Reduce `proxy_timeout` (requests clear faster)
+2. Reduce `proxy_timeout` or `max_retries` (requests without a reply clear faster)
 3. Check for slow home servers causing backlog
 
 ## Monitoring
