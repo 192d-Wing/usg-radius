@@ -86,12 +86,19 @@ ask the user **once**, before phase 1.
 ## Run workspace
 
 Create a run directory so agents hand off through files instead of lossy
-summaries. `target/` is gitignored, so nothing leaks into commits:
+summaries. It is in `usg-radius-records/runs`, beside the main checkout, also when
+you work in a worktree:
 
 ```bash
-RUN=target/agent-workflow/$(date +%Y%m%d-%H%M%S)-<short-slug>
-mkdir -p "$RUN"
+MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+RUN=$(dirname "$MAIN")/usg-radius-records/runs/$(date +%Y%m%d-%H%M%S)-<short-slug>
+mkdir -p "$RUN" && echo "$RUN"
 ```
+
+The records must outlive the build and the worktree. So never put them under
+`target/`, which `cargo clean` and cleanup scripts delete, or anywhere else in the
+repository, where they could be committed. If the folder cannot be written, ask the
+user for another one.
 
 Files in the run directory:
 
