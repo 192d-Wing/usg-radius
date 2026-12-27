@@ -29,6 +29,9 @@ Run directory from the orchestrator. Read `<run>/plan.md` (test plan section),
    - RFC MUST rules with known-answer vectors where the RFC or an independent
      implementation supplies them (`crates/radius-proto/src/kat.rs`); new
      cryptographic code gets vectors produced outside this codebase.
+   - Bounds (NASA Rule of 10): each new limit is reached in a test — full cache
+     or queue, last retry, timeout, maximum nesting, 0 and the maximum of a
+     configured value.
    - EAP state-machine transitions, including the TLS 1.3 commitment message
      and identifier echoing (RFC 9190 §2.5, RFC 3748 §4.2).
 2. **Write tests** — unit tests next to the code (`#[cfg(test)]`), integration

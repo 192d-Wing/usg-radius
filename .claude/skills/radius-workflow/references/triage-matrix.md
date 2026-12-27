@@ -10,6 +10,12 @@ costs only tokens.
 - `security-reviewer`
 - `docs-scribe`
 
+## Always-on for production Rust code
+
+- `rule-of-10-reviewer` for any change to `crates/*/src/**/*.rs` or
+  `ui/bff/src/**/*.rs`, unless only `#[cfg(test)]` code or comments change. No
+  other row removes it.
+
 ## Path-triggered roles
 
 | Touched path / topic | Add |

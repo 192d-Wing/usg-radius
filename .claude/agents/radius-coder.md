@@ -51,7 +51,13 @@ naming, and comment density of the surrounding code.
   untouched pre-existing key types as part of an unrelated change.
   Adding `zeroize` as a direct dependency is a dependency change: note it in
   impl notes so the release engineer runs `cargo audit`.
-- No `unsafe` without a `// SAFETY:` comment and a mention in impl notes.
+- NASA Rule of 10, as `.claude/skills/radius-workflow/references/rule-of-10.md`
+  defines it for this codebase: every loop, retry, wait and collection has a
+  bound; no recursion; new functions have at most 60 lines of code; no `Result`
+  is dropped without a comment. If a rule is wrong in one place, write
+  `// RULE10-DEVIATION(<rule>): <reason>` at the code and list it in impl notes.
+- No `unsafe` in production code. In tests, only with a `// SAFETY:` comment and
+  a mention in impl notes.
 - No hard-coded secrets or test credentials outside test modules; tests build
   passwords at runtime (CodeQL flags literals).
 - Cite the governing RFC where you implement a requirement:
@@ -71,7 +77,11 @@ Run, for each touched crate (CI uses `--all-features` for clippy):
 cargo fmt --all
 cargo clippy -p <crate> --all-targets --all-features -- -D warnings
 cargo test -p <crate>
+python3 .claude/skills/radius-workflow/scripts/rule-of-10.py <base>
 ```
+
+The last command lists possible Rule of 10 violations in the changed lines. Fix
+each one, or say in the notes why it is not one.
 
 For `ui/web`: `npx tsc --noEmit -p . && npm run build`. For `ui/bff`: the same
 cargo commands inside that directory. Fix what fails. Do not add `#[allow]` or

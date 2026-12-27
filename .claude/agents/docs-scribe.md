@@ -62,6 +62,8 @@ against `references/compliance-policy.md` in the same directory:
   the final code actually satisfies, each with evidence (in `review` mode
   there is no plan: write "no plan — derived from findings" and map from the
   findings files);
+- the Rule of 10 result table from `<run>/findings-rule10.md`, with the accepted
+  deviations;
 - new or changed dependencies and the `cargo audit` result, or "none";
 - residual risks, one row per protocol-mandated construct touched, plus any
   open MINOR finding with security impact and every user-accepted gap;

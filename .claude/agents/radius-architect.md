@@ -62,7 +62,13 @@ file. `plan.md` sections:
    cryptographic; produced independently of the code under test), integration
    (`tests/*.rs`), and which `tests/interop/` assertions prove it against
    FreeRADIUS/eapol_test, including any new ones.
-9. **Open questions** — only those whose answer changes the design. Empty if none.
+9. **Rule of 10** — against
+   `.claude/skills/radius-workflow/references/rule-of-10.md`: the bound of every
+   new loop, retry, wait, queue and cache, and what happens when it is reached;
+   what ends each background task; which existing function over 60 lines the
+   change touches, and whether to split it or put the new code in its own
+   function; any deviation the design needs, with the reason.
+10. **Open questions** — only those whose answer changes the design. Empty if none.
 
 ## Principles
 

@@ -1,6 +1,6 @@
 ---
 name: radius-workflow
-description: Multi-agent development workflow for usg-radius. Orchestrates specialist subagents (architect, coder, QA engineer, security reviewer, crypto/FIPS reviewer, RADIUS/EAP RFC conformance reviewer, docs scribe, release engineer) through plan → implement → test → parallel review → fix loop → docs → release gate. Use when the user asks to build a feature, fix a bug, or review a change "with the team", "with the workflow", "with full review", or invokes /radius-workflow. Also use for review-only passes over an existing diff or branch.
+description: Multi-agent development workflow for usg-radius. Orchestrates specialist subagents (architect, coder, QA engineer, security reviewer, crypto/FIPS reviewer, RADIUS/EAP RFC conformance reviewer, NASA Rule of 10 reviewer, docs scribe, release engineer) through plan → implement → test → parallel review → fix loop → docs → release gate. Use when the user asks to build a feature, fix a bug, or review a change "with the team", "with the workflow", "with full review", or invokes /radius-workflow. Also use for review-only passes over an existing diff or branch.
 argument-hint: "[full|review|plan] <task description | base ref>"
 ---
 
@@ -29,11 +29,11 @@ production code yourself, except for trivial merge glue between agent outputs.
              │ 3 Verify   │  qa-engineer → tests + qa-report.md (+ interop harness)
              └─────┬──────┘
                    ▼
-        ┌──────────┼──────────────┐          (parallel, one message)
-        ▼          ▼              ▼
-    security     crypto      rfc-conformance
-    reviewer     reviewer    reviewer
-        └──────────┴──────┬───────┘
+        ┌──────────┬──────┴───────┬───────────────┐   (parallel, one message)
+        ▼          ▼              ▼               ▼
+    security     crypto      rfc-conformance  rule-of-10
+    reviewer     reviewer    reviewer         reviewer
+        └──────────┴──────┬───────┴───────────────┘
                           ▼
              ┌────────────────────────┐
              │ 4 Fix loop (≤3 rounds) │  radius-coder fixes BLOCKER/MAJOR,
@@ -62,6 +62,7 @@ production code yourself, except for trivial merge glue between agent outputs.
 | `security-reviewer`        | No           | AppSec review: shared secrets, authenticators, replay, proxy trust, mgmt API mTLS/ABAC, backends, UI |
 | `crypto-reviewer`          | No           | FIPS posture (TLS 1.3, ML-KEM, aws-lc-rs), EAP key derivation, RFC 2548/2868 encryption, rustls configuration |
 | `rfc-conformance-reviewer` | No           | RADIUS/EAP RFC MUST/SHOULD conformance and wire encoding (2865, 2866, 2869, 3579, 3748, 5216, 5997, 5176, 6614, 7170, 2548, 2868, 9190) |
+| `rule-of-10-reviewer`      | No           | NASA Rule of 10: bounded loops, waits and growth, no recursion, function length, enforced invariants, checked results, no `unsafe` ([references/rule-of-10.md](references/rule-of-10.md)) |
 | `docs-scribe`              | Docs only    | Keeps `docs/docs/protocol/RFC-COMPLIANCE.md`, security docs, roadmap and README claims equal to the code |
 | `release-engineer`         | Release files| CHANGELOG, workspace version, deploy overlays, Dockerfile, CI and release workflow, cargo audit |
 
@@ -129,8 +130,10 @@ touch, public API and config changes, wire-format or state-machine changes,
 each algorithm classified as CNSA 2.0, protocol-mandated or blocked, a STRIDE
 threat model, test plan (including which interop assertions apply),
 pre-mapped RFC sections, FIPS/TLS obligations and NIST SP 800-53 / SP 800-218 /
-SP 800-207 controls, and open questions. The policy all of these are judged
-against is [references/compliance-policy.md](references/compliance-policy.md).
+SP 800-207 controls, the Rule of 10 bounds, and open questions. The policies
+all of these are judged against are
+[references/compliance-policy.md](references/compliance-policy.md) and
+[references/rule-of-10.md](references/rule-of-10.md).
 
 - Any algorithm the plan classifies as **blocked**, or any ambiguity about a
   cryptographic or access-control boundary, goes to the user before building.
@@ -146,7 +149,7 @@ Delegate with paths to `brief.md` and `plan.md`. The coder implements, cites
 the governing RFC section in a comment wherever it implements a MUST/SHOULD,
 runs `cargo fmt`, `cargo clippy` and the touched crates' tests, and writes
 `impl-notes.md` (files changed, deviations from plan, known limitations, any
-`// TODO(gap):` items added).
+`// TODO(gap):` items and `// RULE10-DEVIATION(n):` comments added).
 
 Parallel coders are allowed **only** when the plan splits into work units with
 disjoint file sets and no ordering dependency. Then launch one `radius-coder`
@@ -240,11 +243,21 @@ decide:
 
 - **PASS** — all gates green, no open BLOCKER/MAJOR from any role (QA and
   REL findings in `qa-report.md` and `release-notes.md` included), every
-  `findings-*.md` ends with `STATUS: APPROVED`, docs updated, manifest written
+  `findings-*.md` ends with `STATUS: APPROVED`, the Rule of 10 gate passes
+  (below), docs updated, manifest written
   (unless the triage matrix skipped it).
 - **PASS WITH GAPS** — only items the user explicitly accepted, each recorded
   in RFC-COMPLIANCE.md (or the security overview) and as `// TODO(gap):` in code.
 - **FAIL** — anything else. Say exactly what is open.
+
+**Rule of 10 gate** (every diff with production Rust code): run
+`python3 .claude/skills/radius-workflow/scripts/rule-of-10.py <base>` yourself on
+the final tree. The gate passes when the script ran (exit status 0 or 1), every
+hit it prints has an answer in `findings-rule10.md`, and that file has a row for
+each of the ten rules and ends with `STATUS: APPROVED`. A hit without an answer,
+for example from the last fix round, goes back to the reviewer. Exit status 2 is
+a FAIL, not a skip. A rule the reviewer left open can pass only as a gap the user
+accepts, and never a BLOCKER.
 
 Then tell the user: verdict, what changed (files), test results with the actual
 commands, each reviewer's `STATUS:` line, the manifest's residual risks, open

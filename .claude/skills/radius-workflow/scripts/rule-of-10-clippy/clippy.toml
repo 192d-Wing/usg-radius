@@ -1,0 +1,3 @@
+# Used only by rule-of-10.py (through CLIPPY_CONF_DIR), not by the normal lint.
+# Rule 4: one printed page. Clippy leaves out comments and blank lines.
+too-many-lines-threshold = 60
