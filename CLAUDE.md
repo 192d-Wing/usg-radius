@@ -22,7 +22,7 @@ For features, bug fixes, and reviews that need the full team, use the
 conversation acts as orchestrator and delegates to the subagents in
 `.claude/agents/`: `radius-architect`, `radius-coder`, `qa-engineer`,
 `security-reviewer`, `crypto-reviewer`, `rfc-conformance-reviewer`,
-`docs-scribe`, `release-engineer`.
+`rule-of-10-reviewer`, `docs-scribe`, `release-engineer`.
 
 - `/radius-workflow <task>` — plan → build → test → parallel review → fix loop → docs → release gate
 - `/radius-workflow review [base-ref]` — review the current diff only
@@ -35,6 +35,11 @@ HMAC-MD5, the TEAP TLS 1.2 PRF) only on the protocol path that mandates it,
 a STRIDE threat model and NIST SP 800-53 / SP 800-218 / SP 800-207 mapping in
 the plan, an explicit `STATUS: APPROVED` from each reviewer before docs,
 and a Compliance & Crypto Manifest at the end.
+
+Changes to production Rust code are also held to the NASA Rule of 10, as
+`.claude/skills/radius-workflow/references/rule-of-10.md` defines it for this
+codebase. `python3 .claude/skills/radius-workflow/scripts/rule-of-10.py [base-ref]`
+lists possible violations in the changed lines.
 
 ## Commands
 

@@ -22,7 +22,7 @@ is open. MINOR- or NIT-only is APPROVE WITH COMMENTS, with
 ```
 
 Role prefixes: `SEC` (security), `CRYPTO` (crypto/FIPS), `RFC` (protocol),
-`QA` (testing), `DOCS` (documentation), `REL` (release).
+`R10` (Rule of 10), `QA` (testing), `DOCS` (documentation), `REL` (release).
 
 The last line of every findings file, rewritten in each re-verify round, is
 exactly one of:
@@ -45,12 +45,35 @@ stands, except for IDs the user explicitly accepted as gaps.
 | MAJOR | Missing required test or known-answer vector; RFC SHOULD violated without reason; fail-open path on error; packet field trusted without length/range validation even if no sink is reached yet; proxy hop that trusts the wrong secret or authenticator | Must fix |
 | BLOCKER (compliance) | Blocked algorithm in a new choice; protocol-mandated construct used outside its path (see [compliance-policy.md](compliance-policy.md)) | Must fix |
 | MAJOR (compliance) | Diff adds or widens anything below the RadSec baseline on a RadSec, proxy or mgmt-API link; classical-only key exchange or signature with no transition note in `plan.md` §5; key material the diff introduces or re-stores without zeroization | Must fix |
+| BLOCKER / MAJOR (Rule of 10) | See the severity table in [rule-of-10.md](rule-of-10.md#severity) | Must fix |
 | MINOR | Hardening, missing RFC citation in code, weak test, unclear error type, log noise, pointer to a pre-existing non-conforming setting near the diff | Advisory |
 | NIT | Style, naming, comments | Advisory |
 
 A finding without a location and a failure scenario is MINOR at most. A
 compliance finding needs a location and the policy row it breaks instead of
-a failure scenario.
+a failure scenario. The same holds for a Rule of 10 finding on function length,
+`unsafe` or a missing `reason`: it names the rule instead.
+
+### Rule of 10 result
+
+`findings-rule10.md` has this table before its `STATUS:` line, with all ten rows:
+
+```markdown
+## Rule of 10 result
+
+Check: `rule-of-10.py <base>`, exit status <0|1>, <n> hits, all answered below.
+
+| Rule | Result | Evidence |
+|------|--------|----------|
+| 1 Control flow | MET | no recursion: `decode_tlv` calls only `read_header` |
+| 2 Loop bounds | MET | resend loop: at most `max_retries` (`retry.rs:228`) |
+| 4 Function length | DEVIATION | `encode_all` 71 lines, `RULE10-DEVIATION(4)` at `x.rs:40`, accepted: ... |
+| 7 Checked results | OPEN | R10-002 |
+| 9 Pointers | N/A | the diff has no `unsafe` and no new trait object |
+```
+
+Result is `MET`, `DEVIATION` (accepted), `OPEN` (finding IDs) or `N/A` with the
+reason. Every hit of the check appears here or in a finding.
 
 ## Fix response (`fixes-round-<n>.md`)
 
@@ -80,6 +103,7 @@ Verdict: PASS | PASS WITH GAPS | FAIL
 | security review | STATUS: APPROVED | findings-security.md (0 open) |
 | crypto review | STATUS: APPROVED | findings-crypto.md (1 MINOR open, advisory) |
 | RFC review | STATUS: APPROVED | findings-rfc.md |
+| Rule of 10 | STATUS: APPROVED | `rule-of-10.py <base>`: 3 hits, all answered; findings-rule10.md: 10 rules, 1 deviation accepted |
 | docs | UPDATED | docs-update.md |
 | compliance manifest | WRITTEN | compliance-manifest.md (2 residual risks) |
 | release | CHANGELOG + patch bump suggested | release-notes.md |
@@ -121,6 +145,11 @@ Key material: <types holding keys, how each is zeroized and compared>.
 |-----------|--------------------|-----------------------------------------|----------|
 | SP 800-53 | SC-13 | ... | ... |
 | SP 800-218 | PW.7 | Independent reviewers approved; findings-*.md | ... |
+
+## NASA Rule of 10
+
+The result table from `findings-rule10.md`, with every accepted deviation and its
+reason; "not applicable" if the change has no production Rust code.
 
 ## Supply chain
 

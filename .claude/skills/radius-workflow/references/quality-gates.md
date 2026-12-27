@@ -9,6 +9,7 @@ the final gate. Note that CI's clippy uses `--all-features` (the `Makefile`
 |------|-----------|-------|----------|
 | Format | `cargo fmt --all` | `cargo fmt --all -- --check` | Yes |
 | Lint | `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Yes |
+| Rule of 10 | `python3 .claude/skills/radius-workflow/scripts/rule-of-10.py <base>` | same | When production Rust code changed. Exit status 1 (hits) is not a failure: QA records the output, and the `rule-of-10-reviewer` answers every hit. Exit status 2 is FAIL |
 | Unit tests | `cargo test -p <crate> --lib` | `cargo test --workspace --all-targets` | Yes |
 | Doc tests | `cargo test -p <crate> --doc` | `cargo test --workspace --doc` | When public API or doc examples changed |
 | Integration | `cargo test --test <name>` | `cargo test --test '*'` | When server behaviour changed. LDAP/PostgreSQL cases are `#[ignore]`d and need a live service: run with `-- --ignored` when one is available, otherwise NOT RUN |
