@@ -43,7 +43,9 @@ pub struct ProxyCacheEntry {
     /// Message-Authenticator re-keyed for the home server secret (see
     /// `rewrite_request_for_home_server`). Its Request Authenticator is the
     /// NAS's, unchanged, so the response leg can use it for both hops. Retries
-    /// resend this packet as is, under the same Identifier (RFC 2865 §4.1).
+    /// to the same server resend this packet as is, under the same Identifier
+    /// (RFC 2865 §4.1). A failover replaces it, together with `home_server`,
+    /// `identifier` and `sent_on_connection`.
     pub original_request: Packet,
     /// The Identifier the NAS used, restored in the reply to it.
     pub nas_identifier: u8,
@@ -52,12 +54,16 @@ pub struct ProxyCacheEntry {
     pub identifier: Arc<IdentifierLease>,
     /// Original source address (NAS)
     pub original_source: SocketAddr,
-    /// Home server this request was sent to
+    /// Home server this request was last sent to; the only one whose reply is
+    /// accepted
     pub home_server: Arc<HomeServer>,
     /// When the request was sent
     pub sent_at: Instant,
-    /// Number of retry attempts
+    /// Number of retry attempts, at any home server
     pub retry_count: u8,
+    /// The first home server, if the request has moved to another one after a
+    /// timeout. It does so once at most.
+    pub moved_from: Option<Arc<HomeServer>>,
     /// Attempts to send the NAS its Access-Reject that failed
     pub reject_failures: u8,
     /// Proxy-State key for correlation
@@ -135,8 +141,8 @@ impl ProxyCache {
     }
 
     /// Remove the entry `snapshot` is a copy of, if it is still in the cache
-    /// and was not resent since. Only one caller gets the entry, and only that
-    /// one may answer the NAS.
+    /// and was not resent or moved to another home server since. Only one
+    /// caller gets the entry, and only that one may answer the NAS.
     pub fn claim_if_unchanged(&self, snapshot: &ProxyCacheEntry) -> Option<ProxyCacheEntry> {
         self.cache
             .remove_if(&snapshot.proxy_state, |_, entry| {
@@ -145,10 +151,25 @@ impl ProxyCache {
             .map(|(_, entry)| entry)
     }
 
+    /// Remove the entry `snapshot` is a copy of, if it is still in the cache
+    /// and still waits for the same home server under the same Identifier. For
+    /// that server's verified reply: a resend since then changes nothing, but
+    /// after a failover the reply is late, and taking the entry would settle
+    /// the new server's Identifier while its request is in flight (RFC 6613
+    /// §2.6.5).
+    pub(crate) fn claim_same_attempt(&self, snapshot: &ProxyCacheEntry) -> Option<ProxyCacheEntry> {
+        self.cache
+            .remove_if(&snapshot.proxy_state, |_, entry| {
+                // Every attempt at a server has a lease of its own.
+                Arc::ptr_eq(&entry.identifier, &snapshot.identifier)
+            })
+            .map(|(_, entry)| entry)
+    }
+
     /// Apply `update` to the entry `snapshot` is a copy of, if it is still in
-    /// the cache and was not resent since; returns whether it was applied.
-    /// Never inserts. `update` runs under the map's lock: it must not use this
-    /// cache.
+    /// the cache and was not resent or moved since; returns whether it was
+    /// applied. Never inserts. `update` runs under the map's lock: it must not
+    /// use this cache.
     pub fn update_if_unchanged(
         &self,
         snapshot: &ProxyCacheEntry,
@@ -178,6 +199,12 @@ impl ProxyCache {
             .collect()
     }
 
+    /// The Proxy-States of all entries, for tests whose send fails.
+    #[cfg(test)]
+    pub(crate) fn cache_keys(&self) -> Vec<ProxyStateKey> {
+        self.cache.iter().map(|entry| *entry.key()).collect()
+    }
+
     /// Get number of entries in cache
     pub fn len(&self) -> usize {
         self.cache.len()
@@ -202,7 +229,7 @@ impl ProxyCache {
     }
 }
 
-/// Every resend changes both fields.
+/// Every resend and every failover changes both fields.
 fn is_unchanged(entry: &ProxyCacheEntry, snapshot: &ProxyCacheEntry) -> bool {
     entry.retry_count == snapshot.retry_count && entry.sent_at == snapshot.sent_at
 }
@@ -243,6 +270,7 @@ mod tests {
             home_server,
             sent_at: Instant::now(),
             retry_count: 0,
+            moved_from: None,
             reject_failures: 0,
             proxy_state: generate_proxy_state_key(),
             client_secret: b"test_secret".to_vec().into(),
@@ -399,5 +427,30 @@ mod tests {
             cache.remove(&other.proxy_state);
         }
         assert_eq!(cache.len(), 1, "full again without the extra entry");
+    }
+
+    /// A verified reply takes the entry after a resend, but not once another
+    /// home server has the request, and never twice.
+    #[test]
+    fn a_reply_claims_only_the_attempt_it_answers() {
+        let cache = ProxyCache::new(1000);
+        let first = create_test_entry(create_test_home_server());
+        let second = create_test_home_server();
+        cache.insert(first.clone()).unwrap();
+        assert!(cache.update_if_unchanged(&first, |entry| {
+            entry.retry_count += 1;
+            entry.sent_at = Instant::now();
+        }));
+        let resent = cache.claim_same_attempt(&first).expect("only resent");
+        assert!(cache.claim_same_attempt(&first).is_none(), "claimed");
+
+        cache.insert(resent.clone()).unwrap();
+        assert!(cache.update_if_unchanged(&resent, |entry| {
+            entry.home_server = second.clone();
+            entry.identifier = second.identifiers().allocate().unwrap();
+        }));
+        assert!(cache.claim_same_attempt(&resent).is_none(), "moved");
+        let moved = cache.get(&first.proxy_state).expect("still pending");
+        assert!(cache.claim_same_attempt(&moved).is_some());
     }
 }

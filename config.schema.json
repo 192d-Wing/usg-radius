@@ -790,7 +790,7 @@
           "properties": {
             "max_retries": {
               "type": "integer",
-              "description": "Retries before the client gets an Access-Reject. 0 rejects at the first timeout",
+              "description": "Retries before the client gets an Access-Reject, at all home servers together. 0 rejects at the first timeout, without failover",
               "default": 2,
               "minimum": 0,
               "maximum": 255
@@ -803,7 +803,7 @@
             },
             "failover_on_timeout": {
               "type": "boolean",
-              "description": "Reserved for failover to another home server. It has no effect in this version: with true as with false, a retry goes to the same home server",
+              "description": "Send a login that a home server does not answer to another usable server of the same pool: once, at the second timeout, or at the first one if max_retries is 1 or the RadSec link is down. A request with a State (a login already in an EAP or one-time-code conversation) never moves; it goes to the home server that sent the Access-Challenge, if the proxy remembers it. A slow home server and the second one can then both process the login. false: every retry goes to the same home server",
               "default": true
             }
           },

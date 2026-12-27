@@ -4,20 +4,42 @@
 //!
 //! ## Retry Strategy
 //! - Detects timed-out requests by scanning ProxyCache
-//! - Retries with same server or fails over to different server
+//! - Resends to the same home server, or moves the request to another one of
+//!   the pool (failover)
 //! - Sends Access-Reject to NAS after max retries exhausted
+//!
+//! ## Failover
+//! With `failover_on_timeout`, a request that has timed out goes to another
+//! usable home server of its pool ([`HomeServerPool::failover_target`]):
+//! - at the second timeout, so that one lost packet or a slow server does not
+//!   get a login processed twice. At the first one if `max_retries` is 1, or if
+//!   the server's RadSec link is down
+//! - once per request, and never back
+//! - never with a State, which goes back to the server that sent it
+//! - as one of the `max_retries`, so the time until the Access-Reject and the
+//!   largest number of transmissions stay the same
+//!
+//! RFC 2865 §2 allows an "alternate server" after a number of tries. RFC 6613
+//! §2.6.1 lets a request go to another server of the pool while the first
+//! connection is up, and §2.6.6 applies its rules to EAP.
+//!
+//! The first server's late reply is dropped. Without another usable server the
+//! request is resent to the same one, and the next timeout looks again.
+//!
+//! [`HomeServerPool::failover_target`]: crate::proxy::HomeServerPool
 //!
 //! ## Timeout Monitoring
 //! - Background task periodically scans for timed-out requests
 //! - Configurable scan interval (default: every second)
-//! - The only expiry of pending requests: every scan resends or rejects each
-//!   request that has timed out, however late the scan runs
+//! - The only expiry of pending requests: every scan resends, moves or rejects
+//!   each request that has timed out, however late the scan runs
 
 use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
-use crate::proxy::handler::ProxyHandler;
+use crate::proxy::handler::{ProxyHandler, rekey_request};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
+use crate::proxy::identifiers::IdentifierLease;
 use crate::server::add_message_authenticator;
 use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::calculate_response_authenticator;
@@ -31,6 +53,7 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::time;
 use tracing::{debug, error, info, warn};
+use zeroize::Zeroizing;
 
 /// Longest time between two scans in seconds (one day), so that a huge
 /// `retry_interval` does not mean that no scan runs again.
@@ -49,7 +72,9 @@ pub struct RetryConfig {
     /// Retry interval in seconds (how often to check for timeouts)
     #[serde(default = "default_retry_interval")]
     pub retry_interval: u64,
-    /// Failover to different server on timeout
+    /// Move a request that times out to another home server of its pool, once
+    /// and not in the middle of a conversation (see the module documentation).
+    /// `false`: every retry goes to the same home server
     #[serde(default = "default_failover_on_timeout")]
     pub failover_on_timeout: bool,
 }
@@ -93,6 +118,17 @@ async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
         }
     })
     .await
+}
+
+/// A request made ready for another home server. Nothing is sent or counted
+/// yet; dropping this gives the Identifier back.
+struct Failover {
+    home_server: Arc<HomeServer>,
+    identifier: Arc<IdentifierLease>,
+    request: Packet,
+    /// Wiped, because towards a RadSec server the User-Password is hidden with
+    /// a public secret, so this is as good as plaintext.
+    encoded: Zeroizing<Vec<u8>>,
 }
 
 /// Retry manager for timeout and retry orchestration
@@ -192,23 +228,60 @@ impl RetryManager {
         );
 
         for entry in timed_out {
-            let nas = entry.original_source;
+            let snapshot = entry.clone();
             match catch_panic(Self::handle_timeout(cache, handler, config, entry)).await {
                 Some(Ok(())) => {}
                 Some(Err(e)) => warn!(error = %e, "Failed to handle timeout"),
-                None => error!(nas = %nas, "Handling a timed-out request panicked"),
+                None => {
+                    error!(
+                        nas = %snapshot.original_source,
+                        "Handling a timed-out request panicked"
+                    );
+                    Self::count_panic(cache, config, &snapshot);
+                }
             }
         }
     }
 
-    /// Handle a timed-out request: resend it over the home server's transport
+    /// Handling `snapshot` panicked: count the attempt, so that a request that
+    /// always panics still ends. One with a retry left is as after a resend
+    /// that was not sent; the last one is as after a reject that was not sent,
+    /// and is given up at the same limit. If the entry has changed, the attempt
+    /// was counted before the panic, or the request was answered.
+    fn count_panic(cache: &ProxyCache, config: &RetryConfig, snapshot: &ProxyCacheEntry) {
+        if snapshot.retry_count < config.max_retries {
+            // Not applied to a changed entry, see above.
+            cache.update_if_unchanged(snapshot, |entry| {
+                entry.retry_count += 1;
+                entry.sent_at = std::time::Instant::now();
+                entry.home_server.stats().record_timeout();
+                entry.home_server.stats().record_request();
+            });
+            return;
+        }
+        let failures = snapshot.reject_failures.saturating_add(1);
+        if failures < MAX_REJECT_SENDS {
+            cache.update_if_unchanged(snapshot, |entry| entry.reject_failures = failures);
+        } else if let Some(entry) = cache.claim_if_unchanged(snapshot) {
+            entry.home_server.stats().record_timeout();
+            warn!(
+                nas = %entry.original_source,
+                identifier = entry.nas_identifier,
+                attempts = failures,
+                "Timed-out request always panics, giving up without an Access-Reject"
+            );
+        }
+    }
+
+    /// Handle a timed-out request: move it to another home server of the pool
+    /// ([`Self::prepare_failover`]), resend it over the home server's transport
     /// (UDP socket or RadSec link), or reject it to the NAS once `max_retries`
     /// is exhausted.
     ///
     /// `entry` is a copy, and the home server's reply may consume the request
-    /// at any time. So the cache entry is claimed (reject) or updated (resend)
-    /// atomically first, and if it is gone or changed nothing is sent or
-    /// counted: the NAS gets one answer.
+    /// at any time. So the cache entry is claimed (reject) or updated (resend,
+    /// failover) atomically first, and if it is gone or changed nothing is sent
+    /// or counted: the NAS gets one answer.
     ///
     /// The cache entry (bumped `retry_count`, fresh `sent_at`) is updated
     /// **before** the resend, so a failed send — a RadSec link that is down, a
@@ -217,7 +290,8 @@ impl RetryManager {
     /// and the resend is relayed, and the home server gets one copy too many.
     ///
     /// Every call for a pending request raises `retry_count` or
-    /// `reject_failures`, or ends the request, so none waits forever.
+    /// `reject_failures`, or ends the request, so none waits forever. If a call
+    /// panics before that, [`Self::count_panic`] does it.
     async fn handle_timeout(
         cache: &Arc<ProxyCache>,
         handler: &Arc<ProxyHandler>,
@@ -229,6 +303,8 @@ impl RetryManager {
 
         // Check if max retries exceeded
         if entry.retry_count >= config.max_retries {
+            // Before the claim: a panic here must find the entry in the cache.
+            let reject = Self::build_reject(&entry);
             let Some(mut entry) = cache.claim_if_unchanged(&entry) else {
                 Self::log_not_pending(&entry);
                 return Ok(());
@@ -243,16 +319,7 @@ impl RetryManager {
             );
 
             // Send Access-Reject to NAS, from the socket it sent to.
-            let (reject, sent) = match Self::build_reject(&entry) {
-                Ok(reject) => {
-                    let sent = handler
-                        .nas_socket()
-                        .send_to(&reject, entry.original_source)
-                        .await;
-                    (Some(reject), sent.map_err(ProxyError::from))
-                }
-                Err(e) => (None, Err(e)),
-            };
+            let (reject, sent) = Self::send_reject(handler, &entry, reject).await;
             match sent {
                 Ok(_) => info!(
                     nas = %entry.original_source,
@@ -289,15 +356,11 @@ impl RetryManager {
             return Ok(());
         }
 
-        // Determine if we should failover to a different server
-        let home_server = if config.failover_on_timeout {
-            // Try to select a different server from the pool
-            // For now, use the same server (pool selection would need pool reference)
-            // This is a limitation - full failover requires Router integration
-            entry.home_server.clone()
-        } else {
-            entry.home_server.clone()
-        };
+        if let Some(failover) = Self::prepare_failover(handler, config, &entry) {
+            Self::fail_over(cache, handler, &entry, failover).await;
+            return Ok(());
+        }
+        let home_server = Arc::clone(&entry.home_server);
 
         // RFC 6613 §2.6.1: a request MUST NOT be retransmitted over the TCP
         // connection it was sent on; a request on a connection that was
@@ -323,8 +386,7 @@ impl RetryManager {
             if resend {
                 entry.sent_on_connection = home_server.link_generation();
             }
-            entry.home_server.stats().record_timeout();
-            entry.home_server = Arc::clone(&home_server);
+            home_server.stats().record_timeout();
             home_server.stats().record_request();
         });
         if !updated {
@@ -370,6 +432,178 @@ impl RetryManager {
         Ok(())
     }
 
+    /// Send the NAS its Access-Reject, if it could be built. Returns it with
+    /// the result.
+    async fn send_reject(
+        handler: &ProxyHandler,
+        entry: &ProxyCacheEntry,
+        reject: ProxyResult<Vec<u8>>,
+    ) -> (Option<Vec<u8>>, ProxyResult<usize>) {
+        match reject {
+            Ok(reject) => {
+                let socket = handler.nas_socket();
+                let sent = socket.send_to(&reject, entry.original_source).await;
+                (Some(reject), sent.map_err(ProxyError::from))
+            }
+            Err(e) => (None, Err(e)),
+        }
+    }
+
+    /// Whether `entry`, which has timed out and has a retry left, should move
+    /// to another home server now. See the module documentation.
+    fn is_failover_due(config: &RetryConfig, entry: &ProxyCacheEntry) -> bool {
+        let request = &entry.original_request;
+        config.failover_on_timeout
+            && entry.moved_from.is_none()
+            && request.code == Code::AccessRequest
+            // The State goes back to the server that sent it (RFC 2865 §5.24).
+            && request.find_attribute(AttributeType::State as u8).is_none()
+            && (entry.retry_count >= 1
+                || config.max_retries == 1
+                || !entry.home_server.is_connected())
+    }
+
+    /// Choose another home server for `entry`, take one of its Identifiers and
+    /// re-key a copy of the request for its secret. `None` if the request stays
+    /// where it is; nothing has changed then.
+    fn prepare_failover(
+        handler: &ProxyHandler,
+        config: &RetryConfig,
+        entry: &ProxyCacheEntry,
+    ) -> Option<Failover> {
+        if !Self::is_failover_due(config, entry) {
+            return None;
+        }
+        #[cfg(test)]
+        assert!(entry.proxy_state != tests::PANIC_IN_FAILOVER, "injected");
+
+        let target = handler
+            .failover_target(&entry.home_server)
+            .and_then(|server| Some((server.identifiers().allocate()?, server)));
+        let Some((identifier, home_server)) = target else {
+            debug!(
+                home_server = %entry.home_server.name,
+                "No other usable home server in the pool; the request stays"
+            );
+            return None;
+        };
+
+        let mut request = entry.original_request.clone();
+        let encoded = rekey_request(
+            &mut request,
+            identifier.identifier(),
+            entry.home_server.secret(),
+            home_server.secret(),
+        )
+        .and_then(|()| Ok(Zeroizing::new(request.encode()?)));
+        match encoded {
+            Ok(encoded) => Some(Failover {
+                home_server,
+                identifier,
+                request,
+                encoded,
+            }),
+            Err(e) => {
+                warn!(
+                    nas = %entry.original_source,
+                    home_server = %home_server.name,
+                    error = %e,
+                    "Cannot rewrite the request for another home server; it stays"
+                );
+                None
+            }
+        }
+    }
+
+    /// Move the request `snapshot` is a copy of to the home server it was
+    /// prepared for, and send it there.
+    ///
+    /// Server, packet, Identifier and link generation change in one update, so
+    /// a reply is always checked against the server that has the request, and
+    /// under the entry's lock both servers' counters change with them. The old
+    /// Identifier is not settled: over RadSec it stays out of use for
+    /// `UNANSWERED_QUARANTINE`, because the request may still be in flight (RFC
+    /// 6613 §2.6.5).
+    ///
+    /// A failed send leaves the request pending at the new server, as in
+    /// [`Self::handle_timeout`].
+    async fn fail_over(
+        cache: &ProxyCache,
+        handler: &ProxyHandler,
+        snapshot: &ProxyCacheEntry,
+        failover: Failover,
+    ) {
+        let Failover {
+            home_server,
+            identifier,
+            request,
+            encoded,
+        } = failover;
+        let updated = cache.update_if_unchanged(snapshot, |entry| {
+            entry.retry_count += 1;
+            entry.sent_at = std::time::Instant::now();
+            entry.home_server.stats().record_timeout();
+            let first = std::mem::replace(&mut entry.home_server, Arc::clone(&home_server));
+            entry.moved_from = Some(first);
+            entry.original_request = request;
+            // `snapshot` still holds the old lease, so it is not dropped here,
+            // under the map's lock.
+            entry.identifier = Arc::clone(&identifier);
+            entry.sent_on_connection = home_server.link_generation();
+            home_server.stats().record_request();
+        });
+        if !updated {
+            Self::log_not_pending(snapshot);
+            return;
+        }
+
+        Self::log_failover(snapshot, &home_server, &identifier);
+        if let Err(e) = handler
+            .send_leased(&encoded, &home_server, &identifier)
+            .await
+        {
+            debug!(
+                home_server = %home_server.name,
+                error = %e,
+                "Send after the failover failed; the request will time out again"
+            );
+        }
+    }
+
+    /// The request `snapshot` is a copy of goes to `to` now. From TLS to plain
+    /// UDP is a warning: only the shared secret protects the login there.
+    fn log_failover(snapshot: &ProxyCacheEntry, to: &HomeServer, identifier: &IdentifierLease) {
+        let from = &snapshot.home_server;
+        let transports = (from.transport(), to.transport());
+        if transports == (HomeServerTransport::Radsec, HomeServerTransport::Udp) {
+            warn!(
+                nas = %snapshot.original_source,
+                identifier = snapshot.nas_identifier,
+                retry_count = snapshot.retry_count + 1,
+                from = %from.name,
+                from_transport = %from.transport(),
+                from_identifier = snapshot.original_request.identifier,
+                home_server = %to.name,
+                transport = %to.transport(),
+                upstream_identifier = identifier.identifier(),
+                "Home server did not answer, sending the request to another one, without TLS"
+            );
+        } else {
+            info!(
+                nas = %snapshot.original_source,
+                identifier = snapshot.nas_identifier,
+                retry_count = snapshot.retry_count + 1,
+                from = %from.name,
+                from_transport = %from.transport(),
+                from_identifier = snapshot.original_request.identifier,
+                home_server = %to.name,
+                transport = %to.transport(),
+                upstream_identifier = identifier.identifier(),
+                "Home server did not answer, sending the request to another one"
+            );
+        }
+    }
+
     fn log_not_pending(entry: &ProxyCacheEntry) {
         debug!(
             nas = %entry.original_source,
@@ -405,6 +639,9 @@ impl RetryManager {
 
     /// The signed and encoded Access-Reject for the NAS
     fn build_reject(entry: &ProxyCacheEntry) -> ProxyResult<Vec<u8>> {
+        #[cfg(test)]
+        assert!(entry.proxy_state != tests::PANIC_IN_REJECT, "injected");
+
         let mut reject = Packet::new(
             Code::AccessReject,
             entry.nas_identifier,
@@ -482,6 +719,11 @@ mod tests {
     pub(super) const PANIC_IN_REQUEST: ProxyStateKey = [0xf1; 16];
     /// An entry with this Proxy-State is removed by the next scan, which panics.
     pub(super) const PANIC_IN_SCAN: ProxyStateKey = [0xf2; 16];
+
+    /// The preparation of a failover panics for an entry with this Proxy-State.
+    pub(super) const PANIC_IN_FAILOVER: ProxyStateKey = [0xf3; 16];
+    /// An Access-Reject for an entry with this Proxy-State panics.
+    pub(super) const PANIC_IN_REJECT: ProxyStateKey = [0xf4; 16];
 
     const CLIENT_SECRET: &[u8] = b"test_secret";
     /// The NAS's Identifier; the request goes upstream under 7.
@@ -581,6 +823,7 @@ mod tests {
             home_server,
             sent_at: Instant::now(),
             retry_count: 0,
+            moved_from: None,
             reject_failures: 0,
             proxy_state: [0x50; 16],
             client_secret: CLIENT_SECRET.to_vec().into(),
@@ -1697,6 +1940,71 @@ mod tests {
             .unwrap();
     }
 
+    /// A request that panics every time ends: after the retries, and after as
+    /// many rejects as when they cannot be sent. Every attempt is counted.
+    #[tokio::test]
+    async fn a_request_that_always_panics_is_given_up() {
+        for (state, resends) in [(PANIC_IN_REQUEST, 0), (PANIC_IN_REJECT, 2)] {
+            let p = Pending::new().await;
+            add_due(&p, state);
+            for retry in 1..=p.config.max_retries {
+                p.scan(Duration::from_secs(30)).await;
+                assert_eq!(p.cache.get(&state).unwrap().retry_count, retry);
+                let retries = u64::from(retry);
+                assert_eq!(p.counters(), (retries + 1, 1, retries, 0));
+                p.scan(Duration::from_secs(30)).await;
+                assert_eq!(p.cache.get(&state).unwrap().retry_count, retry, "not due");
+                p.age(&state, Duration::from_secs(60));
+            }
+            for failures in 1..MAX_REJECT_SENDS {
+                p.scan(Duration::from_secs(30)).await;
+                let entry = p.cache.get(&state).expect("tried again");
+                assert_eq!(entry.reject_failures, failures);
+                assert_eq!(p.counters(), (3, 1, 2, 0));
+            }
+            p.scan(Duration::from_secs(30)).await;
+            assert!(p.cache.is_empty(), "given up");
+            assert_eq!(p.counters(), (3, 0, 3, 0));
+            let (nas, home) = p.received().await;
+            assert!(nas.is_empty(), "no reject could be made");
+            assert_eq!(home.len(), resends);
+        }
+    }
+
+    /// Without retries every panic counts towards the limit of the rejects.
+    #[tokio::test]
+    async fn a_request_that_always_panics_is_given_up_without_retries() {
+        let mut p = Pending::new().await;
+        p.config.max_retries = 0;
+        add_due(&p, PANIC_IN_REQUEST);
+        for failures in 1..MAX_REJECT_SENDS {
+            p.scan(Duration::from_secs(30)).await;
+            let entry = p.cache.get(&PANIC_IN_REQUEST).expect("tried again");
+            assert_eq!((entry.retry_count, entry.reject_failures), (0, failures));
+            assert_eq!(p.counters(), (1, 1, 0, 0));
+        }
+        p.scan(Duration::from_secs(30)).await;
+        assert!(p.cache.is_empty(), "given up");
+        assert_eq!(p.counters(), (1, 0, 1, 0));
+        let (nas, home) = p.received().await;
+        assert!(nas.is_empty() && home.is_empty(), "nothing was sent");
+    }
+
+    /// The home server's reply took the request before the panic was counted.
+    #[tokio::test]
+    async fn a_panic_after_the_answer_counts_nothing() {
+        let p = Pending::new().await;
+        for retry_count in [0, p.config.max_retries] {
+            let mut snapshot = p.time_out(p.nas.local_addr().unwrap(), retry_count);
+            snapshot.reject_failures = MAX_REJECT_SENDS;
+            p.reply(&snapshot).await.unwrap();
+            let before = p.counters();
+            RetryManager::count_panic(&p.cache, &p.config, &snapshot);
+            assert_eq!(p.counters(), before);
+            assert!(p.cache.is_empty(), "not brought back");
+        }
+    }
+
     /// The scan itself panics: the next one runs, not before the next tick.
     /// Aborting the task leaves nothing behind.
     #[tokio::test]
@@ -1715,5 +2023,1045 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(Arc::strong_count(&p.cache), holders);
+    }
+
+    // ---- Failover to another home server ------------------------------------
+
+    mod failover {
+        use super::*;
+        use crate::proxy::home_server::HomeServerState;
+        use crate::proxy::pool::{HomeServerPool, HomeServerPoolConfig, LoadBalanceStrategy};
+        use radius_proto::auth::{decrypt_user_password, encrypt_user_password};
+
+        /// (requests sent, outstanding, timeouts, responses)
+        type Counters = (u64, u64, u64, u64);
+
+        fn random_text() -> String {
+            format!("{:016x}", rand::random::<u64>())
+        }
+
+        fn attribute(ty: AttributeType, value: &[u8]) -> Attribute {
+            Attribute::new(ty as u8, value.to_vec()).unwrap()
+        }
+
+        /// A pool of home servers that a NAS's logins go to, the first one
+        /// first.
+        struct Setup {
+            nas: UdpSocket,
+            homes: Vec<UdpSocket>,
+            servers: Vec<Arc<HomeServer>>,
+            cache: Arc<ProxyCache>,
+            handler: Arc<ProxyHandler>,
+            config: RetryConfig,
+            password: String,
+        }
+
+        impl Setup {
+            async fn new(count: usize) -> Self {
+                Self::with(count, |_| {}).await
+            }
+
+            async fn with(count: usize, change: impl Fn(&mut Vec<HomeServerConfig>)) -> Self {
+                let socket = async || UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let mut homes = Vec::new();
+                for _ in 0..count {
+                    homes.push(socket().await);
+                }
+                let mut servers = homes
+                    .iter()
+                    .map(|home| {
+                        HomeServerConfig::udp(home.local_addr().unwrap().to_string(), random_text())
+                    })
+                    .collect();
+                change(&mut servers);
+                let pool = HomeServerPool::new(HomeServerPoolConfig {
+                    name: "pool".to_string(),
+                    strategy: LoadBalanceStrategy::Failover,
+                    servers,
+                })
+                .unwrap();
+                let servers = pool.servers.clone();
+                let cache = Arc::new(ProxyCache::new(100));
+                let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap()
+                    .with_nas_socket(Arc::new(socket().await))
+                    .with_pools(vec![Arc::new(pool)]);
+                Self {
+                    nas: socket().await,
+                    homes,
+                    servers,
+                    cache,
+                    handler: Arc::new(handler),
+                    config: create_test_config(),
+                    password: random_text(),
+                }
+            }
+
+            /// The NAS's PAP login with `extra`, forwarded to the first server.
+            /// An error of the send is what the retries are for.
+            async fn login(&self, extra: &[Attribute]) -> ProxyStateKey {
+                let mut request = Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH);
+                let hidden = encrypt_user_password(&self.password, CLIENT_SECRET, &REQUEST_AUTH);
+                request.add_attribute(attribute(AttributeType::UserPassword, &hidden.unwrap()));
+                for attribute in extra {
+                    request.add_attribute(attribute.clone());
+                }
+                let before: Vec<_> = self.cache.cache_keys();
+                let _ = self
+                    .handler
+                    .forward_request(
+                        request,
+                        self.nas.local_addr().unwrap(),
+                        Arc::clone(&self.servers[0]),
+                        CLIENT_SECRET.to_vec(),
+                        ReplySlot::default(),
+                    )
+                    .await;
+                let mut new = self.cache.cache_keys();
+                new.retain(|key| !before.contains(key));
+                assert_eq!(new.len(), 1);
+                new[0]
+            }
+
+            fn entry(&self, state: &ProxyStateKey) -> ProxyCacheEntry {
+                self.cache.get(state).expect("still pending")
+            }
+
+            async fn handle(&self, snapshot: &ProxyCacheEntry) {
+                RetryManager::handle_timeout(
+                    &self.cache,
+                    &self.handler,
+                    &self.config,
+                    snapshot.clone(),
+                )
+                .await
+                .unwrap();
+            }
+
+            async fn time_out(&self, state: &ProxyStateKey) {
+                self.handle(&self.entry(state)).await;
+            }
+
+            /// The genuine Access-Accept of server `index` to the request as
+            /// `asked` has it.
+            async fn reply(&self, index: usize, asked: &ProxyCacheEntry) -> ProxyResult<()> {
+                let reply = self.signed_reply(index, asked, 0);
+                let address = self.servers[index].address;
+                self.handler.handle_response(reply, address).await
+            }
+
+            /// The same, not sent yet, with `padding` Class attributes of the
+            /// largest size.
+            fn signed_reply(&self, index: usize, asked: &ProxyCacheEntry, padding: u8) -> Packet {
+                let class = |octet| attribute(AttributeType::Class, &[octet; 253]);
+                self.accept_with(index, asked, (0..padding).map(class).collect())
+            }
+
+            /// Server `index`'s Access-Accept with these attributes.
+            fn accept_with(
+                &self,
+                index: usize,
+                asked: &ProxyCacheEntry,
+                attributes: Vec<Attribute>,
+            ) -> Packet {
+                let server = &self.servers[index];
+                let identifier = asked.original_request.identifier;
+                let mut reply = Packet::new(Code::AccessAccept, identifier, [0u8; 16]);
+                for attribute in attributes {
+                    reply.add_attribute(attribute);
+                }
+                reply.add_attribute(attribute(AttributeType::ProxyState, &asked.proxy_state));
+                add_message_authenticator(&mut reply, &REQUEST_AUTH, server.secret()).unwrap();
+                reply.authenticator =
+                    calculate_response_authenticator(&reply, &REQUEST_AUTH, server.secret());
+                reply
+            }
+
+            /// Cache a login of the first server, as [`Self::login`] leaves it
+            /// but with this Proxy-State.
+            fn insert(&self, proxy_state: ProxyStateKey) {
+                let mut entry = entry_for(self.nas.local_addr().unwrap(), self.servers[0].clone());
+                entry.proxy_state = proxy_state;
+                self.servers[0].stats().record_request();
+                self.cache.insert(entry).unwrap();
+            }
+
+            /// What the NAS got.
+            async fn answers(&self) -> Vec<Code> {
+                drain(&self.nas, &self.handler.nas_socket()).await
+            }
+
+            /// How many requests each home server got.
+            async fn requests(&self) -> Vec<usize> {
+                let mut counts = Vec::new();
+                for home in &self.homes {
+                    counts.push(drain(home, &self.handler.socket()).await.len());
+                }
+                counts
+            }
+
+            fn counters(&self, index: usize) -> Counters {
+                let stats = self.servers[index].stats();
+                (
+                    stats.requests_sent(),
+                    stats.outstanding(),
+                    stats.timeouts(),
+                    stats.responses_received(),
+                )
+            }
+
+            /// Nothing is left of any request: one end for each transmission,
+            /// and every Identifier is free.
+            fn assert_settled(&self) {
+                assert!(self.cache.is_empty());
+                for (index, server) in self.servers.iter().enumerate() {
+                    let (sent, outstanding, timeouts, responses) = self.counters(index);
+                    assert_eq!(outstanding, 0, "server {index}");
+                    assert_eq!(sent, timeouts + responses, "server {index}");
+                    assert_eq!(server.identifiers().available(), 256, "server {index}");
+                }
+            }
+        }
+
+        async fn receive(socket: &UdpSocket) -> Packet {
+            let mut buf = [0u8; 4096];
+            let (len, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+                .await
+                .expect("a packet within 5 s")
+                .unwrap();
+            Packet::decode(&buf[..len]).unwrap()
+        }
+
+        /// The request as the second server gets it, and its answer.
+        #[tokio::test]
+        async fn the_second_timeout_moves_a_login_to_another_server_that_answers_it() {
+            let s = Setup::new(2).await;
+            // Different Identifiers on the two paths.
+            let taken = s.servers[1].identifiers().allocate().unwrap();
+            let state = s.login(&[]).await;
+            let at_first = receive(&s.homes[0]).await;
+            s.time_out(&state).await;
+            assert!(s.entry(&state).moved_from.is_none());
+            assert_eq!(s.requests().await, [1, 0], "resent to the first");
+
+            let before = Instant::now();
+            s.time_out(&state).await;
+            let entry = s.entry(&state);
+            let first = entry.moved_from.as_ref().expect("moved");
+            assert!(Arc::ptr_eq(first, &s.servers[0]) && entry.sent_at >= before);
+            assert_eq!(entry.retry_count, 2);
+            assert!(Arc::ptr_eq(&entry.home_server, &s.servers[1]));
+            assert_eq!(
+                entry.identifier.identifier(),
+                entry.original_request.identifier
+            );
+            assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (1, 1, 0, 0)));
+            assert_eq!(s.servers[0].identifiers().available(), 256);
+            assert_eq!(s.servers[1].identifiers().available(), 254);
+
+            let at_second = receive(&s.homes[1]).await;
+            let secret = s.servers[1].secret();
+            assert_ne!(at_second.identifier, at_first.identifier);
+            assert_eq!(at_second.authenticator, REQUEST_AUTH);
+            assert_eq!(
+                at_second.encode().unwrap().len(),
+                at_first.encode().unwrap().len()
+            );
+            let hidden = at_second.find_attribute(AttributeType::UserPassword as u8);
+            let password = decrypt_user_password(&hidden.unwrap().value, secret, &REQUEST_AUTH);
+            assert!(*password.unwrap() == s.password, "User-Password");
+            assert!(matches!(
+                check_message_authenticator(&at_second, &REQUEST_AUTH, secret),
+                Ok(MessageAuthenticatorCheck::Valid)
+            ));
+            let proxy_states = at_second.find_all_attributes(AttributeType::ProxyState as u8);
+            assert_eq!(proxy_states.len(), 1);
+
+            s.reply(1, &entry).await.unwrap();
+            let answer = receive(&s.nas).await;
+            assert_eq!(
+                (answer.code, answer.identifier),
+                (Code::AccessAccept, NAS_IDENTIFIER)
+            );
+            assert!(verify_response_authenticator(
+                &answer,
+                &REQUEST_AUTH,
+                CLIENT_SECRET
+            ));
+            assert!(entry.reply_slot.reply().is_some(), "for a retransmission");
+            drop((entry, taken));
+            assert_eq!(s.counters(1), (1, 0, 0, 1));
+            s.assert_settled();
+        }
+
+        /// Which server gets how many transmissions until the reject, when
+        /// none answers. In all there are always `max_retries` + 1.
+        #[tokio::test]
+        async fn a_login_moves_once_and_at_the_right_timeout() {
+            let conversation = [attribute(AttributeType::State, &[7; 16])];
+            let eap = [attribute(AttributeType::EapMessage, &[2, 1, 0, 6, 1, b'a'])];
+            let eap_conversation = [eap[0].clone(), conversation[0].clone()];
+            for (max_retries, failover_on_timeout, extra, expected) in [
+                (2, true, &[][..], [2, 1, 0]),
+                (2, true, &eap, [2, 1, 0]),
+                (1, true, &[], [1, 1, 0]),
+                (0, true, &[], [1, 0, 0]),
+                (5, true, &[], [2, 4, 0]),
+                (2, false, &[], [3, 0, 0]),
+                (1, false, &[], [2, 0, 0]),
+                (2, true, &conversation, [3, 0, 0]),
+                (1, true, &conversation, [2, 0, 0]),
+                (2, true, &eap_conversation, [3, 0, 0]),
+            ] {
+                let mut s = Setup::new(3).await;
+                s.config.max_retries = max_retries;
+                s.config.failover_on_timeout = failover_on_timeout;
+                let state = s.login(extra).await;
+                for _ in 0..max_retries {
+                    s.time_out(&state).await;
+                }
+                assert!(s.answers().await.is_empty());
+                s.time_out(&state).await;
+                let case = format!("{max_retries} {failover_on_timeout} {expected:?}");
+                assert_eq!(s.answers().await, [Code::AccessReject], "{case}");
+                assert_eq!(s.requests().await, expected, "{case}");
+                s.assert_settled();
+            }
+        }
+
+        /// Without another usable server the login is resent, and the next
+        /// timeout looks again.
+        #[tokio::test]
+        async fn a_login_stays_until_another_server_is_usable() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 4;
+            let state = s.login(&[]).await;
+            s.time_out(&state).await;
+
+            let other = Arc::clone(&s.servers[1]);
+            other.set_state(HomeServerState::Down);
+            s.time_out(&state).await;
+            other.set_state(HomeServerState::Up);
+            let leases: Vec<_> = std::iter::from_fn(|| other.identifiers().allocate()).collect();
+            s.time_out(&state).await;
+            assert_eq!(s.requests().await, [4, 0]);
+            assert_eq!((s.counters(0), s.counters(1)), ((4, 1, 3, 0), (0, 0, 0, 0)));
+
+            drop(leases);
+            s.time_out(&state).await;
+            assert_eq!(s.requests().await, [0, 1]);
+            s.time_out(&state).await;
+            assert_eq!(s.answers().await, [Code::AccessReject]);
+            s.assert_settled();
+        }
+
+        /// An embedder that gives the handler no pools gets no failover.
+        #[tokio::test]
+        async fn a_login_stays_when_the_pools_are_not_known() {
+            let mut s = Setup::new(2).await;
+            let handler = ProxyHandler::new(s.cache.clone(), "127.0.0.1:0".parse().unwrap());
+            s.handler = Arc::new(handler.await.unwrap());
+            let state = s.login(&[]).await;
+            s.time_out(&state).await;
+            s.time_out(&state).await;
+            assert_eq!(s.requests().await, [3, 0]);
+        }
+
+        /// The first server answers after the scan copied the entry.
+        #[tokio::test]
+        async fn a_reply_before_the_move_is_the_only_answer() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let state = s.login(&[]).await;
+            let snapshot = s.entry(&state);
+            s.reply(0, &snapshot).await.unwrap();
+            s.handle(&snapshot).await;
+            drop(snapshot);
+            assert_eq!(s.answers().await, [Code::AccessAccept]);
+            assert_eq!(s.requests().await, [1, 0]);
+            assert_eq!(s.counters(1), (0, 0, 0, 0));
+            s.assert_settled();
+        }
+
+        /// The first server's late replies are dropped, also when Identifier
+        /// and secret are the same at both, and the second one's answer counts
+        /// once.
+        #[tokio::test]
+        async fn after_the_move_only_the_second_server_answers() {
+            for same_secret in [false, true] {
+                let mut s = Setup::with(2, |servers| {
+                    if same_secret {
+                        servers[1].secret = servers[0].secret.clone();
+                    }
+                })
+                .await;
+                s.config.max_retries = 1;
+                let state = s.login(&[]).await;
+                let first = s.entry(&state);
+                s.time_out(&state).await;
+                let second = s.entry(&state);
+                assert_eq!(
+                    first.original_request.identifier,
+                    second.original_request.identifier
+                );
+                assert_eq!(s.servers[0].secret() == s.servers[1].secret(), same_secret);
+
+                assert!(s.reply(0, &first).await.is_err(), "late");
+                assert!(s.answers().await.is_empty());
+                assert_eq!(s.counters(0), (1, 0, 1, 0));
+                assert_eq!(s.counters(1), (1, 1, 0, 0));
+                s.reply(1, &second).await.unwrap();
+                assert!(s.reply(1, &second).await.is_err(), "twice");
+                assert!(s.reply(0, &first).await.is_err(), "later still");
+                // The copy from before the move is no longer good for anything.
+                s.handle(&first).await;
+                drop((first, second));
+                assert_eq!(s.answers().await, [Code::AccessAccept]);
+                assert_eq!(s.requests().await, [1, 1]);
+                s.assert_settled();
+            }
+        }
+
+        /// RFC 2548 §2.4.2, RFC 2868 §3.5: the keys and the Tunnel-Password in
+        /// the second server's reply are hidden with its own secret, and reach
+        /// the NAS under the client secret.
+        #[tokio::test]
+        async fn the_second_servers_reply_attributes_are_rekeyed_for_the_nas() {
+            use radius_proto::{MppeKeys, TunnelPassword};
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let state = s.login(&[]).await;
+            s.time_out(&state).await;
+            let moved = s.entry(&state);
+            assert!(Arc::ptr_eq(&moved.home_server, &s.servers[1]));
+
+            let octets = || Zeroizing::new((0..32).map(|_| rand::random()).collect::<Vec<u8>>());
+            let keys = MppeKeys {
+                send_key: octets(),
+                recv_key: octets(),
+            };
+            let tunnel = TunnelPassword {
+                tag: 1,
+                password: octets(),
+            };
+            let secret = s.servers[1].secret();
+            let mut attributes = keys.to_attributes(secret, &REQUEST_AUTH).unwrap();
+            attributes.push(tunnel.to_attribute(secret, &REQUEST_AUTH).unwrap());
+            let reply = s.accept_with(1, &moved, attributes);
+            let address = s.servers[1].address;
+            s.handler.handle_response(reply, address).await.unwrap();
+
+            let accept = receive(&s.nas).await;
+            let got = MppeKeys::from_packet(&accept, CLIENT_SECRET, &REQUEST_AUTH);
+            assert!(got.unwrap() == Some(keys), "MS-MPPE keys");
+            let hidden = accept.find_attribute(AttributeType::TunnelPassword as u8);
+            let got = TunnelPassword::from_attribute(hidden.unwrap(), CLIENT_SECRET, &REQUEST_AUTH)
+                .unwrap();
+            assert!(got.tag == 1 && got.password == tunnel.password, "tunnel");
+        }
+
+        /// Only the server the login has left is expected to answer late.
+        #[tokio::test]
+        async fn a_reply_from_a_third_address_is_a_warning_also_after_the_move() {
+            use crate::log_escape::test_support::{LogCapture, lines_with};
+            let mut s = Setup::new(3).await;
+            s.config.max_retries = 1;
+            let state = s.login(&[]).await;
+            let first = s.entry(&state);
+            let log = LogCapture::start();
+            s.time_out(&state).await;
+            let text = log.text();
+            let line = lines_with(&text, "sending the request to another one");
+            assert_eq!(line.len(), 1);
+            assert!(line[0].contains("INFO") && line[0].contains("from_transport=udp"));
+
+            assert!(s.reply(0, &first).await.is_err());
+            assert!(!log.text().contains("WARN"), "a late reply");
+            assert!(s.reply(2, &first).await.is_err());
+            assert_eq!(lines_with(&log.text(), "WARN").len(), 1);
+            assert!(log.text().contains("Response from unexpected home server"));
+        }
+
+        /// A panic in the preparation costs one attempt each time: the login
+        /// stays at its server and gets its reject after `max_retries`.
+        #[tokio::test]
+        async fn a_failover_that_always_panics_ends_in_the_reject() {
+            let s = Setup::new(2).await;
+            s.insert(PANIC_IN_FAILOVER);
+            for retry in 1..=s.config.max_retries {
+                RetryManager::scan(&s.cache, &s.handler, &s.config, Duration::ZERO).await;
+                assert_eq!(s.entry(&PANIC_IN_FAILOVER).retry_count, retry);
+                assert_eq!(s.counters(0).1, 1);
+            }
+            assert!(s.answers().await.is_empty());
+            RetryManager::scan(&s.cache, &s.handler, &s.config, Duration::ZERO).await;
+            assert_eq!(s.answers().await, [Code::AccessReject]);
+            assert_eq!(s.requests().await, [1, 0], "one resend, no failover");
+            assert_eq!(s.counters(0), (3, 0, 3, 0));
+            s.assert_settled();
+        }
+
+        /// The first server's old Identifier belongs to another login when its
+        /// late reply comes: that login is not answered by it.
+        #[tokio::test]
+        async fn a_late_reply_does_not_answer_the_next_login_with_its_identifier() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let moved = s.login(&[]).await;
+            let mut late = s.entry(&moved);
+            let old = late.original_request.identifier;
+            s.time_out(&moved).await;
+            // All but that Identifier, which the copy still holds, are taken.
+            let _leases: Vec<_> =
+                std::iter::from_fn(|| s.servers[0].identifiers().allocate()).collect();
+            late.identifier = test_lease(old);
+            let next = s.login(&[]).await;
+            assert_eq!(s.entry(&next).original_request.identifier, old);
+
+            assert!(s.reply(0, &late).await.is_err());
+            assert!(s.answers().await.is_empty());
+            assert_eq!(s.cache.len(), 2);
+        }
+
+        /// A send to the second server that fails counts as an attempt. The
+        /// login does not go back.
+        #[tokio::test]
+        async fn a_failed_send_to_the_second_server_ends_in_the_reject() {
+            // An IPv6 address behind an IPv4 socket: `send_to` fails at once.
+            let mut s = Setup::with(2, |servers| {
+                servers[1].address = "[::1]:1812".to_string();
+            })
+            .await;
+            s.config.max_retries = 3;
+            let state = s.login(&[]).await;
+            for _ in 0..3 {
+                s.time_out(&state).await;
+            }
+            let entry = s.entry(&state);
+            assert!(Arc::ptr_eq(&entry.home_server, &s.servers[1]));
+            drop(entry);
+            assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (2, 1, 1, 0)));
+            s.time_out(&state).await;
+            assert_eq!(s.answers().await, [Code::AccessReject]);
+            assert_eq!(s.requests().await[0], 2);
+            s.assert_settled();
+        }
+
+        /// The largest `max_retries`: one move, and the count does not wrap.
+        #[tokio::test]
+        async fn the_largest_retry_limit_moves_once_and_ends_in_the_reject() {
+            let mut s = Setup::new(3).await;
+            s.config.max_retries = u8::MAX;
+            let state = s.login(&[]).await;
+            for _ in 0..u8::MAX {
+                s.time_out(&state).await;
+            }
+            assert_eq!(s.entry(&state).retry_count, u8::MAX);
+            assert!(s.answers().await.is_empty());
+            s.time_out(&state).await;
+            assert_eq!(s.answers().await, [Code::AccessReject]);
+            assert_eq!(s.requests().await, [2, 254, 0]);
+            s.assert_settled();
+        }
+
+        /// The first server's address is in two pools. Only the pool that the
+        /// login was routed to is searched.
+        #[tokio::test]
+        async fn a_login_stays_in_its_pool_when_another_one_has_the_same_address() {
+            let first = "127.0.0.1:9".to_string();
+            let pool = |second: &str| {
+                let servers = [first.as_str(), second];
+                let config = HomeServerPoolConfig {
+                    name: "pool".to_string(),
+                    strategy: LoadBalanceStrategy::Failover,
+                    servers: servers
+                        .map(|a| HomeServerConfig::udp(a, random_text()))
+                        .to_vec(),
+                };
+                Arc::new(HomeServerPool::new(config).unwrap())
+            };
+            let pools = [pool("127.0.0.1:10"), pool("127.0.0.1:11")];
+            let cache = Arc::new(ProxyCache::new(1));
+            let handler = ProxyHandler::new(cache, "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap()
+                .with_pools(pools.to_vec());
+            for (index, pool) in pools.iter().enumerate() {
+                let target = handler.failover_target(&pool.servers[0]).unwrap();
+                assert!(Arc::ptr_eq(&target, &pool.servers[1]), "pool {index}");
+                pool.servers[1].mark_down();
+                assert!(handler.failover_target(&pool.servers[0]).is_none());
+                pool.servers[1].set_state(HomeServerState::Up);
+            }
+        }
+
+        /// The reject cannot be sent and goes back to the cache. A server that
+        /// is usable by then does not get the login: the retries are used up.
+        #[tokio::test]
+        async fn a_login_that_waits_for_its_reject_does_not_move() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            s.servers[1].set_state(HomeServerState::Down);
+            let state = s.login(&[]).await;
+            let snapshot = s.entry(&state);
+            // An IPv6 NAS behind an IPv4 socket: `send_to` fails at once.
+            assert!(s.cache.update_if_unchanged(&snapshot, |entry| {
+                entry.original_source = "[::1]:9".parse().unwrap();
+            }));
+            drop(snapshot);
+            s.time_out(&state).await;
+            s.servers[1].set_state(HomeServerState::Up);
+            for failures in 1..=MAX_REJECT_SENDS {
+                let entry = s.entry(&state);
+                let sent = RetryManager::handle_timeout(&s.cache, &s.handler, &s.config, entry);
+                // The last failure gives up, which is not an error.
+                assert_eq!(sent.await.is_err(), failures < MAX_REJECT_SENDS);
+                if let Some(entry) = s.cache.get(&state) {
+                    assert_eq!(entry.reject_failures, failures);
+                    assert!(entry.moved_from.is_none());
+                }
+            }
+            assert_eq!(s.requests().await, [2, 0]);
+            assert_eq!(s.counters(1), (0, 0, 0, 0));
+            s.assert_settled();
+        }
+
+        /// A reply that was verified before the move and claims after it: the
+        /// new server's request is neither taken nor settled.
+        #[tokio::test]
+        async fn a_claim_from_before_the_move_does_not_take_the_new_attempt() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let state = s.login(&[]).await;
+            let verified = s.entry(&state);
+            s.time_out(&state).await;
+            assert!(s.cache.claim_same_attempt(&verified).is_none());
+            assert_eq!((s.counters(0), s.counters(1)), ((1, 0, 1, 0), (1, 1, 0, 0)));
+            let second = s.entry(&state);
+            s.reply(1, &second).await.unwrap();
+            drop((verified, second));
+            assert_eq!(s.answers().await, [Code::AccessAccept]);
+            s.assert_settled();
+        }
+
+        /// The move and the first server's reply on several threads, then the
+        /// reject and the second server's. Whoever wins, there is one answer
+        /// and the counters of both servers balance.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_replies_and_moves_leave_one_answer() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let s = Arc::new(s);
+            let mut accepted = [0; 2];
+            for round in 0..300 {
+                let state = s.login(&[]).await;
+                let mut answered = 0;
+                for (server, accepted) in accepted.iter_mut().enumerate() {
+                    let Some(snapshot) = s.cache.get(&state) else {
+                        break;
+                    };
+                    let start = Arc::new(tokio::sync::Barrier::new(2));
+                    let timeout = tokio::spawn({
+                        let (s, start, snapshot) = (s.clone(), start.clone(), snapshot.clone());
+                        async move {
+                            start.wait().await;
+                            s.handle(&snapshot).await;
+                        }
+                    });
+                    let reply = tokio::spawn({
+                        let s = s.clone();
+                        async move {
+                            start.wait().await;
+                            s.reply(server, &snapshot).await
+                        }
+                    });
+                    timeout.await.unwrap();
+                    let ok = reply.await.unwrap().is_ok();
+                    answered += usize::from(ok);
+                    *accepted += u64::from(ok);
+                    // A reply counts at the server that sent it: the first
+                    // server's never takes the attempt at the second.
+                    assert_eq!(s.counters(server).3, *accepted, "round {round}");
+                }
+                let codes = s.answers().await;
+                assert_eq!(codes.len(), 1, "round {round}");
+                assert_eq!(codes == [Code::AccessAccept], answered == 1);
+                s.requests().await;
+                s.assert_settled();
+            }
+        }
+
+        /// The move while the first server's reply is being verified. That
+        /// reply is late: it must not take the attempt at the second server,
+        /// which the counters would show as that server's response. A large
+        /// reply and a start that differs from round to round make the two
+        /// meet.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_move_during_the_verification_makes_the_reply_late() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            let s = Arc::new(s);
+            let (mut accepted, mut late) = (0, 0);
+            for round in 0..400u32 {
+                let state = s.login(&[]).await;
+                let snapshot = s.entry(&state);
+                let reply = s.signed_reply(0, &snapshot, 15);
+                let start = Arc::new(std::sync::Barrier::new(2));
+                let answer = tokio::spawn({
+                    let (s, start) = (s.clone(), start.clone());
+                    async move {
+                        let address = s.servers[0].address;
+                        start.wait();
+                        s.handler.handle_response(reply, address).await.is_ok()
+                    }
+                });
+                let move_it = tokio::spawn({
+                    let s = s.clone();
+                    async move {
+                        start.wait();
+                        let begin = Instant::now();
+                        while begin.elapsed() < Duration::from_micros(u64::from(round % 40) * 10) {
+                            std::hint::spin_loop();
+                        }
+                        s.handle(&snapshot).await;
+                    }
+                });
+                move_it.await.unwrap();
+                if answer.await.unwrap() {
+                    accepted += 1;
+                } else {
+                    late += 1;
+                    let second = s.entry(&state);
+                    s.reply(1, &second).await.unwrap();
+                }
+                assert_eq!(s.answers().await, [Code::AccessAccept], "round {round}");
+                assert_eq!(s.counters(0).3, accepted, "round {round}");
+                assert_eq!(s.counters(1).3, late, "round {round}");
+                s.requests().await;
+                s.assert_settled();
+            }
+        }
+
+        #[cfg(feature = "tls")]
+        mod radsec {
+            use super::*;
+            use crate::log_escape::test_support::{LogCapture, lines_with};
+            use crate::proxy::home_server::HomeServerTlsConfig;
+            use crate::proxy::radsec_client::{
+                LinkParams, LinkResponse, RadsecLinkHandle, spawn_link,
+            };
+            use std::sync::Mutex;
+
+            /// Make this a RadSec server. No link is attached, so it is down.
+            fn make_radsec(server: &mut HomeServerConfig) {
+                *server = HomeServerConfig::radsec(
+                    server.address.clone(),
+                    HomeServerTlsConfig {
+                        ca_path: "/nonexistent/ca.pem".to_string(),
+                        cert_path: "/nonexistent/proxy.pem".to_string(),
+                        key_path: "/nonexistent/proxy.key".to_string(),
+                        server_name: "home.test".to_string(),
+                        revocation: None,
+                    },
+                );
+            }
+
+            /// The first server's link is down: the first timeout is enough.
+            /// The password is then hidden with the UDP server's secret.
+            #[tokio::test]
+            async fn a_login_leaves_a_server_whose_link_is_down_at_the_first_timeout() {
+                let s = Setup::with(2, |servers| make_radsec(&mut servers[0])).await;
+                let state = s.login(&[]).await;
+                let log = LogCapture::start();
+                s.time_out(&state).await;
+                let text = log.text();
+                let warnings = lines_with(&text, "WARN");
+                assert_eq!(warnings.len(), 1, "from TLS to UDP");
+                assert!(warnings[0].contains("from_transport=radsec"));
+                assert!(warnings[0].contains(" transport=udp"));
+                let at_second = receive(&s.homes[1]).await;
+                let hidden = at_second.find_attribute(AttributeType::UserPassword as u8);
+                let password = decrypt_user_password(
+                    &hidden.unwrap().value,
+                    s.servers[1].secret(),
+                    &REQUEST_AUTH,
+                );
+                assert!(*password.unwrap() == s.password, "User-Password");
+                assert_eq!(s.counters(0), (1, 0, 1, 0));
+                // Never written, so the Identifier is not in flight.
+                assert_eq!(s.servers[0].identifiers().available(), 255);
+            }
+
+            /// A State keeps the login there, and a server whose link is down
+            /// is no target.
+            #[tokio::test]
+            async fn a_link_that_is_down_gets_no_login_and_loses_no_conversation() {
+                let s = Setup::with(2, |servers| make_radsec(&mut servers[0])).await;
+                let conversation = attribute(AttributeType::State, &[7; 16]);
+                let state = s.login(&[conversation]).await;
+                s.time_out(&state).await;
+                assert!(Arc::ptr_eq(&s.entry(&state).home_server, &s.servers[0]));
+
+                let s = Setup::with(2, |servers| make_radsec(&mut servers[1])).await;
+                let state = s.login(&[]).await;
+                s.time_out(&state).await;
+                s.time_out(&state).await;
+                assert!(Arc::ptr_eq(&s.entry(&state).home_server, &s.servers[0]));
+                assert_eq!(s.counters(1), (0, 0, 0, 0));
+            }
+
+            /// RFC 6613 §2.6.5: written on the connection and not answered, the
+            /// first Identifier stays out of use, until the late reply comes.
+            /// That reply is dropped like one over UDP.
+            #[tokio::test]
+            async fn the_old_identifier_waits_for_the_late_reply() {
+                let s = Setup::with(2, |servers| make_radsec(&mut servers[0])).await;
+                let state = s.login(&[]).await;
+                let first = s.entry(&state);
+                first.identifier.mark_sent();
+                s.time_out(&state).await;
+                let identifier = first.identifier.identifier();
+                let proxy_state = attribute(AttributeType::ProxyState, &first.proxy_state);
+                drop(first);
+                let identifiers = s.servers[0].identifiers();
+                assert_eq!(identifiers.available(), 254, "may still be answered");
+
+                identifiers.frame_received(identifier);
+                assert_eq!(identifiers.available(), 255);
+                let secret = s.servers[0].secret();
+                let mut late = Packet::new(Code::AccessAccept, identifier, [0u8; 16]);
+                late.add_attribute(proxy_state);
+                add_message_authenticator(&mut late, &REQUEST_AUTH, secret).unwrap();
+                late.authenticator = calculate_response_authenticator(&late, &REQUEST_AUTH, secret);
+                let result = s
+                    .handler
+                    .handle_link_response(late, Arc::clone(&s.servers[0]), 1)
+                    .await;
+                assert!(matches!(result, Err(ProxyError::CorrelationFailed)));
+                assert_eq!(s.cache.len(), 1);
+                assert_eq!(s.counters(1), (1, 1, 0, 0));
+            }
+
+            /// A RadSec server of a [`Setup`] whose link is up.
+            struct Live {
+                link: RadsecLinkHandle,
+                responses: tokio::sync::mpsc::Receiver<LinkResponse>,
+                /// The Access-Requests it got.
+                requests: Arc<Mutex<Vec<Packet>>>,
+            }
+
+            impl Live {
+                /// The frame that the link delivers next, given to the handler
+                /// as the server does it.
+                async fn relay(&mut self, s: &Setup) -> ProxyResult<()> {
+                    let next = tokio::time::timeout(Duration::from_secs(5), self.responses.recv());
+                    let response = next.await.expect("a frame within 5 s").unwrap();
+                    let LinkResponse {
+                        home_server,
+                        packet,
+                        generation,
+                    } = response;
+                    s.handler
+                        .handle_link_response(packet, home_server, generation)
+                        .await
+                }
+
+                async fn wait_for_requests(&self, count: usize) {
+                    for _ in 0..1000 {
+                        if self.requests.lock().unwrap().len() >= count {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(self.requests.lock().unwrap().len(), count);
+                }
+
+                fn assert_same_connection(&self) {
+                    assert!(self.link.is_connected());
+                    assert_eq!(self.link.connections(), 1);
+                }
+            }
+
+            /// Two servers, `index` over RadSec with a live link. That one
+            /// keeps silent until a Status-Server frame comes: then it accepts
+            /// every request it got.
+            async fn live(index: usize) -> (Setup, Live) {
+                use crate::test_pki::{FakeAction, gen_chain, spawn_fake_tls_home};
+                let chain = gen_chain();
+                let paths = chain.write_to_tempdir();
+                let requests = Arc::new(Mutex::new(Vec::<Packet>::new()));
+                let got = Arc::clone(&requests);
+                let address = spawn_fake_tls_home(&chain, move |_, frame| {
+                    let mut got = got.lock().unwrap();
+                    if frame.code == Code::AccessRequest {
+                        got.push(frame.clone());
+                        return FakeAction::Reply(vec![]);
+                    }
+                    FakeAction::Reply(got.iter().map(accept).collect())
+                })
+                .await;
+                let s = Setup::with(2, |servers| {
+                    servers[index] = HomeServerConfig::radsec(
+                        address.to_string(),
+                        HomeServerTlsConfig {
+                            ca_path: paths.ca.clone(),
+                            cert_path: paths.client_cert.clone(),
+                            key_path: paths.client_key.clone(),
+                            server_name: "localhost".to_string(),
+                            revocation: None,
+                        },
+                    );
+                })
+                .await;
+                let server = &s.servers[index];
+                let (tx, responses) = tokio::sync::mpsc::channel(8);
+                let link = spawn_link(Arc::clone(server), tx, LinkParams::default()).unwrap();
+                server.attach_link(link.clone());
+                for _ in 0..1000 {
+                    if link.is_connected() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let live = Live {
+                    link,
+                    responses,
+                    requests,
+                };
+                live.assert_same_connection();
+                (s, live)
+            }
+
+            fn accept(request: &Packet) -> Vec<u8> {
+                let secret = crate::radsec_frame::RADSEC_SECRET;
+                let mut reply = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
+                let ours = request.find_all_attributes(AttributeType::ProxyState as u8);
+                reply.add_attribute((*ours.last().unwrap()).clone());
+                add_message_authenticator(&mut reply, &request.authenticator, secret).unwrap();
+                reply.authenticator =
+                    calculate_response_authenticator(&reply, &request.authenticator, secret);
+                reply.encode().unwrap()
+            }
+
+            /// Makes the live server answer.
+            fn trigger() -> Vec<u8> {
+                let secret = crate::radsec_frame::RADSEC_SECRET;
+                let authenticator = rand::random();
+                let mut probe = Packet::new(Code::StatusServer, 0, authenticator);
+                add_message_authenticator(&mut probe, &authenticator, secret).unwrap();
+                probe.encode().unwrap()
+            }
+
+            /// From a live link to UDP. The request is written on the
+            /// connection once (RFC 6613 §2.6.1). The late reply is dropped,
+            /// the connection stays, and the Identifier is free again.
+            #[tokio::test]
+            async fn a_login_leaves_a_live_link_and_its_late_reply_keeps_the_connection() {
+                let (s, mut live) = live(0).await;
+                let state = s.login(&[]).await;
+                live.wait_for_requests(1).await;
+                s.time_out(&state).await;
+                assert!(Arc::ptr_eq(&s.entry(&state).home_server, &s.servers[0]));
+                s.time_out(&state).await;
+                assert_eq!(s.requests().await[1], 1);
+                assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (1, 1, 0, 0)));
+                assert_eq!(s.servers[0].identifiers().available(), 254);
+
+                live.link.send(trigger()).unwrap();
+                let late = live.relay(&s).await;
+                assert!(matches!(late, Err(ProxyError::CorrelationFailed)));
+                assert!(s.answers().await.is_empty());
+                live.assert_same_connection();
+                live.wait_for_requests(1).await;
+                assert_eq!(s.servers[0].identifiers().available(), 255);
+                assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (1, 1, 0, 0)));
+
+                let second = s.entry(&state);
+                s.reply(1, &second).await.unwrap();
+                drop(second);
+                live.link.send(trigger()).unwrap();
+                assert!(live.relay(&s).await.is_err(), "after the answer");
+                assert_eq!(s.answers().await, [Code::AccessAccept]);
+                live.assert_same_connection();
+                assert!(s.cache.is_empty());
+                assert_eq!(s.counters(1), (1, 0, 0, 1));
+                assert_eq!(s.servers[1].identifiers().available(), 256);
+            }
+
+            /// From UDP to a live link, which answers.
+            #[tokio::test]
+            async fn a_login_moves_to_a_live_link_and_is_answered_there() {
+                let (s, mut live) = live(1).await;
+                let state = s.login(&[]).await;
+                s.time_out(&state).await;
+                s.time_out(&state).await;
+                live.wait_for_requests(1).await;
+                let entry = s.entry(&state);
+                assert_eq!(entry.sent_on_connection, Some(1));
+                let request = live.requests.lock().unwrap()[0].clone();
+                assert_eq!(request.identifier, entry.identifier.identifier());
+                assert_ne!(request.identifier, 0, "Status-Server's");
+                drop(entry);
+                let secret = crate::radsec_frame::RADSEC_SECRET;
+                let hidden = request.find_attribute(AttributeType::UserPassword as u8);
+                let password = decrypt_user_password(&hidden.unwrap().value, secret, &REQUEST_AUTH);
+                assert!(*password.unwrap() == s.password, "User-Password");
+                assert!(matches!(
+                    check_message_authenticator(&request, &REQUEST_AUTH, secret),
+                    Ok(MessageAuthenticatorCheck::Valid)
+                ));
+
+                live.link.send(trigger()).unwrap();
+                live.relay(&s).await.unwrap();
+                assert_eq!(s.answers().await, [Code::AccessAccept]);
+                assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (1, 0, 0, 1)));
+                assert_eq!(s.servers[1].identifiers().available(), 255, "settled");
+                assert!(s.cache.is_empty());
+                live.assert_same_connection();
+            }
+
+            /// Both servers are silent. The link gets the login once, however
+            /// many timeouts follow, and the Identifier waits after the reject.
+            #[tokio::test]
+            async fn a_login_is_written_once_on_the_second_servers_link() {
+                let (mut s, live) = live(1).await;
+                s.config.max_retries = 4;
+                let state = s.login(&[]).await;
+                for _ in 0..4 {
+                    s.time_out(&state).await;
+                }
+                assert!(s.answers().await.is_empty());
+                s.time_out(&state).await;
+                assert_eq!(s.answers().await, [Code::AccessReject]);
+                live.wait_for_requests(1).await;
+                assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (3, 0, 3, 0)));
+                assert_eq!(s.servers[1].identifiers().available(), 254);
+                live.assert_same_connection();
+            }
+
+            /// The second server's queue is full: nothing is written, so its
+            /// Identifier is not in flight, and the login ends in the reject.
+            #[tokio::test]
+            async fn a_busy_link_after_the_move_ends_in_the_reject() {
+                let (s, live) = live(1).await;
+                let state = s.login(&[]).await;
+                s.time_out(&state).await;
+                // One thread and no await up to the send in `time_out`, so the
+                // link task cannot take a frame out of the queue.
+                while live.link.send(trigger()).is_ok() {}
+                s.time_out(&state).await;
+                let entry = s.entry(&state);
+                assert!(entry.moved_from.is_some());
+                assert!(Arc::ptr_eq(&entry.home_server, &s.servers[1]));
+                drop(entry);
+                s.time_out(&state).await;
+                assert_eq!(s.answers().await, [Code::AccessReject]);
+                live.wait_for_requests(0).await;
+                assert_eq!((s.counters(0), s.counters(1)), ((2, 0, 2, 0), (1, 0, 1, 0)));
+                assert_eq!(s.servers[1].identifiers().available(), 255);
+                live.assert_same_connection();
+            }
+        }
     }
 }

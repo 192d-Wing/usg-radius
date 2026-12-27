@@ -157,6 +157,7 @@
     },
 
     "retry": {
+      "_failover_note": "failover_on_timeout: a new login that its home server does not answer goes to another usable server of the same pool, at the second timeout. false: every retry goes to the same home server.",
       "max_retries": 2,
       "retry_interval": 1,
       "failover_on_timeout": true

@@ -1,11 +1,13 @@
 #!/bin/bash
-# Scenarios 32 to 34 and 39 to 42, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34 and 39 to 43, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
 # UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
 # UTF-8 is re-keyed (34). A NAS that sends no Message-Authenticator (39), which
 # radclient always adds. A home server that never answers (40). A NAS that must
 # send one (41, without the proxy). A NAS that retransmits because it lost the
-# proxy's answer (42). The packets are built by hand (rawnas.sh). Prints
+# proxy's answer (42). A home server that never answers beside one that does, and
+# EAP in a round-robin pool (43). The packets are built by hand (rawnas.sh), the
+# EAP-TLS logins of 43 are eapol_test's. Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -197,5 +199,68 @@ answered_twice replay-reject "$auth" 03 "Access-Reject from the home server (42c
 auth=$(random_hex 16)
 send_twice "$(pap 87 "$auth" c@silent.test "$WRONG" replay-timeout)" replay-timeout 1812 25
 answered_twice replay-timeout "$auth" 03 "the proxy's own Access-Reject (42d)"
+
+# In the pools of 43a to 43c the first server is the silent port of scenario 40
+# and the second one FreeRADIUS. The login goes to the first one at 0 s and again
+# at the first timeout, and to FreeRADIUS at the second, after 10 to 12 s (default
+# timers). The two have different secrets, so an Access-Accept shows that the proxy
+# re-keyed the User-Password and signed the request again. run.sh checks in the
+# logs which server got what.
+heading "43. The first home server of a pool never answers -> usg-radius proxy -> FreeRADIUS (failover; RFC 2865 2 and 2.3, RFC 6613 2.6.1)"
+LOGDIR=${LOGDIR:-/tmp/interop}; mkdir -p "$LOGDIR"
+udp_auth=$(random_hex 16); radsec_auth=$(random_hex 16)
+unhex "$(pap 88 "$udp_auth" papuser@failover.test "$GOOD" failover-udp)" >"$WORK/a.req"
+unhex "$(pap 89 "$radsec_auth" papuser@failover-radsec.test "$GOOD" failover-radsec)" >"$WORK/b.req"
+exec 3<>"/dev/udp/$SERVER/1812" 4<>"/dev/udp/$SERVER/1812"
+sent=$(now_ms)
+dd if="$WORK/a.req" bs=4096 count=1 status=none >&3
+dd if="$WORK/b.req" bs=4096 count=1 status=none >&4
+# Each reply is read as it comes, so that both times are right.
+{ read_reply 25 <&4 >"$WORK/b.reply"; now_ms >"$WORK/b.time"; } &
+udp_reply=$(read_reply 25 <&3); udp_waited=$(($(now_ms) - sent))
+wait "$!"
+radsec_reply=$(cat "$WORK/b.reply"); radsec_waited=$(($(cat "$WORK/b.time") - sent))
+udp_second=$(read_reply 8 <&3); radsec_second=$(read_reply 1 <&4)
+exec 3<&- 4<&-
+failed_over() { # <label> <reply> <code and Identifier hex> <request authenticator> <ms> <second reply> <Reply-Message>
+    local label=$1 reply=$2 code_id=$3 auth=$4 waited=$5 second=$6 message=$7
+    check "$label: Access-Accept" reply_is "$reply" "$code_id"
+    check "$label: after the second timeout, 10 to 12 s (1 s and 2 s of tolerance; took $waited ms)" between "$waited" 9000 14000
+    check "$label: both authenticators of the reply verify" verified "$reply" "$auth"
+    check "$label: it is FreeRADIUS's (its Reply-Message)" [ "$(find_attr "$reply" 12)" = "$(hex "$message")" ]
+    check "$label: it is the only answer, also when the reject would be due" only_answer "$reply" "$second"
+}
+failed_over "43a, PAP to UDP" "$udp_reply" 0258 "$udp_auth" "$udp_waited" "$udp_second" "PAP after a failover OK"
+failed_over "43c, PAP to RadSec" "$radsec_reply" 0259 "$radsec_auth" "$radsec_waited" "$radsec_second" "PAP after a failover to RadSec OK"
+
+eap_tls() { # <config> <log>: exit status of eapol_test
+    eapol_test -c "/etc/eapol_test/$1" -a "$SERVER" -p 1812 -s "$SECRET" -r 0 -t 30 -e >"$2" 2>&1
+}
+keys_match() { local log=$1; grep -q 'MPPE keys OK: 1  mismatch: 0' "$log"; }
+log=$LOGDIR/eap-tls-failover.log
+sent=$(now_ms)
+eap_tls eap-tls-failover.conf "$log"; rc=$?
+waited=$(($(now_ms) - sent))
+check "43b, EAP-TLS: eapol_test exit status 0 (rc=$rc)" [ "$rc" -eq 0 ]
+check "43b, EAP-TLS: eapol_test printed SUCCESS" grep -qx SUCCESS "$log"
+check "43b, EAP-TLS: MS-MPPE keys match the supplicant MSK" keys_match "$log"
+check "43b, EAP-TLS: only its first request waited (10 to 12 s for the login, 1 s and 2 s of tolerance; took $waited ms)" between "$waited" 9000 14000
+
+# Each login has several rounds. A round at the other server ends it: that one
+# does not know the State. The logins start at each server in turn.
+heading "43d. EAP-TLS -> usg-radius proxy -> a round_robin pool of FreeRADIUS and usg-radius (RFC 2865 5.24: State)"
+for n in 1 2 3 4; do
+    log=$LOGDIR/eap-tls-roundrobin-$n.log
+    eap_tls eap-tls-roundrobin.conf "$log"; rc=$?
+    check "43d, login $n: eapol_test exit status 0 and SUCCESS (rc=$rc)" sh -c "[ $rc -eq 0 ] && grep -qx SUCCESS '$log'"
+    check "43d, login $n: MS-MPPE keys match the supplicant MSK" keys_match "$log"
+done
+logins_at() { # <server certificate CN>: number of 43d logins that saw it
+    local cn=$1
+    grep -lE "EAP-PEER-CERT depth=0 .*CN=$cn'" "$LOGDIR"/eap-tls-roundrobin-[1-4].log | wc -l
+}
+at_freeradius=$(logins_at freeradius); at_usg=$(logins_at usg-home)
+check "43d: two logins at each server (FreeRADIUS $((at_freeradius)), usg-radius $((at_usg)))" \
+    [ "$((at_freeradius)),$((at_usg))" = 2,2 ]
 
 exit "$failures"
