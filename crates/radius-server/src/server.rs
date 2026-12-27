@@ -2,7 +2,8 @@ use crate::accounting::AccountingHandler;
 use crate::audit::{AuditEntry, AuditEventType, AuditLogger, Sample};
 use crate::buffer_pool::BufferPool;
 use crate::cache::{
-    Admission, RETRANSMISSIONS_REPLAYED, RequestCache, RequestFingerprint, request_digest,
+    Admission, RETRANSMISSIONS_REPLAYED, ReplySlot, RequestCache, RequestFingerprint,
+    request_digest,
 };
 use crate::config::{AccountingPort, AccountingPortMode, Config};
 use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
@@ -1735,16 +1736,18 @@ impl RadiusServer {
         // Request Authenticator, State and EAP-Message: the replay re-sends
         // bytes already computed for exactly this request and acts on
         // nothing new. It goes only to the address the original came from,
-        // a bounded number of times. Any other duplicate (still in progress,
-        // answered without a cached reply, e.g. proxied requests whose reply
-        // comes back asynchronously, or different content under the same
-        // fingerprint) is dropped.
+        // a bounded number of times. The reply to a proxied request comes later
+        // and is stored through `reply_slot`. Any other duplicate (still in
+        // progress, here or in the proxy, answered without a cached reply, or
+        // different content under the same fingerprint) is dropped.
         let fingerprint =
             RequestFingerprint::new(source_ip, request.identifier, &request.authenticator);
         let digest = request_digest(secret, data);
-        let admission = config
-            .request_cache
-            .admit(fingerprint.clone(), source, digest);
+        let reply_slot = ReplySlot::default();
+        let admission =
+            config
+                .request_cache
+                .admit_with(fingerprint.clone(), source, digest, &reply_slot);
         if let Admission::Replay(reply) = &admission
             && caches_reply(request.code)
         {
@@ -1787,7 +1790,9 @@ impl RadiusServer {
         // Handle based on packet type
         let response = match request.code {
             Code::AccessRequest => {
-                match Self::handle_access_request(&request, config, source, secret).await {
+                match Self::handle_access_request(&request, config, source, secret, &reply_slot)
+                    .await
+                {
                     Ok(response) => response,
                     // AuthResult::Discard: nothing on the wire, and nothing
                     // cached, so retransmissions are dropped as well.
@@ -1922,6 +1927,7 @@ impl RadiusServer {
         config: &ServerConfig,
         source: SocketAddr,
         secret: &[u8],
+        reply_slot: &ReplySlot,
     ) -> Result<Packet, ServerError> {
         let source_ip = source.ip();
         // Check if proxy routing is enabled
@@ -1960,7 +1966,13 @@ impl RadiusServer {
                     // Forward the request. The NAS's full address (IP *and*
                     // port) is what the relayed response is sent back to.
                     proxy_handler
-                        .forward_request(forwarded_request, source, home_server, secret)
+                        .forward_request(
+                            forwarded_request,
+                            source,
+                            home_server,
+                            secret,
+                            reply_slot.clone(),
+                        )
                         .await
                         .map_err(|e| {
                             warn!("Proxy forwarding failed: {}", e);
@@ -3287,6 +3299,214 @@ mod tests {
             .unwrap();
         assert_eq!(buf[4..20], second[4..20], "the second request");
         assert!(len > 20);
+    }
+
+    // --- Proxy: a retransmission after the answer (RFC 5080 §2.2.2) ---
+
+    /// A running proxy, its NAS and its home server.
+    struct ProxiedNas {
+        nas: UdpSocket,
+        home: UdpSocket,
+        proxy: SocketAddr,
+        config: Arc<ServerConfig>,
+        nas_secret: String,
+        home_secret: String,
+    }
+
+    impl ProxiedNas {
+        async fn new(change: impl FnOnce(&mut ProxyConfig)) -> Self {
+            let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (nas_secret, home_secret) = (random_secret_hex(), random_secret_hex());
+            let mut config = proxy_config(home.local_addr().unwrap(), 0, &nas_secret, &home_secret);
+            change(config.proxy.as_mut().unwrap());
+            let server = proxy_server(config).await.unwrap();
+            let proxy = server.local_addr().unwrap();
+            let config = Arc::clone(&server.config);
+            tokio::spawn(async move { server.run().await });
+            Self {
+                nas: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                home,
+                proxy,
+                config,
+                nas_secret,
+                home_secret,
+            }
+        }
+
+        fn request(id: u8) -> Packet {
+            let mut request = Packet::new(
+                Code::AccessRequest,
+                id,
+                radius_proto::auth::generate_request_authenticator(),
+            );
+            request.add_attribute(
+                Attribute::string(AttributeType::UserName as u8, "alice@home.test").unwrap(),
+            );
+            request.add_attribute(
+                Attribute::string(AttributeType::NasIdentifier as u8, "nas").unwrap(),
+            );
+            // CHAP-Password: any 17 octets, the proxy does not check them.
+            request.add_attribute(
+                Attribute::new(AttributeType::ChapPassword as u8, vec![0xc4; 17]).unwrap(),
+            );
+            request
+        }
+
+        /// The next datagram at `socket`, and where it came from.
+        async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+            let mut buf = vec![0u8; 4096];
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(20), socket.recv_from(&mut buf))
+                    .await
+                    .expect("a datagram within 20 s")
+                    .unwrap();
+            buf.truncate(len);
+            (buf, from)
+        }
+
+        /// The home server's next request must be `sent`; it answers with
+        /// `code` and `attributes`.
+        async fn home_answers(&self, sent: &Packet, code: Code, attributes: Vec<Attribute>) {
+            let (bytes, upstream) = Self::receive(&self.home).await;
+            let request = Packet::decode(&bytes).unwrap();
+            assert_eq!(
+                request.authenticator, sent.authenticator,
+                "the home server got another request"
+            );
+            let secret = self.home_secret.as_bytes();
+            let mut reply = Packet::new(code, request.identifier, [0u8; 16]);
+            for attribute in attributes {
+                reply.add_attribute(attribute);
+            }
+            reply.add_attribute(request.attributes.last().unwrap().clone());
+            add_message_authenticator(&mut reply, &request.authenticator, secret).unwrap();
+            reply.authenticator =
+                calculate_response_authenticator(&reply, &request.authenticator, secret);
+            self.home
+                .send_to(&reply.encode().unwrap(), upstream)
+                .await
+                .unwrap();
+        }
+
+        /// A new request from `nas` is forwarded and answered, and nothing
+        /// arrived at `nas` or the home server before it.
+        async fn nothing_before_a_new_request(&self, nas: &UdpSocket, id: u8) {
+            let control = Self::request(id);
+            nas.send_to(&control.encode().unwrap(), self.proxy)
+                .await
+                .unwrap();
+            self.home_answers(&control, Code::AccessReject, vec![])
+                .await;
+            let (reply, _) = Self::receive(nas).await;
+            assert_eq!(reply[1], id, "an answer nobody should have got");
+        }
+    }
+
+    /// The NAS lost the relayed reply: it gets the same bytes again, and the
+    /// home server is not asked a second time.
+    #[tokio::test]
+    async fn a_relayed_reply_is_sent_again_to_a_retransmitting_nas() {
+        let p = ProxiedNas::new(|_| {}).await;
+        for (id, code) in [
+            (1, Code::AccessAccept),
+            (2, Code::AccessChallenge),
+            (3, Code::AccessReject),
+        ] {
+            let request = ProxiedNas::request(id);
+            let bytes = request.encode().unwrap();
+            let attributes = match code {
+                Code::AccessAccept => MppeKeys {
+                    send_key: Zeroizing::new(random_secret()),
+                    recv_key: Zeroizing::new(random_secret()),
+                }
+                .to_attributes(p.home_secret.as_bytes(), &request.authenticator)
+                .unwrap(),
+                Code::AccessChallenge => {
+                    vec![Attribute::new(AttributeType::State as u8, random_secret()).unwrap()]
+                }
+                _ => vec![],
+            };
+            p.nas.send_to(&bytes, p.proxy).await.unwrap();
+            p.home_answers(&request, code, attributes).await;
+            let (first, _) = ProxiedNas::receive(&p.nas).await;
+            let reply = Packet::decode(&first).unwrap();
+            assert_eq!((reply.code, reply.identifier), (code, id));
+            assert!(radius_proto::auth::verify_response_authenticator(
+                &reply,
+                &request.authenticator,
+                p.nas_secret.as_bytes()
+            ));
+
+            let replayed = RETRANSMISSIONS_REPLAYED.load(Ordering::Relaxed);
+            p.nas.send_to(&bytes, p.proxy).await.unwrap();
+            let (second, from) = ProxiedNas::receive(&p.nas).await;
+            assert!(first == second, "{code:?}: not the same bytes");
+            assert_eq!(from, p.proxy);
+            assert!(RETRANSMISSIONS_REPLAYED.load(Ordering::Relaxed) > replayed);
+            p.nothing_before_a_new_request(&p.nas, 100 + id).await;
+        }
+    }
+
+    /// Only the same bytes from the same address and port are a
+    /// retransmission.
+    #[tokio::test]
+    async fn a_relayed_reply_is_not_sent_for_other_bytes_or_to_another_port() {
+        let p = ProxiedNas::new(|_| {}).await;
+        let request = ProxiedNas::request(1);
+        let bytes = request.encode().unwrap();
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        p.home_answers(&request, Code::AccessAccept, vec![]).await;
+        ProxiedNas::receive(&p.nas).await;
+
+        let mut other = request.clone();
+        other.add_attribute(Attribute::integer(AttributeType::NasPort as u8, 1).unwrap());
+        p.nas
+            .send_to(&other.encode().unwrap(), p.proxy)
+            .await
+            .unwrap();
+        p.nothing_before_a_new_request(&p.nas, 2).await;
+
+        let other_port = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        other_port.send_to(&bytes, p.proxy).await.unwrap();
+        p.nothing_before_a_new_request(&other_port, 3).await;
+    }
+
+    /// A proxied request that is still pending when `request_cache_ttl` has
+    /// passed: a retransmission is dropped and not forwarded again, and the
+    /// proxy's own Access-Reject can still be sent again.
+    #[tokio::test]
+    async fn a_request_pending_longer_than_the_ttl_is_forwarded_once() {
+        let p = ProxiedNas::new(|proxy| proxy.retry.retry_interval = 1).await;
+        let request = ProxiedNas::request(1);
+        let bytes = request.encode().unwrap();
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        let (forwarded, _) = ProxiedNas::receive(&p.home).await;
+
+        // The default timers reject after 120 to 140 s, the TTL is 60 s.
+        let ttl = p.config.request_cache.stats().ttl_seconds;
+        assert_eq!(ttl, 60);
+        p.config.request_cache.backdate(Duration::from_secs(130));
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        p.nothing_before_a_new_request(&p.nas, 2).await;
+
+        // The last attempt times out.
+        let pending = p.config.proxy_handler.as_ref().unwrap().cache();
+        let state = Packet::decode(&forwarded).unwrap();
+        let state = &state.attributes.last().unwrap().value[..];
+        let entry = pending.get(state.try_into().unwrap()).expect("pending");
+        assert!(pending.update_if_unchanged(&entry, |entry| {
+            entry.retry_count = u8::MAX;
+            entry.sent_at -= Duration::from_secs(60);
+        }));
+        drop(entry);
+        let (first, _) = ProxiedNas::receive(&p.nas).await;
+        let reject = Packet::decode(&first).unwrap();
+        assert_eq!((reject.code, reject.identifier), (Code::AccessReject, 1));
+
+        p.nas.send_to(&bytes, p.proxy).await.unwrap();
+        let (second, _) = ProxiedNas::receive(&p.nas).await;
+        assert!(first == second, "not the same bytes");
+        p.nothing_before_a_new_request(&p.nas, 3).await;
     }
 
     // --- Proxy: upstream over RadSec (RFC 6614) ---

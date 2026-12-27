@@ -212,7 +212,7 @@
     },
     "request_cache_ttl": {
       "type": ["integer", "null"],
-      "description": "Request deduplication cache time-to-live in seconds. Prevents replay attacks",
+      "description": "Request deduplication cache time-to-live in seconds. Prevents replay attacks. Counts from the request; for a proxied request from its answer, and it is remembered until then",
       "default": 60,
       "minimum": 1,
       "maximum": 3600,

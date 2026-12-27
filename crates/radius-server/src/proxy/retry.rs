@@ -206,13 +206,15 @@ impl RetryManager {
             );
 
             // Send Access-Reject to NAS, from the socket it sent to.
-            let sent = match Self::build_reject(&entry) {
-                Ok(reject) => handler
-                    .nas_socket()
-                    .send_to(&reject, entry.original_source)
-                    .await
-                    .map_err(ProxyError::from),
-                Err(e) => Err(e),
+            let (reject, sent) = match Self::build_reject(&entry) {
+                Ok(reject) => {
+                    let sent = handler
+                        .nas_socket()
+                        .send_to(&reject, entry.original_source)
+                        .await;
+                    (Some(reject), sent.map_err(ProxyError::from))
+                }
+                Err(e) => (None, Err(e)),
             };
             match sent {
                 Ok(_) => info!(
@@ -236,6 +238,12 @@ impl RetryManager {
                         "Access-Reject cannot be sent, giving up"
                     );
                 }
+            }
+
+            // Final now, sent or given up. Not before a `put_back`, after which
+            // the home server's reply could still be the answer.
+            if let Some(reject) = &reject {
+                entry.reply_slot.store(reject);
             }
 
             // Record timeout in home server stats
@@ -422,6 +430,7 @@ impl Drop for RetryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::ReplySlot;
     use crate::proxy::ProxyConfig;
     use crate::proxy::cache::ProxyStateKey;
     use crate::proxy::home_server::HomeServerConfig;
@@ -534,6 +543,7 @@ mod tests {
             proxy_state: [0x50; 16],
             client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
+            reply_slot: ReplySlot::default(),
         }
     }
 
@@ -808,6 +818,7 @@ mod tests {
                 nas.local_addr().unwrap(),
                 Arc::clone(&home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -981,6 +992,7 @@ mod tests {
                 p.nas.local_addr().unwrap(),
                 Arc::clone(&p.home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -1267,6 +1279,7 @@ mod tests {
                     p.nas.local_addr().unwrap(),
                     Arc::clone(&p.home_server),
                     CLIENT_SECRET.to_vec(),
+                    ReplySlot::default(),
                 )
                 .await
                 .unwrap();
@@ -1315,6 +1328,7 @@ mod tests {
                 UNREACHABLE_NAS.parse().unwrap(),
                 Arc::clone(&p.home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -1326,12 +1340,32 @@ mod tests {
             assert_eq!(entry.retry_count, snapshot.retry_count);
             assert_eq!(entry.sent_at, snapshot.sent_at);
             assert_eq!(p.counters(), (1, 1, 0, 0));
+            // The home server's reply may still be the answer.
+            assert!(entry.reply_slot.reply().is_none());
         }
         p.handle_timeout(&snapshot).await.unwrap();
+        assert!(
+            snapshot.reply_slot.reply().is_some(),
+            "for a retransmission"
+        );
         assert!(p.cache.is_empty(), "given up");
         assert_eq!(p.counters(), (1, 0, 1, 0));
         drop(snapshot);
         assert_eq!(identifiers.available(), 256);
+    }
+
+    #[tokio::test]
+    async fn a_sent_reject_is_kept_for_retransmissions() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), p.config.max_retries);
+        p.handle_timeout(&snapshot).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+            .await
+            .expect("reject within 5 s")
+            .unwrap();
+        let kept = snapshot.reply_slot.reply().expect("kept");
+        assert!(kept[..] == buf[..len], "not the bytes the NAS got");
     }
 
     #[tokio::test]

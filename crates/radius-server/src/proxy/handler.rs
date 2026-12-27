@@ -1,5 +1,6 @@
 //! Proxy handler for request forwarding and response routing
 
+use crate::cache::ReplySlot;
 use crate::eap_reply::{has_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key};
 use crate::proxy::error::{ProxyError, ProxyResult};
@@ -86,6 +87,9 @@ impl ProxyHandler {
     /// `max_retries`, answers the NAS with a signed Access-Reject. There is no
     /// second queue.
     ///
+    /// The answer, whoever gives it, is also stored in `reply_slot`, so that a
+    /// retransmission from the NAS gets it again (RFC 5080 §2.2.2).
+    ///
     /// # Returns
     /// The Proxy-State key used for correlation
     pub async fn forward_request(
@@ -94,6 +98,7 @@ impl ProxyHandler {
         source: SocketAddr,
         home_server: Arc<HomeServer>,
         client_secret: impl Into<Zeroizing<Vec<u8>>>,
+        reply_slot: ReplySlot,
     ) -> ProxyResult<ProxyStateKey> {
         let client_secret = client_secret.into();
 
@@ -168,10 +173,12 @@ impl ProxyHandler {
             proxy_state,
             client_secret,
             sent_on_connection: home_server.link_generation(),
+            reply_slot: reply_slot.clone(),
         };
 
         // Store in cache (before sending to avoid race condition)
         self.cache.insert(entry)?;
+        reply_slot.defer();
 
         // In the cache ⇒ in flight, whether or not the send below succeeds:
         // the retry manager's `record_timeout` for this entry must have a
@@ -261,7 +268,7 @@ impl ProxyHandler {
     /// 6. Remove Reply-Message beside EAP-Message (RFC 3579 §2.6.5)
     /// 7. Recalculate Message-Authenticator and Response-Authenticator (with
     ///    client secret)
-    /// 8. Forward to original NAS
+    /// 8. Store the result for retransmissions and forward it to original NAS
     ///
     /// Steps 3–7 are [`rewrite_response_for_nas`].
     ///
@@ -410,6 +417,10 @@ impl ProxyHandler {
 
         // Record statistics
         entry.home_server.stats().record_response();
+
+        // RFC 5080 §2.2.2: a retransmission gets the same reply. Before the
+        // send, because this is the answer even if the send fails.
+        entry.reply_slot.store(&response_data);
 
         // Forward response to original NAS, from the address it sent to.
         self.nas_socket()
@@ -914,6 +925,7 @@ mod tests {
             proxy_state: PROXY_STATE,
             client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
+            reply_slot: ReplySlot::default(),
         }
     }
 
@@ -1774,6 +1786,7 @@ mod tests {
                     nas[i].local_addr().unwrap(),
                     Arc::clone(&home_server),
                     secrets[i].to_vec(),
+                    ReplySlot::default(),
                 )
                 .await
                 .unwrap();
@@ -1828,6 +1841,7 @@ mod tests {
                 "192.168.1.100:12345".parse().unwrap(),
                 Arc::clone(&home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap_err();
@@ -1850,6 +1864,7 @@ mod tests {
                 source,
                 Arc::clone(&home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
         };
         let mut seen = std::collections::HashSet::new();
@@ -1919,6 +1934,7 @@ mod tests {
                 source,
                 home_server,
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -2065,6 +2081,7 @@ mod tests {
                 source,
                 home_server,
                 b"test_secret".to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -2098,7 +2115,13 @@ mod tests {
 
         // Should detect loop
         let result = handler
-            .forward_request(request, source, home_server, b"test_secret".to_vec())
+            .forward_request(
+                request,
+                source,
+                home_server,
+                b"test_secret".to_vec(),
+                ReplySlot::default(),
+            )
             .await;
         assert!(result.is_err());
         match result {
@@ -2127,6 +2150,7 @@ mod tests {
                 source,
                 home_server.clone(),
                 b"test_secret".to_vec(),
+                ReplySlot::default(),
             )
             .await;
         assert!(result.is_ok());
@@ -2138,6 +2162,7 @@ mod tests {
                 source,
                 home_server,
                 b"test_secret".to_vec(),
+                ReplySlot::default(),
             )
             .await;
         assert!(result.is_err());
@@ -2495,6 +2520,63 @@ mod tests {
         );
     }
 
+    /// RFC 5080 §2.2.2: the relayed reply is kept for a retransmission even if
+    /// it could not be sent. A forged one is not.
+    #[tokio::test]
+    async fn only_the_genuine_reply_is_kept_also_when_its_send_fails() {
+        let handler = test_handler().await;
+        // An IPv6 address behind an IPv4 socket: `send_to` fails at once.
+        let entry = create_test_entry("[::1]:50000".parse().unwrap());
+        let (slot, home) = (entry.reply_slot.clone(), entry.home_server.address);
+        handler.cache().insert(entry).unwrap();
+
+        let reply = Packet::new(Code::AccessAccept, UPSTREAM_IDENTIFIER, [0u8; 16]);
+        let mut forged = finalize_home_response(reply.clone());
+        forged.authenticator[0] ^= 1;
+        assert!(handler.handle_response(forged, home).await.is_err());
+        assert!(slot.reply().is_none(), "forged");
+
+        let sent = handler
+            .handle_response(finalize_home_response(reply), home)
+            .await;
+        assert!(matches!(sent, Err(ProxyError::Io(_))));
+        let kept = Packet::decode(slot.reply().expect("kept")).unwrap();
+        assert_eq!(
+            (kept.code, kept.identifier),
+            (Code::AccessAccept, NAS_IDENTIFIER)
+        );
+        assert!(verify_response_authenticator(
+            &kept,
+            &REQUEST_AUTH,
+            CLIENT_SECRET
+        ));
+    }
+
+    /// The slot is deferred only once the request is in the proxy cache: a
+    /// refused request is not remembered beyond the normal rule.
+    #[tokio::test]
+    async fn a_refused_request_is_not_pending_in_the_request_cache() {
+        let cache = Arc::new(ProxyCache::new(1));
+        let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let home_server = create_test_home_server();
+        for pending in [true, false] {
+            let slot = ReplySlot::default();
+            let forwarded = handler
+                .forward_request(
+                    create_test_request(),
+                    "192.0.2.1:40000".parse().unwrap(),
+                    home_server.clone(),
+                    CLIENT_SECRET.to_vec(),
+                    slot.clone(),
+                )
+                .await;
+            assert_eq!(forwarded.is_ok(), pending);
+            assert_eq!(slot.is_deferred(), pending);
+        }
+    }
+
     /// Two copies of the genuine reply: one is relayed, the other finds no
     /// pending request.
     #[tokio::test]
@@ -2799,6 +2881,7 @@ mod tests {
                     source,
                     Arc::clone(&hs),
                     CLIENT_SECRET.to_vec(),
+                    ReplySlot::default(),
                 )
                 .await
                 .unwrap_err();
@@ -2830,6 +2913,7 @@ mod tests {
                     "192.168.1.100:12345".parse().unwrap(),
                     Arc::clone(&hs),
                     CLIENT_SECRET.to_vec(),
+                    ReplySlot::default(),
                 )
             };
             for _ in 0..255 {

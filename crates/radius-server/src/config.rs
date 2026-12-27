@@ -488,7 +488,8 @@ pub struct Config {
     #[serde(default = "default_strict_rfc_compliance")]
     pub strict_rfc_compliance: bool,
 
-    /// Request cache TTL in seconds (default: 60)
+    /// Request cache TTL in seconds (default: 60). Counts from the request; for
+    /// a proxied request from its answer, and until then it is remembered.
     #[serde(default)]
     pub request_cache_ttl: Option<u64>,
 

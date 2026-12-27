@@ -5,8 +5,8 @@
 
 use dashmap::DashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::time;
 use tracing::debug;
@@ -53,10 +53,85 @@ impl RequestFingerprint {
 /// reflect toward its NAS.
 pub const MAX_REPLAYS_PER_REQUEST: u8 = 8;
 
+/// Where the answer to one admitted request goes.
+///
+/// Every admission has its own slot, and only its holders can write to it. So
+/// an answer cannot reach a later admission of the same bytes: if the cache
+/// entry is gone, storing has no effect. The first answer is final.
+#[derive(Clone, Default)]
+pub struct ReplySlot(Arc<SlotState>);
+
+#[derive(Default)]
+struct SlotState {
+    /// See [`ReplySlot::defer`].
+    deferred: AtomicBool,
+    /// When the request was answered, and the encoded reply.
+    answer: OnceLock<(Instant, Arc<[u8]>)>,
+}
+
+impl ReplySlot {
+    /// Keep `reply` for retransmissions of the request (RFC 5080 §2.2.2).
+    pub fn store(&self, reply: &[u8]) {
+        self.store_at(reply, Instant::now());
+    }
+
+    fn store_at(&self, reply: &[u8], now: Instant) {
+        let _ = self.0.answer.set((now, Arc::from(reply)));
+    }
+
+    /// The proxy has the request now, and whoever takes it from the proxy
+    /// cache answers it. The request cache then remembers it for as long as a
+    /// clone of this slot exists elsewhere, and its reply for the TTL from the
+    /// answer.
+    pub(crate) fn defer(&self) {
+        self.0.deferred.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reply(&self) -> Option<&Arc<[u8]>> {
+        self.0.answer.get().map(|(_, reply)| reply)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.0.deferred.load(Ordering::Acquire)
+    }
+
+    /// Whether the cache entry that holds this slot, admitted at
+    /// `inserted_at`, has outlived `ttl`. The only age rule of the cache.
+    fn is_expired(&self, inserted_at: Instant, ttl: Duration, now: Instant) -> bool {
+        let since = if self.0.deferred.load(Ordering::Acquire) {
+            // Look for other holders before the answer: a holder stores first
+            // and drops its clone afterwards, so if none is left, its answer is
+            // visible. The fence pairs with the release in `Arc`'s drop.
+            let held = Arc::strong_count(&self.0) > 1;
+            fence(Ordering::Acquire);
+            match self.0.answer.get() {
+                Some((answered_at, _)) => *answered_at,
+                None if held => return false,
+                // The proxy lost the request without an answer.
+                None => inserted_at,
+            }
+        } else {
+            inserted_at
+        };
+        now.saturating_duration_since(since) > ttl
+    }
+}
+
+/// Prints the reply's length only: an Access-Accept carries MS-MPPE and
+/// Tunnel-Password values.
+impl std::fmt::Debug for ReplySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplySlot")
+            .field("reply_len", &self.reply().map(|r| r.len()))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cached request entry with timestamp
 #[derive(Clone)]
 struct CacheEntry {
-    /// When this entry was created
+    /// When the request was admitted
     inserted_at: Instant,
     /// [`request_digest`] of the request: a later packet under the same
     /// fingerprint is a retransmission only if it is byte-identical and
@@ -65,12 +140,18 @@ struct CacheEntry {
     /// Address the request came from and its reply went to. A cached reply
     /// is only ever sent there again.
     source: SocketAddr,
-    /// The encoded reply, once one was sent and is replayable (RFC 5080
-    /// §2.2.2). `None` while the request is being processed, when it got no
-    /// reply, or when its replies are not cached.
-    reply: Option<Arc<[u8]>>,
+    /// The encoded reply, once there is a replayable one (RFC 5080 §2.2.2).
+    /// Empty while the request is being processed, when it got no reply, or
+    /// when its replies are not cached.
+    reply: ReplySlot,
     /// Times `reply` has been sent again (see [`MAX_REPLAYS_PER_REQUEST`]).
     replays: u8,
+}
+
+impl CacheEntry {
+    fn is_expired(&self, ttl: Duration, now: Instant) -> bool {
+        self.reply.is_expired(self.inserted_at, ttl, now)
+    }
 }
 
 /// Prints the reply's length only: a cached Access-Accept carries MS-MPPE
@@ -80,7 +161,7 @@ impl std::fmt::Debug for CacheEntry {
         f.debug_struct("CacheEntry")
             .field("inserted_at", &self.inserted_at)
             .field("source", &self.source)
-            .field("reply_len", &self.reply.as_ref().map(|r| r.len()))
+            .field("reply_len", &self.reply.reply().map(|r| r.len()))
             .field("replays", &self.replays)
             .finish_non_exhaustive()
     }
@@ -154,7 +235,7 @@ fn digest_eq(a: &[u8; DIGEST_LEN], b: &[u8; DIGEST_LEN]) -> bool {
 pub struct RequestCache {
     /// Cache storage (thread-safe concurrent hash map)
     cache: Arc<DashMap<RequestFingerprint, CacheEntry>>,
-    /// Maximum age of cache entries before expiry
+    /// Maximum age of cache entries before expiry (see [`ReplySlot::is_expired`])
     ttl: Duration,
     /// Maximum number of entries to keep in cache
     max_entries: usize,
@@ -204,26 +285,7 @@ impl RequestCache {
                 while cleanup_flag.load(Ordering::Relaxed) {
                     interval.tick().await;
 
-                    let now = Instant::now();
-                    let mut removed = 0;
-
-                    // Collect expired keys
-                    let expired_keys: Vec<RequestFingerprint> = cache_clone
-                        .iter()
-                        .filter(|entry| now.duration_since(entry.value().inserted_at) > ttl)
-                        .map(|entry| entry.key().clone())
-                        .collect();
-
-                    // Remove expired entries, unless `admit` replaced one
-                    // with a fresh entry in the meantime.
-                    for key in expired_keys {
-                        if cache_clone
-                            .remove_if(&key, |_, e| now.duration_since(e.inserted_at) > ttl)
-                            .is_some()
-                        {
-                            removed += 1;
-                        }
-                    }
+                    let removed = Self::remove_expired(&cache_clone, ttl, Instant::now());
 
                     if removed > 0 {
                         debug!(
@@ -244,6 +306,29 @@ impl RequestCache {
             max_entries,
             cleanup_running,
         }
+    }
+
+    /// Remove the entries that have expired at `now`; returns how many.
+    fn remove_expired(
+        cache: &DashMap<RequestFingerprint, CacheEntry>,
+        ttl: Duration,
+        now: Instant,
+    ) -> usize {
+        let expired_keys: Vec<RequestFingerprint> = cache
+            .iter()
+            .filter(|entry| entry.is_expired(ttl, now))
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        // Unless `admit` replaced one with a fresh entry in the meantime.
+        expired_keys
+            .iter()
+            .filter(|key| {
+                cache
+                    .remove_if(key, |_, e| e.is_expired(ttl, now))
+                    .is_some()
+            })
+            .count()
     }
 
     /// Check if a request is a duplicate
@@ -272,16 +357,40 @@ impl RequestCache {
     /// is replayed only to the address the original came from, at most
     /// [`MAX_REPLAYS_PER_REQUEST`] times, so a captured request cannot be
     /// used to reflect replies elsewhere or without bound. Entries older
-    /// than the TTL are replaced as if absent.
+    /// than the TTL are replaced as if absent. The TTL counts from the
+    /// admission; for a request that was handed to the proxy it counts from
+    /// the answer, and until then the request stays in progress.
     pub fn admit(
         &self,
         fingerprint: RequestFingerprint,
         source: SocketAddr,
         digest: [u8; DIGEST_LEN],
     ) -> Admission {
-        use dashmap::mapref::entry::Entry;
+        self.admit_with(fingerprint, source, digest, &ReplySlot::default())
+    }
 
-        let now = Instant::now();
+    /// [`Self::admit`] for a caller that answers through `slot`, a new slot
+    /// for each call. The entry keeps it if the request is
+    /// [`Admission::New`]; otherwise it stays unused.
+    pub fn admit_with(
+        &self,
+        fingerprint: RequestFingerprint,
+        source: SocketAddr,
+        digest: [u8; DIGEST_LEN],
+        slot: &ReplySlot,
+    ) -> Admission {
+        self.admit_at(fingerprint, source, digest, slot, Instant::now())
+    }
+
+    fn admit_at(
+        &self,
+        fingerprint: RequestFingerprint,
+        source: SocketAddr,
+        digest: [u8; DIGEST_LEN],
+        reply: &ReplySlot,
+        now: Instant,
+    ) -> Admission {
+        use dashmap::mapref::entry::Entry;
 
         // Make room first by dropping an arbitrary entry (expired ones go
         // with the background cleanup). Pick the victim in its own
@@ -298,7 +407,7 @@ impl RequestCache {
             inserted_at: now,
             request_digest: digest,
             source,
-            reply: None,
+            reply: reply.clone(),
             replays: 0,
         };
         match self.cache.entry(fingerprint) {
@@ -308,7 +417,7 @@ impl RequestCache {
             }
             Entry::Occupied(mut slot) => {
                 let entry = slot.get_mut();
-                if now.duration_since(entry.inserted_at) > self.ttl {
+                if entry.is_expired(self.ttl, now) {
                     slot.insert(fresh);
                     Admission::New
                 } else if !digest_eq(&entry.request_digest, &digest) {
@@ -316,10 +425,11 @@ impl RequestCache {
                 } else if entry.source != source || entry.replays >= MAX_REPLAYS_PER_REQUEST {
                     Admission::InProgress
                 } else {
-                    match &entry.reply {
+                    match entry.reply.reply() {
                         Some(reply) => {
+                            let reply = Arc::clone(reply);
                             entry.replays += 1;
-                            Admission::Replay(Arc::clone(reply))
+                            Admission::Replay(reply)
                         }
                         None => Admission::InProgress,
                     }
@@ -331,7 +441,8 @@ impl RequestCache {
     /// Record `reply` as the answer to the request admitted under
     /// `fingerprint` with `digest`, so that a retransmission of it within the
     /// TTL gets it again. Does nothing if the entry has since expired, been
-    /// evicted or been replaced by different content. The cache holds at
+    /// evicted or been replaced by different content, or has a reply already.
+    /// The cache holds at
     /// most `max_entries` replies, each at most one RADIUS packet (4096
     /// octets).
     pub fn store_reply(
@@ -340,10 +451,10 @@ impl RequestCache {
         digest: &[u8; DIGEST_LEN],
         reply: &[u8],
     ) {
-        if let Some(mut entry) = self.cache.get_mut(fingerprint)
+        if let Some(entry) = self.cache.get(fingerprint)
             && digest_eq(&entry.request_digest, digest)
         {
-            entry.reply = Some(Arc::from(reply));
+            entry.reply.store(reply);
         }
     }
 
@@ -356,7 +467,7 @@ impl RequestCache {
     /// never removed.
     pub fn release(&self, fingerprint: &RequestFingerprint, digest: &[u8; DIGEST_LEN]) {
         self.cache.remove_if(fingerprint, |_, e| {
-            e.reply.is_none() && digest_eq(&e.request_digest, digest)
+            e.reply.reply().is_none() && digest_eq(&e.request_digest, digest)
         });
     }
 
@@ -373,6 +484,14 @@ impl RequestCache {
         let before = self.cache.len();
         self.cache.retain(|_, e| e.source != source);
         before.saturating_sub(self.cache.len())
+    }
+
+    /// Make every entry look as if it was admitted `by` earlier.
+    #[cfg(test)]
+    pub(crate) fn backdate(&self, by: Duration) {
+        for mut entry in self.cache.iter_mut() {
+            entry.inserted_at -= by;
+        }
     }
 
     /// Get the number of entries in the cache
@@ -652,6 +771,167 @@ mod tests {
         assert_eq!(cache.admit(fp(5), nas(), request), Admission::InProgress);
     }
 
+    const TTL: Duration = Duration::from_secs(60);
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// One request, with the time as an input.
+    struct Timeline {
+        cache: RequestCache,
+        start: Instant,
+    }
+
+    impl Timeline {
+        fn new() -> Self {
+            Self {
+                cache: RequestCache::new_no_background(TTL, 100),
+                start: Instant::now(),
+            }
+        }
+
+        fn admit(&self, slot: &ReplySlot, after: Duration) -> Admission {
+            let now = self.start + after;
+            self.cache.admit_at(fp(1), nas(), digest(b"req"), slot, now)
+        }
+
+        /// The copy that arrives `after` the first request.
+        fn retransmit(&self, after: Duration) -> Admission {
+            self.admit(&ReplySlot::default(), after)
+        }
+
+        /// The cleanup task runs; returns whether the request is remembered.
+        fn cleanup(&self, after: Duration) -> bool {
+            RequestCache::remove_expired(&self.cache.cache, TTL, self.start + after);
+            !self.cache.is_empty()
+        }
+    }
+
+    fn replays(admission: &Admission, reply: &[u8]) -> bool {
+        matches!(admission, Admission::Replay(r) if r[..] == *reply)
+    }
+
+    /// RFC 5080 §2.2.2 with the default timers: the proxy answers after about
+    /// 130 s, and the request is remembered until then and the TTL after it.
+    #[test]
+    fn a_proxied_request_is_remembered_until_the_ttl_after_its_answer() {
+        let t = Timeline::new();
+        let slot = ReplySlot::default();
+        assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+        slot.defer();
+        let answered = Duration::from_secs(130);
+
+        assert!(t.cleanup(answered));
+        assert_eq!(t.retransmit(answered), Admission::InProgress);
+
+        slot.store_at(b"reject", t.start + answered);
+        // Whether or not the proxy still holds it.
+        assert!(replays(&t.retransmit(answered), b"reject"));
+        drop(slot);
+        assert!(t.cleanup(answered + TTL));
+        assert!(replays(&t.retransmit(answered + TTL), b"reject"));
+        assert!(!t.cleanup(answered + TTL + SECOND));
+    }
+
+    /// `admit` applies the same rule as the cleanup.
+    #[test]
+    fn an_answered_proxied_request_is_new_after_the_ttl() {
+        let t = Timeline::new();
+        let slot = ReplySlot::default();
+        assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+        slot.defer();
+        slot.store_at(b"reject", t.start + TTL * 2);
+        assert_eq!(t.retransmit(TTL * 3 + SECOND), Admission::New);
+    }
+
+    /// A request that is not in the proxy expires from its admission, answered
+    /// or not, and whoever still holds the slot.
+    #[test]
+    fn a_local_request_expires_from_its_admission() {
+        for answer in [None, Some(SECOND), Some(TTL)] {
+            let t = Timeline::new();
+            let slot = ReplySlot::default();
+            assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+            if let Some(after) = answer {
+                slot.store_at(b"reply", t.start + after);
+                assert!(replays(&t.retransmit(TTL), b"reply"));
+            }
+            assert!(t.cleanup(TTL));
+            assert_eq!(t.retransmit(TTL + SECOND), Admission::New);
+
+            let t = Timeline::new();
+            assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+            assert!(!t.cleanup(TTL + SECOND));
+        }
+    }
+
+    /// The proxy lost the request without an answer: the entry does not stay.
+    #[test]
+    fn an_unanswered_proxied_request_without_a_holder_expires() {
+        for by_cleanup in [true, false] {
+            let t = Timeline::new();
+            let slot = ReplySlot::default();
+            assert_eq!(t.admit(&slot, Duration::ZERO), Admission::New);
+            slot.defer();
+            assert!(t.cleanup(TTL + SECOND));
+            drop(slot);
+            assert_eq!(t.retransmit(TTL), Admission::InProgress);
+            if by_cleanup {
+                assert!(!t.cleanup(TTL + SECOND));
+            } else {
+                assert_eq!(t.retransmit(TTL + SECOND), Admission::New);
+            }
+        }
+    }
+
+    /// An answer belongs to one admission. However that entry went away, the
+    /// next admission of the same bytes never gets it.
+    #[test]
+    fn an_answer_never_reaches_another_admission() {
+        let request = digest(b"req");
+        for way in ["expired", "evicted", "purged"] {
+            let cache = RequestCache::new_no_background(TTL, 1);
+            let (a, b) = (ReplySlot::default(), ReplySlot::default());
+            let start = Instant::now();
+            let admit = |slot: &ReplySlot, now| cache.admit_at(fp(1), nas(), request, slot, now);
+            assert_eq!(admit(&a, start), Admission::New);
+            let mut now = start;
+            match way {
+                "expired" => now += TTL + SECOND,
+                "evicted" => {
+                    a.defer();
+                    assert_eq!(cache.admit(fp(2), nas(), digest(b"x")), Admission::New);
+                }
+                _ => {
+                    a.defer();
+                    assert_eq!(cache.purge_source(nas()), 1);
+                }
+            }
+            assert_eq!(admit(&b, now), Admission::New, "{way}");
+            b.defer();
+            a.store(b"answer to a");
+            assert_eq!(admit(&b, now), Admission::InProgress, "{way}");
+            b.store_at(b"answer to b", now);
+            b.store_at(b"second answer", now);
+            assert!(replays(&admit(&b, now), b"answer to b"), "{way}");
+        }
+    }
+
+    /// A pending request does not lift the bound on the cache.
+    #[test]
+    fn pending_proxied_requests_are_evicted_like_others() {
+        let cache = RequestCache::new_no_background(TTL, 2);
+        let slots: Vec<_> = (0..5u8)
+            .map(|id| {
+                let slot = ReplySlot::default();
+                let admission = cache.admit_with(fp(id), nas(), digest(&[id]), &slot);
+                assert_eq!(admission, Admission::New);
+                slot.defer();
+                slot
+            })
+            .collect();
+        assert_eq!(cache.len(), 2);
+        drop(slots);
+    }
+
     /// Storing a reply for a request that was evicted in the meantime does
     /// nothing, and the cache stays within `max_entries` while full.
     #[test]
@@ -746,11 +1026,14 @@ mod tests {
             inserted_at: Instant::now(),
             request_digest: [0; DIGEST_LEN],
             source: nas(),
-            reply: Some(reply),
+            reply: ReplySlot::default(),
             replays: 0,
         };
-        let shown = format!("{entry:?}");
-        assert!(!shown.contains("secret-mppe") && !shown.contains("115, 101"));
+        entry.reply.store(&reply);
+        for shown in [format!("{entry:?}"), format!("{:?}", entry.reply)] {
+            assert!(shown.contains(&format!("reply_len: Some({})", reply.len())));
+            assert!(!shown.contains("secret-mppe") && !shown.contains("115, 101"));
+        }
     }
 
     #[tokio::test]

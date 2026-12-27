@@ -3,6 +3,7 @@
 //! Tracks in-flight proxied requests using Proxy-State attributes for correlation.
 //! Similar to RequestCache but designed specifically for proxy operations.
 
+use crate::cache::ReplySlot;
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::HomeServer;
 use crate::proxy::identifiers::IdentifierLease;
@@ -70,6 +71,9 @@ pub struct ProxyCacheEntry {
     /// the link is on a different connection. `None` for UDP (connectionless)
     /// and for a RadSec server without a link attached.
     pub sent_on_connection: Option<u64>,
+    /// Where the answer goes for the NAS's retransmissions (RFC 5080 §2.2.2).
+    /// Written by whoever took the entry, once the answer is final.
+    pub reply_slot: ReplySlot,
 }
 
 /// Proxy cache for tracking in-flight requests
@@ -243,6 +247,7 @@ mod tests {
             proxy_state: generate_proxy_state_key(),
             client_secret: b"test_secret".to_vec().into(),
             sent_on_connection: None,
+            reply_slot: ReplySlot::default(),
         }
     }
 
