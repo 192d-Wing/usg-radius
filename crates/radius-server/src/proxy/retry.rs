@@ -2554,14 +2554,20 @@ mod tests {
             let mut s = Setup::new(3).await;
             s.config.max_retries = u8::MAX;
             let state = s.login(&[]).await;
+            // Read as they come: a socket buffer need not hold all of them.
+            let mut requests = [0; 3];
             for _ in 0..u8::MAX {
                 s.time_out(&state).await;
+                for (total, new) in requests.iter_mut().zip(s.requests().await) {
+                    *total += new;
+                }
             }
+            assert_eq!(requests, [2, 254, 0]);
             assert_eq!(s.entry(&state).retry_count, u8::MAX);
             assert!(s.answers().await.is_empty());
             s.time_out(&state).await;
             assert_eq!(s.answers().await, [Code::AccessReject]);
-            assert_eq!(s.requests().await, [2, 254, 0]);
+            assert_eq!(s.requests().await, [0, 0, 0]);
             s.assert_settled();
         }
 
