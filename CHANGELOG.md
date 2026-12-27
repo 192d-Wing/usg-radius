@@ -54,17 +54,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   speaks HTTP/1.1 only: it never offered HTTP/2 through ALPN, but accepted it
   from a client that used it without asking. Without `mgmt.tls` there are still
   no such limits.
+- **The proxy's default timers are shorter: its Access-Reject comes after 15 to
+  18 seconds instead of 120 to 140.** `proxy_timeout` is now 5 (was 30),
+  `retry.max_retries` 2 (was 3) and `retry.retry_interval` 1 (was 5).
+  `cache_ttl` stays 30. Details are in the
+  [proxy documentation](docs/docs/proxy/README.md). Check before the upgrade:
+  - **Files that set only some of the three keys change too.** `max_retries` 3
+    with `retry_interval` 5, as in the configuration reference of 0.14.0, now
+    takes 20 to 40 seconds; `retry_interval` 5 alone can reach 30. To keep the
+    old timers, set all three: `proxy_timeout` 30, `max_retries` 3,
+    `retry_interval` 5.
+  - **Home servers that need more than 15 seconds, for example for an MFA push,
+    need a longer `proxy_timeout`.** Above 30, raise `cache_ttl` to the same
+    value. The NAS must wait as long.
+  - **Home servers without duplicate detection get the first resend after 5 to 6
+    seconds** (was 30 to 35), which can mean more than one MFA push.
+    `max_retries` 0 turns resends off.
+  - **A NAS may now get a final reject where it used to time out and try its
+    second RADIUS server.** This includes the time until a dead home server is
+    marked down, even if its pool has another one.
+  - **A dead RadSec connection that was not closed is noticed only after about
+    40 to 70 seconds** (calculated, default health checks). Most requests
+    waiting on it are rejected before that. A lower `health_check.interval`
+    shortens this.
 - **`proxy.cache_ttl` is now the upper limit of `proxy.proxy_timeout` and
   `proxy.retry.retry_interval`.** Before, a request that waited longer was
   dropped. Now it is sent again or rejected. 0 means no limit, and
   `retry_interval` is used as 1 to 86400 seconds. All values still load; the
   server logs a warning at startup when a timer is 0 or is shortened. The
-  defaults do not change.
+  default of `cache_ttl` stays 30.
 - **A proxied request without a reply holds its place until the
-  Access-Reject.** With the default timers this is 120 to 140 seconds, where the
-  request was often dropped after 30 to 40 seconds. It counts towards
-  `max_outstanding` for that time, also when the home server silently discards
-  the request. Use shorter timers if this limit is reached.
+  Access-Reject.** With the new default timers this is 15 to 18 seconds. With
+  the old ones it is 120 to 140, where the request was often dropped after 30 to
+  40. It counts towards `max_outstanding` for that time, also when the home
+  server silently discards the request. Use shorter timers if this limit is
+  reached.
 - **`request_cache_ttl` counts from the answer for a proxied request.** The
   request is remembered while it waits in the proxy, so a retransmission is not
   forwarded a second time. For requests answered locally the time still counts

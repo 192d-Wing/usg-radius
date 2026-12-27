@@ -2894,6 +2894,9 @@ mod tests {
             }],
             proxy: Some(ProxyConfig {
                 enabled: true,
+                // Longer than the default: a resend because the machine was
+                // busy would look like another request to these tests.
+                proxy_timeout: 30,
                 pools: vec![HomeServerPoolConfig {
                     name: "home".to_string(),
                     strategy: Default::default(),
@@ -3531,16 +3534,16 @@ mod tests {
     /// proxy's own Access-Reject can still be sent again.
     #[tokio::test]
     async fn a_request_pending_longer_than_the_ttl_is_forwarded_once() {
-        let p = ProxiedNas::new(|proxy| proxy.retry.retry_interval = 1).await;
+        let p = ProxiedNas::new(|proxy| proxy.proxy_timeout = 30).await;
         let request = ProxiedNas::request(1);
         let bytes = request.encode().unwrap();
         p.nas.send_to(&bytes, p.proxy).await.unwrap();
         let (forwarded, _) = ProxiedNas::receive(&p.home).await;
 
-        // The default timers reject after 120 to 140 s, the TTL is 60 s.
+        // These timers reject after 90 to 93 s, the TTL is 60 s.
         let ttl = p.config.request_cache.stats().ttl_seconds;
         assert_eq!(ttl, 60);
-        p.config.request_cache.backdate(Duration::from_secs(130));
+        p.config.request_cache.backdate(Duration::from_secs(90));
         p.nas.send_to(&bytes, p.proxy).await.unwrap();
         p.nothing_before_a_new_request(&p.nas, 2).await;
 
@@ -3564,15 +3567,14 @@ mod tests {
         p.nothing_before_a_new_request(&p.nas, 3).await;
     }
 
-    /// The default timers except for the scan, from the request to the proxy's
-    /// own reject: four identical copies to the home server, one Access-Reject,
-    /// and the same bytes for a retransmission, also after the home server's
-    /// late reply.
+    /// The default timers, from the request to the proxy's own reject: three
+    /// identical copies to the home server, one Access-Reject, and the same
+    /// bytes for a retransmission, also after the home server's late reply.
     #[tokio::test]
     async fn the_running_server_retries_then_rejects_and_keeps_the_reject() {
-        let p = ProxiedNas::new(|proxy| proxy.retry.retry_interval = 1).await;
         let proxy = ProxyConfig::default();
-        assert_eq!((proxy.proxy_timeout, proxy.cache_ttl), (30, 30));
+        assert_eq!((proxy.proxy_timeout, proxy.cache_ttl), (5, 30));
+        let p = ProxiedNas::new(|running| running.proxy_timeout = proxy.proxy_timeout).await;
         let timeout = Duration::from_secs(proxy.attempt_timeout() + 1);
         let request = ProxiedNas::request(1);
         let bytes = request.encode().unwrap();

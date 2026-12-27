@@ -97,9 +97,11 @@ unsigned_pap freeradius papuser@freeradius.test "$GOOD"
 unsigned_pap usg-home-pap policyuser@pap.test "$(hex "$POLICY_USER_PASSWORD")"
 
 # usg-home's accounting port answers the proxy's Status-Server probes, so the
-# home server stays up, and discards Access-Requests without an answer. The
-# proxy gives up after proxy_timeout (5 s) twice, each noticed up to
-# retry_interval (2 s) later. Both requests wait at the same time.
+# home server stays up, and discards Access-Requests without an answer.
+# proxy.json sets no proxy_timeout and no retry block, so these are the default
+# timers: the proxy gives up after proxy_timeout (5 s) three times, each noticed
+# up to retry_interval (1 s) later, so after 15 to 18 s. Both requests wait at
+# the same time.
 heading "40. EAP and PAP -> usg-radius proxy -> a home server that never answers (RFC 3579 2.6.3)"
 lacks() { # <reply hex> <type hex>
     local reply=$1 type=$2
@@ -113,6 +115,11 @@ only_answer() { # <first reply> <second reply>
     local first=$1 second=$2
     [[ -n "$first" && -z "$second" ]]
 }
+now_ms() { local us=${EPOCHREALTIME/[.,]/}; printf '%s' $((us / 1000)); }
+between() { # <value> <at least> <less than>
+    local value=$1 low=$2 high=$3
+    [[ "$value" -ge "$low" && "$value" -lt "$high" ]]
+}
 eap_auth=$(random_hex 16); pap_auth=$(random_hex 16)
 # EAP-Response/Identity "a@silent.test", EAP Identifier 0x77, split so that the
 # Identifier is in the second EAP-Message.
@@ -121,12 +128,15 @@ unhex "$(access_request 80 "$eap_auth" \
     "$(attr 1 "$eap_user")$(attr 79 02)$(attr 79 "77001201$eap_user")$(attr 32 "$(hex silent-eap)")")" >"$WORK/a.req"
 unhex "$(pap 81 "$pap_auth" b@silent.test "$WRONG" silent-pap)" >"$WORK/b.req"
 exec 3<>"/dev/udp/$SERVER/1812" 4<>"/dev/udp/$SERVER/1812"
+eap_sent=$(now_ms)
 dd if="$WORK/a.req" bs=4096 count=1 status=none >&3
 dd if="$WORK/b.req" bs=4096 count=1 status=none >&4
-eap_reply=$(read_reply 25 <&3); pap_reply=$(read_reply 25 <&4)
+eap_reply=$(read_reply 25 <&3); eap_waited=$(($(now_ms) - eap_sent))
+pap_reply=$(read_reply 25 <&4)
 eap_second=$(read_reply 3 <&3); pap_second=$(read_reply 1 <&4)
 exec 3<&- 4<&-
 check "EAP: the proxy answers with Access-Reject" reply_is "$eap_reply" 0350
+check "EAP: the default timers take 15 to 18 s (1 s and 2 s of tolerance; took $eap_waited ms)" between "$eap_waited" 14000 20000
 check "EAP: both authenticators of the reject verify" verified "$eap_reply" "$eap_auth"
 check "EAP: it carries EAP-Failure with the Identifier of the EAP-Response" eap_attr_is "$eap_reply" 04770004
 check "EAP: no Reply-Message beside it (RFC 3579 2.6.5)" lacks "$eap_reply" 12
@@ -160,7 +170,7 @@ check "both authenticators of the reply verify" verified "$(cat "$WORK/required-
 # Each request is sent twice from one socket. The second answer must be the
 # first one again, and not come from asking the home server again: another
 # Access-Challenge would have another random State (42a), run.sh counts the
-# requests FreeRADIUS got (42b, 42c), and a second timeout takes at least 10 s,
+# requests FreeRADIUS got (42b, 42c), and a second timeout takes at least 15 s,
 # more than the 3 s that send_twice waits (42d).
 heading "42. A NAS that lost the proxy's answer -> usg-radius proxy -> usg-radius and FreeRADIUS over UDP (RFC 5080 2.2.2)"
 SERVER=${PROXY:-10.77.0.20}

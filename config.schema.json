@@ -579,7 +579,7 @@
         "proxy_timeout": {
           "type": "integer",
           "description": "Seconds to wait for a home server's response before a retry, at most cache_ttl",
-          "default": 30,
+          "default": 5,
           "minimum": 1
         },
         "pools": {
@@ -791,14 +791,14 @@
             "max_retries": {
               "type": "integer",
               "description": "Retries before the client gets an Access-Reject. 0 rejects at the first timeout",
-              "default": 3,
+              "default": 2,
               "minimum": 0,
               "maximum": 255
             },
             "retry_interval": {
               "type": "integer",
               "description": "Seconds between scans for requests that timed out, at most cache_ttl and at most 86400",
-              "default": 5,
+              "default": 1,
               "minimum": 1
             },
             "failover_on_timeout": {

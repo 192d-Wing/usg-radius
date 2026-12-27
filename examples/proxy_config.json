@@ -19,9 +19,9 @@
 
   "proxy": {
     "enabled": true,
-    "cache_ttl": 300,
+    "cache_ttl": 30,
     "max_outstanding": 1000,
-    "proxy_timeout": 30,
+    "proxy_timeout": 5,
     "default_realm": "local",
 
     "pools": [
@@ -157,8 +157,8 @@
     },
 
     "retry": {
-      "max_retries": 3,
-      "retry_interval": 5,
+      "max_retries": 2,
+      "retry_interval": 1,
       "failover_on_timeout": true
     }
   },

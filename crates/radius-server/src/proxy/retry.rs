@@ -9,7 +9,7 @@
 //!
 //! ## Timeout Monitoring
 //! - Background task periodically scans for timed-out requests
-//! - Configurable scan interval (default: every 5 seconds)
+//! - Configurable scan interval (default: every second)
 //! - The only expiry of pending requests: every scan resends or rejects each
 //!   request that has timed out, however late the scan runs
 
@@ -54,12 +54,15 @@ pub struct RetryConfig {
     pub failover_on_timeout: bool,
 }
 
+/// Together with `proxy_timeout`, see there for the time until the reject
+/// (RFC 5080 §2.2.1, §2.2.2).
 fn default_max_retries() -> u8 {
-    3
+    2
 }
 
+/// Every wait for a home server can be longer by this much.
 fn default_retry_interval() -> u64 {
-    5
+    1
 }
 
 fn default_failover_on_timeout() -> bool {
@@ -499,8 +502,8 @@ mod tests {
     #[test]
     fn test_retry_config_defaults() {
         let config = RetryConfig::default();
-        assert_eq!(config.max_retries, 3);
-        assert_eq!(config.retry_interval, 5);
+        assert_eq!(config.max_retries, 2);
+        assert_eq!(config.retry_interval, 1);
         assert!(config.failover_on_timeout);
     }
 
@@ -1126,6 +1129,15 @@ mod tests {
             }));
         }
 
+        /// The last send of a pending request was `by` longer ago.
+        fn advance(&self, state: &ProxyStateKey, by: Duration) {
+            let snapshot = self.cache.get(state).expect("still pending");
+            assert!(
+                self.cache
+                    .update_if_unchanged(&snapshot, |entry| entry.sent_at -= by)
+            );
+        }
+
         /// The home server's genuine Access-Accept arrives.
         async fn reply(&self, entry: &ProxyCacheEntry) -> ProxyResult<()> {
             let secret = self.home_server.secret();
@@ -1511,9 +1523,10 @@ mod tests {
         let timeout = Duration::from_secs(defaults.attempt_timeout());
         let mut p = Pending::new().await;
         p.config = defaults.retry;
+        let resends = p.config.max_retries;
         let state = p.time_out(p.nas.local_addr().unwrap(), 0).proxy_state;
 
-        for retry in 1..=3 {
+        for retry in 1..=resends {
             p.age(&state, timeout + Duration::from_secs(1));
             p.scan(timeout).await;
             let entry = p.cache.get(&state).expect("still pending");
@@ -1527,9 +1540,48 @@ mod tests {
         assert!(p.cache.is_empty());
         assert_eq!(
             p.received().await,
-            (vec![Code::AccessReject], vec![Code::AccessRequest; 3])
+            (
+                vec![Code::AccessReject],
+                vec![Code::AccessRequest; usize::from(resends)]
+            )
         );
-        assert_eq!(p.counters(), (4, 0, 4, 0));
+        let attempts = u64::from(resends) + 1;
+        assert_eq!(p.counters(), (attempts, 0, attempts, 0));
+    }
+
+    /// The scans of the default timers on a virtual clock, from the send to
+    /// the reject: the limit that the test of the defaults checks is the one
+    /// of the real scan. A scan that comes a little early finds a request that
+    /// is not quite due, which makes every wait almost one scan longer.
+    #[tokio::test]
+    async fn the_default_timers_reject_within_the_computed_time() {
+        let defaults = ProxyConfig::default();
+        let timeout = Duration::from_secs(defaults.attempt_timeout());
+        let shortest = timeout * (u32::from(defaults.retry.max_retries) + 1);
+        let longest = Duration::from_secs(defaults.longest_wait_for_the_reject());
+
+        for early in [Duration::ZERO, Duration::from_millis(50)] {
+            let step = Duration::from_secs(defaults.scan_interval()) - early;
+            let mut p = Pending::new().await;
+            p.config = defaults.retry.clone();
+            let started = Instant::now();
+            let state = p.time_out(p.nas.local_addr().unwrap(), 0).proxy_state;
+
+            let mut clock = Duration::ZERO;
+            p.scan(timeout).await;
+            while !p.cache.is_empty() {
+                clock += step;
+                assert!(clock <= longest, "no reject after {longest:?}");
+                p.advance(&state, step);
+                p.scan(timeout).await;
+            }
+            // The real time counts too: it is part of the request's age.
+            assert!(
+                clock + started.elapsed() >= shortest,
+                "a reject after {clock:?}, before {shortest:?}"
+            );
+            assert_eq!(p.received().await.0, [Code::AccessReject]);
+        }
     }
 
     /// A scan so late that every timer has run out since the last send.
