@@ -31,11 +31,30 @@ lines, for example. Untouched code gets no finding.
 python3 .claude/skills/radius-workflow/scripts/rule-of-10.py [base-ref]
 ```
 
-It runs clippy with extra lints for rules 2, 4, 7, 9 and 10, and prints only
-hits in changed lines (for rule 4: in functions with a changed line). It exits
-with 1 if there are hits and 2 if it could not run. It does not see rules 1, 3,
-5, 6 and 8, nor timeouts, back-off or arithmetic: those need a reader. No hits is not an
-approval.
+It runs clippy with extra lints for rules 2, 4, 7, 9 and 10, with the feature
+sets that CI uses, and prints only hits in changed lines (for rule 4: in
+functions with a changed line). It exits with 1 if there are hits and 2 if it
+could not run.
+
+- An `#[allow]` or `#[expect]` hides violations from clippy. The check therefore
+  prints every one in a changed line, and older ones that cover a changed line
+  and name one of its lints. Read the covered code by hand.
+- It compares the working tree with the merge base, so it also sees work that is
+  not committed. `git diff <base>...HEAD` does not.
+- It does not see rules 1, 3, 5, 6 and 8, nor timeouts, back-off or arithmetic:
+  those need a reader. No hits is not an approval.
+
+It does not replace the normal lint. For rule 10, `qa-engineer` runs clippy with
+`-D warnings` in all three forms of [quality-gates.md](quality-gates.md), and the
+reviewer cites that result.
+
+## A diff that changes only a value
+
+A new default, limit or timer has its risk in the **unchanged** code that uses
+it. Judge that code with the old and the new value: which loop, wait, queue or
+retry does it bound, does it still end in time, what happens more often now, and
+which other limit is reached first? Findings are about the effect of the new
+value, not about old defects of that code.
 
 ## Severity
 

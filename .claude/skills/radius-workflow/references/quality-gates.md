@@ -9,6 +9,7 @@ the final gate. Note that CI's clippy uses `--all-features` (the `Makefile`
 |------|-----------|-------|----------|
 | Format | `cargo fmt --all` | `cargo fmt --all -- --check` | Yes |
 | Lint | `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Yes |
+| Lint, other features | — | `cargo clippy -p radius-server --no-default-features --all-targets -- -D warnings`, and the same with `--features observability` | When `crates/**` changed: CI runs both, and only they compile `cfg(not(feature = "tls"))` code |
 | Rule of 10 | `python3 .claude/skills/radius-workflow/scripts/rule-of-10.py <base>` | same | When production Rust code changed. Exit status 1 (hits) is not a failure: QA records the output, and the `rule-of-10-reviewer` answers every hit. Exit status 2 is FAIL |
 | Unit tests | `cargo test -p <crate> --lib` | `cargo test --workspace --all-targets` | Yes |
 | Doc tests | `cargo test -p <crate> --doc` | `cargo test --workspace --doc` | When public API or doc examples changed |

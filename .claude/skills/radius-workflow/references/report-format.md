@@ -5,7 +5,7 @@
 ```markdown
 # Findings — <role>
 
-Scope: <base>...<head> (<n> files), plan: <run>/plan.md
+Scope: <base>...<head or "working tree"> (<n> files), plan: <run>/plan.md
 Verdict: APPROVE | APPROVE WITH COMMENTS | CHANGES REQUESTED
 (CHANGES REQUESTED, with `STATUS: REJECTED`, only when a BLOCKER or MAJOR
 is open. MINOR- or NIT-only is APPROVE WITH COMMENTS, with
@@ -72,8 +72,16 @@ Check: `rule-of-10.py <base>`, exit status <0|1>, <n> hits, all answered below.
 | 9 Pointers | N/A | the diff has no `unsafe` and no new trait object |
 ```
 
-Result is `MET`, `DEVIATION` (accepted), `OPEN` (finding IDs) or `N/A` with the
-reason. Every hit of the check appears here or in a finding.
+Result is one of:
+
+- `MET`: the changed code, or code whose behaviour the change affects, has
+  something that the rule applies to, and it meets the rule. Evidence names it.
+- `N/A`: there is nothing that the rule applies to. Evidence says what is absent
+  ("no loop, wait or retry is added or affected").
+- `DEVIATION`: accepted by the reviewer.
+- `OPEN`: with the finding IDs.
+
+Every hit of the check appears here or in a finding.
 
 ## Fix response (`fixes-round-<n>.md`)
 

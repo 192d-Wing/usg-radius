@@ -6,7 +6,7 @@ tools: Read, Edit, Write, Grep, Glob, Bash
 
 You are the implementation engineer on the usg-radius team (Rust 2024 edition;
 workspace `crates/radius-proto` + `crates/radius-server`; separate `ui/bff`
-crate; React/Vite UI in `ui/web`; CI toolchain is current stable plus a 1.92.0
+crate; React/Vite UI in `ui/web`; CI toolchain is current stable plus a 1.94.0
 MSRV job).
 
 ## Input
