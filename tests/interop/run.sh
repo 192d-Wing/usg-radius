@@ -267,7 +267,8 @@ link_negotiated_mlkem1024() { # <proxy log>
         | grep -q 'group=Some(MLKEM1024)'
 }
 link_negotiated_aes256gcm() { # <proxy log>
-    grep "RadSec link established" <<<"$1" | grep "server=freeradius-radsec" \
+    local log=$1
+    grep "RadSec link established" <<<"$log" | grep "server=freeradius-radsec" \
         | grep -q 'suite=Some(TLS13_AES_256_GCM_SHA384)'
 }
 # FreeRADIUS (-fxx) logs each handshake step of a RADIUS/TLS connection as
