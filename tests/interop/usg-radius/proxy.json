@@ -14,7 +14,7 @@
   "strict_rfc_compliance": true,
   "proxy": {
     "enabled": true,
-    "cache_ttl": 60,
+    "cache_ttl": 5,
     "max_outstanding": 100,
     "proxy_timeout": 5,
     "default_realm": "local",

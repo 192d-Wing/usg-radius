@@ -1,10 +1,11 @@
 #!/bin/bash
-# Scenarios 32 to 34 and 39 to 41, run by run-tests.sh: what radclient cannot show about the
+# Scenarios 32 to 34 and 39 to 42, run by run-tests.sh: what radclient cannot show about the
 # proxy. Two NAS sockets use the same RADIUS Identifier at the same time, over
 # UDP (32) and RadSec (33) towards FreeRADIUS, and a User-Password that is not
 # UTF-8 is re-keyed (34). A NAS that sends no Message-Authenticator (39), which
 # radclient always adds. A home server that never answers (40). A NAS that must
-# send one (41, without the proxy). The packets are built by hand (rawnas.sh). Prints
+# send one (41, without the proxy). A NAS that retransmits because it lost the
+# proxy's answer (42). The packets are built by hand (rawnas.sh). Prints
 # PASS/FAIL lines like run-tests.sh and exits with the number of failed checks.
 #
 # FreeRADIUS holds an Access-Reject back for reject_delay (1 s by default), so
@@ -155,5 +156,36 @@ auth=$(random_hex 16)
 send_twice "$(access_request 83 "$auth" "$(required_attrs "$auth")")" required-signed
 check "with Message-Authenticator: Access-Accept" code_is required-signed 02
 check "both authenticators of the reply verify" verified "$(cat "$WORK/required-signed.1")" "$auth"
+
+# Each request is sent twice from one socket. The second answer must be the
+# first one again, and not come from asking the home server again: another
+# Access-Challenge would have another random State (42a), run.sh counts the
+# requests FreeRADIUS got (42b, 42c), and a second timeout takes at least 10 s,
+# more than the 3 s that send_twice waits (42d).
+heading "42. A NAS that lost the proxy's answer -> usg-radius proxy -> usg-radius and FreeRADIUS over UDP (RFC 5080 2.2.2)"
+SERVER=${PROXY:-10.77.0.20}
+SECRET=${NAS_PROXY_SECRET:-nas-proxy-secret-1}
+answered_twice() { # <name> <request authenticator hex> <code hex> <code name>
+    local name=$1 auth=$2 code=$3 code_name=$4
+    check "$name: $code_name" code_is "$name" "$code"
+    check "$name: both authenticators of the reply verify" verified "$(cat "$WORK/$name.1")" "$auth"
+    check "$name: the retransmission gets the identical reply" same_reply "$name"
+}
+auth=$(random_hex 16)
+# EAP-Response/Identity, EAP Identifier 0x42.
+eap_user=$(hex teapuser@usg.test)
+eap_identity=$(printf '0242%04x01%s' $((5 + ${#eap_user} / 2)) "$eap_user")
+send_twice "$(access_request 84 "$auth" \
+    "$(attr 1 "$eap_user")$(attr 79 "$eap_identity")$(attr 32 "$(hex replay-challenge)")")" replay-challenge
+answered_twice replay-challenge "$auth" 0b "Access-Challenge from the home server (42a)"
+auth=$(random_hex 16)
+send_twice "$(pap 85 "$auth" papuser@freeradius.test "$GOOD" replay-accept)" replay-accept
+answered_twice replay-accept "$auth" 02 "Access-Accept from the home server (42b)"
+auth=$(random_hex 16)
+send_twice "$(pap 86 "$auth" papuser@freeradius.test "$WRONG" replay-reject)" replay-reject
+answered_twice replay-reject "$auth" 03 "Access-Reject from the home server (42c)"
+auth=$(random_hex 16)
+send_twice "$(pap 87 "$auth" c@silent.test "$WRONG" replay-timeout)" replay-timeout 1812 25
+answered_twice replay-timeout "$auth" 03 "the proxy's own Access-Reject (42d)"
 
 exit "$failures"

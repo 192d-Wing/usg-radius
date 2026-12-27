@@ -43,6 +43,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `require_message_authenticator`, so struct literals need it.
   `AuditEventType` has the new variant `MissingMessageAuthenticator`, so
   exhaustive matches need updating.
+- **`proxy.cache_ttl` is now the upper limit of `proxy.proxy_timeout` and
+  `proxy.retry.retry_interval`.** Before, a request that waited longer was
+  dropped. Now it is sent again or rejected. 0 means no limit, and
+  `retry_interval` is used as 1 to 86400 seconds. All values still load; the
+  server logs a warning at startup when a timer is 0 or is shortened. The
+  defaults do not change.
+- **A proxied request without a reply holds its place until the
+  Access-Reject.** With the default timers this is 120 to 140 seconds, where the
+  request was often dropped after 30 to 40 seconds. It counts towards
+  `max_outstanding` for that time, also when the home server silently discards
+  the request. Use shorter timers if this limit is reached.
+- **`request_cache_ttl` counts from the answer for a proxied request.** The
+  request is remembered while it waits in the proxy, so a retransmission is not
+  forwarded a second time. For requests answered locally the time still counts
+  from the request.
+- **Library API of the proxy and the request cache.** `ProxyCache::new` has no
+  `ttl` argument, and the cache no longer expires entries, so a `RetryManager`
+  must run on it. `ProxyCacheStats::ttl_seconds` is removed.
+  `ProxyCacheEntry` has the new public fields `reject_failures` and
+  `reply_slot`, and `ProxyHandler::forward_request` takes a `ReplySlot`. New are
+  `ReplySlot`, `RequestCache::admit_with`, `ProxyConfig::attempt_timeout` and
+  `ProxyConfig::scan_interval`. `RequestCache::store_reply` keeps the first reply
+  instead of the last.
 
 ### Fixed
 
@@ -56,10 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (RFC 3579 §2.6.3).** The proxy's own Access-Reject had no EAP-Message, so the
   supplicant waited for its own timeout. If the NAS sent an EAP-Request (role
   reversal), the reject carries an EAP-Response/Nak instead (§2.6.2).
-  Known limit: a request can still expire without any answer when
-  `proxy.cache_ttl` is not above `proxy.proxy_timeout`, and both default to
-  30 seconds. To avoid this, set `cache_ttl` higher than `proxy_timeout` plus
-  `proxy.retry.retry_interval`.
+- **A proxied request no longer expires without an answer.** With the default
+  timers a request could be dropped before the proxy retried or rejected it, and
+  the NAS got nothing. Now a request that the proxy has accepted ends in the home
+  server's reply or the proxy's Access-Reject. Exceptions: the reject cannot be
+  sent in five attempts, or the server stops. A request that the proxy refuses to
+  forward still gets no answer.
+- **A NAS that lost a proxied reply gets it again (RFC 5080 §2.2.2).** An
+  identical retransmission gets the identical reply, relayed or the proxy's own
+  Access-Reject, as for local logins: from the same address and port, at most 8
+  times. Before, it was dropped, or forwarded again after `request_cache_ttl`.
+- **`proxy.retry.retry_interval: 0` no longer stops the retry task.** With 0 the
+  task ended at startup, so nothing was retried or rejected. A panic while one
+  request is handled no longer ends the task either.
+- **A slow local answer is no longer kept for a later copy of the same
+  request.** If the request had left the cache in the meantime and its bytes were
+  admitted again, the later copy could get the earlier answer.
 
 ## [0.14.0] - 2026-12-24
 

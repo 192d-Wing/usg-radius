@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-41 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-42 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -337,6 +337,22 @@ only_id_0() { # Status-Server on the RadSec connection has Identifier 0, nothing
         && ! grep -Eq 'Received Status-Server Id [1-9]|Received Access-Request Id 0 ' <<<"$lines"
 }
 host_check "on the RadSec connection Identifier 0 is Status-Server's alone (RFC 6613 2.6.5)" only_id_0
+
+# A replayed answer costs the home server nothing (scenarios 42b and 42c). The
+# NAS cannot see this: a second forward could give the same bytes.
+echo "== checking that a retransmission was not forwarded again (scenario 42)"
+requests_from() { # <NAS-Identifier>: number of requests that carried it
+    local nas_id=$1
+    awk -v nas="NAS-Identifier = \"$nas_id\"" '
+        index($0, nas) && match($0, /\([0-9]+\)   NAS-Identifier/) {
+            split(substr($0, RSTART, RLENGTH), f, " "); if (!(f[1] in seen)) { seen[f[1]]; count++ }
+        }
+        END { print count + 0 }' <<<"$fr_log"
+}
+for nas_id in replay-accept replay-reject; do
+    count=$(requests_from "$nas_id")
+    host_check "FreeRADIUS got the request of $nas_id once (${count})" test "$count" -eq 1
+done
 
 # Peer identity binding (scenarios 19-21), from usg-home's side: which rule
 # admitted or refused each peer. tracing renders a &str field as

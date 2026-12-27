@@ -91,7 +91,7 @@ pub use access_rules::ContextSources;
 pub use accounting::durable::DurableAccounting;
 pub use accounting::{AccountingHandler, AccountingResult, Session, SimpleAccountingHandler};
 pub use audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};
-pub use cache::{Admission, RequestCache, RequestFingerprint};
+pub use cache::{Admission, ReplySlot, RequestCache, RequestFingerprint};
 pub use config::{
     AccountingBackend, AccountingPort, AccountingPortMode, AuthBackend, Client, Config,
     ConfigError, User,

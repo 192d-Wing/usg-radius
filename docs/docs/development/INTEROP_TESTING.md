@@ -173,13 +173,13 @@ image build (default 2).
 
 ## What is checked
 
-414 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–41
+426 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–42
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
 scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
-scenario 39; 9 in scenario 40; 3 in scenario 41), plus 63
+scenario 39; 9 in scenario 40; 3 in scenario 41; 12 in scenario 42), plus 65
 host-side checks in `run.sh` (the proxy's probes to its five home servers,
-§14 and §40; the Identifiers FreeRADIUS saw from the proxy, §32–33; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+§14 and §40; the Identifiers FreeRADIUS saw from the proxy, §32–33; the number of requests it got, §42; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
 EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; the discard and the startup warning of usg-home-policy-pap, §40; and the EAP-TEAP
@@ -194,7 +194,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 652 in all.
+startup of over-privileged roles and the not-stored metric: 666 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -215,7 +215,7 @@ checks (scenarios 23, 24, 31, 36 and 37a) and scenario 38, on the tree merged
 with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
 before the merge with scenarios 37 and 38, and
 637/0 the same day after it. With scenario 40: 647/0 on 2026-12-26.
-With scenario 41: 652/0 the same day.
+With scenario 41: 652/0 the same day. With scenario 42: 666/0 the same day.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -524,9 +524,9 @@ gives up on both. Nine assertions:
 
 `run.sh` checks from the proxy's log that this home server answered a probe. The
 scenario does not make a reply and the timeout coincide; the unit tests in
-`proxy/retry.rs` do. `proxy.json` sets `cache_ttl` above `proxy_timeout`, so the
-scenario does not show the default timers, with which a request can expire
-without an answer.
+`proxy/retry.rs` do. `proxy.json` sets `cache_ttl` to 5 s, equal to
+`proxy_timeout`, as both are equal in the defaults. A server that still drops a
+request silently after `cache_ttl` fails all nine assertions.
 
 ### 41 — A client that must send a Message-Authenticator (RFC 5080 §2.2.2, CVE-2024-3596)
 
@@ -547,6 +547,27 @@ Identifier 82 is `missing_message_authenticator`, and the startup warning names
 The scenario does not cover CHAP, EAP, a client behind the proxy or the warning
 about an entry behind a wider one; the unit tests in `server.rs` and `config.rs`
 do.
+
+### 42 — A NAS that lost the proxy's answer (RFC 5080 §2.2.2)
+
+`eapol_test/proxy-tests.sh` sends each of four Access-Requests to the proxy
+twice from one socket: the same bytes, source port and Identifier. Three
+assertions each: the expected code, both authenticators verify with `openssl`,
+and the second reply is identical to the first. What shows that the second reply
+is the kept one, and not the result of a second forward:
+
+- **42a**: Access-Challenge from usg-home (`usg.test`). Its State is random, so a
+  second forward would give another one.
+- **42b** and **42c**: Access-Accept and Access-Reject from FreeRADIUS
+  (`freeradius.test`). The bytes could be the same after a second forward, so
+  `run.sh` checks in FreeRADIUS's log that it got each request once (two host
+  checks).
+- **42d**: the proxy's own Access-Reject (`silent.test`). The second reply comes
+  within 3 s; a second timeout takes at least 10 s.
+
+The scenario does not cover a retransmission after `request_cache_ttl`, other
+bytes, another address or port, or the limit of 8 replays; the unit tests in
+`cache.rs` and `server.rs` do.
 
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 

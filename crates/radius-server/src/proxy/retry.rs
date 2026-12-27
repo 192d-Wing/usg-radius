@@ -10,7 +10,8 @@
 //! ## Timeout Monitoring
 //! - Background task periodically scans for timed-out requests
 //! - Configurable scan interval (default: every 5 seconds)
-//! - Removes expired entries and triggers retries
+//! - The only expiry of pending requests: every scan resends or rejects each
+//!   request that has timed out, however late the scan runs
 
 use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
 use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
@@ -22,11 +23,22 @@ use radius_proto::attributes::{Attribute, AttributeType};
 use radius_proto::auth::calculate_response_authenticator;
 use radius_proto::{Code, Packet};
 use serde::{Deserialize, Serialize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::time;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// Longest time between two scans in seconds (one day), so that a huge
+/// `retry_interval` does not mean that no scan runs again.
+pub(crate) const MAX_SCAN_INTERVAL: u64 = 86_400;
+
+/// How often the Access-Reject for one request is tried, once per scan. A
+/// count and not a time, so that a late scan cannot use it up.
+const MAX_REJECT_SENDS: u8 = 5;
 
 /// Retry configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +76,22 @@ impl Default for RetryConfig {
     }
 }
 
+/// The output of `future`, or `None` if it panicked. It runs in the caller's
+/// task, so aborting that task ends it too.
+async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    std::future::poll_fn(|cx| {
+        // Unwind safe: a future that panicked is not polled again, and what it
+        // shares with others are atomics, and maps and locks that an unwind
+        // releases.
+        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Some),
+            Err(_) => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 /// Retry manager for timeout and retry orchestration
 pub struct RetryManager {
     /// Proxy cache for finding timed-out requests
@@ -99,6 +127,9 @@ impl RetryManager {
     ///
     /// This task periodically scans the cache for timed-out requests
     /// and either retries them or sends Access-Reject if max retries exceeded.
+    ///
+    /// Nothing else frees a pending request that gets no reply, so the task
+    /// goes on after a panic: with the next request, or with the next scan.
     pub fn start(&self) -> tokio::task::JoinHandle<()> {
         let cache = Arc::clone(&self.cache);
         let handler = Arc::clone(&self.handler);
@@ -109,10 +140,14 @@ impl RetryManager {
         running.store(true, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_secs(config.retry_interval));
+            // `time::interval` panics on 0.
+            let retry_interval = config.retry_interval.clamp(1, MAX_SCAN_INTERVAL);
+            let mut interval = time::interval(Duration::from_secs(retry_interval));
+            // No burst after a long scan: it would use up the reject attempts.
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
             info!(
-                retry_interval = config.retry_interval,
+                retry_interval,
                 max_retries = config.max_retries,
                 failover_on_timeout = config.failover_on_timeout,
                 timeout_secs = timeout.as_secs(),
@@ -121,19 +156,9 @@ impl RetryManager {
 
             while running.load(Ordering::Relaxed) {
                 interval.tick().await;
-
-                // Get all timed-out entries
-                let timed_out = cache.get_timed_out(timeout);
-
-                debug!(
-                    timed_out_count = timed_out.len(),
-                    "Checking for timed-out requests"
-                );
-
-                for entry in timed_out {
-                    if let Err(e) = Self::handle_timeout(&cache, &handler, &config, entry).await {
-                        warn!(error = %e, "Failed to handle timeout");
-                    }
+                let scan = Self::scan(&cache, &handler, &config, timeout);
+                if catch_panic(scan).await.is_none() {
+                    error!("Scan for timed-out requests panicked; going on with the next one");
                 }
             }
 
@@ -144,6 +169,33 @@ impl RetryManager {
     /// Stop the background retry task
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+    }
+
+    /// Handle every request that has waited longer than `timeout`
+    async fn scan(
+        cache: &Arc<ProxyCache>,
+        handler: &Arc<ProxyHandler>,
+        config: &RetryConfig,
+        timeout: Duration,
+    ) {
+        #[cfg(test)]
+        assert!(cache.remove(&tests::PANIC_IN_SCAN).is_none(), "injected");
+
+        let timed_out = cache.get_timed_out(timeout);
+
+        debug!(
+            timed_out_count = timed_out.len(),
+            "Checking for timed-out requests"
+        );
+
+        for entry in timed_out {
+            let nas = entry.original_source;
+            match catch_panic(Self::handle_timeout(cache, handler, config, entry)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => warn!(error = %e, "Failed to handle timeout"),
+                None => error!(nas = %nas, "Handling a timed-out request panicked"),
+            }
+        }
     }
 
     /// Handle a timed-out request: resend it over the home server's transport
@@ -160,17 +212,21 @@ impl RetryManager {
     /// socket error — still counts as an attempt and the request still reaches
     /// the reject after `max_retries`. A reply that arrives between the update
     /// and the resend is relayed, and the home server gets one copy too many.
+    ///
+    /// Every call for a pending request raises `retry_count` or
+    /// `reject_failures`, or ends the request, so none waits forever.
     async fn handle_timeout(
         cache: &Arc<ProxyCache>,
         handler: &Arc<ProxyHandler>,
         config: &RetryConfig,
         entry: ProxyCacheEntry,
     ) -> ProxyResult<()> {
+        #[cfg(test)]
+        assert!(entry.proxy_state != tests::PANIC_IN_REQUEST, "injected");
+
         // Check if max retries exceeded
         if entry.retry_count >= config.max_retries {
-            // Before the claim: on an error the request stays pending.
-            let reject = Self::build_reject(&entry)?;
-            let Some(entry) = cache.claim_if_unchanged(&entry) else {
+            let Some(mut entry) = cache.claim_if_unchanged(&entry) else {
                 Self::log_not_pending(&entry);
                 return Ok(());
             };
@@ -184,19 +240,45 @@ impl RetryManager {
             );
 
             // Send Access-Reject to NAS, from the socket it sent to.
-            if let Err(e) = handler
-                .nas_socket()
-                .send_to(&reject, entry.original_source)
-                .await
-            {
-                Self::return_claim(cache, entry);
-                return Err(e.into());
+            let (reject, sent) = match Self::build_reject(&entry) {
+                Ok(reject) => {
+                    let sent = handler
+                        .nas_socket()
+                        .send_to(&reject, entry.original_source)
+                        .await;
+                    (Some(reject), sent.map_err(ProxyError::from))
+                }
+                Err(e) => (None, Err(e)),
+            };
+            match sent {
+                Ok(_) => info!(
+                    nas = %entry.original_source,
+                    identifier = entry.nas_identifier,
+                    "Sent Access-Reject due to timeout"
+                ),
+                Err(e) => {
+                    entry.reject_failures = entry.reject_failures.saturating_add(1);
+                    if entry.reject_failures < MAX_REJECT_SENDS {
+                        // Nobody has answered the NAS, and its retransmissions
+                        // are dropped as duplicates: the next scan tries again.
+                        cache.put_back(entry);
+                        return Err(e);
+                    }
+                    warn!(
+                        nas = %entry.original_source,
+                        identifier = entry.nas_identifier,
+                        attempts = entry.reject_failures,
+                        error = %e,
+                        "Access-Reject cannot be sent, giving up"
+                    );
+                }
             }
-            info!(
-                nas = %entry.original_source,
-                identifier = entry.nas_identifier,
-                "Sent Access-Reject due to timeout"
-            );
+
+            // Final now, sent or given up. Not before a `put_back`, after which
+            // the home server's reply could still be the answer.
+            if let Some(reject) = &reject {
+                entry.reply_slot.store(reject);
+            }
 
             // Record timeout in home server stats
             entry.home_server.stats().record_timeout();
@@ -227,8 +309,6 @@ impl RetryManager {
         // N+1 and the next timeout writes one extra copy on N+1 — a bounded
         // duplicate the home server's duplicate detection absorbs, accepted.
         let resend = Self::may_resend(&home_server, entry.sent_on_connection);
-
-        let request_data = entry.original_request.encode()?;
 
         // In the cache ⇒ in flight, whatever the send below does (and whether
         // or not it happens): one timeout and one request are counted. Counted
@@ -268,10 +348,15 @@ impl RetryManager {
 
         // Re-forward the same bytes: Identifier, Proxy-State and the re-keying
         // for the home server secret are already in the packet.
-        if let Err(e) = handler
-            .send_leased(&request_data, &home_server, &entry.identifier)
-            .await
-        {
+        let sent = match entry.original_request.encode() {
+            Ok(request_data) => {
+                handler
+                    .send_leased(&request_data, &home_server, &entry.identifier)
+                    .await
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
             debug!(
                 home_server = %home_server.name,
                 error = %e,
@@ -280,18 +365,6 @@ impl RetryManager {
         }
 
         Ok(())
-    }
-
-    /// Put a claimed entry back whose Access-Reject could not be sent: nobody
-    /// has answered the NAS, and its retransmissions are dropped as duplicates,
-    /// so the next tick tries again unless the entry has expired by then, which
-    /// is likely when `cache_ttl` is not above `proxy_timeout`. The request
-    /// stays outstanding; if the cache is full it is given up as a timeout.
-    fn return_claim(cache: &ProxyCache, entry: ProxyCacheEntry) {
-        let home_server = Arc::clone(&entry.home_server);
-        if cache.insert(entry).is_err() {
-            home_server.stats().record_timeout();
-        }
     }
 
     fn log_not_pending(entry: &ProxyCacheEntry) {
@@ -391,6 +464,9 @@ impl Drop for RetryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::ReplySlot;
+    use crate::proxy::ProxyConfig;
+    use crate::proxy::cache::ProxyStateKey;
     use crate::proxy::home_server::HomeServerConfig;
     use crate::proxy::identifiers::test_lease;
     use crate::server::{MessageAuthenticatorCheck, check_message_authenticator};
@@ -398,6 +474,11 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Instant;
     use tokio::net::UdpSocket;
+
+    /// An entry with this Proxy-State makes every attempt to handle it panic.
+    pub(super) const PANIC_IN_REQUEST: ProxyStateKey = [0xf1; 16];
+    /// An entry with this Proxy-State is removed by the next scan, which panics.
+    pub(super) const PANIC_IN_SCAN: ProxyStateKey = [0xf2; 16];
 
     const CLIENT_SECRET: &[u8] = b"test_secret";
     /// The NAS's Identifier; the request goes upstream under 7.
@@ -436,7 +517,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_retry_manager_creation() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(30), 100));
+        let cache = Arc::new(ProxyCache::new(100));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -451,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_retry_manager_start_stop() {
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(30), 100));
+        let cache = Arc::new(ProxyCache::new(100));
         let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -497,9 +578,11 @@ mod tests {
             home_server,
             sent_at: Instant::now(),
             retry_count: 0,
+            reject_failures: 0,
             proxy_state: [0x50; 16],
             client_secret: CLIENT_SECRET.to_vec().into(),
             sent_on_connection: None,
+            reply_slot: ReplySlot::default(),
         }
     }
 
@@ -509,7 +592,7 @@ mod tests {
     /// every step and returns the reject the NAS received.
     async fn retry_to_exhaustion(home_server: Arc<HomeServer>, max_retries: u8) -> Packet {
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 100));
+        let cache = Arc::new(ProxyCache::new(100));
         let handler = Arc::new(
             ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
@@ -680,7 +763,7 @@ mod tests {
         assert_eq!(link.connections(), 1);
 
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 100));
+        let cache = Arc::new(ProxyCache::new(100));
         let handler = Arc::new(
             ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
@@ -757,7 +840,7 @@ mod tests {
             .unwrap(),
         );
         let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cache = Arc::new(ProxyCache::new(Duration::from_secs(60), 100));
+        let cache = Arc::new(ProxyCache::new(100));
         let handler = Arc::new(
             ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
@@ -774,6 +857,7 @@ mod tests {
                 nas.local_addr().unwrap(),
                 Arc::clone(&home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -947,6 +1031,7 @@ mod tests {
                 p.nas.local_addr().unwrap(),
                 Arc::clone(&p.home_server),
                 CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
             )
             .await
             .unwrap();
@@ -999,7 +1084,7 @@ mod tests {
                 ))
                 .unwrap(),
             );
-            let cache = Arc::new(ProxyCache::new_no_background(Duration::from_secs(60), 1));
+            let cache = Arc::new(ProxyCache::new(1));
             let handler = ProxyHandler::new(cache.clone(), "127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap()
@@ -1027,6 +1112,18 @@ mod tests {
         async fn handle_timeout(&self, snapshot: &ProxyCacheEntry) -> ProxyResult<()> {
             RetryManager::handle_timeout(&self.cache, &self.handler, &self.config, snapshot.clone())
                 .await
+        }
+
+        async fn scan(&self, timeout: Duration) {
+            RetryManager::scan(&self.cache, &self.handler, &self.config, timeout).await;
+        }
+
+        /// Make the last send of a pending request `age` old.
+        fn age(&self, state: &ProxyStateKey, age: Duration) {
+            let snapshot = self.cache.get(state).expect("still pending");
+            assert!(self.cache.update_if_unchanged(&snapshot, |entry| {
+                entry.sent_at = Instant::now() - age;
+            }));
         }
 
         /// The home server's genuine Access-Accept arrives.
@@ -1205,6 +1302,82 @@ mod tests {
         }
     }
 
+    /// The home server's reply, the reject and the NAS's retransmissions at the
+    /// same time, for a request admitted longer than the request cache's TTL
+    /// ago. The NAS gets one answer, a retransmission gets the bytes of that
+    /// answer, and the request is never admitted (forwarded) a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_retransmissions_get_the_one_answer() {
+        use crate::cache::{Admission, RequestCache, RequestFingerprint, request_digest};
+
+        let p = Arc::new(Pending::new().await);
+        let nas = p.nas.local_addr().unwrap();
+        let requests = Arc::new(RequestCache::new(Duration::from_secs(60), 1000));
+        let mut buf = [0u8; 4096];
+        for round in 0..200u8 {
+            let fingerprint = RequestFingerprint::new(nas.ip(), round, &REQUEST_AUTH);
+            let digest = request_digest(CLIENT_SECRET, &[round]);
+            let mut entry = entry_for(nas, Arc::clone(&p.home_server));
+            entry.retry_count = p.config.max_retries;
+            let slot = &entry.reply_slot;
+            let first = requests.admit_with(fingerprint.clone(), nas, digest, slot);
+            assert!(first == Admission::New, "round {round}");
+            slot.defer();
+            requests.backdate(Duration::from_secs(61));
+            p.cache.insert(entry.clone()).unwrap();
+            p.home_server.stats().record_request();
+
+            let start = Arc::new(tokio::sync::Barrier::new(3));
+            let timeout = tokio::spawn({
+                let (p, start, entry) = (p.clone(), start.clone(), entry.clone());
+                async move {
+                    start.wait().await;
+                    p.handle_timeout(&entry).await
+                }
+            });
+            let reply = tokio::spawn({
+                let (p, start) = (p.clone(), start.clone());
+                async move {
+                    start.wait().await;
+                    p.reply(&entry).await
+                }
+            });
+            let retransmissions = tokio::spawn({
+                let requests = requests.clone();
+                async move {
+                    start.wait().await;
+                    loop {
+                        match requests.admit(fingerprint.clone(), nas, digest) {
+                            Admission::Replay(bytes) => return Some(bytes),
+                            Admission::InProgress => tokio::task::yield_now().await,
+                            Admission::New | Admission::Conflict => return None,
+                        }
+                    }
+                }
+            });
+            timeout.await.unwrap().unwrap();
+            let replied = reply.await.unwrap().is_ok();
+            let replayed = tokio::time::timeout(Duration::from_secs(5), retransmissions)
+                .await
+                .expect("an answer is kept")
+                .unwrap()
+                .expect("still remembered");
+
+            let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+                .await
+                .expect("an answer within 5 s")
+                .unwrap();
+            assert!(
+                replayed[..] == buf[..len],
+                "round {round}: not the bytes the NAS got"
+            );
+            let code = Packet::decode(&replayed).unwrap().code;
+            assert_eq!(code == Code::AccessAccept, replied, "round {round}");
+            assert_eq!(p.received().await, (vec![], vec![]), "round {round}");
+            requests.purge_source(nas); // backdated once only
+        }
+    }
+
     /// The request was resent and has timed out again: the reply comes between
     /// that resend and the reject for it. Then the same with the reject first.
     /// Either way the Identifier is free for another request afterwards.
@@ -1221,6 +1394,7 @@ mod tests {
                     p.nas.local_addr().unwrap(),
                     Arc::clone(&p.home_server),
                     CLIENT_SECRET.to_vec(),
+                    ReplySlot::default(),
                 )
                 .await
                 .unwrap();
@@ -1255,30 +1429,239 @@ mod tests {
     }
 
     /// An IPv6 NAS address behind an IPv4 socket: `send_to` fails at once.
+    const UNREACHABLE_NAS: &str = "[::1]:50000";
+
     #[tokio::test]
-    async fn a_reject_that_cannot_be_sent_leaves_the_request_pending() {
-        let p = Pending::new().await;
-        let snapshot = p.time_out("[::1]:50000".parse().unwrap(), p.config.max_retries);
-        for _ in 0..2 {
+    async fn a_reject_that_cannot_be_sent_is_tried_again_and_then_given_up() {
+        let mut p = Pending::new().await;
+        p.config.max_retries = 0;
+        let identifiers = p.home_server.identifiers();
+        let forwarded = p
+            .handler
+            .forward_request(
+                Packet::new(Code::AccessRequest, NAS_IDENTIFIER, REQUEST_AUTH),
+                UNREACHABLE_NAS.parse().unwrap(),
+                Arc::clone(&p.home_server),
+                CLIENT_SECRET.to_vec(),
+                ReplySlot::default(),
+            )
+            .await
+            .unwrap();
+        let snapshot = p.cache.get(&forwarded).unwrap();
+        for failures in 1..MAX_REJECT_SENDS {
             assert!(p.handle_timeout(&snapshot).await.is_err());
-            let entry = p.cache.get(&snapshot.proxy_state).expect("put back");
+            let entry = p.cache.get(&forwarded).expect("put back");
+            assert_eq!(entry.reject_failures, failures);
             assert_eq!(entry.retry_count, snapshot.retry_count);
             assert_eq!(entry.sent_at, snapshot.sent_at);
             assert_eq!(p.counters(), (1, 1, 0, 0));
+            // The home server's reply may still be the answer.
+            assert!(entry.reply_slot.reply().is_none());
         }
+        p.handle_timeout(&snapshot).await.unwrap();
+        assert!(
+            snapshot.reply_slot.reply().is_some(),
+            "for a retransmission"
+        );
+        assert!(p.cache.is_empty(), "given up");
+        assert_eq!(p.counters(), (1, 0, 1, 0));
+        drop(snapshot);
+        assert_eq!(identifiers.available(), 256);
     }
 
     #[tokio::test]
-    async fn a_claim_that_does_not_fit_back_is_a_timeout() {
+    async fn a_sent_reject_is_kept_for_retransmissions() {
         let p = Pending::new().await;
-        let snapshot = p.time_out(nas_address(), p.config.max_retries);
-        let claimed = p.cache.claim_if_unchanged(&snapshot).unwrap();
-        // Another request takes the only place.
-        let mut other = entry_for(nas_address(), Arc::clone(&p.home_server));
-        other.proxy_state = [0x51; 16];
-        p.cache.insert(other).unwrap();
-        RetryManager::return_claim(&p.cache, claimed);
-        assert!(p.cache.get(&snapshot.proxy_state).is_none());
-        assert_eq!(p.counters(), (1, 0, 1, 0));
+        let snapshot = p.time_out(p.nas.local_addr().unwrap(), p.config.max_retries);
+        p.handle_timeout(&snapshot).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+            .await
+            .expect("reject within 5 s")
+            .unwrap();
+        let kept = snapshot.reply_slot.reply().expect("kept");
+        assert!(kept[..] == buf[..len], "not the bytes the NAS got");
+    }
+
+    #[tokio::test]
+    async fn a_reply_after_a_failed_reject_is_the_only_answer() {
+        let p = Pending::new().await;
+        let snapshot = p.time_out(UNREACHABLE_NAS.parse().unwrap(), p.config.max_retries);
+        assert!(p.handle_timeout(&snapshot).await.is_err());
+
+        // The NAS can be reached from here on.
+        let nas = p.nas.local_addr().unwrap();
+        assert!(
+            p.cache
+                .update_if_unchanged(&snapshot, |entry| entry.original_source = nas)
+        );
+        p.reply(&snapshot).await.unwrap();
+        assert!(p.cache.is_empty());
+        p.scan(Duration::ZERO).await;
+        p.handle_timeout(&snapshot).await.unwrap();
+        assert_eq!(p.received().await, (vec![Code::AccessAccept], vec![]));
+        assert_eq!(p.counters(), (1, 0, 0, 1));
+    }
+
+    // ---- Every pending request ends in an answer ----------------------------
+
+    #[tokio::test]
+    async fn the_default_timers_end_in_a_reject() {
+        let defaults = ProxyConfig::default();
+        let timeout = Duration::from_secs(defaults.attempt_timeout());
+        let mut p = Pending::new().await;
+        p.config = defaults.retry;
+        let state = p.time_out(p.nas.local_addr().unwrap(), 0).proxy_state;
+
+        for retry in 1..=3 {
+            p.age(&state, timeout + Duration::from_secs(1));
+            p.scan(timeout).await;
+            let entry = p.cache.get(&state).expect("still pending");
+            assert_eq!(entry.retry_count, retry);
+            // Not due again before the next timeout.
+            p.scan(timeout).await;
+            assert_eq!(p.cache.get(&state).unwrap().retry_count, retry);
+        }
+        p.age(&state, timeout + Duration::from_secs(1));
+        p.scan(timeout).await;
+        assert!(p.cache.is_empty());
+        assert_eq!(
+            p.received().await,
+            (vec![Code::AccessReject], vec![Code::AccessRequest; 3])
+        );
+        assert_eq!(p.counters(), (4, 0, 4, 0));
+    }
+
+    /// A scan so late that every timer has run out since the last send.
+    #[tokio::test]
+    async fn a_late_scan_resends_or_rejects() {
+        let defaults = ProxyConfig::default();
+        let timeout = Duration::from_secs(defaults.attempt_timeout());
+        let late = Duration::from_secs(
+            defaults.cache_ttl + defaults.proxy_timeout + defaults.retry.retry_interval + 1,
+        );
+        let mut p = Pending::new().await;
+        p.config.max_retries = 1;
+        let state = p.time_out(p.nas.local_addr().unwrap(), 0).proxy_state;
+
+        p.age(&state, late);
+        p.scan(timeout).await;
+        assert_eq!(p.received().await, (vec![], vec![Code::AccessRequest]));
+        p.age(&state, late);
+        p.scan(timeout).await;
+        assert_eq!(p.received().await, (vec![Code::AccessReject], vec![]));
+        assert!(p.cache.is_empty());
+        assert_eq!(p.counters(), (2, 0, 2, 0));
+    }
+
+    /// `tokio::time::interval` panics on 0.
+    #[tokio::test]
+    async fn the_task_survives_an_extreme_retry_interval() {
+        for retry_interval in [0, u64::MAX] {
+            let p = Pending::new().await;
+            let state = p.time_out(p.nas.local_addr().unwrap(), 0).proxy_state;
+            p.age(&state, Duration::from_secs(60));
+            let config = RetryConfig {
+                max_retries: 0,
+                retry_interval,
+                ..create_test_config()
+            };
+            let manager = RetryManager::new(
+                Arc::clone(&p.cache),
+                Arc::clone(&p.handler),
+                config,
+                Duration::from_secs(30),
+            );
+            let task = manager.start();
+            let mut buf = [0u8; 4096];
+            let (len, _) = tokio::time::timeout(Duration::from_secs(5), p.nas.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no reject with retry_interval {retry_interval}"))
+                .unwrap();
+            assert_eq!(
+                Packet::decode(&buf[..len]).unwrap().code,
+                Code::AccessReject
+            );
+            assert!(p.cache.is_empty());
+            assert!(!task.is_finished());
+            task.abort();
+        }
+    }
+
+    // ---- A panic does not end the task --------------------------------------
+
+    /// A pending request that is due at the next scan. Added without the
+    /// capacity check, beside the entry that injects the panic.
+    fn add_due(p: &Pending, proxy_state: ProxyStateKey) {
+        let mut entry = entry_for(p.nas.local_addr().unwrap(), Arc::clone(&p.home_server));
+        entry.proxy_state = proxy_state;
+        entry.sent_at -= Duration::from_secs(60);
+        p.home_server.stats().record_request();
+        p.cache.put_back(entry);
+    }
+
+    fn manager(p: &Pending) -> RetryManager {
+        let config = RetryConfig {
+            max_retries: 0,
+            ..create_test_config()
+        };
+        let timeout = Duration::from_secs(30);
+        RetryManager::new(p.cache.clone(), p.handler.clone(), config, timeout)
+    }
+
+    async fn gets_a_reject(p: &Pending) {
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(10), p.nas.recv_from(&mut buf))
+            .await
+            .expect("a reject within 10 s")
+            .unwrap();
+        let code = Packet::decode(&buf[..len]).unwrap().code;
+        assert_eq!(code, Code::AccessReject);
+    }
+
+    /// One request makes every scan panic. The others are answered in the same
+    /// scan and in later ones, and dropping the manager still ends the task.
+    #[tokio::test]
+    async fn a_request_that_panics_does_not_stop_the_others() {
+        let p = Pending::new().await;
+        add_due(&p, PANIC_IN_REQUEST);
+        for id in 1..=8 {
+            add_due(&p, [id; 16]);
+        }
+        let manager = manager(&p);
+        let task = manager.start();
+        for _ in 1..=8 {
+            gets_a_reject(&p).await;
+        }
+        add_due(&p, [9; 16]);
+        gets_a_reject(&p).await;
+        assert!(p.cache.get(&PANIC_IN_REQUEST).is_some(), "it did not panic");
+        assert_eq!(p.cache.len(), 1);
+
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("stopped")
+            .unwrap();
+    }
+
+    /// The scan itself panics: the next one runs, not before the next tick.
+    /// Aborting the task leaves nothing behind.
+    #[tokio::test]
+    async fn a_scan_that_panics_is_followed_by_the_next() {
+        let p = Pending::new().await;
+        add_due(&p, PANIC_IN_SCAN);
+        add_due(&p, [1; 16]);
+        let manager = manager(&p);
+        let holders = Arc::strong_count(&p.cache);
+        let started = Instant::now();
+        let task = manager.start();
+        gets_a_reject(&p).await;
+        assert!(started.elapsed() >= Duration::from_millis(900), "no pause");
+        assert!(p.cache.is_empty());
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(Arc::strong_count(&p.cache), holders);
     }
 }
