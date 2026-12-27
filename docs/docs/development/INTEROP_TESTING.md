@@ -173,11 +173,11 @@ image build (default 2).
 
 ## What is checked
 
-426 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–42
+427 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–42
 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
 scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
-scenario 39; 9 in scenario 40; 3 in scenario 41; 12 in scenario 42), plus 65
+scenario 39; 10 in scenario 40; 3 in scenario 41; 12 in scenario 42), plus 65
 host-side checks in `run.sh` (the proxy's probes to its five home servers,
 §14 and §40; the Identifiers FreeRADIUS saw from the proxy, §32–33; the number of requests it got, §42; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
@@ -194,7 +194,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 666 in all.
+startup of over-privileged roles and the not-stored metric: 667 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -216,6 +216,7 @@ with those: 630/0 on 2026-12-23. With scenario 39: 585/0 on 2026-12-23
 before the merge with scenarios 37 and 38, and
 637/0 the same day after it. With scenario 40: 647/0 on 2026-12-26.
 With scenario 41: 652/0 the same day. With scenario 42: 666/0 the same day.
+With the default timers in scenario 40: 667/0 the same day.
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -513,20 +514,26 @@ No scenario forges a reply; the unit tests in `proxy/handler.rs` do.
 The realm `silent.test` goes to usg-home's accounting port. That port answers
 the proxy's Status-Server probes, so the home server stays up, and discards an
 Access-Request without an answer. `eapol_test/proxy-tests.sh` sends an EAP and a
-PAP Access-Request at the same time; the proxy (`proxy_timeout` 5 s, one resend)
-gives up on both. Nine assertions:
+PAP Access-Request at the same time; the proxy gives up on both. `proxy.json`
+sets no `proxy_timeout` and no `retry` block, so the default timers apply: two
+resends, and the reject after 15 to 18 s. Ten assertions:
 
 - EAP: an Access-Reject whose two authenticators verify with `openssl`, with the
   EAP-Failure `04770004`. The Identifier `77` is only in the second EAP-Message
-  of the request. There is no Reply-Message, and no second answer.
+  of the request. There is no Reply-Message, and no second answer. The reject
+  comes at least 14 s and less than 20 s after the request (15.5 s in the run of
+  2026-12-26).
 - PAP: an Access-Reject whose two authenticators verify, without EAP-Message, and
   no second answer.
 
 `run.sh` checks from the proxy's log that this home server answered a probe. The
 scenario does not make a reply and the timeout coincide; the unit tests in
-`proxy/retry.rs` do. `proxy.json` sets `cache_ttl` to 5 s, equal to
-`proxy_timeout`, as both are equal in the defaults. A server that still drops a
-request silently after `cache_ttl` fails all nine assertions.
+`proxy/retry.rs` do. `proxy.json` sets `cache_ttl` to 5 s (default: 30), equal to
+the default `proxy_timeout`, so that a server that still drops a request silently
+after `cache_ttl` fails all ten assertions. This also caps `proxy_timeout`: the
+scenario does not notice a default above 5 s. The unit tests in `proxy/mod.rs`
+and `tests/config_schema.rs` do. RadSec with a silent home server is not tested
+here.
 
 ### 41 — A client that must send a Message-Authenticator (RFC 5080 §2.2.2, CVE-2024-3596)
 

@@ -1326,7 +1326,7 @@ server stops the server before it binds a socket.
       { "name": "home", "match": { "type": "suffix", "pattern": "home.example.com" }, "pool": "home" }
     ],
     "health_check": { "enabled": true, "interval": 20, "timeout": 5, "failures_before_down": 3, "successes_before_up": 2 },
-    "retry": { "max_retries": 3, "retry_interval": 5, "failover_on_timeout": true }
+    "retry": { "max_retries": 2, "retry_interval": 1, "failover_on_timeout": true }
   }
 }
 ```
@@ -1360,7 +1360,7 @@ server stops the server before it binds a socket.
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.
 - `proxy.default_realm` *(v0.14.0)*: `"local"`, or the exact name of a pool to proxy unmatched requests to. Any other value is refused, and so is a pool name that is also the `name` of a realm entry with a different pool; see [Default Realm](../proxy/README.md#default-realm).
 - `proxy.realms[]` *(v0.14.0)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. A `suffix` pattern needs at least two labels (`edu` is refused, RFC 7542 §3), and a `regex` pattern must not name a code point above U+007F through an escape; a regex not anchored with `^...$` loads with a warning. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
-- Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request a `retry.retry_interval` of latency.
+- Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request `proxy_timeout` plus up to one `retry.retry_interval` of latency (5 to 6 s by default).
 
 Typical errors:
 

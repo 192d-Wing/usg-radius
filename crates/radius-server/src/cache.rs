@@ -813,8 +813,8 @@ mod tests {
         matches!(admission, Admission::Replay(r) if r[..] == *reply)
     }
 
-    /// RFC 5080 §2.2.2 with the default timers: the proxy answers after about
-    /// 130 s, and the request is remembered until then and the TTL after it.
+    /// RFC 5080 §2.2.2 with long proxy timers: the proxy answers after 130 s,
+    /// and the request is remembered until then and the TTL after it.
     #[test]
     fn a_proxied_request_is_remembered_until_the_ttl_after_its_answer() {
         let t = Timeline::new();

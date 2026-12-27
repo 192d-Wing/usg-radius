@@ -132,8 +132,13 @@ fn default_max_outstanding() -> usize {
     1000
 }
 
+/// With the defaults of [`RetryConfig`] the NAS gets the proxy's own
+/// Access-Reject after 15 to 18 s: `max_retries` + 1 waits, each of them
+/// `proxy_timeout` and at most one `retry_interval`. RFC 5080 §2.2.1: a request
+/// SHOULD be given up after 5 to 30 s. §2.2.2: after about 30 s most clients
+/// have given up too.
 fn default_proxy_timeout() -> u64 {
-    30 // 30 seconds
+    5
 }
 
 impl Default for ProxyConfig {
@@ -172,6 +177,14 @@ impl ProxyConfig {
             0 => seconds,
             limit => seconds.min(limit),
         }
+    }
+
+    /// Upper limit in seconds for the time from the request to the proxy's own
+    /// Access-Reject, without the run time of the scans.
+    #[cfg(test)]
+    pub(crate) fn longest_wait_for_the_reject(&self) -> u64 {
+        let wait = self.attempt_timeout().saturating_add(self.scan_interval());
+        wait.saturating_mul(u64::from(self.retry.max_retries) + 1)
     }
 
     /// Validate proxy configuration
@@ -328,7 +341,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.cache_ttl, 30);
         assert_eq!(config.max_outstanding, 1000);
-        assert_eq!(config.proxy_timeout, 30);
+        assert_eq!(config.proxy_timeout, 5);
         assert_eq!(config.default_realm, Some("local".to_string()));
     }
 
@@ -357,7 +370,8 @@ mod tests {
         const DAY: u64 = 86_400;
         // cache_ttl, proxy_timeout, retry_interval => attempt_timeout, scan_interval
         for (cache_ttl, proxy_timeout, retry_interval, expected) in [
-            (30, 30, 5, (30, 5)), // the defaults
+            (30, 5, 1, (5, 1)), // the defaults
+            (30, 30, 5, (30, 5)),
             (30, 0, 0, (0, 1)),
             (30, 1, 1, (1, 1)),
             (30, 30, 30, (30, 30)),
@@ -397,6 +411,68 @@ mod tests {
             (defaults.proxy_timeout, defaults.retry.retry_interval),
             "the defaults are not capped"
         );
+    }
+
+    /// RFC 5080 §2.2.1: at most 30 s. `RetryManager`'s tests show that the
+    /// limit computed here holds for the real scan.
+    #[test]
+    fn the_default_timers_reject_in_less_than_30_seconds() {
+        let config = ProxyConfig::default();
+        let longest = config.longest_wait_for_the_reject();
+        assert!(
+            longest < 30,
+            "the reject can take {longest} s: proxy_timeout {}, max_retries {}, \
+             retry_interval {}, cache_ttl {}",
+            config.proxy_timeout,
+            config.retry.max_retries,
+            config.retry.retry_interval,
+            config.cache_ttl
+        );
+    }
+
+    /// Each missing key gets its own default, whatever the other keys are, so
+    /// a file with only some of them can take 30 s and more.
+    #[test]
+    fn a_file_with_some_of_the_timers_gets_the_defaults_for_the_others() {
+        // The file => attempt_timeout, max_retries, scan_interval, longest wait
+        for (file, expected) in [
+            (r#"{}"#, (5, 2, 1, 18)),
+            (r#"{"cache_ttl": 5}"#, (5, 2, 1, 18)),
+            (r#"{"proxy_timeout": 10}"#, (10, 2, 1, 33)),
+            (r#"{"proxy_timeout": 30}"#, (30, 2, 1, 93)),
+            // The default of cache_ttl is the limit.
+            (r#"{"proxy_timeout": 60}"#, (30, 2, 1, 93)),
+            (r#"{"retry": {}}"#, (5, 2, 1, 18)),
+            (r#"{"retry": {"max_retries": 0}}"#, (5, 0, 1, 6)),
+            (r#"{"retry": {"max_retries": 3}}"#, (5, 3, 1, 24)),
+            (r#"{"retry": {"max_retries": 5}}"#, (5, 5, 1, 36)),
+            (r#"{"retry": {"retry_interval": 5}}"#, (5, 2, 5, 30)),
+            (
+                r#"{"retry": {"max_retries": 3, "retry_interval": 5}}"#,
+                (5, 3, 5, 40),
+            ),
+            (
+                r#"{"proxy_timeout": 30, "retry": {"retry_interval": 5}}"#,
+                (30, 2, 5, 105),
+            ),
+            // All three: no default applies.
+            (
+                r#"{"proxy_timeout": 30, "retry": {"max_retries": 3, "retry_interval": 5}}"#,
+                (30, 3, 5, 140),
+            ),
+        ] {
+            let config: ProxyConfig = serde_json::from_str(file).unwrap();
+            assert_eq!(
+                (
+                    config.attempt_timeout(),
+                    config.retry.max_retries,
+                    config.scan_interval(),
+                    config.longest_wait_for_the_reject()
+                ),
+                expected,
+                "{file}"
+            );
+        }
     }
 
     /// A pool with one RadSec home server and one UDP home server.

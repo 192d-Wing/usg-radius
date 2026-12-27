@@ -40,9 +40,9 @@ The proxy components run under the `udp-insecure` NAS listener only; under an in
 {
   "proxy": {
     "enabled": true,
-    "cache_ttl": 300,
+    "cache_ttl": 30,
     "max_outstanding": 1000,
-    "proxy_timeout": 30,
+    "proxy_timeout": 5,
     "default_realm": "local",
 
     "pools": [
@@ -103,8 +103,8 @@ The proxy components run under the `udp-insecure` NAS listener only; under an in
     ],
 
     "retry": {
-      "max_retries": 3,
-      "retry_interval": 5,
+      "max_retries": 2,
+      "retry_interval": 1,
       "failover_on_timeout": true
     }
   }
@@ -190,7 +190,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - **Framing**: the RADIUS packets are written as-is and delimited by their `Length` field (RFC 6614 §3.4). The connection is closed, and reopened with backoff, when the home server breaks the protocol (RFC 6613 §2.6.4): a `Length` outside 20..=4096, a packet that does not decode, a response whose Response Authenticator or Message-Authenticator fails or that has EAP-Message without Message-Authenticator, or a probe reply whose Response Authenticator or Message-Authenticator fails. A response that matches no outstanding request is discarded and the connection kept.
 - **Correlation**: responses are matched by Proxy-State exactly as over UDP; the home server is identified by the connection the response arrived on, not by source address, so a UDP datagram can never answer a request sent over RadSec.
 - **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up the retry manager waits for the deadline; if the link is down or has reconnected the request is resent on the new connection. After `retry.max_retries` the NAS receives the signed Access-Reject as today.
-- **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent by the retry manager on its next tick; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down.
+- **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent by the retry manager at the first scan after `proxy_timeout`; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down. See [Dead Home Servers and Lost Connections](#dead-home-servers-and-lost-connections).
 - **Watchdog**: Status-Server probes travel over the same connection (see [Health Checks](#health-checks)); after two consecutive unanswered probes the link closes the connection and reconnects (RFC 3539 §3.4). There is no TCP keepalive, so this is also how a half-dead peer is detected (`2 × health_check.interval + health_check.timeout`).
 - **Identifiers**: forwarded requests use Identifiers 1 to 255 of the connection and the probe always uses 0 (RFC 6613 §2.6.5); see [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 - **CoA / Disconnect from the home server** down the connection is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (RFC 6614 §2.5); the proxy does not relay dynamic authorization to the NAS.
@@ -262,7 +262,7 @@ changed.
   is warned about at startup. List the home server under a second address or
   use more servers if 256 requests in flight are not enough.
 
-Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s in its template): the probe is what keeps the connection warm, and an idle close costs the next request a `retry_interval` of latency.
+Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s in its template): the probe is what keeps the connection warm, and an idle close costs the next request `proxy_timeout` plus up to one `retry_interval` of latency (5 to 6 s by default).
 
 Interop: `tests/interop/run.sh` scenario 17 drives EAP-TLS and PAP through the proxy to FreeRADIUS 3.2.7 over RadSec (TLS 1.3, ML-KEM-1024, mutual certificates) and checks FreeRADIUS's own log for the connection, the negotiated parameters, the client certificate and the port the requests arrived on; see [INTEROP_TESTING.md](../development/INTEROP_TESTING.md).
 
@@ -484,8 +484,8 @@ The proxy includes automatic retry logic:
 ```json
 {
   "retry": {
-    "max_retries": 3,
-    "retry_interval": 5,
+    "max_retries": 2,
+    "retry_interval": 1,
     "failover_on_timeout": true
   }
 }
@@ -493,8 +493,9 @@ The proxy includes automatic retry logic:
 
 **Parameters**:
 
-- `max_retries`: Maximum number of retry attempts (default: 3). With 0 the first timeout ends in the Access-Reject
-- `retry_interval`: Seconds between retry checks (default: 5). Used as 1 to 86400
+- `proxy_timeout`: Seconds without a reply until an attempt has timed out (default: 5 *(unreleased; v0.14.0: 30)*). A key of the `proxy` block
+- `max_retries`: Maximum number of retry attempts (default: 2 *(unreleased; v0.14.0: 3)*). With 0 the first timeout ends in the Access-Reject
+- `retry_interval`: Seconds between retry checks (default: 1 *(unreleased; v0.14.0: 5)*). Used as 1 to 86400
 - `failover_on_timeout`: Accepted, but has no effect yet: a retry goes to the same server (default: true)
 
 **Behavior**:
@@ -524,27 +525,115 @@ longer needed.
 These values load, and the server logs a warning at startup when a timer is 0
 or is shortened.
 
-**Time to the reject**: about (`max_retries` + 1) × `proxy_timeout`, plus up to
-`retry_interval` for each of these waits. With the defaults this is 120 to 140
-seconds. Most NASes have given up by then (RFC 5080 §2.2.2 says about 30
-seconds), so set shorter timers if your home servers answer quickly.
-
-**Places in use**: a request without a reply holds its place in
-`max_outstanding`, of the home server and of the `proxy` block, and its
-Identifier until the reject. This includes requests that a working home server
-silently discards. With the defaults, 100 places per home server and about 130
-seconds each, about 0.8 such requests per second keep all places in use
-(calculated, not measured). The home server still passes its health check, but
-the proxy forwards nothing more to it, and without another server in the pool
-new logins get no answer. Shorter timers free the places sooner; a higher
-`max_outstanding` allows more of them, up to the 256 (UDP) or 255 (RadSec)
-Identifiers.
-
 **No answer at all**: a request that the proxy refuses to forward (five or more
 Proxy-States, a User-Password of invalid length, or a packet that gets larger
 than 4096 octets) is dropped, and so are its retransmissions until
 `request_cache_ttl` has passed. For a full proxy see
 [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
+
+#### Time to the Access-Reject
+
+A home server that never answers costs between (`max_retries` + 1) ×
+`proxy_timeout` and (`max_retries` + 1) × (`proxy_timeout` + `retry_interval`)
+seconds. With the defaults this is 15 to 18 s *(unreleased)*, within the 5 to
+30 s that RFC 5080 §2.2.1 recommends. These times and those below are
+calculated; one interop run over UDP measured 15.5 s. If the reject cannot be
+sent at once, it can take up to about 22 s.
+
+A reply is relayed until the reject, whichever copy of the request it answers.
+After the reject it is dropped.
+
+**Places in use**: a request without a reply holds its place in
+`max_outstanding`, of the home server and of the `proxy` block, and its
+Identifier until the reject. This includes requests that a working home server
+silently discards. With the defaults, a steady rate of such requests uses up a
+home server:
+
+| Home server | What runs out | Requests per second |
+|-------------|---------------|---------------------|
+| UDP | the 100 places of `max_outstanding` | about 6 |
+| RadSec | the 255 Identifiers, which stay out of use for 60 s after the reject | about 3.3 |
+
+The home server still passes its health check, but the proxy forwards nothing
+more to it, and without another server in the pool new logins get no answer.
+Limit the requests of each client with the
+[rate limits](../configuration/server.md#rate_limit_per_client_rps). On UDP a
+higher `max_outstanding` allows more places, up to 256.
+
+**Files that set only some of the timers** *(unreleased)*: the other timers get
+the new defaults, so the time to the reject changes.
+
+| File sets | With the old defaults (30, 3, 5) | With the new defaults (5, 2, 1) |
+|-----------|----------------------------------|---------------------------------|
+| no timer | 120 to 140 s | 15 to 18 s |
+| `proxy_timeout` 10 | 40 to 60 s | 30 to 33 s |
+| `proxy_timeout` 30 | 120 to 140 s | 90 to 93 s |
+| `max_retries` 0 | 30 to 35 s | 5 to 6 s |
+| `max_retries` 3 | 120 to 140 s | 20 to 24 s |
+| `max_retries` 5 | 180 to 210 s | 30 to 36 s |
+| `retry_interval` 5 | 120 to 140 s | 15 to 30 s |
+| `max_retries` 3, `retry_interval` 5 | 120 to 140 s | 20 to 40 s |
+| `proxy_timeout` 30, `retry_interval` 5 | 120 to 140 s | 90 to 105 s |
+| all three | no change | no change |
+
+Remove the old keys to get the defaults, or set all three. The old values are
+`proxy_timeout` 30, `max_retries` 3 and `retry_interval` 5.
+
+#### Slow Home Servers
+
+A home server that needs more than 15 s, for example for an MFA push or a slow
+directory, can lose the login with the default timers. Over UDP it also gets the
+same request again after 5 to 6 s and after 10 to 12 s. If it does not detect
+duplicates, one login can cause three MFA prompts, or one wrong password can
+count three times towards a lockout. More retries make this worse. Use a longer
+`proxy_timeout` and no retries:
+
+```json
+{
+  "cache_ttl": 60,
+  "proxy_timeout": 60,
+  "retry": {
+    "max_retries": 0,
+    "retry_interval": 1
+  }
+}
+```
+
+The reject then comes after 60 to 61 s.
+
+- `cache_ttl` must be at least `proxy_timeout`. Its default would shorten the 60 s
+  to 30 s.
+- Nothing is sent again, so one lost UDP datagram costs the login.
+- This is above the 5 to 30 s of RFC 5080 §2.2.1, because a person needs time to
+  answer the prompt. It helps only if the NAS waits that long too; many give up
+  after about 30 s (RFC 5080 §2.2.2).
+- The timers apply to all home servers of the proxy.
+- For a RadSec home server raise `max_retries` instead: 11 gives 60 to 72 s. The
+  request is sent again only on a new connection, and with 0 retries a lost
+  connection costs the login.
+
+#### Dead Home Servers and Lost Connections
+
+A timeout does not mark a home server as down; only failed health checks do. The
+Access-Reject comes first *(unreleased)*:
+
+| Failure | Noticed after | Until then |
+|---------|---------------|------------|
+| Home server dead | about 70 to 100 s (three failed probes) | the pool still selects it, also with a healthy backup, and these logins are rejected |
+| RadSec connection dead, but not closed (for example, a firewall lost its state) | about 40 to 70 s (two unanswered probes) | requests on it are not sent again (RFC 6613 §2.6.1), and most are rejected |
+| RadSec link lost | at once | a waiting login is rejected if the link is not back within about 8 s |
+
+The times are for the default health check. A lower `health_check.interval`
+shortens the first two, and a lower `failures_before_down` the first.
+
+**The reject is final for the NAS** (RFC 5080 §2.6.1): it does not ask its second
+RADIUS server for this login. With longer timers, a NAS that gives up before the
+reject sees no answer and can change to the second server.
+
+**Revocation checks on a RadSec link** (`crl.fetch` or OCSP) run in every
+reconnect and can take longer than those 8 s. Use static CRLs or raise
+`max_retries`. Do not set `on_error: fail_open` for this: it weakens the check of
+the home server's certificate.
 
 ### Proxy Loop Detection
 
@@ -633,13 +722,19 @@ The proxy respects the main server's client authorization:
 4. Check default_realm setting
 5. A realm with non-ASCII characters (a U-label), a control character or a space matches no rule; the debug log records only its length. Configure and send IDN realms as A-labels (`xn--...`)
 
+### Login Accepted by the Home Server, Rejected at the NAS
+
+**Symptoms**: The home server logs an accepted login; the proxy logs `Max retries exceeded, sending Access-Reject`
+
+**Solution**: The reply came after the reject and was dropped, which the proxy logs only at `debug`. Set longer timers, see [Slow Home Servers](#slow-home-servers)
+
 ### High Latency
 
 **Symptoms**: Slow authentication responses
 
 **Solutions**:
 
-1. Reduce `proxy_timeout` if home servers respond quickly
+1. Check `proxy_timeout` (default: 5): a lost datagram is sent again only after it
 2. Use `least_outstanding` strategy for better load distribution
 3. Add more home servers to pool
 4. Check network latency to home servers
@@ -651,7 +746,7 @@ The proxy respects the main server's client authorization:
 **Solutions**:
 
 1. Increase `max_outstanding` setting
-2. Reduce `proxy_timeout` or `max_retries` (requests without a reply clear faster)
+2. Reduce `proxy_timeout` or `max_retries` if they are above the defaults of 5 and 2 (requests without a reply clear faster)
 3. Check for slow home servers causing backlog
 
 ## Monitoring
@@ -844,32 +939,17 @@ Results:
 
 ### Tuning Recommendations
 
-**High Throughput**:
+**High Throughput**: raise the limit of the `proxy` block, and
+`max_outstanding` of each home server with it. The default timers are short
+enough.
 
 ```json
 {
-  "cache_ttl": 300,
-  "max_outstanding": 10000,
-  "proxy_timeout": 5,
-  "retry": {
-    "max_retries": 2,
-    "retry_interval": 2
-  }
+  "max_outstanding": 10000
 }
 ```
 
-**High Availability**:
-
-```json
-{
-  "proxy_timeout": 10,
-  "retry": {
-    "max_retries": 5,
-    "retry_interval": 3,
-    "failover_on_timeout": true
-  }
-}
-```
+**MFA or slow directories**: see [Slow Home Servers](#slow-home-servers).
 
 ## RFC Compliance
 

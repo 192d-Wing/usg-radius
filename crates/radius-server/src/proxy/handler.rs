@@ -83,9 +83,9 @@ impl ProxyHandler {
     ///
     /// A send failure (a RadSec link that is down, a socket error) is returned
     /// to the caller **with the cache entry left in place and counted as
-    /// outstanding**: the retry manager resends it on its next tick and, after
-    /// `max_retries`, answers the NAS with a signed Access-Reject. There is no
-    /// second queue.
+    /// outstanding**: the retry manager resends it at the first scan after
+    /// `proxy_timeout` and, after `max_retries`, answers the NAS with a signed
+    /// Access-Reject. There is no second queue.
     ///
     /// The answer, whoever gives it, is also stored in `reply_slot`, so that a
     /// retransmission from the NAS gets it again (RFC 5080 §2.2.2).

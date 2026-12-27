@@ -56,7 +56,8 @@ pub struct HealthCheckConfig {
     /// Health check interval in seconds. For a RadSec home server keep it
     /// below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`,
     /// 30 s in its template): the probe is what keeps the connection warm, and
-    /// an idle close costs the next request a `retry_interval` of latency.
+    /// an idle close costs the next request `proxy_timeout` and up to one
+    /// `retry_interval` of latency.
     #[serde(default = "default_interval")]
     pub interval: u64,
     /// Health check timeout in seconds
