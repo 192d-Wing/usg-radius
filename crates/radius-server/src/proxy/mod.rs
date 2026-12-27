@@ -180,6 +180,15 @@ impl ProxyConfig {
             return Ok(());
         }
 
+        // The period of the health check task, which would panic on zero and
+        // leave the proxy running without it. The other timers are corrected
+        // where they are used.
+        if self.health_check.enabled && self.health_check.interval == 0 {
+            return Err(ProxyError::Configuration(
+                "health_check.interval must be at least 1".to_string(),
+            ));
+        }
+
         // Validate pools
         if self.pools.is_empty() {
             return Err(ProxyError::Configuration(
@@ -455,6 +464,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.validate().is_ok(), cfg!(feature = "tls"));
+    }
+
+    #[test]
+    fn zero_health_check_interval_is_refused() {
+        let mut config = with_realms(Vec::new());
+        assert!(config.validate().is_ok());
+        config.health_check.interval = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("health_check.interval must be"), "{error}");
+
+        // The interval of a health checker that never runs does not matter.
+        config.health_check.enabled = false;
+        assert!(config.validate().is_ok());
     }
 
     fn realm(name: &str, match_type: &str, pattern: &str) -> RealmConfig {

@@ -653,11 +653,12 @@ The `nas` container sees only the UDP side, so `run.sh` proves the hop from
 the FreeRADIUS and proxy logs (nine host-side checks, after the three probe
 checks above):
 
-- FreeRADIUS logged `RADIUS/TLS - Connection Established`,
-  `TLS-Session-Version = "TLS 1.3"`,
-  `TLS-Session-Cipher-Suite = "TLS_AES_256_GCM_SHA384"` (the only suite the
-  proxy offers) and `TLS-Client-Cert-Subject … CN=usg-proxy` (the proxy's
-  client certificate verified against `ca.crt`).
+- FreeRADIUS logged `RADIUS/TLS - Handshake state - SSL negotiation finished
+  successfully`, `RADIUS/TLS - send TLS 1.3 Handshake, ServerHello` and
+  `TLS-Client-Cert-Subject … CN=usg-proxy` (the proxy's client certificate
+  verified against `ca.crt`). Its closing summary (`Connection Established`,
+  `TLS-Session-*`) is not checked: FreeRADIUS leaves it out when the proxy's
+  first Status-Server arrives together with the end of the handshake.
 - `papuser@radsec.test` was received on port 2083 and never on UDP 1812 (no
   UDP fallback); control: `papuser@freeradius.test` still arrives on UDP 1812.
   FreeRADIUS's `-fxx` output prints `(N) Received Access-Request Id I from
@@ -665,7 +666,8 @@ checks above):
   value` lines; `run.sh` maps request counters to ports and User-Names (the
   TLS listener is bound to `*`, so its address prints as `0.0.0.0:2083`).
 - usg-proxy logged `RadSec link established` for `server=freeradius-radsec`
-  with `group=Some(MLKEM1024)` — rustls's own record of the negotiated
+  with `suite=Some(TLS13_AES_256_GCM_SHA384)` (the only suite the proxy offers)
+  and `group=Some(MLKEM1024)` — rustls's own record of the negotiated
   key-exchange group, so the ML-KEM-1024 claim is interop evidence rather than
   an inference from "nothing else is offered".
 

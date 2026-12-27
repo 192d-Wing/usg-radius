@@ -1386,6 +1386,13 @@ impl Config {
             _ => {}
         }
 
+        // A zero period would panic the task that sweeps the cache.
+        if self.request_cache_ttl == Some(0) {
+            return Err(ConfigError::Invalid(
+                "request_cache_ttl must be at least 1".to_string(),
+            ));
+        }
+
         // Validate secret is not empty
         if self.secret.is_empty() {
             return Err(ConfigError::Invalid("Secret cannot be empty".to_string()));
@@ -2486,6 +2493,22 @@ mod tests {
                 .accepts_accounting_on_auth_socket()
         );
         assert!(!AccountingPort::Dedicated(1813).accepts_accounting_on_auth_socket());
+    }
+
+    #[test]
+    fn zero_request_cache_ttl_is_rejected() {
+        let with = |request_cache_ttl| Config {
+            request_cache_ttl,
+            ..Config::default()
+        };
+        let accepted = with(None).validate().is_ok();
+        assert_eq!(with(Some(1)).validate().is_ok(), accepted);
+        match with(Some(0)).validate() {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(msg.contains("request_cache_ttl must be"), "{msg}")
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 
     #[test]

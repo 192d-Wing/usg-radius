@@ -8,7 +8,7 @@ use crate::radsec_frame::RADSEC_SECRET;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -317,7 +317,10 @@ impl HomeServerStats {
     pub fn record_response(&self) {
         self.responses_received.fetch_add(1, Ordering::Relaxed);
         self.release_outstanding();
-        *self.last_response.write().unwrap() = Some(Instant::now());
+        *self
+            .last_response
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Record a timeout
@@ -369,7 +372,10 @@ impl HomeServerStats {
 
     /// Get time since last response
     pub fn time_since_last_response(&self) -> Option<Duration> {
-        self.last_response.read().unwrap().map(|t| t.elapsed())
+        self.last_response
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|t| t.elapsed())
     }
 }
 
@@ -442,12 +448,12 @@ impl HomeServer {
 
     /// Get current state
     pub fn state(&self) -> HomeServerState {
-        *self.state.read().unwrap()
+        *self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Set server state
     pub fn set_state(&self, new_state: HomeServerState) {
-        *self.state.write().unwrap() = new_state;
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = new_state;
     }
 
     /// Check if server is available for requests
@@ -553,17 +559,17 @@ impl HomeServer {
 
     /// Mark server as down
     pub fn mark_down(&self) {
-        *self.state.write().unwrap() = HomeServerState::Down;
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = HomeServerState::Down;
     }
 
     /// Mark server as up
     pub fn mark_up(&self) {
-        *self.state.write().unwrap() = HomeServerState::Up;
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = HomeServerState::Up;
     }
 
     /// Mark server as dead (requires manual intervention)
     pub fn mark_dead(&self) {
-        *self.state.write().unwrap() = HomeServerState::Dead;
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = HomeServerState::Dead;
     }
 }
 

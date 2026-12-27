@@ -18,6 +18,8 @@ use crate::access_rules::{ContextSources, ROUTES, SOURCE_IP};
 use crate::accounting::AccountingHandler;
 #[cfg(feature = "observability")]
 use crate::audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};
+#[cfg(all(feature = "observability", feature = "tls"))]
+use crate::audit::{EventSampler, Sample};
 #[cfg(feature = "observability")]
 use crate::config::Config;
 #[cfg(feature = "observability")]
@@ -46,9 +48,13 @@ use std::collections::HashMap;
 #[cfg(feature = "observability")]
 use std::net::{IpAddr, SocketAddr};
 #[cfg(feature = "observability")]
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
+#[cfg(all(feature = "observability", feature = "tls"))]
+use std::time::Duration;
 #[cfg(feature = "observability")]
 use std::time::Instant;
+#[cfg(all(feature = "observability", feature = "tls"))]
+use tokio::sync::Semaphore;
 #[cfg(feature = "observability")]
 use tower_http::trace::TraceLayer;
 
@@ -92,9 +98,7 @@ pub fn reload_access_policy(
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let parsed =
         AccessPolicy::from_json(&raw, sources).map_err(|e| format!("refused {path}: {e}"))?;
-    *cell
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(parsed);
+    *cell.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(parsed);
     Ok(())
 }
 
@@ -310,7 +314,11 @@ async fn sessions(State(st): State<MgmtState>) -> Json<Vec<SessionDto>> {
 /// The currently loaded authorization policy.
 #[cfg(feature = "observability")]
 async fn policy(State(st): State<MgmtState>) -> Json<PolicyConfig> {
-    let p = st.policy.read().expect("policy lock poisoned").clone();
+    let p = st
+        .policy
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     Json(p)
 }
 
@@ -344,7 +352,7 @@ async fn policy_put(
         })?;
     }
 
-    *st.policy.write().expect("policy lock poisoned") = new_policy.clone();
+    *st.policy.write().unwrap_or_else(PoisonError::into_inner) = new_policy.clone();
     tracing::info!("authorization policy updated");
     if let Some(warning) = new_policy.warning() {
         tracing::warn!("{warning}");
@@ -592,11 +600,7 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     // Clone the current policy Arc out of the swappable cell, then drop the lock —
     // so a concurrent SIGHUP reload never blocks (or is blocked by) evaluation.
     let policy = match &st.security.access_policy {
-        Some(cell) => Arc::clone(
-            &cell
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ),
+        Some(cell) => Arc::clone(&cell.read().unwrap_or_else(PoisonError::into_inner)),
         // Defensive: middleware shouldn't be mounted without a policy.
         None => return next.run(req).await,
     };
@@ -838,7 +842,7 @@ fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'s
     }
     policy
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .uses_forwarded_identity()
         .then_some(
             "the management access policy has identity:* conditions, but the X-Auth-Request-* \
@@ -895,7 +899,7 @@ pub async fn start_mgmt_server(
         };
         policy
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .validate(sources)
             .map_err(|e| {
                 let e = crate::strict_json::policy_message(&e);
@@ -941,7 +945,7 @@ pub async fn start_mgmt_server(
             );
             let server_config = build_mgmt_server_config(&tls)?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            serve_mtls(listener, app, server_config).await
+            serve_mtls(listener, app, server_config, MgmtLimits::default()).await
         }
         _ => {
             tracing::info!("Starting management API on http://{}", addr);
@@ -971,6 +975,41 @@ async fn serve_plain(listener: tokio::net::TcpListener, app: Router) -> std::io:
     .await
 }
 
+/// Bounds of the TLS management listener, which shares the process and its file
+/// descriptors with RADIUS: callers must not be able to use those up.
+#[cfg(all(feature = "observability", feature = "tls"))]
+#[derive(Debug, Clone, Copy)]
+struct MgmtLimits {
+    /// TCP accept to completed TLS handshake.
+    handshake_timeout: Duration,
+    /// Longest wait for the complete head of a request, from the handshake or
+    /// from the previous response, so it is also the idle timeout.
+    header_timeout: Duration,
+    /// Concurrent connections across all callers, handshakes included.
+    max_connections: usize,
+}
+
+#[cfg(all(feature = "observability", feature = "tls"))]
+impl Default for MgmtLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(10),
+            header_timeout: Duration::from_secs(30),
+            max_connections: 128,
+        }
+    }
+}
+
+/// Back-off after a failed `accept()` (for example `EMFILE`).
+#[cfg(all(feature = "observability", feature = "tls"))]
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Callers and the OS decide how often these happen, so the lines are sampled.
+#[cfg(all(feature = "observability", feature = "tls"))]
+static ACCEPT_ERROR_LOG: EventSampler = EventSampler::new();
+#[cfg(all(feature = "observability", feature = "tls"))]
+static CONNECTION_LIMIT_LOG: EventSampler = EventSampler::new();
+
 /// Serve the router over TLS, accepting connections in a loop and exposing each
 /// verified client certificate to the request via a [`ConnContext`] extension.
 /// Uses a manual `tokio-rustls` + `hyper-util` accept loop because `axum::serve`
@@ -980,30 +1019,58 @@ async fn serve_mtls(
     listener: tokio::net::TcpListener,
     app: Router,
     server_config: rustls::ServerConfig,
+    limits: MgmtLimits,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
     use tokio_rustls::TlsAcceptor;
     use tower::Service;
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let connections = Arc::new(Semaphore::new(limits.max_connections));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("mgmt accept error: {}", LogEscaped(&e.to_string()));
+                // Back off so that a persistent error (EMFILE) cannot spin.
+                if let Sample::Emit { suppressed } = ACCEPT_ERROR_LOG.sample() {
+                    tracing::warn!(
+                        suppressed,
+                        "mgmt accept error: {}",
+                        LogEscaped(&e.to_string())
+                    );
+                }
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
+        };
+        let Ok(slot) = Arc::clone(&connections).try_acquire_owned() else {
+            if let Sample::Emit { suppressed } = CONNECTION_LIMIT_LOG.sample() {
+                tracing::warn!(
+                    suppressed,
+                    %peer,
+                    limit = limits.max_connections,
+                    "mgmt connection limit reached; connection closed"
+                );
+            }
+            continue;
         };
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(s) => s,
-                Err(e) => {
+            // Held for the handshake and the whole connection.
+            let _slot = slot;
+            let handshake = acceptor.accept(stream);
+            let tls_stream = match tokio::time::timeout(limits.handshake_timeout, handshake).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     log_handshake_failure(peer, &e);
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "mgmt TLS handshake timed out");
                     return;
                 }
             };
@@ -1025,10 +1092,14 @@ async fn serve_mtls(
                     app.call(req).await
                 }
             });
-            if let Err(e) = Builder::new(TokioExecutor::new())
-                .serve_connection(io, hyper_service)
-                .await
-            {
+            // No ALPN is offered, so no client negotiates HTTP/2. Detecting
+            // the version instead would wait for the first octets for ever.
+            let mut builder = Builder::new(TokioExecutor::new()).http1_only();
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.header_timeout);
+            if let Err(e) = builder.serve_connection(io, hyper_service).await {
                 log_connection_end(peer, &e);
             }
         });
@@ -3008,7 +3079,7 @@ mod tests {
 
     async fn listen(
         bind: &str,
-        #[cfg(feature = "tls")] tls: Option<rustls::ServerConfig>,
+        #[cfg(feature = "tls")] tls: Option<(rustls::ServerConfig, MgmtLimits)>,
     ) -> Listening {
         let audit = tempfile::NamedTempFile::new().unwrap();
         let audit_path = audit.path().to_str().unwrap().to_string();
@@ -3031,8 +3102,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             #[cfg(feature = "tls")]
-            if let Some(config) = tls {
-                let _ = serve_mtls(listener, app, config).await;
+            if let Some((config, limits)) = tls {
+                let _ = serve_mtls(listener, app, config, limits).await;
                 return;
             }
             let _ = serve_plain(listener, app).await;
@@ -3216,10 +3287,111 @@ mod tests {
                 .unwrap();
             let via = Transport::Tls(Arc::new(client).into());
             for caller in ["127.0.0.1", "::1"] {
-                let server = listen("[::]:0", Some(config.clone())).await;
+                let server = listen("[::]:0", Some((config.clone(), MgmtLimits::default()))).await;
                 assert_ip_rules(&server, caller, &via).await;
             }
         }
+    }
+
+    /// A TLS listener with `limits` and a client that trusts it.
+    #[cfg(feature = "tls")]
+    async fn listen_limited(limits: MgmtLimits) -> (Listening, tokio_rustls::TlsConnector) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let chain = crate::test_pki::gen_chain_with(&["localhost"], false);
+        let paths = chain.write_to_tempdir();
+        let config = build_mgmt_server_config(&crate::config::MgmtTlsConfig {
+            cert_path: paths.server_cert.clone(),
+            key_path: paths.server_key.clone(),
+            client_ca_path: None,
+        })
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(chain.ca_der.clone()).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = listen("127.0.0.1:0", Some((config, limits))).await;
+        (server, Arc::new(client).into())
+    }
+
+    /// Whether the server closes `stream` well within the test's patience.
+    #[cfg(feature = "tls")]
+    async fn is_closed(mut stream: impl tokio::io::AsyncRead + Unpin) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+            .await
+            .is_ok()
+    }
+
+    #[cfg(feature = "tls")]
+    const SHORT: Duration = Duration::from_millis(200);
+    #[cfg(feature = "tls")]
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_listener_closes_a_stalled_handshake() {
+        let (server, _) = listen_limited(MgmtLimits {
+            handshake_timeout: SHORT,
+            header_timeout: LONG,
+            max_connections: 8,
+        })
+        .await;
+        let silent = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        assert!(is_closed(silent).await);
+    }
+
+    /// Nothing, part of the HTTP/2 preface, and part of a request.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_listener_closes_a_connection_without_a_whole_request() {
+        use tokio::io::AsyncWriteExt;
+        let (server, connector) = listen_limited(MgmtLimits {
+            handshake_timeout: LONG,
+            header_timeout: SHORT,
+            max_connections: 8,
+        })
+        .await;
+        for sent in ["", "PRI * HT", "GET /api/v1/status HTTP/1.1\r\nHost: x\r\n"] {
+            let stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut stream = connector.connect(name, stream).await.unwrap();
+            stream.write_all(sent.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            assert!(is_closed(stream).await, "{sent:?}");
+        }
+    }
+
+    /// A connection over the limit is closed at once, and the slot of one that
+    /// ends is free again.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_listener_bounds_its_connections() {
+        let (server, connector) = listen_limited(MgmtLimits {
+            handshake_timeout: LONG,
+            header_timeout: LONG,
+            max_connections: 1,
+        })
+        .await;
+        let held = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let refused = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        assert!(is_closed(refused).await);
+
+        drop(held);
+        let served = async {
+            loop {
+                let stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+                let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                if connector.connect(name, stream).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the slot is given back");
     }
 
     /// A router served without a peer address: every IP rule counts against the

@@ -49,6 +49,10 @@ Add an `mgmt` block to `config.json`:
 * `tls` needs a binary with the `tls` feature (the default). A binary built with
   `observability` but without `tls` **refuses to start** when `mgmt.tls` is set
   *(v0.14.0)*; it used to serve plain HTTP.
+* With `tls`, the listener keeps at most 128 connections open and closes one that
+  does not finish the TLS handshake in 10 seconds or does not send the head of a
+  request in 30 seconds *(unreleased)*. It speaks HTTP/1.1 only. Without `tls`
+  there are no such limits.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
 * `trust_forwarded_identity` (default `false` *(v0.14.0; `true` in 0.13.0 and
   earlier)*): also honor the forwarded OIDC headers **when no client certificate

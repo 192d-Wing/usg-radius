@@ -266,15 +266,23 @@ link_negotiated_mlkem1024() { # <proxy log>
     grep "RadSec link established" <<<"$1" | grep "server=freeradius-radsec" \
         | grep -q 'group=Some(MLKEM1024)'
 }
-# FreeRADIUS (-fxx) logs one block per accepted TLS connection: the handshake
-# summary, the TLS-Session-* and TLS-Client-Cert-* attributes it derived, then
-# "(TLS) RADIUS/TLS - Connection Established".
+link_negotiated_aes256gcm() { # <proxy log>
+    local log=$1
+    grep "RadSec link established" <<<"$log" | grep "server=freeradius-radsec" \
+        | grep -q 'suite=Some(TLS13_AES_256_GCM_SHA384)'
+}
+# FreeRADIUS (-fxx) logs each handshake step of a RADIUS/TLS connection as
+# "(TLS) RADIUS/TLS - ...". Its closing summary ("Connection Established" and
+# the TLS-Session-* attributes) is not used: FreeRADIUS leaves it out when the
+# proxy's first Status-Server arrives together with the client's Finished. The
+# cipher suite is only in that summary, so it is read from the proxy's log.
+# "RADIUS/TLS" keeps the lines of the EAP-TLS logins ("eap_tls: ...") out.
 host_check "FreeRADIUS accepted a RADIUS/TLS connection from the proxy (RFC 6614 2.3)" \
-    grep -q 'RADIUS/TLS - Connection Established' <<<"$fr_log"
+    grep -q 'RADIUS/TLS - Handshake state - SSL negotiation finished successfully' <<<"$fr_log"
 host_check "FreeRADIUS negotiated TLS 1.3 on it" \
-    grep -q 'TLS-Session-Version = "TLS 1.3"' <<<"$fr_log"
-host_check "FreeRADIUS negotiated TLS_AES_256_GCM_SHA384 on it (the only suite the proxy offers)" \
-    grep -q 'TLS-Session-Cipher-Suite = "TLS_AES_256_GCM_SHA384"' <<<"$fr_log"
+    grep -q 'RADIUS/TLS - send TLS 1.3 Handshake, ServerHello' <<<"$fr_log"
+host_check "usg-proxy negotiated TLS_AES_256_GCM_SHA384 on it (the only suite it offers)" \
+    link_negotiated_aes256gcm "$proxy_log"
 host_check "FreeRADIUS verified the proxy's client certificate (subject CN=usg-proxy)" \
     grep -q 'TLS-Client-Cert-Subject.*CN=usg-proxy' <<<"$fr_log"
 # Per request FreeRADIUS logs "(N) Received Access-Request Id I from

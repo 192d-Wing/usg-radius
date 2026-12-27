@@ -43,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `require_message_authenticator`, so struct literals need it.
   `AuditEventType` has the new variant `MissingMessageAuthenticator`, so
   exhaustive matches need updating.
+- **Zero is refused for `request_cache_ttl` and
+  `proxy.health_check.interval`.** The second only with health checks enabled.
+  Both must be at least 1, as the schema already said. A configuration with a 0
+  there no longer loads; `--validate` finds it. See *Fixed* for what the 0 did.
+- **The management API over TLS has connection limits.** At most 128
+  connections are open at once; one more is closed. A caller has 10 seconds
+  for the TLS handshake and 30 seconds to send the head of each request, so an
+  idle connection closes after 30 seconds. The limits are fixed. The listener
+  speaks HTTP/1.1 only: it never offered HTTP/2 through ALPN, but accepted it
+  from a client that used it without asking. Without `mgmt.tls` there are still
+  no such limits.
 - **`proxy.cache_ttl` is now the upper limit of `proxy.proxy_timeout` and
   `proxy.retry.retry_interval`.** Before, a request that waited longer was
   dropped. Now it is sent again or rejected. 0 means no limit, and
@@ -69,6 +80,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A zero in those two settings no longer stops a background task silently.**
+  The server started, but the task that used the value crashed: the duplicate
+  cache was not cleaned up, or home servers were not probed.
+- **Stalled callers cannot use up the server's file descriptors through the TLS
+  management listener**, before or after the handshake. When `accept` fails, the
+  listener now waits 100 ms instead of retrying at once.
+- **A failed UDP receive does not stop the server.** The listener retries after
+  100 ms and ends only after 50 failures in a row. The proxy's listener for home
+  server replies waits the same time between failures.
+- **A crash in one request cannot disable EAP, home server selection or the
+  management policy until a restart.** The locks that such a crash leaves marked
+  as poisoned are now recovered. A system clock before 1970 no longer causes a
+  crash in EAP session handling.
+- **`fragment_tls_message` always ends (library API).** With a
+  `max_fragment_size` too small for any data it looped and allocated without
+  end. The server never uses such a size.
 - **The NAS gets one answer when a home server's reply and the proxy's timeout
   coincide.** The NAS could get an Access-Reject right after the home server's
   Access-Accept, or an answered request could go back in the queue, be sent again
