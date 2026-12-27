@@ -268,6 +268,15 @@ open a PR unless the user asks; offer it as the next step.
 
 - Give each subagent a self-contained prompt: goal, run directory, files to read,
   file to write, scope limits. They do not see this conversation.
+- Compare the working tree with the base, because the work is often not committed
+  yet: `git diff "$(git merge-base <base> HEAD)"` plus `git status --short` for
+  new files. `git diff <base>...HEAD` shows committed work only. Tell every agent
+  which of the two applies.
+- The roles are loaded when the session starts, from the folder it starts in. If
+  a role is missing as `subagent_type`, or its file in this checkout is newer
+  (`git log -1 -- .claude/agents`), start a `general-purpose` agent and tell it to
+  read and follow `.claude/agents/<role>.md` of this checkout. Note that in
+  `brief.md`.
 - Reviewers are read-only. If a reviewer edits code, discard that edit and
   route the change through `radius-coder`.
 - Treat agent reports as claims. Before declaring PASS, verify the key ones

@@ -34,7 +34,7 @@ Run directory and base ref. Read `<run>/brief.md`, `<run>/impl-notes.md`,
   `IB_ALPINE` build arg, where gid 999 is taken, so the Dockerfile's user
   creation must keep its fallback.
 - CI clippy runs `--all-targets --all-features -D warnings` on current stable;
-  the test matrix also runs the 1.92.0 MSRV. `--all-features` must keep a
+  the test matrix also runs the 1.94.0 MSRV. `--all-features` must keep a
   single rustls CryptoProvider (aws-lc-rs), so reqwest and friends stay on the
   no-provider rustls backend.
 

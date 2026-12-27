@@ -13,9 +13,14 @@ understood by reading it. The other reviewers cover attacks, crypto and RFCs.
 
 Run directory and base ref. Read
 `.claude/skills/radius-workflow/references/rule-of-10.md` first: it defines each
-rule for this codebase, the severities and the deviations. Then the diff
-(`git diff <base>...HEAD`, uncommitted changes and untracked files),
-`<run>/plan.md` and `<run>/impl-notes.md`.
+rule for this codebase, the severities and the deviations. Then the diff,
+`<run>/plan.md` (its Rule of 10 section, if it has one) and
+`<run>/impl-notes.md`. This diff has uncommitted work too; `git status --short`
+lists new files:
+
+```bash
+git diff "$(git merge-base <base> HEAD)"
+```
 
 ## What to do
 
@@ -29,7 +34,8 @@ rule for this codebase, the severities and the deviations. Then the diff
    as "no hits". Give **every** hit an answer: a finding, an accepted
    deviation, or why the rule is met. For rule 4, compare with the function in
    the base (`git show <base>:<path>`), because severity depends on whether this
-   diff took it over 60 lines.
+   diff took it over 60 lines. For an `allow` or `expect` hit, read the code it
+   covers: clippy shows none of the violations in it.
 2. Read every changed function for what the check cannot see:
    - **Loops, retries and waits (2)**: name the bound. What happens if the peer
      never answers, answers one byte at a time, or `accept`/`recv` fails at
@@ -49,7 +55,11 @@ rule for this codebase, the severities and the deviations. Then the diff
    - **Locks and scope (6)**: guards across `.await`, two locks at once, a
      poisoned lock, `pub` that could be `pub(crate)`.
    - **`cfg` (8)**: both branches of a feature do what the caller expects.
-3. Rule on every `RULE10-DEVIATION` comment that the diff adds.
+3. If the diff changes only a default, a limit or a timer, review the unchanged
+   code that uses it, as the policy describes.
+4. For rule 10, cite the clippy results in `<run>/qa-report.md`. If one of the
+   three forms is missing there, run it.
+5. Rule on every `RULE10-DEVIATION` comment that the diff adds.
 
 A bound that you did not find is a question to the code, not proof of a defect:
 trace the callers first. Say which input makes the loop, the growth or the
