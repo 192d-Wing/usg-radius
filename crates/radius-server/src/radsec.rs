@@ -1353,6 +1353,7 @@ mod tests {
             acct_session_id: Some("sess-1".into()),
             calling_station_id: Some("AA-BB-CC-DD-EE-FF".into()),
             nas_port_id: Some("Ethernet0".into()),
+            ..Default::default()
         };
         let disconnect = crate::coa::disconnect_request(&session).unwrap();
         let wait = Duration::from_secs(5);
