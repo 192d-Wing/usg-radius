@@ -2998,12 +2998,26 @@ impl EapAuthHandler {
             // Expired, evicted, finished, forged or malformed State:
             // rejected without allocating anything, so stale or bogus
             // State cannot churn the session store.
-            _ => {
+            ResponseClaim::UnknownSession => {
                 warn!(
                     username = ?LogEscaped(username),
                     eap_type = ?response.eap_type,
                     has_state,
                     "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
+                );
+                AuthResult::Reject
+            }
+            // These name a live session, and `find_conversation` answers them
+            // itself. Fail closed should one ever arrive here.
+            ResponseClaim::Claimed
+            | ResponseClaim::UnexpectedType
+            | ResponseClaim::TooManyInvalid => {
+                warn!(
+                    username = ?LogEscaped(username),
+                    eap_type = ?response.eap_type,
+                    has_state,
+                    claim = ?claim,
+                    "EAP-Response with an unexpected claim result; rejecting"
                 );
                 AuthResult::Reject
             }
