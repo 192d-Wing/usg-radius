@@ -37,8 +37,8 @@
 //! a RADIUS packet ends the connection from inside the task; a response whose
 //! Response Authenticator or Message-Authenticator fails verification is
 //! detected by the handler / the probe and ends it through
-//! [`RadsecLinkHandle::reset`], as does the watchdog after two unanswered
-//! Status-Server probes (RFC 3539 §3.4). Every close goes through the same
+//! [`RadsecLinkHandle::reset`], as does the watchdog when its timer has expired
+//! twice without a reply (RFC 3539 §3.4.1). Every close goes through the same
 //! backoff-and-reconnect path.
 //!
 //! The link task **verifies nothing**: a frame carrying a Proxy-State is a
@@ -210,8 +210,9 @@ type ProbeTable = DashMap<u8, (u64, mpsc::Sender<Packet>)>;
 /// without an answer, with the connection generation they were written on.
 type UnansweredProbes = Mutex<VecDeque<(u64, [u8; 16])>>;
 
-/// Two misses in a row close the connection, so few can be waiting for a late
-/// reply; the bound is for a home server that answers every other probe.
+/// A connection stays open without any probe reply as long as proxied replies
+/// arrive, so the bound is needed. A reply later than this many probes fails
+/// verification and closes the connection.
 const MAX_UNANSWERED_PROBES: usize = 8;
 
 /// Handle to a running link: send frames, register Status-Server probes, read
@@ -819,6 +820,54 @@ fn unsupported_extension_nak(request: &Packet) -> Result<Vec<u8>, RadsecClientEr
     nak.authenticator =
         calculate_response_authenticator(&nak, &request.authenticator, RADSEC_SECRET);
     Ok(nak.encode()?)
+}
+
+/// The link task's side of a [`RadsecLinkHandle`] without a connection behind it,
+/// connected at once. A test plays the home server and can use a paused clock.
+#[cfg(test)]
+pub(crate) struct ManualLink {
+    pub(crate) outbound: mpsc::Receiver<Vec<u8>>,
+    pub(crate) reset: mpsc::Receiver<(u64, String)>,
+    probes: Arc<ProbeTable>,
+    connections: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl ManualLink {
+    pub(crate) fn connected() -> (RadsecLinkHandle, Self) {
+        let (outbound_tx, outbound) = mpsc::channel(16);
+        let (reset_tx, reset) = mpsc::channel(1);
+        let handle = RadsecLinkHandle {
+            outbound: outbound_tx,
+            reset: reset_tx,
+            connected: Arc::new(AtomicBool::new(true)),
+            probes: Arc::default(),
+            unanswered_probes: Arc::default(),
+            connections: Arc::new(AtomicU64::new(1)),
+        };
+        let link = Self {
+            outbound,
+            reset,
+            probes: Arc::clone(&handle.probes),
+            connections: Arc::clone(&handle.connections),
+        };
+        (handle, link)
+    }
+
+    /// Hand a frame to the waiting probe, as `Link::demux`. Returns whether one
+    /// was waiting.
+    pub(crate) fn deliver(&self, frame: &[u8]) -> bool {
+        let packet = Packet::decode(frame).expect("a RADIUS packet");
+        self.probes
+            .get(&packet.identifier)
+            .is_some_and(|probe| probe.value().1.try_send(packet).is_ok())
+    }
+
+    /// The connection is lost and the next one is up.
+    pub(crate) fn reconnect(&self) {
+        self.probes.clear();
+        self.connections.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
