@@ -581,7 +581,7 @@ After the TTL a copy is new again: an accounting replay is then recorded
 again. Keep the TTL longer than your NASes' retransmission
 schedule.
 
-*(unreleased)* This includes Access-Requests that the proxy forwarded. For
+*(v0.15.0)* This includes Access-Requests that the proxy forwarded. For
 these the TTL counts from the answer, not from the request: until the answer
 the request is remembered and its retransmissions are dropped, so that it is not
 forwarded a second time. `request_cache_max_entries` still applies to them.
@@ -824,7 +824,7 @@ fails over by its own rules.
 (`rate_limit_exceeded`, `unauthorized_client`, `connection_limit_exceeded`)
 are sampled to one per event type per 10 s, with the number suppressed since
 the previous one. Access-Requests without a needed Message-Authenticator are
-reported the same way, as `missing_message_authenticator` *(unreleased)*; see
+reported the same way, as `missing_message_authenticator` *(v0.15.0)*; see
 [require_message_authenticator](clients.md#require_message_authenticator).
 
 !!! warning "Upgrading"
@@ -1342,9 +1342,9 @@ server stops the server before it binds a socket.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `max_retries` | Integer | `2` *(unreleased; v0.14.0: 3)* | Retries before the NAS gets an Access-Reject, at all home servers together. `0` rejects at the first timeout, without failover |
-| `retry_interval` | Integer | `1` *(unreleased; v0.14.0: 5)* | Seconds between checks for timeouts |
-| `failover_on_timeout` | Boolean | `true` | *(unreleased; before, without effect)* Send a login that its home server does not answer to another usable server of the pool: once, at the second timeout (10 to 12 s with the default timers, calculated), or at the first one if `max_retries` is `1` or the RadSec link is down. A request with a State never moves. `false`: every retry goes to the same server |
+| `max_retries` | Integer | `2` *(v0.15.0; v0.14.0: 3)* | Retries before the NAS gets an Access-Reject, at all home servers together. `0` rejects at the first timeout, without failover |
+| `retry_interval` | Integer | `1` *(v0.15.0; v0.14.0: 5)* | Seconds between checks for timeouts |
+| `failover_on_timeout` | Boolean | `true` | *(v0.15.0; before, without effect)* Send a login that its home server does not answer to another usable server of the pool: once, at the second timeout (10 to 12 s with the default timers, calculated), or at the first one if `max_retries` is `1` or the RadSec link is down. A request with a State never moves. `false`: every retry goes to the same server |
 
 - **Existing files change on upgrade**, because the default was already `true`. Set
   `failover_on_timeout` to `false` to get the old retries back.

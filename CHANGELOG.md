@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
+This release is mostly about the proxy. A login that a home server does not
+answer now moves to another server of the pool, and EAP and one-time-code logins
+stay on the server that started them. Every login that the proxy accepts now ends
+in an answer, by default within 18 seconds instead of up to 140. UDP clients can be
+required to send a Message-Authenticator (Blast-RADIUS, CVE-2024-3596), and the
+management API over TLS limits its connections. Read *Upgrading* if you use the
+proxy: its defaults change without an edit to the configuration.
+
+### Upgrading from 0.14.0
+
+This is the short list; *Changed* has the details of each point. If you come from an
+older version, first read *Upgrading from 0.13.0* in the notes of 0.14.0.
+
+**Check the configuration with the new binary first:** `usg-radius --validate
+<config>`, with the same environment variables as the server. It refuses a
+`request_cache_ttl` or `proxy.health_check.interval` of 0.
+
+**`--validate` does not find these. Check them by hand:**
+
+1. **Slow home servers.** With the default timers the proxy rejects a login after 15
+   to 18 seconds, and in a pool with another usable server it moves the login after
+   10 to 12. For home servers that need longer, for example for an MFA push, set a
+   longer `proxy_timeout`.
+2. **Configurations that set only some of the timers.** The others get the new
+   defaults. To keep the old timers, set `proxy_timeout` 30, `max_retries` 3 and
+   `retry_interval` 5.
+3. **Pools with two or more home servers.** `failover_on_timeout` was `true` before,
+   without effect, and now works. Two servers can process the same login, so lockouts
+   and rate limits should be the same on all servers of a pool, or shared. `false`
+   turns it off.
+4. **Pools with RadSec and UDP home servers.** A login can go to a UDP server, where
+   only the shared secret protects it. Use one transport for each pool.
+5. **NASes with a second RADIUS server.** They may now get a reject from the proxy
+   where they used to time out and try the second server.
+6. **Alerts.** Replace `Rejected EAP Access-Request without required
+   Message-Authenticator` with `Discarded Access-Request without a
+   Message-Authenticator`.
+7. **Clients of the management API over TLS.** An idle connection closes after 30
+   seconds, at most 128 are open at once, and HTTP/2 is not accepted.
+
+**Before a downgrade to 0.14.0,** remove `require_message_authenticator` from
+`clients`, because 0.14.0 refuses the key.
+
+Users of the Rust crates: see *Library API* under *Changed*.
+
 ### Added
 
 - **`require_message_authenticator` for each client (Blast-RADIUS,

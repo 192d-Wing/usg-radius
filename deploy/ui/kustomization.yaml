@@ -13,4 +13,4 @@ resources:
 images:
   - name: ghcr.io/192d-wing/usg-radius-ui
     # Set this to the release you deploy. UI_PROXY_SECRET needs 0.14.0 or later.
-    newTag: "0.14.0"
+    newTag: "0.15.0"

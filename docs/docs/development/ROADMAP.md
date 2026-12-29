@@ -21,11 +21,11 @@ See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis
 - ⚠️ LDAP and PostgreSQL authentication (v0.14.0 in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (v0.14.0 persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
 - ⚠️ RADIUS authorization policy (fails safe since the v0.14.0 change): some conditions that can never match still load, the User-Name is compared as typed, and `PUT` and dry-run ignore unknown keys
-- ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3) (closed since, unreleased; interop scenario 40)
-- ⚠️ Proxy timeouts: resends have no jitter or backoff (RFC 5080 §2.2.1). (The long time to the proxy's own Access-Reject with the default timers: closed since, unreleased. Requests that expired without an answer and proxied replies that were not replayed (§2.2.2): closed since, unreleased; interop scenarios 40 and 42. No failover on a timeout, and EAP conversations spread over the servers of a pool: closed since, unreleased; interop scenario 43)
-- ⚠️ Proxy failover (unreleased): a login moves once, and a request with a State never; timeouts do not mark a home server as down; a RadSec server whose link is down is still selected until the health check marks it down; the timers apply to all pools; a pool with RadSec and UDP servers can send a login to UDP
+- ⚠️ The proxy's Access-Reject for an EAP request that no home server answered has no EAP-Failure (RFC 3579 §2.6.3) (closed since, v0.15.0; interop scenario 40)
+- ⚠️ Proxy timeouts: resends have no jitter or backoff (RFC 5080 §2.2.1). (The long time to the proxy's own Access-Reject with the default timers: closed since, v0.15.0. Requests that expired without an answer and proxied replies that were not replayed (§2.2.2): closed since, v0.15.0; interop scenarios 40 and 42. No failover on a timeout, and EAP conversations spread over the servers of a pool: closed since, v0.15.0; interop scenario 43)
+- ⚠️ Proxy failover (v0.15.0): a login moves once, and a request with a State never; timeouts do not mark a home server as down; a RadSec server whose link is down is still selected until the health check marks it down; the timers apply to all pools; a pool with RadSec and UDP servers can send a login to UDP
 - ⚠️ The proxy runs only under the `udp-insecure` NAS listener
-- ⚠️ Message-Authenticator (v0.14.0: verified on home server replies, and on every reply sent): required from a NAS on a login without EAP only where the client sets `require_message_authenticator` (unreleased, default off), no "limit Proxy-State" setting, and a home server that never sends it still passes the health check
+- ⚠️ Message-Authenticator (v0.14.0: verified on home server replies, and on every reply sent): required from a NAS on a login without EAP only where the client sets `require_message_authenticator` (v0.15.0, default off), no "limit Proxy-State" setting, and a home server that never sends it still passes the health check
 - ⚠️ Proxy realm routing (v0.14.0 case-insensitive matching): U-label realms match no rule (IDN realms as A-labels only), and `strip_realm` modifies the forwarded NAI (RFC 7542 §3)
 
 Closed in v0.14.0: outbound RadSec (RFC 6614) from the proxy to
@@ -324,7 +324,7 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   home servers unless `require_message_authenticator` is `false`, and send it
   on every Access-* packet (v0.14.0; interop scenario 39)
 - [x] A per-client setting that requires a Message-Authenticator on
-  Access-Requests without EAP (`require_message_authenticator`, unreleased;
+  Access-Requests without EAP (`require_message_authenticator`, v0.15.0;
   interop scenario 41)
 - [ ] A per-client "limit Proxy-State" setting for NASes that cannot send a
   Message-Authenticator (draft-ietf-radext-deprecating-radius-10 §4.4)
@@ -361,20 +361,20 @@ refused at load; an unanchored regex is warned about at startup. Follow-ups:
   joined EAP-Messages (RFC 3579 §3.1), as the policy reject does (v0.14.0;
   interop scenario 38)
 - [x] Put an EAP-Failure in the proxy's Access-Reject for an EAP request that no
-  home server answered (RFC 3579 §2.6.3) (unreleased; interop scenario 40)
+  home server answered (RFC 3579 §2.6.3) (v0.15.0; interop scenario 40)
 - [x] Give the NAS one answer when a home server's reply and the proxy's timeout
-  coincide (unreleased)
-- [x] Never let a proxied request expire without an answer (unreleased; interop
+  coincide (v0.15.0)
+- [x] Never let a proxied request expire without an answer (v0.15.0; interop
   scenario 40). Exceptions: [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md),
   RADIUS Proxy
 - [x] Store the replies that the proxy sends, so that a NAS that lost one gets it
-  again (RFC 5080 §2.2.2) (unreleased; interop scenario 42)
+  again (RFC 5080 §2.2.2) (v0.15.0; interop scenario 42)
 - [x] Shorter default timers for the proxy: the Access-Reject comes after 15 to
-  18 s (RFC 5080 §2.2.1) (unreleased; interop scenario 40)
+  18 s (RFC 5080 §2.2.1) (v0.15.0; interop scenario 40)
 - [x] Move a login that a home server does not answer to another server of the pool
-  (`failover_on_timeout`) (unreleased; interop scenarios 43a to 43c)
+  (`failover_on_timeout`) (v0.15.0; interop scenarios 43a to 43c)
 - [x] Keep an EAP or one-time-code conversation on the home server that sent the
-  challenge (RFC 2865 §5.24) (unreleased; interop scenario 43d)
+  challenge (RFC 2865 §5.24) (v0.15.0; interop scenario 43d)
 - [ ] Do not select a RadSec home server whose link is down. Today a new login
   waits 5 to 6 s there before it moves (calculated)
 - [ ] Mark a home server down after timeouts, not only after failed health checks

@@ -51,7 +51,7 @@ Add an `mgmt` block to `config.json`:
   *(v0.14.0)*; it used to serve plain HTTP.
 * With `tls`, the listener keeps at most 128 connections open and closes one that
   does not finish the TLS handshake in 10 seconds or does not send the head of a
-  request in 30 seconds *(unreleased)*. It speaks HTTP/1.1 only. Without `tls`
+  request in 30 seconds *(v0.15.0)*. It speaks HTTP/1.1 only. Without `tls`
   there are no such limits.
 * `access_policy_file` set ⇒ **authorization is enforced** (default deny).
 * `trust_forwarded_identity` (default `false` *(v0.14.0; `true` in 0.13.0 and
