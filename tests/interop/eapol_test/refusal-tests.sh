@@ -2,7 +2,8 @@
 # Scenario 44, run by run-tests.sh: an Access-Request that is authentic but cannot
 # be accepted, whatever its credentials, gets an Access-Reject without a reason
 # (RFC 2865 4.1, 4.3); one that is not authentic gets nothing; a Status-Server is
-# answered whatever else it carries (RFC 5997 3). radclient sends what it can; it
+# answered whatever else it carries (RFC 5997 3). A server with an eap block refuses
+# PAP (44g), and the proxy a request with two CHAP-Challenges (44h). radclient sends what it can; it
 # always adds a Message-Authenticator and builds CHAP-Password itself, so the rest
 # is built by hand (rawnas.sh) and openssl verifies the replies. Prints PASS/FAIL
 # lines like run-tests.sh and exits with the number of failed checks.
@@ -134,5 +135,41 @@ check "State without credentials: Access-Reject received" grep -q 'Received Acce
 rad status status 'Service-Type = 17'
 check "Status-Server with Service-Type 17: Access-Accept received" \
     grep -q 'Received Access-Accept' "$LOGDIR/refused-status.log"
+
+heading "44g. PAP and CHAP -> usg-radius with an eap block (PAP rejected, RFC 2865 2.2; CHAP verified)"
+SERVER=$USG_HOME SECRET=$NAS_USGHOME_SECRET
+eap_server_pap() { # eap_server_pap <name> <Identifier> <password> [more attributes, hex]
+    local name=$1 identifier=$2 password=$3 more=${4:-} auth reply
+    auth=$(random_hex 16)
+    send_twice "$(access_request "$identifier" "$auth" "$(attr 1 "$(hex teapuser@usg.test)")$(user_password "$auth" "$(hex "$password")")$(attr 32 "$(hex pap-to-eap)")$more")" "$name"
+    reply=$(cat "$WORK/$name.1")
+    check "$name: Access-Reject, not a challenge" code_is "$name" 03
+    check "$name: both authenticators of the reply verify" verified "$reply" "$auth"
+    check "$name: no State and no EAP-Message" sh -c "[ -n '$reply' ] && [ -z '$(find_attr "$reply" 18 || true)' ] && [ -z '$(find_attr "$reply" 4f || true)' ]"
+}
+eap_server_pap pap-right 110 teap-password-456
+eap_server_pap pap-wrong 111 not-the-password
+eap_server_pap pap-state 112 teap-password-456 "$(attr 24 0102)"
+rad chap auth 'User-Name = "teapuser@usg.test"
+NAS-Identifier = "chap-to-eap"
+CHAP-Password = "teap-password-456"'
+check "control: CHAP with the right password: Access-Accept" grep -q 'Received Access-Accept' "$LOGDIR/refused-chap.log"
+rad chap-wrong auth 'User-Name = "teapuser@usg.test"
+NAS-Identifier = "chap-to-eap"
+CHAP-Password = "not-the-password"'
+check "control: CHAP with a wrong password: Access-Reject" grep -q 'Received Access-Reject' "$LOGDIR/refused-chap-wrong.log"
+
+heading "44h. Two CHAP-Challenges -> usg-radius proxy (refused by the proxy, not forwarded; RFC 2865 5.44)"
+# The response fits the first challenge, so a proxy that forwards the request lets
+# the home server choose which one counts.
+SERVER=$PROXY SECRET=$NAS_PROXY_SECRET
+challenge=$(random_hex 16)
+chap_login=$(attr 1 "$(hex papuser@freeradius.test)")$(chap_password 01 "$GOOD" "$challenge")$(attr 60 "$challenge")
+auth=$(random_hex 16)
+send_twice "$(access_request 113 "$auth" "$chap_login$(attr 60 "$(random_hex 16)")$(attr 32 "$(hex refused-challenges)")")" challenges
+refused challenges "$auth" "50"
+auth=$(random_hex 16)
+send_twice "$(access_request 114 "$auth" "$chap_login$(attr 32 "$(hex one-challenge)")")" one-challenge
+check "control: the same login with one CHAP-Challenge is accepted" code_is one-challenge 02
 
 exit "$failures"
