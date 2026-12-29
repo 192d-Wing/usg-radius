@@ -1747,6 +1747,16 @@ impl EapAuthHandler {
                 // Send it as its own EAP-Request; the peer's ACK is handled by
                 // the commitment fast path above. TLS 1.2 (RFC 5216) has no
                 // commitment message, so it succeeds immediately.
+                //
+                // TODO(gap): authorization (attribute lookup and policy) belongs
+                // here, before the success indication, but runs in `server.rs`
+                // after this handler has accepted. RFC 9190 §2.5: after the
+                // commitment the server "may only send an EAP-Success", and RFC
+                // 3748 §4.2 has the peer discard a Failure. A login that is
+                // denied then still gets Access-Reject with EAP-Failure, so the
+                // NAS keeps the port closed while the peer believes it is
+                // authenticated. Accepted by the project owner until a later
+                // release (RFC-EAP-003).
                 if tls_server.is_tls13() {
                     let record = match tls_server.write_commitment_record() {
                         Ok(r) => r,
