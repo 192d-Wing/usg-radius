@@ -1,0 +1,85 @@
+name: E-01 non-publishing OCI acceptance
+
+on:
+  push:
+    branches: [codex/e01-public-ci-20261229]
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == '192d-Wing/usg-radius' && github.ref == 'refs/heads/codex/e01-public-ci-20261229' && github.event.repository.fork == false
+    name: Build, test and attest linux/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build and accept the native OCI archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          directory="$RUNNER_TEMP/e01"
+          mkdir "$directory"
+          cp .github/staging/public-ci/{server.Dockerfile,ui.Dockerfile,teap-smoke.sh} "$directory/"
+          git archive "$GITHUB_SHA" > "$directory/source.tar"
+          bash .github/staging/public-ci/build.sh "$directory" hosted "$ARCH"
+          bash .github/staging/public-ci/acceptance.sh "$directory" hosted "$ARCH" | tee "$directory/acceptance-$ARCH.log"
+          sha256sum "$directory"/*.oci.tar "$directory/acceptance-$ARCH.log"
+      - name: Sign native build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/e01/server-linux-${{ matrix.arch }}.oci.tar
+            ${{ runner.temp }}/e01/ui-linux-${{ matrix.arch }}.oci.tar
+            ${{ runner.temp }}/e01/acceptance-${{ matrix.arch }}.log
+          push-to-registry: false
+      - name: Verify provenance against this workflow and SHA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for artifact in "$RUNNER_TEMP/e01/"*.oci.tar "$RUNNER_TEMP/e01/acceptance-$ARCH.log"; do
+            gh attestation verify "$artifact" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/e01-public-ci.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
+              --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+      - name: Encrypt artifacts for local verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/e01"
+          tar -cf - "server-linux-$ARCH.oci.tar" "ui-linux-$ARCH.oci.tar" "acceptance-$ARCH.log" |
+            openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+              -recip "$GITHUB_WORKSPACE/.github/staging/public-ci/recipient.pem" \
+              -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
+              -out "$RUNNER_TEMP/e01-$ARCH.tar.cms"
+      - name: Store encrypted transfer only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: e01-encrypted-${{ matrix.arch }}
+          path: ${{ runner.temp }}/e01-${{ matrix.arch }}.tar.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
