@@ -861,6 +861,11 @@ pub mod eap_tls {
             Ok(())
         }
 
+        /// Whether some, but not all, fragments of a message have arrived.
+        pub fn is_partial(&self) -> bool {
+            self.expected_length.is_some() || !self.fragments.is_empty()
+        }
+
         /// Reset the assembler
         pub fn reset(&mut self) {
             self.expected_length = None;
@@ -2372,6 +2377,18 @@ pub mod eap_tls {
             self.aborted
         }
 
+        /// Whether the server has processed a Response of the peer, be it one
+        /// fragment of the ClientHello. From then on the peer may not decline
+        /// the method any more (RFC 3748 §2.1).
+        pub fn has_peer_answered(&self) -> bool {
+            self.aborted
+                || self.context.assembler.is_partial()
+                || !matches!(
+                    self.context.handshake_state,
+                    TlsHandshakeState::Initial | TlsHandshakeState::Started
+                )
+        }
+
         /// The TLS record carrying the fatal alert rustls produced when the
         /// handshake failed (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930
         /// §3.9.2), at most once: `access_denied` when the in-handshake
@@ -2971,7 +2988,9 @@ pub struct EapSession {
     pub eap_method: Option<EapType>,
     /// User identity (from Identity response)
     pub identity: Option<String>,
-    /// Last sent packet (for retransmission)
+    /// The EAP-Request sent last, set by [`next_request`](Self::next_request).
+    /// It is sent again after an invalid Response
+    /// ([`ResponseClaim::UnexpectedType`]).
     pub last_request: Option<EapPacket>,
     /// Challenge data (method-specific)
     pub challenge: Option<Vec<u8>>,
@@ -3007,6 +3026,10 @@ pub struct EapSession {
         serde(default = "EapSession::default_max_eap_packet")
     )]
     max_eap_packet: usize,
+    /// Responses of a Type the outstanding Request does not allow, counted by
+    /// [`EapSessionManager::claim_response`] over the whole conversation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    invalid_responses: u8,
 }
 
 impl EapSession {
@@ -3018,6 +3041,10 @@ impl EapSession {
     /// Octets of an EAP Request before its Type-Data: Code, Identifier,
     /// Length (2) and Type (RFC 3748 §4.1).
     pub const REQUEST_HEADER_LEN: usize = 5;
+
+    /// Invalid Responses that a conversation survives. RFC 3579 §2.2: "By
+    /// default a value of 5 invalid EAP packets is recommended."
+    pub const MAX_INVALID_RESPONSES: u8 = 5;
 
     #[cfg(feature = "serde")]
     fn default_max_eap_packet() -> usize {
@@ -3061,6 +3088,7 @@ impl EapSession {
             outstanding_identifier: None,
             peer_binding: Vec::new(),
             max_eap_packet: Self::DEFAULT_MAX_EAP_PACKET,
+            invalid_responses: 0,
         }
     }
 
@@ -3096,6 +3124,16 @@ impl EapSession {
         self.outstanding_identifier = Some(id);
         self.update_activity();
         id
+    }
+
+    /// The next EAP-Request, of Type `eap_type` with `data`, under a new
+    /// Identifier ([`next_identifier`](Self::next_identifier)). The session
+    /// keeps a copy in [`last_request`](Self::last_request).
+    pub fn next_request(&mut self, eap_type: EapType, data: Vec<u8>) -> EapPacket {
+        let identifier = self.next_identifier();
+        let request = EapPacket::new(EapCode::Request, identifier, Some(eap_type), data);
+        self.last_request = Some(request.clone());
+        request
     }
 
     /// Update last activity timestamp
@@ -3156,6 +3194,14 @@ pub enum ResponseClaim {
     /// duplicated or out of order, or another Response is being processed).
     /// The session is left untouched.
     IdentifierMismatch,
+    /// The Response answers the outstanding Request, but with a Type that it
+    /// does not allow (RFC 3748 §4.1). It is only counted: the Request stays
+    /// outstanding, so the peer's valid Response is still accepted.
+    UnexpectedType,
+    /// As [`Self::UnexpectedType`], after
+    /// [`EapSession::MAX_INVALID_RESPONSES`] others. The outstanding
+    /// Identifier has been consumed; the caller ends the conversation.
+    TooManyInvalid,
 }
 
 /// Why [`EapSessionManager`] evicted a session.
@@ -3311,12 +3357,20 @@ impl EapSessionManager {
     /// silently discarded, which also catches stale duplicates). On success the
     /// outstanding Identifier is consumed, so a second copy of the Response
     /// (a duplicate, or one racing it) is refused until the server has sent
-    /// its next Request. Any refusal leaves the session exactly as it was.
+    /// its next Request. Any refusal so far leaves the session exactly as it
+    /// was.
+    ///
+    /// Last, `type_allowed` says whether the Type of the Response may answer
+    /// the outstanding Request. It sees the session before the Identifier is
+    /// consumed. A Response it refuses changes only the count of invalid
+    /// ones, up to [`EapSession::MAX_INVALID_RESPONSES`]. Nobody who does not
+    /// pass the checks before it can raise that count.
     pub fn claim_response(
         &mut self,
         session_id: &str,
         binding: &[u8],
         identifier: u8,
+        type_allowed: impl FnOnce(&EapSession) -> bool,
     ) -> ResponseClaim {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return ResponseClaim::UnknownSession;
@@ -3326,6 +3380,14 @@ impl EapSessionManager {
         }
         if session.outstanding_identifier != Some(identifier) {
             return ResponseClaim::IdentifierMismatch;
+        }
+        if !type_allowed(session) {
+            if session.invalid_responses < EapSession::MAX_INVALID_RESPONSES {
+                session.invalid_responses += 1;
+                return ResponseClaim::UnexpectedType;
+            }
+            session.outstanding_identifier = None;
+            return ResponseClaim::TooManyInvalid;
         }
         session.outstanding_identifier = None;
         ResponseClaim::Claimed
@@ -3980,6 +4042,61 @@ mod tests {
     /// RFC 3748 §4.1: only a Response carrying the outstanding
     /// Request's Identifier, from the binding that started the session, is
     /// admitted, once; every refusal leaves the session untouched.
+    /// RFC 3748 §4.1, RFC 3579 §2.2: a Response of the wrong Type is counted
+    /// and leaves the Request outstanding, five times. Only a Response that
+    /// passed the other checks gets that far.
+    #[test]
+    fn claim_response_counts_only_the_wrong_type() {
+        let mut manager = EapSessionManager::new();
+        let session = manager.create_session("s".to_string());
+        session.peer_binding = b"nas-a/alice".to_vec();
+        let request = session.next_request(EapType::Tls, vec![0x20]);
+        assert_eq!(request.to_bytes(), [1, 0, 0, 6, 13, 0x20]);
+        assert_eq!(session.last_request, Some(request));
+        let id = session.outstanding_identifier.unwrap();
+        let (lru_seq, last_activity) = (session.lru_seq, session.last_activity);
+
+        let not_asked = |_: &EapSession| -> bool { panic!("the Type must be checked last") };
+        for (session, binding, id) in [
+            ("nobody", "nas-a/alice", id),
+            ("s", "nas-b/alice", id),
+            ("s", "nas-a/alice", id + 1),
+        ] {
+            let claim = manager.claim_response(session, binding.as_bytes(), id, not_asked);
+            assert_ne!(claim, ResponseClaim::Claimed);
+        }
+
+        for _ in 0..5 {
+            assert_eq!(
+                manager.claim_response("s", b"nas-a/alice", id, |_| false),
+                ResponseClaim::UnexpectedType
+            );
+        }
+        let session = manager.get_session("s").unwrap();
+        assert_eq!(session.outstanding_identifier, Some(id));
+        assert_eq!(
+            (session.lru_seq, session.last_activity),
+            (lru_seq, last_activity)
+        );
+
+        // A valid Response is still accepted, and does not reset the count.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::Claimed
+        );
+        let next = manager.get_session_mut("s").unwrap();
+        let id = next.next_request(EapType::Tls, vec![0]).identifier;
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| false),
+            ResponseClaim::TooManyInvalid
+        );
+        // Nothing can slip in before the caller ends the conversation.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::IdentifierMismatch
+        );
+    }
+
     #[test]
     fn claim_response_checks_binding_then_identifier_and_consumes_it() {
         let mut manager = EapSessionManager::new();
@@ -3989,15 +4106,15 @@ mod tests {
         let (seq, activity) = (session.lru_seq, session.last_activity);
 
         assert_eq!(
-            manager.claim_response("nobody", b"nas-a/alice", id),
+            manager.claim_response("nobody", b"nas-a/alice", id, |_| true),
             ResponseClaim::UnknownSession
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-b/alice", id),
+            manager.claim_response("s", b"nas-b/alice", id, |_| true),
             ResponseClaim::BindingMismatch
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1)),
+            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1), |_| true),
             ResponseClaim::IdentifierMismatch
         );
         let s = manager.get_session("s").unwrap();
@@ -4009,12 +4126,12 @@ mod tests {
         assert_eq!((s.lru_seq, s.last_activity), (seq, activity));
 
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::Claimed
         );
         // A duplicate of the claimed Response is refused.
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::IdentifierMismatch
         );
         assert_eq!(manager.get_session("s").unwrap().lru_seq, seq);
@@ -4022,7 +4139,7 @@ mod tests {
         // The next Request re-arms it.
         let next = manager.get_session_mut("s").unwrap().next_identifier();
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", next),
+            manager.claim_response("s", b"nas-a/alice", next, |_| true),
             ResponseClaim::Claimed
         );
     }

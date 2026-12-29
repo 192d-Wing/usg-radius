@@ -10,7 +10,7 @@ use radius_proto::eap::{
     EapCode, EapPacket, EapSession, EapSessionManager, EapState, EapType, EvictionReason,
     ResponseClaim,
 };
-use radius_proto::{Attribute, AttributeType, Code, Packet};
+use radius_proto::{Attribute, AttributeType, Code, ErrorCause, Packet};
 #[cfg(feature = "tls")]
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -31,8 +31,8 @@ use radius_proto::eap::eap_teap::{
 #[cfg(feature = "tls")]
 use radius_proto::eap::eap_tls::{
     AcceptedSession, EapTlsConfigTemplate, EapTlsPacket, EapTlsServer, NoMatchReason,
-    OuterIdentity, PeerIdentity, TlsCertificateConfig, TlsFlags, TlsHandshakeState,
-    TlsIdentityRule, classify_outer_identity, mailbox_realm,
+    OuterIdentity, PeerIdentity, TlsCertificateConfig, TlsFlags, TlsIdentityRule,
+    classify_outer_identity, mailbox_realm,
 };
 
 use crate::log_escape::LogEscaped;
@@ -568,26 +568,29 @@ impl EapAuthHandler {
     }
 
     /// Let the conversation continue: put its method `server` into
-    /// `sessions` and return the Identifier of the next EAP-Request. Marks
-    /// the session as recently used. `None` (the caller rejects) when the
-    /// conversation ended while the request was processed, by eviction for
-    /// example: it is never revived. If its handshake failed meanwhile, the
-    /// peer gets the EAP-Failure without the TLS alert that RFC 9190 §2.1.4
-    /// and RFC 9930 §3.9.2 ask for: an ended conversation gets no
-    /// further EAP-Request.
+    /// `sessions` and return the next EAP-Request, of Type `eap_type` with
+    /// `data`. Marks the session as recently used. `None` (the caller
+    /// rejects) when the conversation ended while the request was processed,
+    /// by eviction for example: it is never revived. If its handshake failed
+    /// meanwhile, the peer gets the EAP-Failure without the TLS alert that
+    /// RFC 9190 §2.1.4 and RFC 9930 §3.9.2 ask for: an ended conversation
+    /// gets no further EAP-Request.
     ///
     /// Both happen under the manager's write lock. Eviction takes the same
     /// lock to end a session and drops the method state afterwards, so no
     /// server stays in the map without its session. And a Response to the
     /// new Identifier (RFC 3748 §4.1), even a guessed one, can be claimed
-    /// only once the server is there to process it.
+    /// only once the server is there to process it, and the Request to send
+    /// again if that Response is invalid.
     #[cfg(feature = "tls")]
     fn publish<S>(
         &self,
         sessions: &MethodSessions<S>,
         session_id: &str,
         server: Box<S>,
-    ) -> Option<u8> {
+        eap_type: EapType,
+        data: Vec<u8>,
+    ) -> Option<EapPacket> {
         let mut manager = self
             .session_manager
             .write()
@@ -601,7 +604,7 @@ impl EapAuthHandler {
         };
         let mut sessions = sessions.write().unwrap_or_else(PoisonError::into_inner);
         sessions.insert(session_id.to_owned(), server);
-        Some(session.next_identifier())
+        Some(session.next_request(eap_type, data))
     }
 
     /// End a conversation that authenticated its peer. Only `true` allows an
@@ -1059,7 +1062,6 @@ impl EapAuthHandler {
     /// The State attribute value of session `session_id` (inverse of
     /// [`Self::session_id_for_state`]; session IDs are only ever created
     /// from State octets by [`Self::start_session`]).
-    #[cfg(feature = "tls")]
     fn state_for(session_id: &str) -> Vec<u8> {
         (0..session_id.len())
             .step_by(2)
@@ -1217,6 +1219,61 @@ impl EapAuthHandler {
         }
     }
 
+    /// How far the method of `session` has got.
+    ///
+    /// Takes the lock of the method's map. The caller holds the session
+    /// manager's, which comes first, as in [`Self::publish`].
+    #[cfg(feature = "tls")]
+    fn method_progress(&self, session: &EapSession, session_id: &str) -> MethodProgress {
+        // For each method: whether it was aborted, and whether it has
+        // processed a Response of the peer.
+        let method = match session.eap_method {
+            Some(EapType::Teap) => self
+                .teap_sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(session_id)
+                .map(|t| (t.is_aborted(), t.negotiated_version().is_some())),
+            Some(EapType::Tls) => self
+                .tls_sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(session_id)
+                .map(|t| (t.is_aborted(), t.has_peer_answered())),
+            _ => None,
+        };
+        match method {
+            Some((false, false)) => MethodProgress::Proposed,
+            Some((false, true)) => MethodProgress::Running,
+            // RFC 9190 §2.5: after a TLS alert only EAP-Failure follows,
+            // whatever the handshake state says (a pipelined TLS 1.2
+            // ClientHello+Certificate is refused while it is `Started`).
+            Some((true, _)) | None => MethodProgress::Over,
+        }
+    }
+
+    /// Whether a Response of Type `eap_type` (`None`: one this server does
+    /// not know) may answer the outstanding Request of `session`. RFC 3748
+    /// §4.1: its Type must match that of the Request or be a Nak, and no Nak
+    /// may follow "an initial non-Nak Response". (An Expanded Nak answers only
+    /// a Request of Type 254, §5.3.2, which this server never sends.) If the
+    /// method is over, any Type may: the Response gets the Access-Reject that
+    /// ends the conversation.
+    #[cfg(feature = "tls")]
+    fn type_allowed(
+        &self,
+        session: &EapSession,
+        session_id: &str,
+        eap_type: Option<EapType>,
+    ) -> bool {
+        eap_type == session.eap_method
+            || match self.method_progress(session, session_id) {
+                MethodProgress::Proposed => eap_type == Some(EapType::Nak),
+                MethodProgress::Running => false,
+                MethodProgress::Over => true,
+            }
+    }
+
     /// EAP-Nak (RFC 3748 §5.3.1): the peer declined the method proposed in
     /// our last Request and lists, in the Type-Data, the Types it would
     /// accept (a single 0 means none). Switch to the first listed method
@@ -1225,7 +1282,8 @@ impl EapAuthHandler {
     /// EAP-TLS enabled serves supplicants of either kind. A Nak is honoured
     /// only as the peer's first answer to a method proposal (no method data
     /// processed yet) and at most once per conversation; anything else ends
-    /// the conversation with a Reject (fail closed).
+    /// the conversation with a Reject (fail closed). A Nak while the method
+    /// runs does not get here, see [`Self::type_allowed`].
     #[cfg(feature = "tls")]
     fn handle_nak(&self, username: &str, session_id: &str, nak: &EapPacket) -> AuthResult {
         // The method just proposed, and whether it has processed any peer data.
@@ -1244,32 +1302,8 @@ impl EapAuthHandler {
                 );
                 return AuthResult::Reject;
             }
-            let started = match session.eap_method {
-                Some(EapType::Teap) => self
-                    .teap_sessions
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(session_id)
-                    .is_none_or(|t| t.is_aborted() || t.negotiated_version().is_some()),
-                Some(EapType::Tls) => self
-                    .tls_sessions
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(session_id)
-                    .is_none_or(|t| {
-                        // RFC 9190 §2.5: after a TLS alert only EAP-Failure
-                        // follows, whatever the handshake state says (a
-                        // pipelined TLS 1.2 ClientHello+Certificate is
-                        // refused while it is still `Started`).
-                        t.is_aborted()
-                            || !matches!(
-                                t.context().handshake_state,
-                                TlsHandshakeState::Initial | TlsHandshakeState::Started
-                            )
-                    }),
-                _ => true,
-            };
-            (session.eap_method, started)
+            let progress = self.method_progress(session, session_id);
+            (session.eap_method, progress != MethodProgress::Proposed)
         };
         if method_started {
             warn!(
@@ -1395,28 +1429,23 @@ impl EapAuthHandler {
             return AuthResult::Reject;
         }
 
-        let Some(identifier) = self.publish(&self.tls_sessions, session_id, tls_server) else {
+        let start = EapTlsPacket::start().to_eap_data();
+        let Some(eap_packet) = self.publish(
+            &self.tls_sessions,
+            session_id,
+            tls_server,
+            EapType::Tls,
+            start,
+        ) else {
             return AuthResult::Reject;
         };
 
-        let eap_packet = EapTlsPacket::start().to_eap_request(identifier);
-        match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
-            Ok(eap_attrs) => {
-                debug!(
-                    session_id,
-                    identifier, "start_eap_tls: sending EAP-TLS Start"
-                );
-                AuthResult::Challenge {
-                    message: None,
-                    state: Self::state_for(session_id),
-                    attributes: eap_attrs,
-                }
-            }
-            Err(e) => {
-                error!(session_id, error = ?LogEscaped(&e.to_string()), "start_eap_tls: eap_to_radius_attributes failed");
-                AuthResult::Reject
-            }
-        }
+        debug!(
+            session_id,
+            identifier = eap_packet.identifier,
+            "start_eap_tls: sending EAP-TLS Start"
+        );
+        Self::tls_challenge(session_id, &eap_packet)
     }
 
     /// Start EAP-TEAP authentication
@@ -1433,25 +1462,24 @@ impl EapAuthHandler {
             return AuthResult::Reject;
         }
         // Create the TEAP/Start packet (RFC 9930 §3.2: S bit, version 1).
-        let start_packet = TeapPacket::start();
-        let Some(identifier) = self.publish(&self.teap_sessions, session_id, teap_server) else {
+        let start = TeapPacket::start().to_eap_data();
+        let Some(eap_packet) = self.publish(
+            &self.teap_sessions,
+            session_id,
+            teap_server,
+            EapType::Teap,
+            start,
+        ) else {
             return AuthResult::Reject;
         };
-
-        // Create EAP packet with TEAP type (55)
-        let eap_packet = EapPacket::new(
-            EapCode::Request,
-            identifier,
-            Some(EapType::Teap),
-            start_packet.to_eap_data(),
-        );
 
         // Convert EAP packet to RADIUS attributes
         match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
             Ok(eap_attrs) => {
                 debug!(
                     session_id,
-                    identifier, "start_eap_teap: sending EAP-TEAP Start"
+                    identifier = eap_packet.identifier,
+                    "start_eap_teap: sending EAP-TEAP Start"
                 );
                 AuthResult::Challenge {
                     message: None,
@@ -1587,9 +1615,12 @@ impl EapAuthHandler {
             return AuthResult::Reject;
         };
 
-        // Hand the server back and get the next EAP identifier; `None` when
-        // the conversation has ended meanwhile.
-        let next_id = |server| self.publish(&self.tls_sessions, session_id, server);
+        // Hand the server back and get the next EAP-Request; `None` when the
+        // conversation has ended meanwhile.
+        let next_request = |server, packet: &EapTlsPacket| {
+            let data = packet.to_eap_data();
+            self.publish(&self.tls_sessions, session_id, server, EapType::Tls, data)
+        };
 
         // 1) Peer-ACK path: still have queued fragments from a previous round.
         if tls_server.has_pending_fragments() {
@@ -1600,15 +1631,15 @@ impl EapAuthHandler {
                 error!(session_id, "continue_eap_tls: has_pending_fragments lied");
                 return AuthResult::Reject;
             };
-            let Some(id) = next_id(tls_server) else {
+            let Some(request) = next_request(tls_server, &frag) else {
                 return AuthResult::Reject;
             };
             debug!(
                 session_id,
-                identifier = id,
+                identifier = request.identifier,
                 "continue_eap_tls: sending next fragment"
             );
-            return Self::tls_challenge(session_id, frag, id);
+            return Self::tls_challenge(session_id, &request);
         }
 
         // 1a) RFC 5216 §2.1.3 / RFC 9190 §2.5: the handshake failed and any
@@ -1660,15 +1691,15 @@ impl EapAuthHandler {
                     error!(session_id, "continue_eap_tls: queue produced no fragments");
                     return AuthResult::Reject;
                 };
-                let Some(id) = next_id(tls_server) else {
+                let Some(request) = next_request(tls_server, &frag) else {
                     return AuthResult::Reject;
                 };
                 debug!(
                     session_id,
-                    identifier = id,
+                    identifier = request.identifier,
                     "continue_eap_tls: sending first fragment of new TLS message"
                 );
-                Self::tls_challenge(session_id, frag, id)
+                Self::tls_challenge(session_id, &request)
             }
 
             // No outbound handshake data. Either the handshake just
@@ -1681,15 +1712,15 @@ impl EapAuthHandler {
                 if tls_packet.flags.more_fragments() {
                     let ack =
                         EapTlsPacket::new(TlsFlags::new(false, false, false), None, Vec::new());
-                    let Some(id) = next_id(tls_server) else {
+                    let Some(request) = next_request(tls_server, &ack) else {
                         return AuthResult::Reject;
                     };
                     debug!(
                         session_id,
-                        identifier = id,
+                        identifier = request.identifier,
                         "continue_eap_tls: ACKing non-final peer fragment"
                     );
-                    return Self::tls_challenge(session_id, ack, id);
+                    return Self::tls_challenge(session_id, &request);
                 }
 
                 if !tls_server.is_handshake_complete() {
@@ -1732,15 +1763,15 @@ impl EapAuthHandler {
                         );
                         return AuthResult::Reject;
                     };
-                    let Some(id) = next_id(tls_server) else {
+                    let Some(request) = next_request(tls_server, &frag) else {
                         return AuthResult::Reject;
                     };
                     debug!(
                         session_id,
-                        identifier = id,
+                        identifier = request.identifier,
                         "continue_eap_tls: sending RFC 9190 commitment message"
                     );
-                    return Self::tls_challenge(session_id, frag, id);
+                    return Self::tls_challenge(session_id, &request);
                 }
 
                 self.finish_eap_tls_success(
@@ -1796,16 +1827,23 @@ impl EapAuthHandler {
         // holds, gets Access-Reject with EAP-Failure (the
         // `is_aborted` check in `continue_eap_tls`). A larger alert goes out through
         // the pending-fragment path. No keys exist.
-        let Some(id) = self.publish(&self.tls_sessions, session_id, tls_server) else {
+        let data = frag.to_eap_data();
+        let Some(request) = self.publish(
+            &self.tls_sessions,
+            session_id,
+            tls_server,
+            EapType::Tls,
+            data,
+        ) else {
             return AuthResult::Reject;
         };
         debug!(
             session_id,
-            identifier = id,
+            identifier = request.identifier,
             alert = alert_log_value(identity_reject.is_some()),
             "continue_eap_tls: sent TLS alert before EAP-Failure"
         );
-        Self::tls_challenge(session_id, frag, id)
+        Self::tls_challenge(session_id, &request)
     }
 
     /// Whether `eap_response` lets the next fragment of the server's message
@@ -1878,22 +1916,26 @@ impl EapAuthHandler {
         false
     }
 
-    /// Wrap one outgoing EAP-TLS fragment into an Access-Challenge, or
-    /// Reject when it cannot be encoded.
+    /// The Access-Challenge with the EAP-Request `request`.
+    fn eap_challenge(
+        session_id: &str,
+        request: &EapPacket,
+    ) -> Result<AuthResult, radius_proto::eap::EapError> {
+        Ok(AuthResult::Challenge {
+            message: None,
+            state: Self::state_for(session_id),
+            attributes: radius_proto::eap::eap_to_radius_attributes(request)?,
+        })
+    }
+
+    /// [`Self::eap_challenge`] for an EAP-TLS Request, or Reject when it
+    /// cannot be encoded.
     #[cfg(feature = "tls")]
-    fn tls_challenge(session_id: &str, frag: EapTlsPacket, id: u8) -> AuthResult {
-        let eap_packet = frag.to_eap_request(id);
-        match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
-            Ok(attrs) => AuthResult::Challenge {
-                message: None,
-                state: Self::state_for(session_id),
-                attributes: attrs,
-            },
-            Err(e) => {
-                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: eap_to_radius_attributes failed");
-                AuthResult::Reject
-            }
-        }
+    fn tls_challenge(session_id: &str, request: &EapPacket) -> AuthResult {
+        Self::eap_challenge(session_id, request).unwrap_or_else(|e| {
+            error!(session_id, error = ?LogEscaped(&e.to_string()), "EAP-TLS: eap_to_radius_attributes failed");
+            AuthResult::Reject
+        })
     }
 
     /// The one log line of an EAP-TLS identity reject: a static reason code
@@ -2196,28 +2238,15 @@ impl EapAuthHandler {
             return AuthResult::Reject;
         };
 
-        let next_id = |server| self.publish(&self.teap_sessions, session_id, server);
-
-        // Wrap one outgoing EAP-TEAP fragment (RFC 9930 §4.1 header, Type 55)
-        // into an Access-Challenge result.
-        let make_challenge = |frag: TeapPacket, id: u8| -> Option<AuthResult> {
-            let eap_packet = EapPacket::new(
-                EapCode::Request,
-                id,
-                Some(EapType::Teap),
-                frag.to_eap_data(),
-            );
-            match radius_proto::eap::eap_to_radius_attributes(&eap_packet) {
-                Ok(attrs) => Some(AuthResult::Challenge {
-                    message: None,
-                    state: Self::state_for(session_id),
-                    attributes: attrs,
-                }),
-                Err(e) => {
-                    error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: eap_to_radius_attributes failed");
-                    None
-                }
-            }
+        let next_request = |server, packet: &TeapPacket| {
+            let data = packet.to_eap_data();
+            self.publish(&self.teap_sessions, session_id, server, EapType::Teap, data)
+        };
+        let make_challenge = |request: &EapPacket| {
+            Self::eap_challenge(session_id, request).unwrap_or_else(|e| {
+                error!(session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_teap: eap_to_radius_attributes failed");
+                AuthResult::Reject
+            })
         };
 
         // 0) RFC 9930 §3.9.2: the Phase 1 handshake failed and its TLS alert
@@ -2254,15 +2283,15 @@ impl EapAuthHandler {
                 error!(session_id, "continue_eap_teap: has_pending_fragments lied");
                 return AuthResult::Reject;
             };
-            let Some(id) = next_id(teap_server) else {
+            let Some(request) = next_request(teap_server, &frag) else {
                 return AuthResult::Reject;
             };
             debug!(
                 session_id,
-                identifier = id,
+                identifier = request.identifier,
                 "continue_eap_teap: sending next fragment"
             );
-            return make_challenge(frag, id).unwrap_or(AuthResult::Reject);
+            return make_challenge(&request);
         }
 
         // 2) Feed the TEAP state machine (reassembly happens inside).
@@ -2277,16 +2306,16 @@ impl EapAuthHandler {
                     return AuthResult::Reject;
                 };
                 let phase = teap_server.get_phase();
-                let Some(id) = next_id(teap_server) else {
+                let Some(request) = next_request(teap_server, &frag) else {
                     return AuthResult::Reject;
                 };
                 debug!(
                     session_id,
-                    identifier = id,
+                    identifier = request.identifier,
                     phase = ?phase,
                     "continue_eap_teap: sending first fragment of new TLS message"
                 );
-                make_challenge(frag, id).unwrap_or(AuthResult::Reject)
+                make_challenge(&request)
             }
 
             Ok(None) => {
@@ -2295,16 +2324,16 @@ impl EapAuthHandler {
                 if teap_packet.tls.flags.more_fragments() {
                     let ack = TeapPacket::ack();
                     let phase = teap_server.get_phase();
-                    let Some(id) = next_id(teap_server) else {
+                    let Some(request) = next_request(teap_server, &ack) else {
                         return AuthResult::Reject;
                     };
                     debug!(
                         session_id,
-                        identifier = id,
+                        identifier = request.identifier,
                         phase = ?phase,
                         "continue_eap_teap: ACKing peer fragment"
                     );
-                    return make_challenge(ack, id).unwrap_or(AuthResult::Reject);
+                    return make_challenge(&request);
                 }
 
                 if !teap_server.is_complete() {
@@ -2345,16 +2374,16 @@ impl EapAuthHandler {
                     );
                     return AuthResult::Reject;
                 };
-                let Some(id) = next_id(teap_server) else {
+                let Some(request) = next_request(teap_server, &frag) else {
                     return AuthResult::Reject;
                 };
                 debug!(
                     session_id,
-                    identifier = id,
+                    identifier = request.identifier,
                     alert = alert_log_value(false),
                     "continue_eap_teap: sent TLS alert before EAP-Failure"
                 );
-                make_challenge(frag, id).unwrap_or(AuthResult::Reject)
+                make_challenge(&request)
             }
         }
     }
@@ -2713,6 +2742,19 @@ fn framed_mtu(request: &Packet) -> Option<usize> {
         .and_then(|mtu| usize::try_from(mtu).ok())
 }
 
+/// How far the EAP method of a conversation has got, see
+/// [`EapAuthHandler::method_progress`].
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodProgress {
+    /// The peer has not answered it yet and may still decline it.
+    Proposed,
+    /// The peer has answered with the method's Type.
+    Running,
+    /// Failed with a TLS alert, or without state: only a reject can follow.
+    Over,
+}
+
 impl EapAuthHandler {
     /// [`AuthHandler::authenticate_request_from`] body; `client` is `None`
     /// when entered through [`AuthHandler::authenticate_request`].
@@ -2803,58 +2845,10 @@ impl EapAuthHandler {
                 }
                 conversation
             }
-            _ => {
-                let claim = match Self::session_id_for_state(state) {
-                    Some(id) => {
-                        let claim = self
-                            .session_manager
-                            .write()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .claim_response(&id, &binding, eap_packet.identifier);
-                        (id, claim)
-                    }
-                    None => (String::new(), ResponseClaim::UnknownSession),
-                };
-                match claim {
-                    (id, ResponseClaim::Claimed) => ActiveConversation::new(self, id),
-                    // Expired, evicted, finished, forged or malformed State:
-                    // rejected without allocating anything, so stale or bogus
-                    // State cannot churn the session store.
-                    (_, ResponseClaim::UnknownSession) => {
-                        warn!(
-                            username = ?LogEscaped(&username),
-                            eap_type = ?eap_packet.eap_type,
-                            has_state = state.is_some(),
-                            "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
-                        );
-                        return AuthResult::Reject;
-                    }
-                    // A State presented by another NAS, or for another user,
-                    // is refused without touching the live conversation
-                    // (no LRU refresh, no activity, no state change).
-                    (_, ResponseClaim::BindingMismatch) => {
-                        warn!(
-                            username = ?LogEscaped(&username),
-                            client = ?client,
-                            "EAP State presented by a different NAS or for a different User-Name; \
-                             rejecting without touching the conversation"
-                        );
-                        return AuthResult::Reject;
-                    }
-                    // RFC 3748 §4.1: a Response whose Identifier does not match
-                    // the outstanding Request is silently discarded, and so is a
-                    // duplicate of one already processed. The conversation is
-                    // untouched, so the matching Response still proceeds.
-                    (id, ResponseClaim::IdentifierMismatch) => {
-                        debug!(
-                            session_id = id,
-                            identifier = eap_packet.identifier,
-                            "EAP-Response does not answer the outstanding Request; silently discarded"
-                        );
-                        return AuthResult::Discard;
-                    }
-                }
-            }
+            _ => match self.claim_conversation(&username, state, &binding, client, &eap_packet) {
+                Ok(conversation) => conversation,
+                Err(refusal) => return refusal,
+            },
         };
 
         let session_id = conversation.session_id.as_str();
@@ -2888,6 +2882,130 @@ impl EapAuthHandler {
 
         // Release the conversation's state on Accept / Reject.
         conversation.conclude(result)
+    }
+
+    /// The conversation that `response`, any EAP-Response but Identity,
+    /// continues, or the answer to a request that continues none.
+    fn claim_conversation(
+        &self,
+        username: &str,
+        state: Option<&[u8]>,
+        binding: &[u8],
+        client: Option<IpAddr>,
+        response: &EapPacket,
+    ) -> Result<ActiveConversation<'_>, AuthResult> {
+        let session_id = Self::session_id_for_state(state).unwrap_or_default();
+        let (claim, last_request) = self.claim(&session_id, binding, response);
+        match claim {
+            ResponseClaim::Claimed => Ok(ActiveConversation::new(self, session_id)),
+            // Expired, evicted, finished, forged or malformed State:
+            // rejected without allocating anything, so stale or bogus
+            // State cannot churn the session store.
+            ResponseClaim::UnknownSession => {
+                warn!(
+                    username = ?LogEscaped(username),
+                    eap_type = ?response.eap_type,
+                    has_state = state.is_some(),
+                    "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
+                );
+                Err(AuthResult::Reject)
+            }
+            // A State presented by another NAS, or for another user,
+            // is refused without touching the live conversation
+            // (no LRU refresh, no activity, no state change).
+            ResponseClaim::BindingMismatch => {
+                warn!(
+                    username = ?LogEscaped(username),
+                    client = ?client,
+                    "EAP State presented by a different NAS or for a different User-Name; \
+                     rejecting without touching the conversation"
+                );
+                Err(AuthResult::Reject)
+            }
+            // RFC 3748 §4.1: a Response whose Identifier does not match
+            // the outstanding Request is silently discarded, and so is a
+            // duplicate of one already processed. The conversation is
+            // untouched, so the matching Response still proceeds.
+            ResponseClaim::IdentifierMismatch => {
+                debug!(
+                    session_id,
+                    identifier = response.identifier,
+                    "EAP-Response does not answer the outstanding Request; silently discarded"
+                );
+                Err(AuthResult::Discard)
+            }
+            ResponseClaim::UnexpectedType => {
+                warn!(
+                    username = ?LogEscaped(username),
+                    session_id,
+                    eap_type = ?response.eap_type,
+                    expected = ?last_request.as_ref().and_then(|r| r.eap_type),
+                    "EAP-Response of a Type the outstanding Request does not allow; ignored"
+                );
+                Err(Self::ignore_invalid_response(&session_id, last_request))
+            }
+            ResponseClaim::TooManyInvalid => {
+                warn!(
+                    username = ?LogEscaped(username),
+                    session_id,
+                    eap_type = ?response.eap_type,
+                    "too many EAP-Responses of a Type the outstanding Request does not allow; rejecting"
+                );
+                drop(ActiveConversation::new(self, session_id));
+                Err(AuthResult::Reject)
+            }
+        }
+    }
+
+    /// Claim `response` for the session `session_id`. If only its Type is
+    /// wrong, the outstanding EAP-Request comes with the result.
+    fn claim(
+        &self,
+        session_id: &str,
+        binding: &[u8],
+        response: &EapPacket,
+    ) -> (ResponseClaim, Option<EapPacket>) {
+        #[cfg(feature = "tls")]
+        let type_allowed =
+            |session: &EapSession| self.type_allowed(session, session_id, response.eap_type);
+        // Without `tls` there is no method, and every conversation ends in
+        // its first round.
+        #[cfg(not(feature = "tls"))]
+        let type_allowed = |_: &EapSession| true;
+
+        let mut manager = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let claim = manager.claim_response(session_id, binding, response.identifier, type_allowed);
+        let last_request = manager
+            .get_session(session_id)
+            .filter(|_| claim == ResponseClaim::UnexpectedType)
+            .and_then(|session| session.last_request.clone());
+        (claim, last_request)
+    }
+
+    /// The answer to a Response that was not processed because its Type is
+    /// wrong. RFC 3579 §2.2 calls this a non-fatal error: an Access-Challenge
+    /// with the same State, the EAP-Request sent last (`last_request`, with
+    /// its Identifier) and Error-Cause 202, "Invalid EAP Packet (Ignored)".
+    /// The NAS then forwards another Response it has, or asks the peer again.
+    fn ignore_invalid_response(session_id: &str, last_request: Option<EapPacket>) -> AuthResult {
+        if let Some(request) = last_request
+            && let Ok(mut challenge) = Self::eap_challenge(session_id, &request)
+            && let AuthResult::Challenge { attributes, .. } = &mut challenge
+            && let Ok(error_cause) = Attribute::integer(
+                AttributeType::ErrorCause as u8,
+                ErrorCause::InvalidEapPacket.as_u32(),
+            )
+        {
+            attributes.push(error_cause);
+            return challenge;
+        }
+        // Not reached: `publish` stores each Request, and it was encoded
+        // before. RFC 3748 §4.1: discard, and the conversation goes on.
+        error!(session_id, "no EAP-Request to send again; discarding");
+        AuthResult::Discard
     }
 }
 
@@ -3032,6 +3150,7 @@ mod eap_tls_mppe_tests {
     mod acknowledgements;
     mod extended_master_secret;
     mod framed_mtu;
+    mod invalid_responses;
     mod slow_revocation;
 
     /// The shared secret the fake NAS and the handler agree on: random bytes
@@ -3540,8 +3659,8 @@ mod eap_tls_mppe_tests {
     /// A server with EAP-TEAP and EAP-TLS enabled proposes TEAP first; an
     /// EAP-TLS supplicant answers the TEAP/Start with an EAP-Nak listing
     /// Type 13 (RFC 3748 §5.3.1) and must then get an EAP-TLS conversation
-    /// through to Access-Accept. A second Nak, a Nak for nothing we offer, or
-    /// a Nak once the method has started ends the conversation.
+    /// through to Access-Accept. A second Nak or a Nak for nothing we offer
+    /// ends the conversation. A Nak once the method has started is ignored.
     #[test]
     fn eap_nak_switches_from_teap_to_tls_once() {
         let pki = gen_pki();
@@ -3662,7 +3781,8 @@ mod eap_tls_mppe_tests {
             );
         }
 
-        // A Nak once the method has started (after the ClientHello) is rejected.
+        // A Nak once the method has started (after the ClientHello) is not
+        // processed (RFC 3748 §2.1): the outstanding Request comes again.
         let mut peer = TeapPeer::new(&pki, 4096);
         let request = identity_request();
         let start = challenge_of(&request, handler.authenticate_request(&request, secret()));
@@ -3674,10 +3794,9 @@ mod eap_tls_mppe_tests {
             &nak(eap_of(&flight).identifier, &[13]),
             Some(&state_of(&flight)),
         );
-        assert!(matches!(
-            handler.authenticate_request(&request, secret()),
-            AuthResult::Reject
-        ));
+        let again = challenge_of(&request, handler.authenticate_request(&request, secret()));
+        assert_eq!(eap_of(&again), eap_of(&flight));
+        assert_eq!(state_of(&again), state_of(&flight));
     }
 
     /// A panic while a lock is held must not end EAP for every later login.
@@ -4418,7 +4537,7 @@ mod eap_tls_mppe_tests {
 
     /// RFC 9190 §2.5 / RFC 5216 §2.1.3: after the alert, every answer
     /// (the expected ACK, garbage, a restart ClientHello, an M-bit fragment,
-    /// an unparsable packet, a Nak) ends in Access-Reject; none is parsed
+    /// an unparsable packet, a Nak, another Type) ends in Access-Reject; none is parsed
     /// into a restart, a method switch, a commitment or keys.
     #[test]
     fn eap_tls_any_response_after_alert_rejects() {
@@ -4451,6 +4570,12 @@ mod eap_tls_mppe_tests {
             (
                 "nak",
                 Box::new(|id| EapPacket::new(EapCode::Response, id, Some(EapType::Nak), vec![13])),
+            ),
+            (
+                "another method",
+                Box::new(|id| {
+                    EapPacket::new(EapCode::Response, id, Some(EapType::Md5Challenge), vec![0])
+                }),
             ),
         ];
         for (name, answer) in answers {
@@ -10324,7 +10449,7 @@ mod eap_tls_mppe_tests {
         );
     }
 
-    /// `EAP-Nak after the method had started`.
+    /// `EAP-Response of a Type the outstanding Request does not allow`.
     #[test]
     fn eap_nak_after_start_log_escapes_username() {
         let pki = gen_pki();
@@ -10355,8 +10480,8 @@ mod eap_tls_mppe_tests {
             );
             handler.authenticate_request(&forged_request(3, &nak, Some(&state)), secret())
         });
-        assert_eq!(result, AuthResult::Reject);
-        assert_field_escaped_on(&log, "EAP-Nak after the method had started", USERNAME_FIELD);
+        assert!(challenge_state(result).is_some(), "the login goes on");
+        assert_field_escaped_on(&log, "of a Type the outstanding Request", USERNAME_FIELD);
     }
 
     /// An EAP-TEAP + EAP-TLS handler: it proposes TEAP and can fall back.
@@ -10438,14 +10563,6 @@ mod eap_tls_mppe_tests {
             "EAP-Nak: peer accepts no method configured here",
             USERNAME_FIELD,
         );
-    }
-
-    /// `Unsupported EAP type from peer`.
-    #[test]
-    fn eap_unsupported_type_log_escapes_username() {
-        let (result, log) = forged_conversation(&[(EapType::Md5Challenge, 0)]);
-        assert_eq!(result, AuthResult::Reject);
-        assert_field_escaped_on(&log, "Unsupported EAP type from peer", USERNAME_FIELD);
     }
 
     /// The log line of an EAP-Nak lists at most [`NAK_TYPES_LOGGED`] of the
