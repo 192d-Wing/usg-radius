@@ -335,7 +335,7 @@ fn framed_mtu_of_a_refused_request_changes_nothing() {
 fn limit_of(handler: &EapAuthHandler, state: &[u8]) -> usize {
     let id = EapAuthHandler::session_id_for_state(Some(state)).unwrap();
     let manager = handler.session_manager.read().unwrap();
-    manager.get_session(&id).unwrap().max_eap_packet
+    manager.get_session(&id).unwrap().max_eap_packet()
 }
 
 /// RFC 9190 §2.1.9: "Implementations MUST NOT set the L bit in unfragmented

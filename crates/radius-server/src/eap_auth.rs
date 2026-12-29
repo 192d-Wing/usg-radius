@@ -53,7 +53,7 @@ pub static EAP_SESSIONS_EVICTED_CAPACITY: AtomicU64 = AtomicU64::new(0);
 pub const STATE_LEN: usize = 16;
 
 /// Largest EAP-TLS / EAP-TEAP fragment the server sends, in bytes of
-/// EAP-TLS Type-Data (RFC 5216 §2.1.5 / RFC 9930 §3.3), unless the NAS asks
+/// EAP-TLS Type-Data (RFC 5216 §2.1.5 / RFC 9930 §3.10), unless the NAS asks
 /// for less with Framed-MTU. With the EAP header a full fragment is an EAP
 /// packet of 1020 octets, the EAP MTU of RFC 3748 §3.1.
 pub const DEFAULT_MAX_FRAGMENT_SIZE: usize =
@@ -1110,11 +1110,12 @@ impl EapAuthHandler {
             error!("EAP: new State collides with a live conversation; refusing");
             return None;
         }
-        let session = manager.create_session(session_id.clone());
-        session.peer_binding = binding;
-        session.max_eap_packet = self
+        let max_eap_packet = self
             .max_fragment_size
             .saturating_add(EapSession::REQUEST_HEADER_LEN);
+        manager
+            .create_session_with_limit(session_id.clone(), max_eap_packet)
+            .peer_binding = binding;
         Some(session_id)
     }
 
@@ -2080,7 +2081,7 @@ impl EapAuthHandler {
     /// Same shape as [`Self::continue_eap_tls`]: the peer's packet is either
     /// an ACK for a server fragment still queued from the previous round
     /// (send the next one), a fragment of a larger message (ACK it and wait,
-    /// RFC 9930 §3.3), or a complete message for the TEAP state machine
+    /// RFC 9930 §3.10), or a complete message for the TEAP state machine
     /// (Phase 1 handshake data or Phase 2 encrypted TLVs). Every outbound
     /// TLS message, in either phase, is fragmented to the EAP MTU.
     #[cfg(feature = "tls")]
@@ -2152,7 +2153,7 @@ impl EapAuthHandler {
         if teap_server.has_pending_fragments() {
             if !teap_packet.tls.tls_data.is_empty() || teap_packet.tls.flags.more_fragments() {
                 // The peer may only acknowledge while we are mid-message
-                // (RFC 9930 §3.3); data here is out of order. Fail closed.
+                // (RFC 9930 §3.10); data here is out of order. Fail closed.
                 warn!(
                     session_id,
                     "continue_eap_teap: peer sent data while server fragments were pending"
@@ -2179,6 +2180,7 @@ impl EapAuthHandler {
         Self::log_resumption_refusal(session_id, teap_server.resumption_refusal());
         match processed {
             Ok(Some(response_data)) => {
+                log_teap_phase2_error(&teap_server, username, session_id);
                 teap_server.queue_outgoing_tls(response_data, self.fragment_size(session_id));
                 let Some(frag) = teap_server.next_outgoing_fragment() else {
                     error!(session_id, "continue_eap_teap: queue produced no fragments");
@@ -2198,7 +2200,7 @@ impl EapAuthHandler {
             }
 
             Ok(None) => {
-                // RFC 9930 §3.3 (via RFC 5216 §2.1.5): a non-final peer
+                // RFC 9930 §3.10 (via RFC 5216 §2.1.5): a non-final peer
                 // fragment is answered with an empty EAP-TEAP Request (ACK).
                 if teap_packet.tls.flags.more_fragments() {
                     let ack = TeapPacket::ack();
@@ -2397,6 +2399,31 @@ fn log_teap_identity_binding(
         username = ?LogEscaped(username),
         "continue_eap_teap: peer identity verification failed"
     );
+}
+
+/// Log the Error TLV of a failure the server is about to send in EAP-TEAP
+/// Phase 2, if there is one. Error 2001 (Tunnel Compromise: the Crypto-Binding
+/// is missing or wrong) is the sign of a man in the middle, 2002 a violation of
+/// the TLV rules; a wrong password has no Error TLV and no line here.
+///
+/// Call it when the failure is sent, not when the peer answers: a peer that
+/// stays silent would leave no trace. That is also once per failure, because
+/// the server sends nothing after it but EAP-Failure.
+///
+/// There is no audit record here. The audit log has outcomes, and the login
+/// still gets its Access-Reject, with a record, when the peer answers; a second
+/// record would count one failed login twice.
+#[cfg(feature = "tls")]
+fn log_teap_phase2_error(teap_server: &EapTeapServer, username: &str, session_id: &str) {
+    if let Some(error) = teap_server.sent_error() {
+        warn!(
+            session_id,
+            username = ?LogEscaped(username),
+            ?error,
+            error_code = error as u32,
+            "continue_eap_teap: Phase 2 failed; sending Result=Failure with an Error TLV"
+        );
+    }
 }
 
 /// Build the EAP TLS configuration template for the `eap.tls` block: the
@@ -4910,7 +4937,7 @@ mod eap_tls_mppe_tests {
                 let pki = gen_pki();
                 let user = user_identity("teapfailing");
                 let handler = failure.teap_handler(&pki, &user);
-                // Fragmented client flights, RFC 9930 §3.3.
+                // Fragmented client flights, RFC 9930 §3.10.
                 let mut peer =
                     TeapPeer::from_config(failure.peer_config(&pki, &user, &[version]), 200);
                 peer.inner_username = Some(user.clone());
@@ -7001,7 +7028,7 @@ mod eap_tls_mppe_tests {
     }
 
     /// In-memory TEAP peer: rustls client for Phase 1, Basic-Password-Auth
-    /// inner method and crypto-binding for Phase 2, with RFC 9930 §3.3
+    /// inner method and crypto-binding for Phase 2, with RFC 9930 §3.10
     /// fragmentation of its own messages and reassembly of the server's.
     struct TeapPeer {
         conn: ClientConnection,
@@ -7108,7 +7135,7 @@ mod eap_tls_mppe_tests {
             )
         }
 
-        /// Queue `data` as RFC 9930 §3.3 fragments and send the first.
+        /// Queue `data` as RFC 9930 §3.10 fragments and send the first.
         fn send_message(&mut self, identifier: u8, data: Vec<u8>) -> EapPacket {
             let frags = radius_proto::eap::eap_tls::fragment_tls_message(&data, self.fragment_size);
             self.out_queue = frags.into_iter().collect();
@@ -7590,6 +7617,62 @@ mod eap_tls_mppe_tests {
             assert_eq!(end, Err(AuthResult::Reject), "{name}");
             assert_eq!(handler.active_session_count(), 0, "{name}");
             assert!(handler.teap_sessions.read().unwrap().is_empty(), "{name}");
+        }
+    }
+
+    /// A failure with an Error TLV is in the log as soon as it is sent, so also
+    /// when the peer never answers; a wrong Compound-MAC, another TLV error and
+    /// a wrong password can be told apart. The answer adds no second line.
+    #[test]
+    fn eap_teap_phase2_error_is_logged_once_when_it_is_sent() {
+        const SENT: &str = "continue_eap_teap: Phase 2 failed";
+        let pki = gen_pki();
+        for (name, expected) in [
+            (
+                "wrong Compound-MAC",
+                Some("error=TunnelCompromise error_code=2001"),
+            ),
+            (
+                "no Result TLV",
+                Some("error=UnexpectedTlvs error_code=2002"),
+            ),
+            ("wrong password", None),
+        ] {
+            let (handler, mut peer, state, request) = teap_into_phase2(&pki, 4096);
+            if expected.is_none() {
+                peer.password = Some(format!("{}x", teap_password()));
+            }
+            let tlvs = TeapTlv::parse_tlvs(&teap_read_tlvs(&mut peer, &request)).unwrap();
+            let mut answer = peer.answer_tlvs(&tlvs);
+            let (mut request, mut state) = (request, state);
+            if expected.is_some() {
+                (request, state) =
+                    teap_send_tlvs(&handler, &mut peer, &state, &request, &answer).unwrap();
+                let tlvs = TeapTlv::parse_tlvs(&teap_read_tlvs(&mut peer, &request)).unwrap();
+                answer = peer.answer_tlvs(&tlvs);
+                match name {
+                    // The Compound-MAC ends the Crypto-Binding TLV.
+                    "wrong Compound-MAC" => *answer[1].value.last_mut().unwrap() ^= 1,
+                    _ => drop(answer.pop()),
+                }
+            }
+
+            let (sent, log) =
+                capture_logs(|| teap_send_tlvs(&handler, &mut peer, &state, &request, &answer));
+            let (request, state) = sent.expect("the protected failure");
+            let lines = lines_with(&log, SENT);
+            assert_eq!(lines.len(), usize::from(expected.is_some()), "{name}");
+            if let Some(expected) = expected {
+                assert!(lines[0].contains("WARN"), "{name}");
+                assert!(lines[0].contains(expected), "{name}: {}", lines[0]);
+                assert_username_quoted(&log, SENT);
+            }
+
+            let answer = [TeapResult::Failure.to_result_tlv()];
+            let (end, log) =
+                capture_logs(|| teap_send_tlvs(&handler, &mut peer, &state, &request, &answer));
+            assert_eq!(end, Err(AuthResult::Reject), "{name}");
+            assert!(lines_with(&log, SENT).is_empty(), "{name}");
         }
     }
 

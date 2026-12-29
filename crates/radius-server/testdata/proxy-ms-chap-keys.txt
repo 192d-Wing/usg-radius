@@ -2,7 +2,8 @@
 # hashlib and hmac) from RFC 2548 section 2.4.1, RFC 2865 sections 3 and 5.2 and
 # RFC 3579 section 3.2. The reply has MS-CHAP-MPPE-Keys between two other
 # sub-attributes of one Microsoft attribute, with another vendor's attribute
-# behind it. The lines are those of proxy-hop.txt.
+# behind it. The lines are those of proxy-hop.txt. Written by
+# tests/vectors/proxy_rekey_vectors.py.
 nas-side-secret
 home-side-secret
 50505050505050505050505050505050

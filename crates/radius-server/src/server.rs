@@ -3400,6 +3400,15 @@ mod tests {
                 ],
             ),
             (
+                "a second CHAP-Challenge",
+                vec![
+                    nas_id("branch-ap"),
+                    chap(),
+                    raw(AttributeType::ChapChallenge, vec![0x11; 16]),
+                    raw(AttributeType::ChapChallenge, vec![0x22; 16]),
+                ],
+            ),
+            (
                 "Service-Type 17",
                 vec![
                     nas_id("branch-ap"),

@@ -410,7 +410,8 @@ mod tests {
     }
 
     /// RFC 2548 §2.4.1 publishes no example either: LM-Key, NT-Key and padding
-    /// hidden under both secrets by the RFC 2865 §5.2 formula in Python.
+    /// hidden under both secrets by the RFC 2865 §5.2 formula, in
+    /// tests/vectors/proxy_rekey_vectors.py.
     #[test]
     fn kat_ms_chap_mppe_keys_from_one_secret_to_another() {
         let from = "97ec0ace71fb7d12194c0c280d1a8d9b9c70a7d91508ab70af02874991f3e314";

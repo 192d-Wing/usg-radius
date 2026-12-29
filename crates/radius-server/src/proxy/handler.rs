@@ -675,13 +675,13 @@ pub(crate) fn rekey_request(
 ///    opaque to the NAS unless re-encrypted: decrypt under the home server
 ///    secret, re-encrypt under the client secret with fresh salts.
 ///    MS-CHAP-MPPE-Keys (§2.4.1) is hidden like User-Password and re-encrypted
-///    the same way (§4). Each keeps its position. Keys that do not decrypt are
-///    dropped rather than forwarded as garbage. Attributes of other vendors
-///    with their own encryption are relayed as they are.
+///    the same way (§4). Each keeps its position. A key that is recognised as
+///    not decryptable is dropped, see [`rekey_mppe_attributes`]. Attributes of
+///    other vendors with their own encryption are relayed as they are.
 /// 4. Tunnel-Password (RFC 2868 §3.5) uses the same salted chain with a Tag
 ///    octet in front: each one is decrypted under the home server secret and
 ///    re-encrypted under the client secret with a fresh salt, keeping its Tag
-///    and position. Passwords that do not decrypt are dropped.
+///    and position. One that is recognised as not decryptable is dropped.
 /// 5. Remove Reply-Message from a reply that carries EAP-Message: RFC 3579
 ///    §2.6.5 forbids the pair in any RADIUS message, and RFC 2865 §2.3 lets a
 ///    proxy change every attribute but Proxy-State, State and Class.
@@ -798,9 +798,14 @@ fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> Pro
 /// forbids a proxy to change the order of attributes of one type, and all
 /// vendors share type 26.
 ///
-/// A key that does not decrypt is removed, so the NAS never receives
-/// undecryptable material. Other sub-attributes are kept, as is a
-/// Vendor-Specific attribute that cannot be decoded.
+/// A key that is recognised as not decryptable is removed. For
+/// MS-MPPE-Send-Key and MS-MPPE-Recv-Key the only sign is a Key-Length that does
+/// not fit, so a wrong pair can go unnoticed; MS-CHAP-MPPE-Keys has no check
+/// octet at all, only its length. The NAS then gets a wrong key.
+///
+/// A Microsoft attribute that cannot be decoded is removed as a whole, because
+/// there may be a key in it. Other sub-attributes are kept, and so are the
+/// attributes of other vendors, decodable or not.
 fn rekey_mppe_attributes(response: &mut Packet, entry: &ProxyCacheEntry) {
     let salted_keys = [MS_MPPE_SEND_KEY, MS_MPPE_RECV_KEY]
         .map(|key| response.find_vendor_attributes(MICROSOFT_VENDOR_ID, key))
@@ -831,7 +836,7 @@ fn rekey_microsoft_attribute(
     };
     // An error: another type, or a Vendor-Specific attribute we cannot decode.
     let Ok(mut subs) = VendorSpecific::from_attribute(attr) else {
-        return true;
+        return !is_undecodable_microsoft_attribute(attr, entry, identifier);
     };
     if !subs.iter().any(is_key) {
         return true;
@@ -871,38 +876,86 @@ fn rekey_microsoft_attribute(
     }
 }
 
+/// Whether `attr`, which did not decode, is a Microsoft attribute, with a
+/// warning if it is. It must not reach the NAS: a key in it would still be under
+/// the home server's secret, which for RadSec is the public "radsec" (RFC 6614
+/// §2.3). Nothing is lost, as RFC 2548 §2 gives every Microsoft attribute the
+/// format that this one does not have.
+fn is_undecodable_microsoft_attribute(
+    attr: &Attribute,
+    entry: &ProxyCacheEntry,
+    identifier: u8,
+) -> bool {
+    let is_microsoft = attr.attr_type == AttributeType::VendorSpecific as u8
+        && attr.value.starts_with(&MICROSOFT_VENDOR_ID.to_be_bytes());
+    if is_microsoft {
+        warn!(
+            home_server = %entry.home_server.name,
+            identifier,
+            "Malformed Microsoft attribute from home server; dropping it"
+        );
+    }
+    is_microsoft
+}
+
+/// Why a Microsoft key attribute is not relayed.
+#[derive(Debug, thiserror::Error)]
+enum RekeyError {
+    #[error(transparent)]
+    Mppe(#[from] MppeError),
+    #[error("MS-CHAP-MPPE-Keys in the reply to a request with User-Password")]
+    SharedKeystream,
+}
+
 /// The value of the Microsoft key attribute `sub` for the NAS. The Request
 /// Authenticator is the same on both hops; only the secret changes.
 fn rekey_microsoft_key(
     sub: &VendorSpecific,
     entry: &ProxyCacheEntry,
     salts: &mut impl Iterator<Item = [u8; 2]>,
-) -> Result<Vec<u8>, MppeError> {
+) -> Result<Vec<u8>, RekeyError> {
     let request_authenticator = &entry.original_request.authenticator;
     let home_secret = entry.home_server.secret();
 
-    // RFC 2548 §2.4.1: hidden like a User-Password, without a salt.
+    // RFC 2548 §2.4.1: hidden like a User-Password, without a salt. Beside a
+    // User-Password in the request the first 16 octets of both would have the
+    // same keystream, MD5(secret || Request Authenticator), on the hop to the
+    // NAS, and their XOR would give password XOR key to an eavesdropper. The
+    // attribute belongs to MS-CHAP requests only (§2.4.1), which have none.
     if sub.vendor_type == MS_CHAP_MPPE_KEYS {
-        return rekey_ms_chap_mppe_keys(
+        let has_password = entry
+            .original_request
+            .find_attribute(AttributeType::UserPassword as u8)
+            .is_some();
+        if has_password {
+            return Err(RekeyError::SharedKeystream);
+        }
+        return Ok(rekey_ms_chap_mppe_keys(
             &sub.value,
             home_secret,
             &entry.client_secret,
             request_authenticator,
-        );
+        )?);
     }
 
     // RFC 2548 §2.4.2, §2.4.3. There is a salt for each key; without one, the
     // zero salt is refused by `encrypt_key` and the key is dropped.
     let salt = salts.next().unwrap_or_default();
     let key = decrypt_key(&sub.value, home_secret, request_authenticator)?;
-    encrypt_key(&key, &entry.client_secret, request_authenticator, salt)
+    Ok(encrypt_key(
+        &key,
+        &entry.client_secret,
+        request_authenticator,
+        salt,
+    )?)
 }
 
 /// Re-encrypt every RFC 2868 Tunnel-Password from the home server pair to the
 /// client pair with a fresh salt, in place and with its Tag as received. A
-/// password that fails to decrypt (wrong secret, bad framing, invalid Salt) is
-/// removed and logged so the NAS never receives undecryptable material; every
-/// other attribute is left untouched.
+/// password that is recognised as not decryptable (bad framing, invalid Salt, a
+/// Data-Length that does not fit) is removed and logged. A wrong secret can go
+/// unnoticed, as Data-Length is the only check. Every other attribute is left
+/// untouched.
 fn rekey_tunnel_passwords(response: &mut Packet, entry: &ProxyCacheEntry) {
     let request_authenticator = &entry.original_request.authenticator;
     let is_tunnel_password = |a: &Attribute| a.attr_type == AttributeType::TunnelPassword as u8;
@@ -993,6 +1046,7 @@ fn recompute_message_authenticator(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_escape::test_support::{capture_logs, lines_with};
     use crate::proxy::home_server::HomeServerConfig;
     use crate::proxy::identifiers::test_lease;
     use radius_proto::auth::{decrypt_user_password, encrypt_user_password};
@@ -1372,8 +1426,9 @@ mod tests {
     }
 
     /// RFC 2548 §2.4.2 and §2.4.3 define the two keys separately, so one alone
-    /// is relayed. The home server's value was computed outside this codebase
-    /// (Python hashlib) from §2.4.2, with test_keys().recv_key as the key.
+    /// is relayed. The home server's value was computed from §2.4.2 outside this
+    /// codebase (tests/vectors/proxy_rekey_vectors.py), with
+    /// test_keys().recv_key as the key.
     #[test]
     fn rewrite_rekeys_a_lone_mppe_key() {
         let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
@@ -1425,6 +1480,135 @@ mod tests {
             );
             let keys = MppeKeys::from_packet(&relayed, CLIENT_SECRET, &REQUEST_AUTH).unwrap();
             assert!(keys == Some(test_keys()), "{case:?}");
+        }
+    }
+
+    /// A Microsoft attribute that does not decode may have a key in it, under a
+    /// secret that is public with RadSec, so the NAS does not get it. Nothing
+    /// else is removed.
+    #[test]
+    fn rewrite_drops_a_malformed_microsoft_attribute() {
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let vsa = |value: Vec<u8>| Attribute::new(26, value).unwrap();
+        let salted = |plain| encrypt_key(plain, HOME_SECRET, &REQUEST_AUTH, [0x80, 0x71]).unwrap();
+        let key = microsoft(MS_MPPE_RECV_KEY, salted(&test_keys().recv_key)).encode_value();
+        let ms_chap = microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 32]).encode_value();
+        let policy = microsoft(7, vec![0, 0, 0, 1]).to_attribute().unwrap();
+
+        let stray_octet = |value: &[u8]| [value, &[0]].concat();
+        // Octet 5 is the Vendor-Length of the first sub-attribute.
+        let vendor_length = |length: u8| {
+            let mut value = key.clone();
+            value[5] = length;
+            value
+        };
+        for (case, malformed) in [
+            ("Recv-Key, stray octet", stray_octet(&key)),
+            ("MS-CHAP keys, stray octet", stray_octet(&ms_chap)),
+            ("Vendor-Length too long", vendor_length(key[5] + 1)),
+            ("Vendor-Length too short", vendor_length(key[5] - 1)),
+            ("Vendor-Length 0", vendor_length(0)),
+            ("Vendor-Id alone", key[..4].to_vec()),
+        ] {
+            let attribute = vsa(malformed.clone());
+            assert!(
+                VendorSpecific::from_attribute(&attribute).is_err(),
+                "{case}"
+            );
+            // The same octets of another vendor (Cisco, 9), and no Vendor-Id.
+            let mut other = malformed;
+            other[..4].copy_from_slice(&[0, 0, 0, 9]);
+            let kept = [policy.clone(), vsa(other), vsa(vec![0, 0, 1])];
+            let [first, second, third] = kept.clone();
+
+            let relayed = relay(&entry, vec![first, attribute, second, third]);
+
+            let vendor: Vec<_> = relayed
+                .attributes
+                .into_iter()
+                .filter(|a| a.attr_type == 26)
+                .collect();
+            assert_eq!(vendor, kept, "{case}");
+        }
+    }
+
+    /// RFC 2548 §2.4.1: MS-CHAP-MPPE-Keys has the keystream of the
+    /// User-Password in the request, so it does not answer a PAP login. The
+    /// other keys have a salt and stay.
+    #[test]
+    fn rewrite_drops_ms_chap_mppe_keys_in_the_reply_to_a_pap_login() {
+        let ms_chap = microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 32]);
+        for pap in [true, false] {
+            let mut entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+            if pap {
+                let password = Attribute::new(AttributeType::UserPassword as u8, vec![0x55; 16]);
+                entry.original_request.add_attribute(password.unwrap());
+            }
+            let shared = [microsoft(7, vec![0, 0, 0, 1]), ms_chap.clone()];
+            let mut attributes = vec![
+                ms_chap.to_attribute().unwrap(),
+                VendorSpecific::to_attribute_combined(&shared).unwrap(),
+            ];
+            attributes.extend(
+                test_keys()
+                    .to_attributes(HOME_SECRET, &REQUEST_AUTH)
+                    .unwrap(),
+            );
+
+            let relayed = relay(&entry, attributes);
+
+            let expected = if pap {
+                vec![vec![(311, 7)], vec![(311, 16)], vec![(311, 17)]]
+            } else {
+                vec![
+                    vec![(311, 12)],
+                    vec![(311, 7), (311, 12)],
+                    vec![(311, 16)],
+                    vec![(311, 17)],
+                ]
+            };
+            assert_eq!(vendor_layout(&relayed), expected, "PAP: {pap}");
+        }
+    }
+
+    /// A Microsoft attribute or key that is not relayed leaves one warning that
+    /// names the home server, and nothing that is relayed leaves one. The value,
+    /// hidden only by a secret that is public with RadSec, is not in the log.
+    #[test]
+    fn rewrite_warns_about_dropped_microsoft_keys_without_their_value() {
+        let mut entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let password = Attribute::new(AttributeType::UserPassword as u8, vec![0x55; 16]).unwrap();
+        entry.original_request.add_attribute(password);
+        let ms_chap = microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 32]);
+        let malformed = [&ms_chap.encode_value()[..], &[0]].concat();
+        let mut other_vendor = malformed.clone();
+        other_vendor[..4].copy_from_slice(&[0, 0, 0, 9]);
+        let vsa = |value: Vec<u8>| Attribute::new(26, value).unwrap();
+
+        for (case, attribute, warning) in [
+            (
+                "malformed",
+                vsa(malformed),
+                Some("Malformed Microsoft attribute from home server"),
+            ),
+            (
+                "MS-CHAP keys for a PAP login",
+                ms_chap.to_attribute().unwrap(),
+                Some("Failed to re-encrypt MPPE key from home server"),
+            ),
+            ("malformed, another vendor", vsa(other_vendor), None),
+        ] {
+            let (_, log) = capture_logs(|| relay(&entry, vec![attribute]));
+            let warnings = lines_with(&log, "WARN");
+            assert_eq!(warnings.len(), usize::from(warning.is_some()), "{case}");
+            if let Some(warning) = warning {
+                assert!(warnings[0].contains(warning), "{case}: {}", warnings[0]);
+                assert!(warnings[0].contains("home_server=Test Server"), "{case}");
+            }
+            // 0x77 as hex, as `Debug` of a byte slice, and as text.
+            for value in ["7777", "119, 119", "wwww"] {
+                assert!(!log.contains(value), "{case}: the value is in the log");
+            }
         }
     }
 
@@ -1938,7 +2122,8 @@ mod tests {
     }
 
     /// RFC 2548 §2.4.1, §4: an MS-CHAP login whose reply has MS-CHAP-MPPE-Keys,
-    /// in the middle of a Microsoft attribute and before another vendor's.
+    /// in the middle of a Microsoft attribute and before another vendor's. The
+    /// packets are from tests/vectors/proxy_rekey_vectors.py.
     #[test]
     fn both_legs_match_the_known_answer_vector_with_ms_chap_mppe_keys() {
         check_known_answer_vector(include_str!("../../testdata/proxy-ms-chap-keys.txt"), true);

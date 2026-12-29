@@ -101,11 +101,13 @@ pub fn validate_packet(packet: &Packet, mode: ValidationMode) -> Result<(), Vali
 
 /// Attributes that identify or authenticate the user, of which an
 /// Access-Request has 0 or 1 (RFC 2865 §5.44). With two of them, two servers on
-/// the path could decide about different users.
-const SINGLE_CREDENTIAL_ATTRS: [AttributeType; 4] = [
+/// the path could decide about different users, or check a CHAP-Password against
+/// different challenges. Repeats of the other 0-1 attributes are not refused.
+const SINGLE_CREDENTIAL_ATTRS: [AttributeType; 5] = [
     AttributeType::UserName,
     AttributeType::UserPassword,
     AttributeType::ChapPassword,
+    AttributeType::ChapChallenge,
     AttributeType::State,
 ];
 
@@ -636,6 +638,7 @@ mod tests {
         let raw = |kind: AttributeType, len: usize| Attribute::new(kind as u8, vec![b'a'; len]);
         let password = || raw(AttributeType::UserPassword, 16).unwrap();
         let chap = || raw(AttributeType::ChapPassword, 17).unwrap();
+        let challenge = || raw(AttributeType::ChapChallenge, 16).unwrap();
         let state = || raw(AttributeType::State, 4).unwrap();
         let name = || raw(AttributeType::UserName, 4).unwrap();
         let proxy_state = || raw(AttributeType::ProxyState, 4).unwrap();
@@ -644,11 +647,16 @@ mod tests {
                 (vec![password(), name()], AttributeType::UserName),
                 (vec![password(), password()], AttributeType::UserPassword),
                 (vec![chap(), chap()], AttributeType::ChapPassword),
+                (
+                    vec![chap(), challenge(), challenge()],
+                    AttributeType::ChapChallenge,
+                ),
                 (vec![password(), state(), state()], AttributeType::State),
             ] {
                 let err = validate_packet(&packet(extra), mode).unwrap_err();
                 assert_eq!(err.attribute_type, Some(repeated as u8));
             }
+            assert!(validate_packet(&packet(vec![chap(), challenge()]), mode).is_ok());
             // Attributes that may repeat still do.
             let ok = packet(vec![password(), state(), proxy_state(), proxy_state()]);
             assert!(validate_packet(&ok, mode).is_ok());

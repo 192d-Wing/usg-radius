@@ -659,7 +659,9 @@ fn is_forbidden_from_peer(tlv: &TeapTlv) -> bool {
         // §4.2.9: this server processes no requested action, and then the
         // Status field (1 = Success) names the result. Success leaves the
         // outcome to the normal exchange; anything else is a failure.
-        // TODO(gap): no Request-Action is ever carried out.
+        // TODO(gap): no Request-Action is ever carried out. A peer that sends
+        // one with Status=Success instead of its Result TLV asks for success
+        // if the action is refused (§3.6.6), but gets Result=Failure.
         Some(TlvType::RequestAction) => tlv.value.first() != Some(&(TeapResult::Success as u8)),
         _ => false,
     }
@@ -1399,9 +1401,9 @@ impl EapTeapServer {
         server
     }
 
-    /// `tls_server` fragments outbound messages the TEAP way: RFC 9930 §3.3
-    /// (RFC 7170 §3.7) puts L on the first fragment of a fragmented message
-    /// and on no other message (EAP-TLS sends L on every first packet).
+    /// `tls_server` fragments outbound messages the TEAP way: RFC 9930 §4.1
+    /// puts L on the first fragment of a fragmented message and on no other
+    /// message.
     fn build(
         mut tls_server: EapTlsServer,
         inner_method: Option<Box<dyn InnerMethodHandler>>,
@@ -1626,7 +1628,7 @@ impl EapTeapServer {
 
     /// Queue an outbound TLS message (Phase 1 handshake flight or Phase 2
     /// encrypted TLVs) for transmission in fragments of at most
-    /// `max_fragment_size` bytes (RFC 9930 §3.3 / RFC 5216 §2.1.5): L and
+    /// `max_fragment_size` bytes (RFC 9930 §3.10 / RFC 5216 §2.1.5): L and
     /// the TLS Message Length on the first fragment of a fragmented message
     /// only, M on every non-final fragment.
     pub fn queue_outgoing_tls(&mut self, tls_data: Vec<u8>, max_fragment_size: usize) {
@@ -1743,7 +1745,7 @@ impl EapTeapServer {
     /// [`EapTlsServer`]; Phase 2 reassembles the peer's encrypted TLV
     /// message, decrypts it and runs the TLV state machine. Both phases use
     /// the same bounded fragment reassembler, so a fragmented inbound
-    /// message (RFC 9930 §3.3: L on the first fragment, M on every non-final
+    /// message (RFC 9930 §4.1: L on the first fragment, M on every non-final
     /// one) returns `Ok(None)` until the final fragment arrives; the caller
     /// answers each such packet with an empty EAP-TEAP Request (ACK). Any
     /// error ends the conversation.
@@ -4813,8 +4815,7 @@ mod tests {
         assert!(!printed.contains("cmk: ["), "{printed}");
     }
 
-    /// RFC 9930 §3.3 (RFC 7170 §3.7): a TEAP server message that fits in one
-    /// packet is sent
+    /// RFC 9930 §4.1: a TEAP server message that fits in one packet is sent
     /// without L or a TLS Message Length; a fragmented one carries both on
     /// its first fragment only.
     #[test]

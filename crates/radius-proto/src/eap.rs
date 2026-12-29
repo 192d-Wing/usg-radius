@@ -302,8 +302,7 @@ pub enum EapError {
     InvalidResponseFormat,
 
     /// A per-conversation bound on EAP-TEAP Phase 2 state was exceeded
-    /// (number of Phase 2 messages, or a repeated Identity-Type TLV). The
-    /// conversation fails closed.
+    /// (number of Phase 2 messages). The conversation fails closed.
     #[error("EAP-TEAP Phase 2 limit exceeded: {0}")]
     Phase2LimitExceeded(&'static str),
 
@@ -2953,12 +2952,14 @@ pub struct EapSession {
     #[cfg_attr(feature = "serde", serde(default))]
     pub peer_binding: Vec<u8>,
     /// Largest EAP packet, header included, that may be sent to the peer in
-    /// this conversation. Lowered by [`limit_eap_packet`](Self::limit_eap_packet).
+    /// this conversation. Private, so that it can only shrink: it is set by
+    /// [`EapSessionManager::create_session_with_limit`] and lowered by
+    /// [`limit_eap_packet`](Self::limit_eap_packet).
     #[cfg_attr(
         feature = "serde",
         serde(default = "EapSession::default_max_eap_packet")
     )]
-    pub max_eap_packet: usize,
+    max_eap_packet: usize,
 }
 
 impl EapSession {
@@ -2981,6 +2982,11 @@ impl EapSession {
     /// subsequent packet in this EAP conversation".
     pub fn limit_eap_packet(&mut self, max_eap_packet: usize) {
         self.max_eap_packet = self.max_eap_packet.min(max_eap_packet);
+    }
+
+    /// Largest EAP packet, header included, that may be sent to the peer.
+    pub fn max_eap_packet(&self) -> usize {
+        self.max_eap_packet
     }
 
     /// Largest Type-Data that fits in an EAP Request of
@@ -3215,10 +3221,22 @@ impl EapSessionManager {
     /// Does not evict anything; call [`Self::evict`] first to keep the store
     /// within its bounds.
     pub fn create_session(&mut self, session_id: String) -> &mut EapSession {
+        self.create_session_with_limit(session_id, EapSession::DEFAULT_MAX_EAP_PACKET)
+    }
+
+    /// [`Self::create_session`] for a conversation whose EAP packets, header
+    /// included, are at most `max_eap_packet` octets. From then on the limit
+    /// can only be lowered ([`EapSession::limit_eap_packet`]).
+    pub fn create_session_with_limit(
+        &mut self,
+        session_id: String,
+        max_eap_packet: usize,
+    ) -> &mut EapSession {
         if let Some(old) = self.sessions.remove(&session_id) {
             self.lru.remove(&old.lru_seq);
         }
-        let session = EapSession::new(session_id.clone());
+        let mut session = EapSession::new(session_id.clone());
+        session.max_eap_packet = max_eap_packet;
         self.sessions.insert(session_id.clone(), session);
         self.touch(&session_id);
         self.sessions.get_mut(&session_id).unwrap()

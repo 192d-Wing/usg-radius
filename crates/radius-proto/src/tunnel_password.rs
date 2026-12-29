@@ -359,7 +359,7 @@ mod tests {
     }
 
     /// RFC 2868 §3.5: a Tag above 0x1F SHOULD be ignored. The re-key relays it.
-    /// Both values are from Python `hashlib.md5`, like the vectors above.
+    /// Both values are from tests/vectors/proxy_rekey_vectors.py.
     #[test]
     fn kat_rekey_keeps_a_tag_above_0x1f() {
         let hidden = hex::decode("20800139d07123647f4915bf46c318b2ba15f3").unwrap();
