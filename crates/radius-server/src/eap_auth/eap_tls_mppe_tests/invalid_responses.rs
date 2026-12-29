@@ -63,7 +63,7 @@ fn attacked_login(
         EapType::Md5Challenge.as_u8(),
         UNKNOWN_TYPE,
         EapType::Notification.as_u8(),
-        EapType::Nak.as_u8(),
+        EapType::Identity.as_u8(),
     ];
     let mut attacks = wrong_types.into_iter();
     let mut request = identity_request();
@@ -146,7 +146,12 @@ fn an_injected_response_after_the_commitment_gets_no_success() {
         request = access_request(request.identifier + 1, &answer, Some(&state));
     };
     let id = commitment.identifier;
-    for eap_type in [EapType::Nak.as_u8(), EapType::Teap.as_u8(), UNKNOWN_TYPE] {
+    for eap_type in [
+        EapType::Nak.as_u8(),
+        EapType::Teap.as_u8(),
+        EapType::Identity.as_u8(),
+        UNKNOWN_TYPE,
+    ] {
         let attack = wrong_type(200, id, &state, eap_type);
         let result = handler.authenticate_request(&attack, secret());
         assert_sent_again(result, &state, &commitment, "after the commitment");
@@ -383,4 +388,85 @@ fn the_log_escapes_the_username() {
         };
         assert_field_escaped_on(&log, line, USERNAME_FIELD);
     }
+}
+
+/// RFC 3748 §4.1: an Identity that answers the outstanding Request has the
+/// wrong Type. It opens no conversation and counts like the others.
+#[test]
+fn an_identity_that_fits_the_conversation_does_not_replace_it() {
+    let pki = gen_pki();
+    let handler = eap_handler(&pki);
+    let (state, start, _) = split(handler.authenticate_request(&identity_request(), secret()));
+    let identity = EapPacket::identity_response(start.identifier, "alice");
+    for n in 1..=5 {
+        let request = access_request(100 + n, &identity, Some(&state));
+        let result = handler.authenticate_request(&request, secret());
+        assert_sent_again(result, &state, &start, &format!("number {n}"));
+        assert_eq!(handler.active_session_count(), 1);
+    }
+    let sixth = access_request(106, &identity, Some(&state));
+    let result = handler.authenticate_request(&sixth, secret());
+    assert_eq!(result, AuthResult::Reject);
+    assert_eq!(handler.active_session_count(), 0);
+
+    // The conversation is gone: the same packet is a new login now.
+    let again = access_request(107, &identity, Some(&state));
+    let (new_state, ..) = split(handler.authenticate_request(&again, secret()));
+    assert_ne!(new_state, state);
+}
+
+/// An Identity that does not fit in one respect is the answer to a Request
+/// of the NAS: a new conversation, and the live one is not touched.
+#[test]
+fn an_identity_that_does_not_fit_starts_a_new_conversation() {
+    let pki = gen_pki();
+    let handler = eap_handler(&pki);
+    let mut peer = Supplicant::new(&pki);
+    let nas: IpAddr = "192.0.2.10".parse().unwrap();
+    let other_nas: IpAddr = "192.0.2.11".parse().unwrap();
+    let (state, hello) = start_tls(&handler, &mut peer, nas);
+    let before = session_snapshot(&handler, &state);
+    let id = hello.identifier;
+    let mut unknown_state = state.clone();
+    unknown_state[0] ^= 1;
+    // More often than a wrong Type is allowed.
+    for n in 0..6 {
+        for (what, eap_id, state, client) in [
+            ("no State", id, None, nas),
+            ("unknown State", id, Some(&unknown_state), nas),
+            ("other NAS", id, Some(&state), other_nas),
+            ("other Identifier", id ^ 1, Some(&state), nas),
+        ] {
+            let sessions = handler.active_session_count();
+            let identity = EapPacket::identity_response(eap_id, "alice");
+            let request = access_request(100 + n, &identity, state.map(Vec::as_slice));
+            let result = handler.authenticate_request_from(&request, secret(), client);
+            let (new_state, start, others) = split(result);
+            assert!(others.is_empty(), "{what}");
+            assert_ne!(Some(&new_state), state, "{what}");
+            assert_eq!(start.identifier, eap_id.wrapping_add(1), "{what}");
+            assert_eq!(handler.active_session_count(), sessions + 1, "{what}");
+        }
+    }
+    assert_eq!(session_snapshot(&handler, &state), before);
+    let request = access_request(2, &hello, Some(&state));
+    let msk = finish_tls(&handler, &mut peer, request, &state, nas);
+    assert!(msk == peer.msk(), "the MSKs differ");
+}
+
+/// RFC 9190 §2.5: after the server's TLS alert an Identity gets the
+/// EAP-Failure like every other Response.
+#[test]
+fn an_identity_after_the_alert_is_rejected() {
+    let pki = gen_pki();
+    let handler = client_auth_handler(&pki);
+    let user = user_identity("identityafteralert");
+    let mut peer = mismatched_peer(&pki, &user);
+    let point = drive_to_alert(&handler, &mut peer, &user);
+    let identity = EapPacket::identity_response(point.eap_identifier, &user);
+    let (result, log) = capture_logs(|| answer_alert(&handler, &point, &user, &identity));
+    assert_eq!(result, AuthResult::Reject);
+    assert_eq!(handler.active_session_count(), 0);
+    let lines = lines_with(&log, "in a conversation that has failed; rejecting");
+    assert_eq!(lines.len(), 1);
 }

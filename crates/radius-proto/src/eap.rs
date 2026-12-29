@@ -1914,6 +1914,18 @@ pub mod eap_tls {
         Some(out)
     }
 
+    /// Split `data` behind its first TLS record (RFC 8446 §5.1: a header of 5
+    /// octets that ends with the length). An incomplete record is returned
+    /// whole. The first part is empty only if `data` is.
+    #[cfg(feature = "tls")]
+    fn split_first_record(data: &[u8]) -> (&[u8], &[u8]) {
+        let end = match data.first_chunk::<5>() {
+            Some(&[_, _, _, hi, lo]) => 5 + usize::from(u16::from_be_bytes([hi, lo])),
+            None => data.len(),
+        };
+        data.split_at(end.min(data.len()))
+    }
+
     /// The [`EapError`] for a failed handshake. A peer without Extended Master
     /// Secret gets its own variant, so that the server can log what to fix.
     #[cfg(feature = "tls")]
@@ -2182,10 +2194,24 @@ pub mod eap_tls {
         ///
         /// Once the handshake is complete the peer has nothing more to send:
         /// a TLS alert, `close_notify` included, or any other data is an
-        /// error, and the conversation is aborted.
+        /// error, and the conversation is aborted. That includes data behind
+        /// the peer's Finished in the same message.
         pub fn process_client_message(
             &mut self,
             eap_tls_packet: &EapTlsPacket,
+        ) -> Result<Option<Vec<u8>>, EapError> {
+            self.process_handshake_message(eap_tls_packet, false)
+        }
+
+        /// [`Self::process_client_message`] for the TLS handshake of EAP-TLS
+        /// and of EAP-TEAP Phase 1. An EAP-TEAP peer may use the tunnel as
+        /// soon as its Finished is sent, so `data_behind_finished` allows more
+        /// records in that message; Phase 2 reads them. A `close_notify` or an
+        /// error alert among them is an error for both.
+        pub(super) fn process_handshake_message(
+            &mut self,
+            eap_tls_packet: &EapTlsPacket,
+            data_behind_finished: bool,
         ) -> Result<Option<Vec<u8>>, EapError> {
             // RFC 9190 §2.5: after a fatal alert nothing restarts or resumes
             // the conversation.
@@ -2207,16 +2233,21 @@ pub mod eap_tls {
 
             let after_handshake = self.is_handshake_complete();
 
-            self.read_tls_message(&tls_data)?;
+            let behind_finished = self.read_tls_message(&tls_data)?;
 
             // RFC 9190 §2.1.1, RFC 5216 §2.1.1: after its Finished the peer
             // only acknowledges. rustls accepts some records here without an
             // error, for example a warning alert or a KeyUpdate.
-            if after_handshake && !tls_data.is_empty() {
+            let refused = if after_handshake && !tls_data.is_empty() {
+                Some("TLS data after the end of the handshake")
+            } else if behind_finished && !data_behind_finished {
+                Some("TLS data behind the Finished of the peer")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
                 self.abort(None);
-                return Err(EapError::TlsError(
-                    "TLS data after the end of the handshake".to_string(),
-                ));
+                return Err(EapError::TlsError(reason.to_string()));
             }
 
             let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
@@ -2243,16 +2274,18 @@ pub mod eap_tls {
         }
 
         /// Give a reassembled TLS message to rustls. An error of rustls or a
-        /// `close_notify` of the peer aborts the conversation.
-        fn read_tls_message(&mut self, tls_data: &[u8]) -> Result<(), EapError> {
+        /// `close_notify` of the peer aborts the conversation. Returns whether
+        /// anything followed the record that completed the handshake.
+        fn read_tls_message(&mut self, tls_data: &[u8]) -> Result<bool, EapError> {
             let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
 
-            // Feed the whole message to rustls, which takes at most 4096
-            // octets per `read_tls` call: a longer client flight (a
-            // certificate chain) needs several.
-            let mut unread = tls_data;
+            // Feed the whole message to rustls, record by record, to see where
+            // the handshake ends. rustls takes at most 4096 octets per
+            // `read_tls` call, so a long record needs several.
+            let mut behind_finished = false;
+            let (mut record, mut rest) = split_first_record(tls_data);
             loop {
-                let read = match conn.read_tls(&mut unread) {
+                let read = match conn.read_tls(&mut record) {
                     Ok(read) => read,
                     Err(e) => {
                         self.abort(None);
@@ -2272,24 +2305,47 @@ pub mod eap_tls {
                 let peer_has_closed = match conn.process_new_packets() {
                     Ok(state) => state.peer_has_closed(),
                     Err(e) => {
-                        let alert = drain_tls(conn);
-                        self.abort(alert);
+                        // RFC 9190 §2.5: "After sending or receiving a TLS
+                        // Error alert, the EAP-TLS server may only send an
+                        // EAP-Failure." rustls queues an alert of its own if
+                        // the peer's has the wrong level (RFC 8446 §6).
+                        let received_alert = matches!(e, rustls::Error::AlertReceived(_));
+                        let queued = if received_alert {
+                            None
+                        } else {
+                            drain_tls(conn)
+                        };
+                        self.abort(queued);
                         return Err(tls_processing_error(&e));
                     }
                 };
-                // RFC 9190 §2.5: only an EAP-Failure follows an alert of the
-                // peer. rustls reports `close_notify` as a state, not as an
-                // error, also when it came right behind the Finished.
+                // The same rule for `close_notify`, which rustls reports as a
+                // state, not as an error, once the handshake is complete.
+                //
+                // Not reported at all: during the handshake, `user_canceled`
+                // at warning level, and in TLS 1.2 (or before the version is
+                // known) every warning alert, `close_notify` included. Neither
+                // is a TLS Error alert, and RFC 5246 §7.2.2 lets the
+                // connection continue. Alone in its message such an alert ends
+                // the login, because the server has nothing to answer. In
+                // front of handshake records it has no effect: the peer must
+                // still complete the handshake. The fifth is an error. In
+                // EAP-TEAP they are hidden in the tunnel as well. The tests
+                // `rustls_hides_only_these_alerts` and
+                // `a_hidden_alert_alone_ends_the_login` pin this.
                 if peer_has_closed {
                     self.abort(None);
                     return Err(EapError::TlsError(
                         "the peer closed the TLS connection (close_notify)".to_string(),
                     ));
                 }
-                if unread.is_empty() {
-                    break;
-                }
-                if read == 0 {
+                if record.is_empty() {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    behind_finished |= !conn.is_handshaking();
+                    (record, rest) = split_first_record(rest);
+                } else if read == 0 {
                     // rustls reads nothing after a close_notify.
                     self.abort(None);
                     return Err(EapError::TlsError(
@@ -2297,7 +2353,7 @@ pub mod eap_tls {
                     ));
                 }
             }
-            Ok(())
+            Ok(behind_finished)
         }
 
         /// End the conversation after a TLS error: drop the connection, and
@@ -2408,7 +2464,7 @@ pub mod eap_tls {
         /// record (outer type application_data), before that and in a full TLS
         /// 1.2 handshake a plaintext alert record. Server handshake records queued in the
         /// same round precede it. `None` when rustls sent no alert: the
-        /// failure was the peer's own fatal alert, or not a TLS error.
+        /// failure was an alert of the peer, or not a TLS error.
         ///
         /// The conversation is already aborted ([`Self::is_aborted`]); the
         /// caller sends this and then rejects, whatever the peer answers.
@@ -4045,9 +4101,6 @@ mod tests {
         assert_eq!(session.outstanding_identifier, Some(11));
     }
 
-    /// RFC 3748 §4.1: only a Response carrying the outstanding
-    /// Request's Identifier, from the binding that started the session, is
-    /// admitted, once; every refusal leaves the session untouched.
     /// RFC 3748 §4.1, RFC 3579 §2.2: a Response of the wrong Type is counted
     /// and leaves the Request outstanding, five times. Only a Response that
     /// passed the other checks gets that far.
@@ -4103,6 +4156,9 @@ mod tests {
         );
     }
 
+    /// RFC 3748 §4.1: only a Response carrying the outstanding
+    /// Request's Identifier, from the binding that started the session, is
+    /// admitted, once; every refusal leaves the session untouched.
     #[test]
     fn claim_response_checks_binding_then_identifier_and_consumes_it() {
         let mut manager = EapSessionManager::new();

@@ -1814,7 +1814,9 @@ impl EapTeapServer {
         match self.phase {
             TeapPhase::Phase1TlsHandshake => {
                 // Delegate to TLS server (reassembly, S-bit check, rustls).
-                let mut response = self.tls_server.process_client_message(tls_packet)?;
+                let mut response = self
+                    .tls_server
+                    .process_handshake_message(tls_packet, true)?;
 
                 // Check if handshake complete
                 if self.tls_server.is_handshake_complete() {
