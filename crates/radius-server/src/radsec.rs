@@ -2725,8 +2725,7 @@ mod tests {
         assert_eq!(l.max_connections, 4096);
     }
 
-    /// CWE-117: the `RadSec request rejected` line carries the
-    /// `ServerError::Validation` text, which embeds the NAS-Identifier the
+    /// CWE-117: the line about a refused request carries the NAS-Identifier the
     /// peer sent; it is written escaped.
     #[tokio::test]
     async fn radsec_rejected_request_log_escapes_nas_identifier() {
@@ -2735,7 +2734,7 @@ mod tests {
         use radius_proto::auth::generate_request_authenticator;
         use radius_proto::{Code, Packet};
 
-        const REJECTED: &str = "RadSec request rejected";
+        const REJECTED: &str = "NAS-Identifier mismatch";
 
         let chain = gen_chain();
         let server_config = limited_server_config(|c| {

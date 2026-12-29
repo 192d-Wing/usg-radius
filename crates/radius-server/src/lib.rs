@@ -44,6 +44,7 @@
 //! ```
 
 pub mod access;
+mod access_request;
 mod access_rules;
 pub mod accounting;
 pub mod audit;

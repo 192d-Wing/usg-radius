@@ -67,12 +67,17 @@ impl std::error::Error for ValidationError {}
 
 /// Validate a RADIUS packet
 pub fn validate_packet(packet: &Packet, mode: ValidationMode) -> Result<(), ValidationError> {
+    // RFC 5997 §3: attributes other than Message-Authenticator and Proxy-State
+    // MUST be ignored in a Status-Server, malformed ones included.
+    if packet.code == Code::StatusServer {
+        return Ok(());
+    }
+
     // Validate required attributes based on packet type
     match packet.code {
         Code::AccessRequest => validate_access_request(packet, mode)?,
         Code::AccessAccept => validate_access_accept(packet, mode)?,
         Code::AccessReject => validate_access_reject(packet, mode)?,
-        Code::StatusServer => validate_status_server(packet, mode)?,
         Code::AccountingRequest => validate_accounting_request(packet, mode)?,
         Code::AccountingResponse => validate_accounting_response(packet, mode)?,
         _ => {
@@ -94,8 +99,33 @@ pub fn validate_packet(packet: &Packet, mode: ValidationMode) -> Result<(), Vali
     Ok(())
 }
 
+/// Attributes that identify or authenticate the user, of which an
+/// Access-Request has 0 or 1 (RFC 2865 §5.44). With two of them, two servers on
+/// the path could decide about different users.
+const SINGLE_CREDENTIAL_ATTRS: [AttributeType; 4] = [
+    AttributeType::UserName,
+    AttributeType::UserPassword,
+    AttributeType::ChapPassword,
+    AttributeType::State,
+];
+
+fn validate_single_credentials(packet: &Packet) -> Result<(), ValidationError> {
+    for attr_type in SINGLE_CREDENTIAL_ATTRS {
+        let attr_type = attr_type as u8;
+        if packet.find_all_attributes(attr_type).len() > 1 {
+            return Err(ValidationError::with_attribute(
+                "Attribute occurs more than once in Access-Request (RFC 2865 §5.44)",
+                attr_type,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate Access-Request packet
 fn validate_access_request(packet: &Packet, _mode: ValidationMode) -> Result<(), ValidationError> {
+    validate_single_credentials(packet)?;
+
     // RFC 2865 Section 4.1: User-Name is REQUIRED
     if packet
         .find_attribute(AttributeType::UserName as u8)
@@ -165,12 +195,6 @@ fn validate_access_accept(_packet: &Packet, _mode: ValidationMode) -> Result<(),
 /// Validate Access-Reject packet
 fn validate_access_reject(_packet: &Packet, _mode: ValidationMode) -> Result<(), ValidationError> {
     // RFC 2865 Section 4.3: No required attributes
-    Ok(())
-}
-
-/// Validate Status-Server packet
-fn validate_status_server(_packet: &Packet, _mode: ValidationMode) -> Result<(), ValidationError> {
-    // RFC 5997: No required attributes
     Ok(())
 }
 
@@ -597,5 +621,48 @@ mod tests {
     fn test_validate_string_invalid_utf8() {
         let attr = Attribute::new(AttributeType::UserName as u8, vec![0xFF, 0xFE, 0xFD]).unwrap();
         assert!(validate_attribute(&attr, ValidationMode::Lenient).is_err());
+    }
+
+    /// RFC 2865 §5.44: at most one of each, in both modes.
+    #[test]
+    fn an_access_request_has_one_of_each_credential_attribute() {
+        let packet = |extra: Vec<Attribute>| {
+            let mut p = Packet::new(Code::AccessRequest, 1, [0u8; 16]);
+            p.add_attribute(Attribute::string(AttributeType::UserName as u8, "test").unwrap());
+            p.add_attribute(Attribute::string(AttributeType::NasIdentifier as u8, "nas").unwrap());
+            p.attributes.extend(extra);
+            p
+        };
+        let raw = |kind: AttributeType, len: usize| Attribute::new(kind as u8, vec![b'a'; len]);
+        let password = || raw(AttributeType::UserPassword, 16).unwrap();
+        let chap = || raw(AttributeType::ChapPassword, 17).unwrap();
+        let state = || raw(AttributeType::State, 4).unwrap();
+        let name = || raw(AttributeType::UserName, 4).unwrap();
+        let proxy_state = || raw(AttributeType::ProxyState, 4).unwrap();
+        for mode in [ValidationMode::Lenient, ValidationMode::Strict] {
+            for (extra, repeated) in [
+                (vec![password(), name()], AttributeType::UserName),
+                (vec![password(), password()], AttributeType::UserPassword),
+                (vec![chap(), chap()], AttributeType::ChapPassword),
+                (vec![password(), state(), state()], AttributeType::State),
+            ] {
+                let err = validate_packet(&packet(extra), mode).unwrap_err();
+                assert_eq!(err.attribute_type, Some(repeated as u8));
+            }
+            // Attributes that may repeat still do.
+            let ok = packet(vec![password(), state(), proxy_state(), proxy_state()]);
+            assert!(validate_packet(&ok, mode).is_ok());
+        }
+    }
+
+    /// RFC 5997 §3: whatever a Status-Server carries is ignored.
+    #[test]
+    fn status_server_attributes_are_not_validated() {
+        let mut p = Packet::new(Code::StatusServer, 1, [0u8; 16]);
+        p.add_attribute(Attribute::integer(AttributeType::ServiceType as u8, 17).unwrap());
+        p.add_attribute(Attribute::new(AttributeType::NasPort as u8, vec![1]).unwrap());
+        p.add_attribute(Attribute::new(AttributeType::UserName as u8, vec![0xff]).unwrap());
+        assert!(validate_packet(&p, ValidationMode::Lenient).is_ok());
+        assert!(validate_packet(&p, ValidationMode::Strict).is_ok());
     }
 }
