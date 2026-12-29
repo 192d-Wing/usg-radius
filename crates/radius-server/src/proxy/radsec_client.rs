@@ -140,7 +140,7 @@ pub enum RadsecClientError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeRegistrationError {
     /// A probe with this Identifier is already waiting on this link
-    /// (RFC 5997 §3: one Identifier, one outstanding probe).
+    /// (RFC 5997 §4.1: one Identifier, one outstanding probe).
     #[error("a Status-Server probe with Identifier {0} is already outstanding")]
     Duplicate(u8),
 }
@@ -727,7 +727,7 @@ impl Link {
         }
 
         // RFC 5997 Status-Server reply: no Proxy-State, matched by Identifier
-        // to the waiting probe (RFC 5997 §4.4 verification happens there).
+        // to the waiting probe (RFC 5997 §4.1 verification happens there).
         match self.probes.get(&packet.identifier) {
             Some(entry) => {
                 let identifier = packet.identifier;
@@ -1126,7 +1126,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_probe_registration_for_the_same_identifier_is_refused() {
-        // RFC 5997 §3: one outstanding probe per Identifier. The second
+        // RFC 5997 §4.1: one outstanding probe per Identifier. The second
         // registration must not steal the first one's replies, and its
         // failure must not deregister the first.
         let chain = gen_chain();

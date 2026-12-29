@@ -44,10 +44,10 @@ use zeroize::Zeroizing;
 /// Copy every Proxy-State attribute from `request` into `response`,
 /// preserving their relative order (RFC 2865 §5.33).
 ///
-/// "If a Proxy-State attribute was added to the access-request, it MUST be
-/// copied unmodified to the response packet." Order is preserved by
-/// iterating `request.attributes` in sequence and pushing each match onto
-/// `response`, which appends in order.
+/// The attribute "MUST be returned unmodified in the Access-Accept,
+/// Access-Reject or Access-Challenge". Order is preserved by iterating
+/// `request.attributes` in sequence and pushing each match onto `response`,
+/// which appends in order.
 fn copy_proxy_state(request: &Packet, response: &mut Packet) {
     for attr in request.attributes.iter() {
         if attr.attr_type == AttributeType::ProxyState as u8 {
@@ -2871,10 +2871,10 @@ impl RadiusServer {
     /// Handle Status-Server packet (RFC 5997).
     ///
     /// Returns `Ok(None)` when the request must be silently discarded
-    /// (RFC 5997 §4.1: Message-Authenticator absent or invalid), otherwise the
-    /// reply the role calls for (§4.2): Access-Accept on the authentication
+    /// (RFC 5997 §4.2: Message-Authenticator absent or invalid), otherwise the
+    /// reply the role calls for (also §4.2): Access-Accept on the authentication
     /// port and over RadSec, Accounting-Response on the accounting port. The
-    /// proxy answers for itself and never forwards (§4.3) because this runs
+    /// proxy answers for itself and never forwards (§4.4) because this runs
     /// before any routing.
     fn handle_status_server(
         request: &Packet,
@@ -2889,9 +2889,9 @@ impl RadiusServer {
             "Status-Server request received"
         );
 
-        // RFC 5997 §4.1: the request MUST contain a Message-Authenticator, the
+        // The request MUST contain a Message-Authenticator (RFC 5997 §2), the
         // server MUST validate it, and a packet failing the check MUST be
-        // silently discarded. `secret` is the hop's secret (per-client for
+        // silently discarded (§4.2). `secret` is the hop's secret (per-client for
         // UDP, "radsec" for RadSec).
         match check_message_authenticator(request, &request.authenticator, secret)? {
             MessageAuthenticatorCheck::Valid => {}
@@ -2899,7 +2899,7 @@ impl RadiusServer {
                 warn!(
                     client_ip = %source_ip,
                     request_id = request.identifier,
-                    "Discarded Status-Server without Message-Authenticator (RFC 5997 §4.1)"
+                    "Discarded Status-Server without Message-Authenticator (RFC 5997 §4.2)"
                 );
                 return Ok(None);
             }
@@ -2907,7 +2907,7 @@ impl RadiusServer {
                 warn!(
                     client_ip = %source_ip,
                     request_id = request.identifier,
-                    "Discarded Status-Server with invalid Message-Authenticator (RFC 5997 §4.1)"
+                    "Discarded Status-Server with invalid Message-Authenticator (RFC 5997 §4.2)"
                 );
                 return Err(ServerError::AuthenticatorFailed("Message-Authenticator"));
             }
@@ -2920,7 +2920,8 @@ impl RadiusServer {
             [0u8; 16],
         );
 
-        // RFC 5997 §4.1 / RFC 2865 §5.33: Proxy-State is echoed unmodified.
+        // Proxy-State is echoed unmodified, as in the replies of RFC 2865
+        // §5.33. RFC 5997 does not mention the attribute.
         copy_proxy_state(request, &mut response);
 
         // A Message-Authenticator is included on every reply (permitted by
@@ -5672,9 +5673,9 @@ mod tests {
         calculate_message_authenticator(&zeroed.encode().unwrap(), secret).to_vec() == received
     }
 
-    /// Decode a Status-Server reply and check everything RFC 5997 §4.1/§4.2
-    /// require of it: code, Identifier, Response Authenticator,
-    /// Message-Authenticator, and no State / EAP-Message.
+    /// Decode a Status-Server reply and check it: code (RFC 5997 §4.2),
+    /// Identifier, Response Authenticator (§3), the Message-Authenticator that
+    /// this server always adds (§5 permits it), and no State / EAP-Message.
     fn assert_status_reply(
         bytes: &[u8],
         expected_code: Code,
@@ -5691,7 +5692,7 @@ mod tests {
         );
         assert!(
             reply_message_authenticator_valid(&reply, request_auth, secret),
-            "reply MUST carry a valid Message-Authenticator (RFC 5997 §4.1)"
+            "every reply of this server carries a valid Message-Authenticator (RFC 5997 §5)"
         );
         assert!(reply.find_attribute(AttributeType::State as u8).is_none());
         assert!(
@@ -5739,7 +5740,7 @@ mod tests {
         let out = process_as(&p.encode().unwrap(), &secret, PortRole::Auth, &cfg)
             .await
             .unwrap();
-        assert!(out.is_none(), "RFC 5997 §4.1: silent discard");
+        assert!(out.is_none(), "RFC 5997 §4.2: silent discard");
     }
 
     #[tokio::test]
@@ -6176,7 +6177,7 @@ mod tests {
 
         // Length field patched to 20 (a header-only Status-Server with the
         // Message-Authenticator bytes left as trailing padding, RFC 2865 §3):
-        // decodes with no attributes → RFC 5997 §4.1 discard, not a reply.
+        // decodes with no attributes → RFC 5997 §4.2 discard, not a reply.
         let mut header_only = full.clone();
         header_only[1] = 71;
         header_only[2..4].copy_from_slice(&20u16.to_be_bytes());

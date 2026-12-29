@@ -36,7 +36,7 @@ are allowed **only on the path listed**.
 | Construct | Required by | Path |
 |-----------|-------------|------|
 | MD5 Request/Response Authenticator, Accounting-Request Authenticator | RFC 2865 §3, RFC 2866 §3 | RADIUS packet authentication |
-| MD5 CoA/Disconnect Request and Response Authenticators | RFC 5176 §2.3, §3.5 | CoA and Disconnect (`coa.rs`, `dynauth.rs`) |
+| MD5 CoA/Disconnect Request and Response Authenticators | RFC 5176 §2.3 | CoA and Disconnect (`coa.rs`, `dynauth.rs`) |
 | MD5 User-Password hiding | RFC 2865 §5.2 | User-Password attribute |
 | MD5 User-Password hiding, 32 octets, no salt | RFC 2548 §2.4.1, §4 (method of RFC 2865 §5.2) | MS-CHAP-MPPE-Keys (vendor 311, type 12) in a proxied reply: re-encryption from the home server's secret to the client's only. Removed if the request had a User-Password (CRYPTO-101). The server never creates the attribute |
 | MD5 CHAP | RFC 2865 §5.3 | CHAP-Password verification |

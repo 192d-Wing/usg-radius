@@ -2007,7 +2007,7 @@ pub mod eap_tls {
     }
 
     /// EAP Type-Code of EAP-TLS (RFC 5216): the exporter context octet
-    /// RFC 9190 §2.3 / §2.5 prescribe for TLS 1.3 key and Session-Id derivation.
+    /// RFC 9190 §2.3 prescribes for TLS 1.3 key and Session-Id derivation.
     pub const EAP_TLS_TYPE_CODE: u8 = 13;
     const EAP_TLS_TYPE_CODE_CONTEXT: &[u8] = &[EAP_TLS_TYPE_CODE];
 
