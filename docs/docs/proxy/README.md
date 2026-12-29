@@ -180,7 +180,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - `secret` is required for UDP and rejected for RadSec.
 - `require_message_authenticator` is rejected for RadSec.
 - `max_outstanding` must be ≤ 255 for a RadSec home server: one TCP connection carries at most 256 outstanding requests, and Identifier 0 is reserved for the watchdog (RFC 6613 §2.6, §2.6.5).
-- `health_check.enabled` must be `true` when any home server uses RadSec: the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection.
+- `health_check.enabled` must be `true` when any home server uses RadSec: the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection. `health_check.interval` must then be at least 6 *(unreleased)*, and `status_server: false` is refused.
 - `tls.revocation` is validated like the other `revocation` blocks (a binary without the `revocation` feature refuses it).
 
 **Behaviour**:
@@ -191,7 +191,7 @@ A complete file is [`examples/configs/proxy-radsec-upstream.json`](../../../exam
 - **Correlation**: responses are matched by Proxy-State exactly as over UDP; the home server is identified by the connection the response arrived on, not by source address, so a UDP datagram can never answer a request sent over RadSec.
 - **Retries** follow RFC 6613 §2.6.1: a request is never retransmitted over the connection it was sent on. If it times out while that connection is still up it is not written again there; if the link is down or has reconnected the request is resent on the new connection. A new login can also move to another home server of the pool *(v0.15.0)*, see [Failover to Another Home Server](#failover-to-another-home-server). After `retry.max_retries` the NAS receives the signed Access-Reject as today.
 - **Reconnect**: on any error, EOF or protocol violation the link reconnects with exponential backoff (500 ms doubling to 30 s, ±25 % jitter; reset once a connection has lived 10 s). While the link is down a forwarded request fails fast (`LinkDown`), stays in the proxy cache and is resent, or moved to another home server of the pool *(v0.15.0)*, at the first scan after `proxy_timeout`; nothing is queued inside the link. Pool selection uses the health state, so a down link is skipped only once probes have marked the server Down. See [Dead Home Servers and Lost Connections](#dead-home-servers-and-lost-connections).
-- **Watchdog**: Status-Server probes travel over the same connection (see [Health Checks](#health-checks)); after two consecutive unanswered probes the link closes the connection and reconnects (RFC 3539 §3.4). There is no TCP keepalive, so this is also how a half-dead peer is detected (`2 × health_check.interval + health_check.timeout`).
+- **Watchdog**: Status-Server probes travel over the same connection (see [Health Checks](#health-checks)); after two intervals without any verified reply the link closes the connection and reconnects (RFC 3539 §3.4.1). The reply to a login counts as well as the reply to a probe *(unreleased; before, only probes counted, so a home server that did not answer Status-Server lost its connection again and again)*. Each interval varies by up to 2 s. There is no TCP keepalive, so this is also how a half-dead peer is detected: with the default timers 56 to 64 s after the first probe without an answer (calculated).
 - **Identifiers**: forwarded requests use Identifiers 1 to 255 of the connection and the probe always uses 0 (RFC 6613 §2.6.5); see [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 - **CoA / Disconnect from the home server** down the connection is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (RFC 6614 §2.5); the proxy does not relay dynamic authorization to the NAS.
 - **Logs**: `RadSec link established` (server, address, TLS version, suite, key-exchange group) and `RadSec link lost` (server, address, reason, frames dropped) at `info`. Neither line carries frame bytes or key material.
@@ -262,7 +262,7 @@ changed.
   is warned about at startup. List the home server under a second address or
   use more servers if 256 requests in flight are not enough.
 
-Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s in its template): the probe is what keeps the connection warm, and an idle close costs the next request `proxy_timeout` plus up to one `retry_interval` of latency (5 to 6 s by default).
+Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s in its template: use 20): the probe is what keeps the connection warm, and an idle close costs the next request `proxy_timeout` plus up to one `retry_interval` of latency (5 to 6 s by default).
 
 Interop: `tests/interop/run.sh` scenario 17 drives EAP-TLS and PAP through the proxy to FreeRADIUS 3.2.7 over RadSec (TLS 1.3, ML-KEM-1024, mutual certificates) and checks FreeRADIUS's own log for the connection, the negotiated parameters, the client certificate and the port the requests arrived on; see [INTEROP_TESTING.md](../development/INTEROP_TESTING.md).
 
@@ -406,6 +406,12 @@ which RFC 2865 §5.1 forbids *(v0.14.0; before, an empty User-Name was
 forwarded)*. Do not enable `strip_realm` on a realm that carries anonymous
 EAP-TLS identities (RFC 9190 §2.1.8): `anonymous@corp.example.com` would reach
 the home server as `anonymous` and be rejected (`anonymous_realm_missing` when the home server allows anonymous identities).
+
+**User-Name in the Access-Accept** *(unreleased)*. If the home server sends the
+stripped name back, the NAS gets the User-Name that it sent (`john` becomes
+`GUEST\john` again). Another User-Name from the home server is relayed as it is.
+If the longer name does not fit in the reply, the stripped one stays, and the log has
+a warning.
 
 ### Load Balancing Strategies
 
@@ -735,7 +741,7 @@ conversation cannot:
 | Failure | Noticed after | Until then |
 |---------|---------------|------------|
 | Home server dead | about 70 to 100 s (three failed probes) | the pool still selects it. A new login moves after 10 to 12 s; without another usable server it is rejected. Its conversations are rejected |
-| RadSec connection dead, but not closed (for example, a firewall lost its state) | about 40 to 70 s (two unanswered probes) | requests are not sent again on it (RFC 6613 §2.6.1). A new login moves after 10 to 12 s; without another usable server, and in a conversation, most are rejected |
+| RadSec connection dead, but not closed (for example, a firewall lost its state) | about 56 to 96 s (two intervals without a reply; calculated) | requests are not sent again on it (RFC 6613 §2.6.1). A new login moves after 10 to 12 s; without another usable server, and in a conversation, most are rejected |
 | RadSec link lost | at once | the pool still selects it. A new login moves at its first timeout, after 5 to 6 s; without another usable server, and in a conversation, it is rejected if the link is not back within about 8 s |
 
 The times are for the default health check. A lower `health_check.interval`
@@ -754,7 +760,7 @@ the home server's certificate.
 
 The proxy implements RFC 2865 loop detection using Proxy-State attributes:
 
-- A request that already has 5 or more Proxy-State attributes is not forwarded and not answered
+- A request that already has 5 or more Proxy-State attributes is not forwarded and not answered. RFC 2865 §4.1 asks for a reply here; known limitation
 - The log has `Proxy loop detected`
 - Prevents infinite forwarding loops in proxy chains
 
@@ -782,6 +788,15 @@ For a `transport: "radsec"` home server the shared secret is the fixed `"radsec"
 - responses attributed to the home server by the authenticated connection, never by source address; the Response Authenticator under `"radsec"` is still verified before any attribute is touched, and a failure closes the connection (RFC 6613 §2.6.4).
 
 Keep the proxy's client key readable by the server process only (`chmod 600`); it is read when the link is built and never logged.
+
+### Encrypted Attributes of Other Vendors
+
+The proxy re-encrypts User-Password, MS-MPPE-Send/Recv-Key, MS-CHAP-MPPE-Keys
+*(unreleased)* and Tunnel-Password for the next hop. **Attributes of other vendors that
+are encrypted with the shared secret are relayed unchanged**, and the NAS cannot
+decrypt them. If the home server is on RadSec and the NAS on UDP, they are also
+disclosed: over RadSec the secret is the public word `radsec`, and the UDP hop has no TLS.
+Configure such a home server not to send them. Known limitation.
 
 ### Request Correlation
 
@@ -1015,26 +1030,40 @@ Automatic health monitoring using RFC 5997 Status-Server packets:
 **Parameters**:
 
 - `enabled`: Enable health checking (default: true). **Required** (`true`) when any home server uses `transport: "radsec"`: the probe is the RFC 6613 §2.6 watchdog of that connection, and the configuration is rejected otherwise
-- `interval`: Health check interval in seconds (default: 30). For RadSec home servers keep it below the home server's TLS idle timeout so the probe keeps the connection warm
-- `timeout`: Health check timeout in seconds (default: 10)
-- `failures_before_down`: Consecutive failures before marking server Down (default: 3)
+- `interval`: Health check interval in seconds (default: 30). For RadSec home servers it must be at least 6 *(unreleased)*; keep it below the home server's TLS idle timeout so the probe keeps the connection warm
+- `timeout`: Health check timeout in seconds (default: 10, at most 60)
+- `failures_before_down`: Consecutive failures before marking server Down (default: 3). Use at least 2: with 1, a home server that always answers later than `timeout` changes between Up and Down with every round. With 2 that happens if its answers take more than about 40 s. A larger `timeout` helps too
 - `successes_before_up`: Consecutive successes before marking server Up (default: 2)
 
 **How It Works**:
 
 1. Background task sends Status-Server (RFC 5997) packets at configured intervals, each with a random Request Authenticator and a Message-Authenticator computed under that home server's secret (the fixed `"radsec"` for a RadSec home server). Over UDP each probe uses an ephemeral socket and a random Identifier; over RadSec the probe travels on the home server's persistent TLS connection with Identifier 0, which no forwarded request uses
-2. Counts the probe as healthy only if the reply carries the same Identifier, its Response Authenticator (and Message-Authenticator, when present) verifies under the home server's secret, and its code is Access-Accept, Accounting-Response (accounting-port home servers) or Access-Reject (which RFC 5997 §4.2 permits). Over UDP the reply must also come from the probed address; over RadSec the TLS peer authentication stands in for that check. Any other datagram is skipped and the probe fails only when its deadline passes without a verified reply
+2. Counts the probe as healthy only if the reply carries the same Identifier, its Response Authenticator (and Message-Authenticator, when present) verifies under the home server's secret, and its code is Access-Accept, Accounting-Response (accounting-port home servers) or Access-Reject (which RFC 5997 §2 permits). Over UDP the reply must also come from the probed address; over RadSec the TLS peer authentication stands in for that check. Any other datagram is skipped and the probe fails only when its deadline passes without a verified reply. Over RadSec a verified reply that comes later still counts as a sign of life *(unreleased)*
 3. Tracks consecutive failures and successes per server
 4. Automatically transitions server states: Up ↔ Down ↔ Dead
 5. Down/Dead servers can recover automatically after enough successful checks
 6. Atomic statistics tracking (lock-free) for all health checks
-7. On a RadSec link the probe is also the connection's **application-layer watchdog** (RFC 6613 §2.6, RFC 3539 §3.4, RFC 5997 §4.3): a reply whose Response Authenticator or Message-Authenticator fails closes the connection, and two consecutive unanswered probes close it too; the link then reconnects with backoff. A link that is down fails the probe immediately
+7. On a RadSec link the probe is also the connection's **application-layer watchdog** (RFC 6613 §2.6, RFC 3539 §3.4, RFC 5997 §4.3): a reply whose Response Authenticator or Message-Authenticator fails closes the connection, and so does a silence of two intervals; the link then reconnects with backoff. A link that is down fails the probe immediately
 
-**State Transitions**:
+**State Transitions** *(changed, unreleased)*. N is `failures_before_down`, M is `successes_before_up`:
 
-- **Up → Down**: After N consecutive health check failures
-- **Down → Up**: After M consecutive health check successes
-- **Dead → Up**: Dead servers can also recover if health checks succeed
+| State | What happens | New state |
+|-------|--------------|-----------|
+| Up | N failed probes in a row | Down |
+| Up | the same, but it is a UDP server that has answered requests and never a probe | stays Up; one warning in the log |
+| Down or Dead | M answered probes in a row | Up |
+| Down | a verified reply to a request, also a late one | Up, at the end of the next round |
+| Down | N more failed probes, UDP server that has never answered a probe | Up, for a trial |
+
+- **Home servers without Status-Server.** RFC 5997 does not require a server to
+  support it. Such a UDP server stays in use. Set `status_server` to `false` for it, and
+  it gets no probe and always counts as Up. Before, it was marked Down for good.
+- **RadSec** has no trial and no exception, because RFC 6613 §2.6 requires the
+  probes. A RadSec home server that never answers Status-Server can go Down when
+  there are no logins.
+- After a reconnect the link is used at once. RFC 3539 §3.4.1 asks for three answered
+  probes first; known limitation.
+- Unit tests only; the interop run has no slow home server.
 
 *Available in v0.7.1+*
 
@@ -1074,9 +1103,9 @@ The proxy implementation follows:
 
 - **RFC 2865**: RADIUS protocol (Proxy-State handling, an Identifier of the proxy's own per forwarded request, User-Password re-encrypted per hop as octets, 128 at most)
 - **RFC 7542 §3 / RFC 4343 §3**: realms compared ASCII case-insensitively on label boundaries, User-Name forwarded unchanged *(v0.14.0)*; U-label realms match no rule, single-label `suffix` rules are refused, and `strip_realm` departs from §3 (see Realm Matching and Realm Stripping)
-- **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, Tunnel-Password and Message-Authenticator re-keyed per hop
+- **RFC 2548 / RFC 2868 / RFC 3579**: MS-MPPE keys, MS-CHAP-MPPE-Keys *(unreleased)*, Tunnel-Password and Message-Authenticator re-keyed per hop. Each key is re-keyed on its own and stays in place *(unreleased)*
 - **RFC 2865 §2, §5.24**: a login that gets no answer goes to an alternate server of the pool, and a State goes back to the server that sent it *(v0.15.0)*
-- **RFC 5997**: Status-Server probes to home servers; Status-Server to the proxy answered locally, never forwarded
+- **RFC 5997**: Status-Server probes to home servers (on by default, `status_server: false` turns them off for one); Status-Server to the proxy answered locally, never forwarded
 - **RFC 6614**: RadSec to `transport: "radsec"` home servers (TLS 1.3, mutual certificates, fixed `"radsec"` secret, `Length`-delimited packets, CoA/Disconnect NAK with Error-Cause 406)
 - **RFC 6613 / RFC 3539**: connection rules on those links (no retransmission over a connection, close on protocol violation, Status-Server watchdog on the reserved Identifier 0, at most 255 requests in flight)
 

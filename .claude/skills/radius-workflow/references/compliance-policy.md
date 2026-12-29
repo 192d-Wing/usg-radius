@@ -38,8 +38,9 @@ are allowed **only on the path listed**.
 | MD5 Request/Response Authenticator, Accounting-Request Authenticator | RFC 2865 §3, RFC 2866 §3 | RADIUS packet authentication |
 | MD5 CoA/Disconnect Request and Response Authenticators | RFC 5176 §2.3, §3.5 | CoA and Disconnect (`coa.rs`, `dynauth.rs`) |
 | MD5 User-Password hiding | RFC 2865 §5.2 | User-Password attribute |
+| MD5 User-Password hiding, 32 octets, no salt | RFC 2548 §2.4.1, §4 (method of RFC 2865 §5.2) | MS-CHAP-MPPE-Keys (vendor 311, type 12) in a proxied reply: re-encryption from the home server's secret to the client's only. Removed if the request had a User-Password (CRYPTO-101). The server never creates the attribute |
 | MD5 CHAP | RFC 2865 §5.3 | CHAP-Password verification |
-| HMAC-MD5 Message-Authenticator | RFC 2869 §5.14, RFC 3579 §3.2 | Message-Authenticator attribute |
+| HMAC-MD5 Message-Authenticator | RFC 2869 §5.14, RFC 3579 §3.2, RFC 5176 §3.4 | Message-Authenticator attribute, also in a CoA/Disconnect reply (checked if present) |
 | MD5 salt chain | RFC 2548 §2.4.2–2.4.3 | MS-MPPE-Send-Key / MS-MPPE-Recv-Key |
 | MD5 salt chain | RFC 2868 §3.5 | Tunnel-Password |
 | MD5-Challenge | RFC 3748 §5.4 | EAP-MD5 method (the default only in non-`tls` builds) |

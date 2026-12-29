@@ -125,6 +125,8 @@ Sent AccessReject to 127.0.0.1 (ID: 1)
 
 ## Using radtest
 
+A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
+
 Install FreeRADIUS utilities:
 
 ```bash

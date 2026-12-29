@@ -13,6 +13,10 @@ policy** for fine-grained authorization.
 
 ## How it fits together
 
+*(unreleased)* The listener does not resume TLS sessions, so the client certificate is
+checked on every connection. Before, a client could connect with a session ticket after
+its certificate had expired.
+
 ```
 Browser ──OIDC──> oauth2-proxy ──X-Forwarded-* + secret──> BFF ──mTLS + X-Auth-Request-*──> mgmt API
 ```
@@ -515,6 +519,82 @@ The audit record of the same request (one line in the file):
   "server_version": "0.14.0"
 }
 ```
+
+## CoA and Disconnect
+
+`POST /api/v1/coa` (action `radius:SendCoA`) sends a CoA-Request or a
+Disconnect-Request (RFC 5176) to a NAS over the RadSec connection that the NAS has
+open to this server.
+
+*(unreleased: the four NAS and user fields, the list of errors, the full check of the
+NAS's reply and the log lines. Before, an unknown key was ignored.)*
+
+```json
+{
+  "nas": "switch-7.example.com",
+  "action": "coa",
+  "acct_session_id": "0000A1B2",
+  "user_name": "alice",
+  "nas_identifier": "switch-7",
+  "changes": [
+    { "name": "Session-Timeout", "value": "600" }
+  ]
+}
+```
+
+| Key | Meaning |
+|-----|---------|
+| `nas` | Required. The Common Name of the client certificate of the NAS, or `peer:<ip>` if it has none |
+| `action` | Required. `disconnect` or `coa` |
+| `acct_session_id`, `calling_station_id`, `nas_port_id`, `user_name` | Which session. At least one is required |
+| `nas_ip_address`, `nas_ipv6_address`, `nas_identifier` | Optional. How the NAS names itself; some need it. Not enough without a session key |
+| `changes` | Required for `coa`, not allowed for `disconnect`. A list of `name` and `value` |
+
+- **All identifiers must match the same session** (RFC 5176 §3). `user_name` alone can
+  select every session of that user on the NAS. To end one session, send
+  `acct_session_id`.
+- Text values have 1 to 253 octets. An unknown key, a `null`, or a second value for a
+  change that may appear only once is an error; nothing is sent.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | The NAS sent an ACK: `{"result": "ack", …}` |
+| 409 | The NAS sent a NAK: `{"result": "nak", "error_cause": …, "error_cause_name": …, "error_causes": […]}` |
+| 400 | The body is wrong. The text names the key. Nothing was sent |
+| 403 | The access policy denies `radius:SendCoA` |
+| 404 | This NAS has no connection **to this server process** |
+| 502 | The connection closed before an answer |
+| 503 | 256 requests to this NAS have no answer yet. Nothing was sent |
+| 504 | No valid answer within 5 s. **The NAS may still have carried it out** |
+
+Reasons for a 504 although the NAS works:
+
+- Its clock differs by more than 5 minutes and its replies have an Event-Timestamp.
+  They are discarded (RFC 5176 §6.3); the log has `CoA/Disconnect reply discarded`.
+- It requires an Event-Timestamp in requests. The server does not send one.
+
+**Replicas.** Each process knows only the NASes connected to it. A 404 from one replica
+says nothing about the others.
+
+### Log lines
+
+Each request is logged at `info` with `request_id`, `nas`, `action`, the caller
+(`principal`, `identity_source`, `forwarded_user`, `unverified_user`) and the session:
+
+| Line | Meaning |
+|------|---------|
+| `CoA/Disconnect requested` | Written before the request is sent |
+| `CoA/Disconnect answered by the NAS` | ACK or NAK, also a late one (`late=true`) |
+| `CoA/Disconnect without an answer` | The API answered 404, 502, 503 or 504, or 400 because the request could not be built; `error` says why |
+| `CoA/Disconnect not sent: its caller has stopped waiting` | The NAS never got it |
+| `CoA/Disconnect given up: …` | No valid answer came before the Identifier was used again |
+
+- **`request_id` belongs to one process.** It starts at 1 after every restart, and each
+  replica counts for itself. Keep the pod name with the log line.
+- **A `requested` line without another line for the same id means that the outcome is
+  unknown**: the server stopped, or the API client closed its connection. The NAS may
+  have carried out the request.
+- The lines have user names, session ids and MAC addresses, which are personal data.
 
 ## Verify
 

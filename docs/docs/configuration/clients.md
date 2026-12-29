@@ -489,6 +489,8 @@ Multiple RADIUS servers (future feature: proxy support):
 
 ### Test with radtest
 
+A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
+
 ```bash
 radtest alice password123 <server-ip> 1812 <client-secret>
 ```
@@ -590,7 +592,8 @@ sudo ufw allow out to 192.168.1.100 port 1812 proto udp
    sudo netstat -ulpn | grep 1812
    ```
 
-5. **Look for discarded requests** in the server log. For the reason
+5. **Look for refused and discarded requests** in the server log. `Rejected malformed packet`
+   and `NAS-Identifier mismatch` get an Access-Reject *(unreleased; before, no reply)*. For the reason
    `missing_message_authenticator`, see
    [require_message_authenticator](#require_message_authenticator).
 
@@ -605,7 +608,7 @@ sudo ufw allow out to 192.168.1.100 port 1812 proto udp
    - Check client config
    - Secrets are case-sensitive
 
-2. **Test with radtest**:
+2. **Test with radtest** (PAP; a server with an `eap` block refuses it *(unreleased)*):
 
    ```bash
    radtest alice password123 <server-ip> 1812 <secret>

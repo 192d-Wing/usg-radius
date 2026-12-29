@@ -4,16 +4,19 @@ This document identifies gaps between the current USG RADIUS implementation and 
 
 ## Summary
 
-**Scope**: Reflects **v0.15.0** (audited against commit 276b8cc; the rate-limiting statements revised in document 3.11 for the v0.14.0 rate-limit enforcement, the PostgreSQL statements in document 3.12 for the v0.14.0 PostgreSQL TLS transport, the EAP-TLS peer identity statements in document 3.13 for the v0.14.0 SubjectAltName binding and anonymous NAI, the EAP-TEAP identity statements in document 3.14 for the v0.14.0 inner-identity authorization and Phase 1 certificate binding, the authentication-backend statements in document 3.15 for the v0.14.0 wiring of the LDAP and PostgreSQL backends into the binary, and the proxy realm-matching statements in document 3.16 for the v0.14.0 case-insensitive realm matching, and the PostgreSQL password-verification statements in document 3.17 for the v0.14.0 move of PBKDF2 to aws-lc-rs, the EAP-TLS identity-reject statements in document 3.18 for the v0.14.0 TLS `access_denied` alert, the statements on alerts for failed EAP-TLS and EAP-TEAP Phase 1 handshakes in document 3.26, the accounting statements in document 3.19 for the v0.14.0 accounting persistence, the log-output statements in document 3.20 for the v0.14.0 log escaping, the statements on secrets in memory in document 3.21 for the v0.14.0 wiping of secrets on drop, the statements on PostgreSQL accounting roles, retention and session keys in document 3.22 for the v0.14.0 append-only accounting role, and the proxy Identifier, User-Password and realm-rule statements in document 3.28), and the v0.15.0 proxy changes in documents 3.40 and 3.42 to 3.44; items not yet in a release are marked *(unreleased)*.
+**Scope**: Reflects **v0.15.0** and the unreleased changes after it, marked *(unreleased)* (audited against commit 276b8cc; the rate-limiting statements revised in document 3.11 for the v0.14.0 rate-limit enforcement, the PostgreSQL statements in document 3.12 for the v0.14.0 PostgreSQL TLS transport, the EAP-TLS peer identity statements in document 3.13 for the v0.14.0 SubjectAltName binding and anonymous NAI, the EAP-TEAP identity statements in document 3.14 for the v0.14.0 inner-identity authorization and Phase 1 certificate binding, the authentication-backend statements in document 3.15 for the v0.14.0 wiring of the LDAP and PostgreSQL backends into the binary, and the proxy realm-matching statements in document 3.16 for the v0.14.0 case-insensitive realm matching, and the PostgreSQL password-verification statements in document 3.17 for the v0.14.0 move of PBKDF2 to aws-lc-rs, the EAP-TLS identity-reject statements in document 3.18 for the v0.14.0 TLS `access_denied` alert, the statements on alerts for failed EAP-TLS and EAP-TEAP Phase 1 handshakes in document 3.26, the accounting statements in document 3.19 for the v0.14.0 accounting persistence, the log-output statements in document 3.20 for the v0.14.0 log escaping, the statements on secrets in memory in document 3.21 for the v0.14.0 wiping of secrets on drop, the statements on PostgreSQL accounting roles, retention and session keys in document 3.22 for the v0.14.0 append-only accounting role, and the proxy Identifier, User-Password and realm-rule statements in document 3.28), and the v0.15.0 proxy changes in documents 3.40 and 3.42 to 3.44; items not yet in a release are marked *(unreleased)*.
 
 **Overall Status**: Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) with the users listed in the configuration file (`users`), and PAP against an LDAP directory or a PostgreSQL user store selected by `auth_backend` *(v0.14.0)*, over RadSec or UDP, with in-memory, file or PostgreSQL accounting selected by `accounting_backend`** *(file and PostgreSQL accounting v0.14.0)*, plus server-originated CoA/Disconnect over RadSec and certificate revocation checking. Other deployments are blocked by the following, each described in its section below:
 
 - with LDAP or PostgreSQL the binary authenticates PAP only: CHAP gets Access-Reject, EAP-TEAP is refused at load with either backend, and any `eap` block is refused with either backend, so EAP-TLS and EAP-TEAP need `auth_backend = "users"` (see Authentication Backends);
-- the RADIUS proxy runs only behind a UDP (`udp-insecure`) NAS hop; a `proxy` block under inbound RadSec is silently ignored.
+- the RADIUS proxy runs only behind a UDP (`udp-insecure`) NAS hop; a `proxy` block under inbound RadSec is silently ignored;
+- a server with an `eap` block refuses PAP *(unreleased; before, PAP logins there got an EAP challenge and never worked)*.
+
+**Requirements that are not met** (MUST level). Accepted by the project owner on 2026-12-28, each described in its section: no OCSP stapling (RFC 9190 §5.4); a login can be denied after the protected success indication (RFC 9190 §2.5, RFC 9930 §3.1); EAP-TEAP uses the TLS 1.2 key schedule also over TLS 1.3 (RFC 9930 §1). Known limitations are marked ⚠️ in each section.
 
 **Implemented**: Core RADIUS authentication (RFC 2865, PAP + CHAP), Accounting (RFC 2866) on a dedicated 1813/udp socket, persisted to a file (JSON Lines, `sync_data` before the reply) or to PostgreSQL (one transaction per event with `synchronous_commit = on`) selected by `accounting_backend`, with the Accounting-Response sent only after the durable write (RFC 2866 §2), retransmissions answered from the cached Accounting-Response, append-only PostgreSQL records for the server's role (NIST SP 800-53 AU-9, checked at startup) and retention inside PostgreSQL by a separate role *(v0.14.0)*, Message-Authenticator (RFC 2869 / RFC 3579), EAP-TLS (RFC 5216 / RFC 9190) with the peer identity bound to the certificate's SubjectAltName (rfc822Name, UPN, dNSName) or, for certificates without one, the Subject CN (RFC 5216 §5.2) *(v0.14.0)*, a fatal TLS alert before the EAP-Failure when a full handshake fails, `access_denied` when that binding rejects it (RFC 5216 §2.1.3, RFC 9190 §2.1.4; EAP-TEAP Phase 1: RFC 9930 §3.9.2) *(v0.14.0)*, and anonymous NAIs over TLS 1.3 (RFC 9190 §2.1.8, opt-in) *(v0.14.0)*, EAP-TEAP (RFC 9930, Basic-Password-Auth inner method, interoperable with wpa_supplicant) with the inner (Phase 2) identity as the authorized identity, a Phase 1 client certificate bound to it, and anonymous outer identities (RFC 9930 §2, opt-in) *(v0.14.0)*, EAP-Nak method negotiation (RFC 3748 §5.3.1), MS-MPPE key delivery (RFC 2548), RadSec (RFC 6614), Status-Server (RFC 5997), CoA/Disconnect (RFC 5176), certificate revocation checking (RFC 5280 CRL, RFC 6960 OCSP) for EAP-TLS supplicant and RadSec NAS certificates, with CRL/OCSP signatures verified and RadSec home-server certificates checked *(v0.14.0)*, RADIUS proxy with secret re-keying on both legs and a UDP upstream leg, or a RadSec (RFC 6614 / RFC 6613) upstream leg *(v0.14.0)*, per home server (proxy only behind a UDP NAS hop), with realms compared ASCII case-insensitively on label boundaries (RFC 7542 §3) *(v0.14.0)*, per-source and global request rate limiting on UDP and RadSec with bounded source tracking (`rate_limit_max_tracked_sources`, fail closed), an in-flight request cap per source IP (UDP) and per-peer-IP and global connection caps with handshake, idle and write timeouts (RadSec) *(v0.14.0)*, one authentication backend chosen by `auth_backend` (`users`, LDAP per RFC 4511 / 4513 / 4515, or PostgreSQL with PBKDF2-HMAC-SHA-512 verifiers), with no chaining, connect-or-fail at startup and backend authorization attributes encoded by data type from one allow-list *(v0.14.0)*
 **Partial**: TLS session resumption for EAP-TEAP *(v0.14.0: the tunnel resumes over TLS 1.3 only, and Phase 2 always runs; RFC 9930 §3.5 bypasses it)*; EAP-TEAP inner methods that derive keying material (EAP-MSCHAPv2, inner EAP-TLS); certificate revocation (no delta or partitioned CRLs, no hot reload of static CRLs); LDAP and PostgreSQL authentication *(v0.14.0: wired into the binary through `auth_backend`; PAP only, CHAP gets Access-Reject; any `eap` block refused with either backend)*; accounting persistence *(v0.14.0: the file store is per pod; `memory` acknowledges without durable storage; NASes behind one source address are told apart only by the NAS attributes they send; `radius_sessions` is a summary that can miss final counters, hold a session twice or show an ended one as active; the PostgreSQL role check runs at startup only; a request with a malformed integer attribute is never answered; replays after the cache TTL are recorded again)*; PostgreSQL connections use TLS 1.3 / ML-KEM-1024 and need PostgreSQL ≥ 18 *(v0.14.0)*, with no SCRAM channel binding and no revocation check of the database certificate; EAP-TLS identity binding (ASCII and A-label comparison only, no Unicode; UPN local part compared case-sensitively; the anonymous NAI mode is off by default, TLS 1.3 only, recognises only `@realm` and `anonymous@realm`, and has no Chargeable-User-Identity); EAP-TEAP identity binding (no certificate-only TEAP; a machine certificate paired with a user password is rejected; on a named outer identity the inner identity must equal it octet for octet; no Error TLV with the Failure; with a Phase 1 client certificate the anonymous outer identity hides nothing over TLS 1.2; the User-Name realm does not select the TEAP configuration) *(v0.14.0)*; NAS identification (NAS-IPv6-Address alone not accepted); proxy realm routing (ASCII and A-label realms only, U-label realms match no rule; TLD-wide regex rules accepted; `strip_realm` departs from RFC 7542 §3)
-**Missing**: legacy tunneled EAP methods (TTLS/PEAP), DTLS transport, UDP-originated CoA, bandwidth throttling (`max_bandwidth_bps` is deprecated: accepted, ignored and warned about at load *(v0.14.0)*)
+**Missing**: OCSP stapling, RFC 9427 key derivation for EAP-TEAP over TLS 1.3, legacy tunneled EAP methods (TTLS/PEAP), DTLS transport, UDP-originated CoA, bandwidth throttling (`max_bandwidth_bps` is deprecated: accepted, ignored and warned about at load *(v0.14.0)*)
 
 **Major Milestones Completed** (versions before v0.8.0 are not tagged in git; labels follow CHANGELOG.md where it has an entry, see Version History):
 
@@ -31,6 +34,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - ✅ v0.13.0: EAP-TEAP (RFC 9930) interoperable with wpa_supplicant (Crypto-Binding TLV, key schedule, fragmentation, EAP-Nak negotiation, `eap.teap_tls`), bounded EAP session store, Basic-Password-Auth fails closed, `eap.enable_teap` off by default; Status-Server per RFC 5997 with conformant health probes; dedicated 1813/udp accounting socket (`accounting_port`); interop harness at 67 assertions
 - ✅ v0.14.0: RadSec upstream to home servers (RFC 6614 / RFC 6613), CRL/OCSP signature verification and whole-chain checks, RFC 5080 retransmission replay, Message-Authenticator verified before the duplicate cache and proxy routing, CSPRNG EAP State bound to the NAS, constant-time CHAP, LDAP filter escaping and TLS 1.3 / ML-KEM-1024 transport, enforced request rate, in-flight and connection limits on UDP and RadSec, TLS 1.3 / ML-KEM-1024 transport to PostgreSQL, EAP-TLS SubjectAltName identity binding and opt-in anonymous NAI (RFC 9190 §2.1.8), EAP-TEAP inner-identity authorization with the Phase 1 certificate bound to it and opt-in anonymous outer identity (RFC 9930 §2, §3.7), LDAP and PostgreSQL authentication backends selected by `auth_backend` with PBKDF2-HMAC-SHA-512 stored passwords and typed, allow-listed authorization attributes; ASCII case-insensitive proxy realm matching on label boundaries; a TLS alert before the EAP-Failure on failed EAP-TLS and EAP-TEAP Phase 1 handshakes; TLS session resumption for both only after a re-check; accounting persistence selected by `accounting_backend` (file or PostgreSQL, Accounting-Response only after the durable write, Accounting-Response replay, append-only PostgreSQL records with in-database retention); an authorization policy that accepts only if the reply does not depend on a missing, contradictory or malformed attribute; interop harness at 402 assertions across scenarios 1–17, 19–24 and 31–39 plus 60 host-side checks, 40 PostgreSQL TLS checks (scenario 18) and 135 backend checks against OpenLDAP and PostgreSQL 18 (authentication scenarios 25–28, accounting scenarios 28c, 29 and 30), 637 in all
 - ✅ *(v0.15.0)*: one answer to the NAS when a home server's reply and the proxy's timeout coincide, and an EAP-Failure in the proxy's own Access-Reject (RFC 3579 §2.6.3); per-client `require_message_authenticator` for UDP clients (RFC 5080 §2.2.2); a proxied request that gets no reply ends in the proxy's Access-Reject, and a proxied reply is sent again to a retransmitting NAS (RFC 5080 §2.2.2; exceptions under RADIUS Proxy and Request Deduplication); default proxy timers that end in the Access-Reject after 15 to 18 s (RFC 5080 §2.2.1); a login that a home server does not answer moves once to another server of the pool, and a conversation stays on the server that sent the Access-Challenge (RFC 2865 §2, §5.24); interop harness at 703 checks (scenarios 40 to 43 added)
+- *(unreleased)*: results of an audit against the RFCs. An Access-Request that is authentic but cannot be accepted gets an Access-Reject; PAP is refused with an `eap` block; every EAP Access-Accept has a User-Name; only an acknowledgement completes EAP-TLS; Framed-MTU; protected failures in EAP-TEAP; no TLS resumption on RadSec and the management API; RadSec connections closed on protocol faults; home-server state from every verified reply; all reply checks and more identifiers for CoA/Disconnect; MS-CHAP-MPPE-Keys and single MS-MPPE keys re-keyed by the proxy
 
 ---
 
@@ -50,7 +54,9 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - ⚠️ Local authentication (built-in users, LDAP, PostgreSQL) takes text passwords only: a User-Password that is not valid UTF-8 is rejected ([auth.rs](../../../crates/radius-proto/src/auth.rs))
 - ✅ Basic attribute encoding/decoding
 - ✅ User-Name attribute (Type 1)
-- ✅ §5.1 User-Name in the Access-Accept *(v0.14.0)*: when EAP-TLS authorizes an anonymous NAI as its certificate Peer-Id (see EAP-TLS under RFC 2869), or EAP-TEAP authorizes the inner (Phase 2) identity under an anonymous outer identity (see RFC 9930), the Access-Accept carries exactly one User-Name, that authorized identity, so the NAS can account by it (§5.1 SHOULD). Any User-Name from the handler, backend or policy is removed first. It is added after policy and only if the reply is still an Access-Accept, before Proxy-State, the Message-Authenticator and the Response Authenticator, so both authenticators cover it. If the value cannot be encoded, no Access-Accept is sent and an `auth_failure` is audited. Tests `authorized_identity_overrides_backend_user_name`, `authorized_identity_replaces_inner_user_name_and_keeps_proxy_state`, `unencodable_authorized_identity_never_accepts` ([server.rs](../../../crates/radius-server/src/server.rs)), `eap_teap_anonymous_policy_keys_on_inner_identity` ([eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs)); interop scenarios 22a and 22b (EAP-TLS) and 24a and 24d (EAP-TEAP): eapol_test sees exactly one User-Name, directly and through the proxy
+- ✅ §5.1 User-Name in the Access-Accept *(v0.14.0)*: when EAP-TLS authorizes an anonymous NAI as its certificate Peer-Id (see EAP-TLS under RFC 2869), or EAP-TEAP authorizes the inner (Phase 2) identity under an anonymous outer identity (see RFC 9930), the Access-Accept carries exactly one User-Name, that authorized identity, so the NAS can account by it (§5.1 SHOULD). Any User-Name from the handler, backend or policy is removed first. It is added after policy and only if the reply is still an Access-Accept, before Proxy-State, the Message-Authenticator and the Response Authenticator, so both authenticators cover it. If the value cannot be encoded, an Access-Reject is sent *(unreleased; before, no reply)* and an `auth_failure` is audited. Tests `authorized_identity_overrides_backend_user_name`, `authorized_identity_replaces_inner_user_name_and_keeps_proxy_state`, `unencodable_authorized_identity_never_accepts` ([server.rs](../../../crates/radius-server/src/server.rs)), `eap_teap_anonymous_policy_keys_on_inner_identity` ([eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs)); interop scenarios 22a and 22b (EAP-TLS) and 24a and 24d (EAP-TEAP): eapol_test sees exactly one User-Name, directly and through the proxy
+- ✅ RFC 3579 §3 (MUST) *(unreleased)*: every Access-Accept for an EAP login has a User-Name if the request had one. Without another authorized identity it is the User-Name of the request, octet for octet (`set_accept_user_name` in [server.rs](../../../crates/radius-server/src/server.rs)). Before, such an Accept had none. For EAP-TLS without a client certificate this is only an echo of a name that nobody has verified. An Access-Accept for a PAP or CHAP login gets no User-Name from this rule. Test `eap_accept_returns_the_request_user_name`; interop scenarios 4, 6, 10 and 11
+- ✅ §4.1 *(unreleased)*: a reply that cannot be built becomes an Access-Reject instead of silence: an Access-Accept or Access-Challenge above 4096 octets, or an Accept whose MS-MPPE keys or identity cannot be encoded. `auth_success` is audited only when the Access-Accept is built and signed. Tests `an_accept_that_does_not_fit_becomes_a_reject`, `a_challenge_that_does_not_fit_becomes_a_reject`. ⚠️ After an Access-Challenge that did not fit, the EAP conversation stays in memory until its idle timeout
 - ✅ User-Password attribute (Type 2)
 - ✅ State attribute (Type 24) for multi-round authentication
 - ✅ Named attribute types for the RFC 2865/2866 core (see Attribute Handling); other types carried as opaque type/value pairs
@@ -64,7 +70,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 
 **Status**: ✅ Complete
 **Implementation**: Server validates source IP against authorized client list with CIDR support
-**RFC**: RFC 2865 Section 3 - "A RADIUS server SHOULD use the source IP address of the RADIUS UDP packet to determine if the packet is from an authorized client"
+**RFC**: RFC 2865 Section 3 - "A RADIUS server MUST use the source IP address of the RADIUS UDP packet to decide which shared secret to use, so that RADIUS requests can be proxied."
 
 **Features**:
 
@@ -73,7 +79,7 @@ This document identifies gaps between the current USG RADIUS implementation and 
 - ✅ Enable/disable flag for clients
 - ✅ IPv4 and IPv6 support
 - ✅ Backward compatibility (empty client list allows all)
-- ✅ Optional per-client `nas_identifier`: an Access-Request whose NAS-Identifier is missing or different is discarded (RFC 2865 §5.32)
+- ✅ Optional per-client `nas_identifier`: an Access-Request whose NAS-Identifier is missing or different gets an Access-Reject *(unreleased; before, no reply)* (local policy; RFC 2865 §4.3, RFC 3579 §4.3.7 SHOULD). Every NAS-Identifier of the request is compared, before proxy routing
 
 **Files**:
 
@@ -141,6 +147,7 @@ No reply is sent for any of these (RFC 2865 §1.2 "silently discard"): no Access
 - ✅ Handshake timeout `radsec_handshake_timeout_secs` (default 30 s). CRL/OCSP fetches for the NAS certificate run inside the handshake, so keep it above their worst-case total; it cannot interrupt a fetch that is running
 - ✅ Idle timeout `radsec_idle_timeout_secs` (default 300 s, RFC 6613 §2.6.7), reset only by a complete inbound frame (partial bytes and the server's own writes do not reset it). While a server-originated CoA/Disconnect awaits its ACK/NAK, the idle close is held until that request's caller timeout plus 1 s, so the caller sees a timeout or the reply and not a closed connection (RFC 5176 §2.3)
 - ✅ Every write to the peer (a reply or a CoA/Disconnect request) must complete within 30 s (`RADSEC_WRITE_TIMEOUT`, not configurable); a peer that stops reading has its connection closed
+- ✅ A connection on which the peer breaks the protocol is closed *(unreleased)*: see RFC 6613, inbound listener
 - ✅ Per-peer-IP and global request rate limit on every request frame, Status-Server included (RFC 6614 §2.1: one connection carries every code, so no code is a bypass). CoA/Disconnect-ACK/NAK frames are exempt: they answer the server's own requests (at most 256 outstanding) and are used only after their Response Authenticator verifies
 - ✅ Over-limit request frame: the frame waits for a token while the connection is not read, so TCP flow control slows the peer (backpressure). The wait is bounded at 5 s per frame (`RADSEC_BACKPRESSURE_MAX_WAIT`, not configurable). If the frame cannot be admitted within the bound, the source cannot be tracked (`tracker_full`), or no token can ever arrive (zero burst), the frame is discarded and the connection closed. A request is never silently discarded on an open connection: RFC 6613 §2.6.1 forbids the NAS to retransmit over a connection that is still up, so such a request would be lost. Closing follows the RFC 6613 §2.6.4 SHOULD ("silently discard" treated as "silently discard and close the connection"), and after the close §2.6.1 lets the NAS resend on a new connection
 - ✅ An `accept()` error (for example `EMFILE`) is logged (sampled), followed by a 100 ms back-off; the listener keeps running
@@ -148,7 +155,7 @@ No reply is sent for any of these (RFC 2865 §1.2 "silently discard"): no Access
 **Logging, audit and metrics**:
 
 - ✅ Every drop is counted exactly. The `warn!` line and the audit record are sampled: at most one per event type (`unauthorized_client`, `rate_limit_exceeded`, `connection_limit_exceeded`, `missing_message_authenticator` *(v0.15.0)*) per 10 s, each carrying the number of events suppressed since the previous one (RFC 2865 §1.2: silently discarded packets SHOULD be logged and counted). Records carry the source IP, the RADIUS Identifier and a reason label, never packet bytes, attributes or secrets
-- ✅ Prometheus: `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`, `missing_message_authenticator` *(v0.15.0)*), `radius_radsec_connections_refused_total{reason}` (`connection_limit`, `global_connection_limit`), `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`, `fips_params`, `no_client_cert`), `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`), `radius_radsec_frames_delayed_total`, `radius_rate_limit_inline_sweeps_total`, and the gauge `radius_rate_limit_tracked_sources` (as of the last sweep). No metric carries an IP label
+- ✅ Prometheus: `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`, `missing_message_authenticator` *(v0.15.0)*), `radius_radsec_connections_refused_total{reason}` (`connection_limit`, `global_connection_limit`), `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`, `fips_params`, `no_client_cert`), `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`, `accounting_not_stored`, `protocol_fault` *(the last value unreleased)*), `radius_radsec_frames_delayed_total`, `radius_rate_limit_inline_sweeps_total`, and the gauge `radius_rate_limit_tracked_sources` (as of the last sweep). No metric carries an IP label
 
 **Deprecated**:
 
@@ -165,7 +172,7 @@ No reply is sent for any of these (RFC 2865 §1.2 "silently discard"): no Access
 - ⚠️ **Retransmissions under a limit.** See Request Deduplication: a retransmission can be dropped by the rate or in-flight gate before the RFC 5080 §2.2.2 replay
 - ⚠️ `radsec_idle_timeout_secs` accepts values below the RFC 3539 watchdog interval (Twinit 30 s); a value under about 60 s closes conformant NASes whose only quiet-period traffic is their watchdog
 - ⚠️ The 5 s backpressure bound applies per frame, not per connection: a burst of N buffered frames at rate r adds about N/r of latency, which can exceed the NAS's response timeout so that it closes and resends on a new connection
-- ⚠️ A CoA/Disconnect request still queued for a connection when its caller's timeout passes is written anyway, so the NAS may act on a request the operator was told timed out (pre-existing; the backpressure and write bounds make the queue wait reachable)
+- ✅ A CoA/Disconnect request whose caller has stopped waiting before it is written is not sent *(unreleased; before, it was written anyway)* (test `coa_whose_caller_is_gone_is_not_sent`). ⚠️ If the caller gives up while the write is running (at most 30 s), the request still goes out
 - ❌ No TCP keepalive on accepted RadSec sockets (RFC 6613 §2.6, RECOMMENDED); the idle timeout reclaims dead connections instead
 - ❌ No rate limit on new RadSec connections and no connection-lifetime limit (RFC 6613 §2.6.7, SHOULD); connections are bounded by count, handshake timeout and idle timeout
 - ⚠️ **Upgrade note.** RadSec peers were not rate limited before; they are now held to `rate_limit_per_client_rps` / `rate_limit_per_client_burst` (100 / 200) per peer IP and to `max_concurrent_connections` connections. The UDP in-flight cap (100 per source IP) is also new. Raise the limits for aggregating peers (a proxy or controller carrying many NASes over one address) and watch `radius_requests_dropped_total` and `radius_radsec_connections_closed_total`
@@ -241,14 +248,15 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
 
 **RFC**: RFC 2865 Section 5.32
 **Required**: Either NAS-IP-Address (Type 4) OR NAS-Identifier (Type 32) must be present
-**Current**: ✅ Enforced in both strict and lenient mode; an Access-Request with neither is silently discarded (no reply)
+**Current**: ✅ Enforced in both strict and lenient mode; an Access-Request with neither gets an Access-Reject *(unreleased; before, no reply)*
 **Also**: ✅ NAS-IPv6-Address (Type 95) parsing (v0.10.0)
-**Gap**: ⚠️ NAS-IPv6-Address alone does not satisfy the check: an Access-Request carrying only NAS-IPv6-Address is discarded (`validate_access_request` and the server's own presence check in `server.rs`), although RFC 3162 §2.1 lets NAS-IPv6-Address stand in for NAS-IP-Address. IPv6-only NASes must also send NAS-Identifier
+**Gap**: ⚠️ NAS-IPv6-Address alone does not satisfy the check: an Access-Request carrying only NAS-IPv6-Address is refused (`validate_access_request`), although RFC 3162 §2.1 lets NAS-IPv6-Address stand in for NAS-IP-Address. IPv6-only NASes must also send NAS-Identifier. The refusal is now an Access-Reject *(unreleased)*, which is final: a NAS that used to time out and try its next server no longer does
 
 **Files**:
 
 - [crates/radius-proto/src/validation.rs](../../../crates/radius-proto/src/validation.rs) - `validate_access_request`
-- [crates/radius-server/src/server.rs](../../../crates/radius-server/src/server.rs) - `validate_packet` call before dispatch
+- [crates/radius-server/src/server.rs](../../../crates/radius-server/src/server.rs) - request pipeline
+- [crates/radius-server/src/access_request.rs](../../../crates/radius-server/src/access_request.rs) - `check` and `refuse`
 
 ---
 
@@ -257,7 +265,7 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
 **RFC**: RFC 2865 Section 5.6
 **Current**: ✅ Enumerated values validated for Service-Type (Type 6), Framed-Protocol (7), Framed-Routing (10), Framed-Compression (13), Login-Service (15), and Termination-Action (29); Acct-Status-Type presence is required on Accounting-Request
 **Modes**: Invalid enumerations are rejected when `strict_rfc_compliance: true` (the default) and accepted for compatibility in lenient mode
-**Note**: ⚠️ Strict mode accepts only Service-Type 1–13, so values registered after RFC 2865 (for example 17 Authorize-Only, RFC 5176) cause the request to be discarded; use lenient mode if NASes send them
+**Note**: ⚠️ Strict mode accepts only Service-Type 1–13, so values registered after RFC 2865 (for example 17 Authorize-Only, RFC 5176) cause an Access-Reject *(unreleased; before, no reply)*; use lenient mode if NASes send them
 
 **Files**:
 
@@ -269,7 +277,7 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
 
 ### ✅ Implemented, persisted by `accounting_backend` (v0.4.0; persistence v0.14.0)
 
-**Status**: ✅ Protocol complete; ✅ the `radius-server` binary persists accounting to a file or to PostgreSQL selected by `accounting_backend` *(v0.14.0)*; ⚠️ the default `memory` keeps sessions in memory only
+**Status**: ✅ The RFC 2866 exchange is implemented, with the limitations below (not every attribute is stored); ✅ the `radius-server` binary persists accounting to a file or to PostgreSQL selected by `accounting_backend` *(v0.14.0)*; ⚠️ the default `memory` keeps sessions in memory only
 **Priority**: Production-ready with `file` or `postgres`, within the limitations below
 
 **Features**:
@@ -295,7 +303,7 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
 - ⚠️ Limits of the append-only role: the check runs at startup only, so a privilege granted later is not noticed until the next restart; the role can still add false records, choose an event's `timestamp`, and change or close active sessions; it can stop ingest by changing its own password or `search_path`; SECURITY DEFINER functions of privileged roles other than the owner are not detected; the owner role and superusers can erase records
 - ⚠️ The startup check looks for extra constraints, unique indexes, triggers and similar objects on the record tables, but does not compare columns, NOT NULL or row security with the shipped schema. If the owner or a superuser changes those by hand, PostgreSQL can refuse a record on every resend. Nothing is acknowledged that was not stored; the log and `radius_accounting_records_not_stored_total` show it
 - ⚠️ Upgrading tables that an unreleased server created itself: `upgrade_single_role.sql` copies them into a new schema and compares the rows. No Accounting-Response is sent from stopping the servers until the old schema is dropped and the new server runs, and a record is lost if its NAS stops resending before that. Tested on PostgreSQL 18 only, not on a large store; the rollback was not run with the old server's binary. See [PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md#upgrading-from-a-single-role)
-- ⚠️ Not answered: any other Acct-Status-Type value (e.g. 9–14 Tunnel-*, 15 Failed); Start / Stop / Interim-Update without Acct-Session-Id **or without User-Name** (RFC 2866 does not require User-Name), or with either not valid UTF-8; and *(v0.14.0)* an Acct-Status-Type, counter or Framed-IP-Address that is not exactly 4 octets. RFC 2866 §2 permits not answering a request that cannot be recorded, but each of these refusals is deterministic: the cache entry is released, every retransmission is refused again, and the record is lost once the NAS gives up. Refusing the whole record for one malformed integer is stricter than RFC 6929 §2.8, which treats an invalid attribute as an unknown one. Over RadSec a malformed integer closes the connection on every resend, while a missing Acct-Status-Type, Acct-Session-Id or User-Name (or an invalid status value) is dropped on the open connection, short of the RFC 6613 §2.6.4 SHOULD to close it
+- ⚠️ Not answered: any other Acct-Status-Type value (e.g. 9–14 Tunnel-*, 15 Failed); Start / Stop / Interim-Update without Acct-Session-Id **or without User-Name** (RFC 2866 does not require User-Name), or with either not valid UTF-8; and *(v0.14.0)* an Acct-Status-Type, counter or Framed-IP-Address that is not exactly 4 octets. RFC 2866 §2 permits not answering a request that cannot be recorded, but each of these refusals is deterministic: the cache entry is released, every retransmission is refused again, and the record is lost once the NAS gives up. RFC 2866 §5 has a request with an invalid attribute silently discarded, while RFC 6929 §2.8 treats an invalid attribute as an unknown one; this server follows RFC 2866. Over RadSec a malformed counter, Acct-Session-Time or Acct-Terminate-Cause closes the connection on every resend, because the store refuses it. What validation refuses (a missing or invalid Acct-Status-Type, a missing Acct-Session-Id or User-Name, a malformed NAS-Port or Framed-IP-Address) is dropped on the open connection, short of the RFC 6613 §2.6.4 SHOULD to close it
 - ⚠️ `memory` answers without durable storage, even when the live view refuses the event (for example at its session limit); deliberate, because memory mode is not a record of account
 - ⚠️ The `file` store is per pod: on Kubernetes it lives on the pod's `logs` emptyDir and is lost with the pod; rotation is external (for example `logrotate` with `copytruncate`). No owner check on the parent directory: a sticky directory owned by another user is accepted, and that user can rename or unlink the file (the shipped deployment uses a 0700 directory owned by the server's UID). Records are not tamper-evident against the server's own UID
 - ⚠️ Accounting is at-least-once: a `flush` or `sync_data` error after the line reached the file, or a COMMIT that landed but was reported as failed (for example cancelled by `statement_timeout`), gives no response, and the NAS's retransmission records the event a second time. Replay after the cache TTL, an Acct-Delay-Time update and a RadSec reconnect also record again (see Request Deduplication)
@@ -305,7 +313,10 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
 - ⚠️ Store latency: PostgreSQL is bounded by `acquire_timeout_secs` and the 5 s `statement_timeout`; an established connection whose network path black-holes is bounded only by TCP keepalive (`// TODO(gap)` in `begin_durable`, [postgres.rs](../../../crates/radius-server/src/accounting/postgres.rs)), and the file store's lock and `sync_data` have no timeout. A hung store holds per-NAS in-flight slots that Access-Requests from the same NAS share
 - ⚠️ PostgreSQL text encoding of NUL is lossy: a wire value with NUL and a value that literally contains `\u0000` store the same text (the file store, which JSON-escapes the backslash too, is lossless)
 - ⚠️ No export is reachable from the binary or the management API: CSV/JSON reports and usage queries remain library API. The CSV exports double `"` inside quoted fields but do not neutralize a leading `=`, `+`, `-` or `@`, which a spreadsheet can run as a formula (CWE-1236). The reporting queries in [postgres.rs](../../../crates/radius-server/src/accounting/postgres.rs) are covered by live tests that CI runs against PostgreSQL 18
-- ⚠️ Calling-Station-Id and Called-Station-Id are not recorded by either store
+- ⚠️ Not recorded by either store: Calling-Station-Id, Called-Station-Id, Class, NAS-Port, NAS-Port-Id, NAS-Port-Type, Service-Type, Acct-Authentic, Acct-Multi-Session-Id, Acct-Link-Count, Event-Timestamp and vendor attributes
+- ⚠️ The live view (`GET /api/v1/sessions`) never fills `framed_ip` and the packet counters
+- ⚠️ PostgreSQL refuses an Acct-Session-Time or Acct-Terminate-Cause of 2^31 or more, which is a legal value, so such a record is never answered. A User-Name or Acct-Session-Id with NUL octets can become longer than its column, because each NUL is stored as six characters
+- ⚠️ An empty Acct-Session-Id is accepted, although RFC 2865 §5 forbids empty text; a gigaword counter without its octet counter is dropped
 
 **Configuration** *(v0.14.0)*. `accounting_backend` selects the store; a key that belongs to a store that is not selected is refused at load, as for `auth_backend`. Messages name keys, never values:
 
@@ -399,16 +410,60 @@ asserted in `rewrite_rekeys_mppe_from_home_secret_to_client_secret`
   fragments, and our empty EAP-TLS Request for each non-final peer fragment
   (RFC 5216 §2.1.5; v0.12.0, verified against eapol_test with `fragment_size=300`,
   interop scenarios 8 and 9)
+- ✅ Only an EAP-TLS Response without data and without the M and S bits counts as an
+  acknowledgement *(unreleased)* (RFC 9190 §2.1.1, §2.5; RFC 5216 §2.1.5). A TLS
+  alert, a `close_notify` or any other data in its place ends the login with an
+  Access-Reject, and so does data while server fragments are pending or anything
+  behind the peer's Finished message. After an error alert of the peer the server
+  sends only an EAP-Failure. Before, any EAP-TLS Response completed the login, so a
+  peer that refused it with an alert still got an Access-Accept with keys. Tests
+  `anything_but_the_acknowledgement_ends_the_login`,
+  `data_while_server_fragments_are_pending_ends_the_login`,
+  `data_behind_the_finished_ends_the_login`,
+  `close_notify_behind_the_finished_ends_the_login`,
+  `no_request_follows_an_error_alert`; no interop evidence for the refusals, because
+  eapol_test cannot send such data. **Windows and Apple supplicants were not tested**
+  with this rule; EAP-TEAP allows records behind the Finished
+- ⚠️ **Some TLS alerts are not seen.** During the handshake rustls does not report a
+  `user_canceled` at warning level, nor, in TLS 1.2 or before the version is known,
+  any warning alert, `close_notify` included. Such an alert alone in its message
+  ends the login, because the server has nothing to answer. In front of handshake
+  records it has no effect, also when a resumed TLS 1.2 handshake ends there and no
+  acknowledgement follows. The fifth one in a row is an error. The same holds for
+  EAP-TEAP, inside the tunnel too. RFC 9190 §2.5 is for TLS 1.3 and
+  error alerts, and `user_canceled` is not one; RFC 5246 §7.2.2 lets a TLS 1.2 connection
+  continue after a warning. Tests `rustls_hides_only_these_alerts`,
+  `a_hidden_alert_alone_ends_the_login`
 
 **Fragmentation (100%)**:
 
-- ✅ Automatic fragmentation (1020-byte fragments; `EapAuthHandler::set_max_fragment_size`, no config key yet)
+- ✅ Automatic fragmentation: an EAP packet has at most 1020 octets, its header
+  included (1015 octets of Type-Data) *(unreleased; before, up to 1025)*;
+  `EapAuthHandler::set_max_fragment_size`, no config key yet
+- ✅ Framed-MTU (RFC 3579 §2.4 MUST NOT) *(unreleased)*: if the NAS sends one, no EAP
+  packet of the conversation is larger than its value less 4 octets (the IEEE 802.1X
+  header, RFC 3580 §3.10). The limit can only shrink, and it applies only after the
+  request is known to belong to the conversation. A value outside 64 to 65535 (RFC
+  2865 §5.12) is ignored; an attribute that is not 4 octets long is refused with the
+  whole request. Tests `eap_packets_stay_within_framed_mtu`,
+  `framed_mtu_only_lowers_the_limit_of_a_conversation`,
+  `framed_mtu_of_a_refused_request_changes_nothing`; interop scenario 45 (EAP-TLS and
+  EAP-TEAP)
+- ⚠️ Departure from that MUST NOT: fragments that are already queued keep their size. A
+  NAS that first sends, or lowers, Framed-MTU in the middle of a server message gets
+  the rest of that message in the old size. No NAS is known to do this. Known
+  limitation, `// TODO(gap)` in `apply_framed_mtu` ([eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs))
 - ✅ Fragment reassembly, fail-closed: the first fragment of a fragmented
   message must carry L and a TLS Message Length of 1–65536 octets, a fragment
   may not carry the message past the announced length, a non-final fragment
   must carry data, and a peer-sent S bit is rejected (v0.12.0)
 - ✅ Multi-fragment handshake support in both directions
-- ✅ TLS Message Length field handling
+- ✅ TLS Message Length field handling: the L bit and the length are on the first
+  fragment of a fragmented message only (RFC 9190 §2.1.9 MUST NOT) *(unreleased;
+  before, EAP-TLS had them on every first packet)*. From the peer, L with a length of
+  0 is accepted on an empty, unfragmented message. Tests
+  `l_bit_is_set_on_the_first_fragment_only`,
+  `ack_with_l_bit_and_length_zero_completes_tls12`; interop scenarios 4 and 45
 - ✅ More Fragments (M) flag coordination
 
 **TLS Integration**:
@@ -488,11 +543,19 @@ The server authorizes and accounts by the RADIUS User-Name, so a client certific
 - ✅ MS-MPPE-Recv-Key (MSK[0..32]) / MS-MPPE-Send-Key (MSK[32..64]) on the
   Access-Accept, salt-encrypted per RFC 2548 §2.4 under the client secret and
   Request Authenticator (`"radsec"` under RadSec)
-- ✅ EAP-Key-Name (RFC 9190 §2.5 Session-Id) on TLS 1.3 Access-Accepts
+- ✅ EAP-Key-Name (Session-Id, RFC 9190 §2.3) on TLS 1.3 Access-Accepts
+- ⚠️ EAP-Key-Name is sent whether or not the NAS asked for it; RFC 7268 §2.2 says it SHOULD be sent only if the Access-Request had one. It is not sent for TLS 1.2 or EAP-TEAP, also when the NAS asked; such a NAS (MACsec, for example) SHOULD treat the Access-Accept as an Access-Reject. Known limitation
 - ✅ RFC 9190 §2.5 commitment message (protected success indication) sent after the TLS 1.3 handshake; EAP-Success only on the peer's acknowledgement, with its Identifier echoing the peer's last EAP-Response (RFC 3748 §4.2)
 - ✅ RFC 9190 §2.1.4 / §2.5 on an identity reject *(v0.14.0)*: fatal `access_denied` alert in an EAP-TLS Request (Figure 6), then only EAP-Failure; no commitment message, key export or EAP-Key-Name after the alert (see Peer Identity Binding above). Other failed handshakes send the alert rustls queued, by the same path. A session that fails its re-check is not resumed, so that reject carries the alert too
 - ✅ RFC 9190 §2.5 with a ticket *(v0.14.0)*: the 0x00 commitment record follows the NewSessionTicket on full and resumed TLS 1.3 handshakes. The ticket has an EAP round of its own, because the identity is bound after the peer's acknowledgement; RFC 9190 Figure 2 sends both together. Interop scenario 35b
 - ✅ Cryptographically secure session binding
+
+**RFC 9190: open requirements**. Because of these the server does not implement RFC 9190 completely:
+
+- ❌ **No OCSP stapling.** §5.4: "EAP-TLS servers supporting TLS 1.3 MUST implement Certificate Status Requests (OCSP stapling)". The server ignores the `status_request` of a peer. A peer that insists on a status aborts the handshake; others cannot learn from the server that its certificate was revoked. Accepted gap (project owner, 2026-12-28, for now); `// TODO(gap)` in [eap.rs](../../../crates/radius-proto/src/eap.rs)
+- ❌ **A login can be denied after its success indication.** Attribute lookup and the authorization policy run after the EAP method is complete. If they deny a login (or the Access-Accept cannot be built), the NAS gets an Access-Reject with EAP-Failure, although the peer already has the TLS 1.3 commitment message. §2.5 allows only an EAP-Success after it, and RFC 3748 §4.2 has the peer discard the EAP-Failure. The same happens in EAP-TEAP after Result=Success (RFC 9930 §3.1 MUST), and when a sixth invalid EAP-Response ends a conversation after the commitment. The NAS keeps the port closed, so nobody gets access, but the peer believes that it is authenticated until it times out. EAP-TLS over TLS 1.2 is not affected. Accepted gap (project owner, 2026-12-28, until a later release); `// TODO(gap)` in `continue_eap_tls` ([eap_auth.rs](../../../crates/radius-server/src/eap_auth.rs)) and `send_binding_and_result` ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs))
+- ⚠️ **Revocation is not checked by default.** §5.4: the revocation status of all certificates in the chain MUST be checked when EAP-TLS is used with TLS 1.3. The server does so only with an `eap.tls.revocation` block. There is no default and no startup warning. Without the block, or another method such as very short-lived certificates, a revoked supplicant certificate still logs in
+- ⚠️ **Unauthenticated peers.** With `eap.tls.require_client_cert` `false` (the default) a peer without a certificate is authorized by the User-Name it claims; §2.2 says an unauthenticated identity MUST NOT be used for authorization. Set it to `true`
 
 **Session Management (100%)**:
 
@@ -687,6 +750,24 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
   new RADIUS Identifier, is silently discarded (no RADIUS reply) without
   advancing or refreshing the conversation; the matching Response then
   proceeds. Concurrent copies cannot both be processed
+- ✅ §4.1 Type matching, RFC 3579 §2.2 *(unreleased)*: a Response with the right State,
+  NAS, User-Name and Identifier, but a Type that the outstanding Request does not
+  allow, is ignored. The server answers with an Access-Challenge that has Error-Cause
+  202 (Invalid EAP Packet (Ignored)) and the same EAP-Request and State, so one forged
+  Nak no longer ends the login of another user. Up to five are ignored for each
+  conversation; the sixth gets an Access-Reject. An
+  EAP-Response/Identity that fits the conversation counts as such a Response. A Nak is
+  allowed only until the peer has answered the method. Known-answer vector
+  [eap_invalid_response_vector.py](../../../tests/vectors/eap_invalid_response_vector.py)
+  in `the_challenge_matches_the_known_answer_vector`; tests
+  `an_injected_response_does_not_end_the_login`,
+  `the_sixth_invalid_response_ends_the_conversation`,
+  `strangers_cannot_count_against_a_conversation`,
+  `an_identity_that_fits_the_conversation_does_not_replace_it`; interop scenario 15
+  (third part: five wrong Responses and a sixth; fourth part: a login of eapol_test
+  beside three forged Naks)
+- ⚠️ A NAS that restarts EAP with an Identity, but with the old State and the
+  outstanding Identifier, gets the Error-Cause 202 answer and not a new conversation
 - ✅ State (RFC 2865 §5.24, RFC 5080 §2.1.1 / §2.1.2, v0.14.0): 16 octets from the
   operating system's CSPRNG (`getrandom`), fixed length, never derived from
   the User-Name or the time, constant for the whole conversation. The
@@ -694,9 +775,10 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
   the request's NAS-IP-Address, NAS-IPv6-Address, NAS-Identifier and
   User-Name; a State presented by another NAS or for another user gets an
   Access-Reject and leaves the live conversation untouched. An
-  EAP-Response/Identity (or an Access-Request without EAP-Message) always
-  starts a new conversation, so a replayed State can neither resume nor
-  restart one
+  EAP-Response/Identity that does not fit a live conversation, and an EAP-Start,
+  start a new one, so a replayed State can neither resume nor restart one.
+  An Access-Request without EAP-Message starts none *(unreleased)*: it gets an
+  Access-Reject (see the PAP item below)
 - ⚠️ Over RadSec the shared secret is the public `"radsec"`, so the binding
   rests on the peer IP and the NAS attributes, not on the peer's verified
   client certificate: two RadSec NASes behind one NAT address are not told
@@ -708,17 +790,25 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
   EAP-Request (role reversal), EAP-Success or EAP-Failure gets an
   Access-Reject without touching any conversation; for an EAP-Request the
   Reject carries an EAP-Response/Nak offering no method
-- ✅ RFC 3579 §2.1 EAP-Start (an EAP-Message of length 2) starts a
-  conversation like an Access-Request without EAP-Message (v0.14.0; it
-  used to be rejected), provided the request carries a User-Name: every
-  Access-Request without one is dropped before the EAP handler
-- ⚠️ A Response that does not answer the outstanding Request is silently
-  discarded at the RADIUS level too (no reply), as RFC 3748 §4.1 asks of the
-  EAP authenticator; the RFC 3579 §2.2 alternative (an Access-Challenge with
-  Error-Cause 202 and the last EAP-Request, ending the conversation after
-  about 5 invalid packets) is not implemented. A NAS that forwards such
-  packets sees a RADIUS timeout for each; the conversation itself is
-  unaffected and idles out if nothing valid follows
+- ✅ RFC 3579 §2.1 EAP-Start (an EAP-Message of length 2, no data) starts a
+  conversation (v0.14.0; it used to be rejected), provided the request carries a
+  User-Name: an Access-Request without one gets an Access-Reject *(unreleased;
+  before, no reply)* before the EAP handler. Test `an_eap_start_begins_a_conversation`
+- ✅ **PAP is refused when an `eap` block is configured** *(unreleased)* (RFC 2865 §2.2:
+  a server that cannot perform the requested authentication MUST return an
+  Access-Reject). A User-Password without EAP-Message gets an Access-Reject at once;
+  before, the server answered it with an EAP challenge, so PAP never worked there.
+  CHAP is verified against the `users` list as before. A PAP request that a proxy rule
+  forwards is not affected. The log says `Access-Request without EAP-Message on an EAP
+  server; rejecting`, with the reason. Tests `pap_is_rejected_with_the_reason_in_the_log`,
+  `chap_is_verified_without_an_eap_conversation`,
+  `the_handler_opens_no_conversation_without_an_eap_message`; interop scenario 44g
+- ⚠️ A Response with a wrong Identifier is silently discarded at the RADIUS level too
+  (no reply), as RFC 3748 §4.1 asks of the EAP authenticator. A NAS that forwards such
+  packets sees a RADIUS timeout for each; the conversation is unaffected
+- ⚠️ RFC 3748 §5: all implementations MUST support the Types 1 to 4. The server does not
+  offer EAP-MD5 (Type 4) as an outer method, on purpose, because it derives no key and
+  can be attacked offline. It never sends a Notification
 - ✅ RFC 3579 §2.6.5 (MUST NOT) *(v0.14.0)*: no reply that carries
   EAP-Message has a Reply-Message. Every Access-Accept, Access-Reject and
   Access-Challenge that the server builds for an Access-Request is signed in one function
@@ -769,15 +859,16 @@ per reply, and Types 66–68, 82, 83, 90 and 91.
 
 ### ✅ Implemented (v0.5.0)
 
-**Status**: ✅ Complete - Production-Ready (peer identity bound by SubjectAltName, Subject CN only for certificates without one *(v0.14.0)*; see EAP-TLS under RFC 2869)
+**Status**: ✅ Implemented over TLS 1.2 and 1.3; for TLS 1.3 see the open RFC 9190 requirements in the EAP-TLS section (peer identity bound by SubjectAltName, Subject CN only for certificates without one *(v0.14.0)*; see EAP-TLS under RFC 2869)
 
 See EAP-TLS section under RFC 2869 for complete details.
 
 **Key RFC 5216 Compliance**:
 
 - ✅ Section 2.1.1: Base case (server-only and mutual authentication)
-- ✅ Section 2.1.5: Fragmentation — outgoing fragments of at most 1020 octets
-  (L and TLS Message Length on the first, M on all but the last); each
+- ✅ Section 2.1.5: Fragmentation — outgoing EAP packets of at most 1020 octets,
+  or less with Framed-MTU (L and TLS Message Length on the first fragment of a
+  fragmented message only, M on all but the last); each
   non-final peer fragment acknowledged with an EAP-TLS Request carrying no
   data; reassembly bounded at 64 KiB and fail-closed (v0.12.0)
 - ✅ Section 2.3: Key hierarchy — MSK and EMSK, 64 octets each, from the
@@ -806,6 +897,7 @@ and Crypto-Binding TLV are also pinned by known-answer vectors from an
 independent implementation (`tests/vectors/teap_rfc9930_vectors.py`, Python
 standard library, written from the RFC text and self-checked against the
 published RFC 5246 `P_SHA256` vector) in `crates/radius-proto/src/eap/eap_teap.rs`.
+❌ Over TLS 1.3 the key schedule is not the one that §1 requires (see below).
 **Off by default** (`eap.enable_teap`, default `false`): Basic-Password-Auth
 needs the inner handler to supply the user's cleartext password, which only
 the in-memory `users` list does.
@@ -823,11 +915,9 @@ the in-memory `users` list does.
   reassembled through the same bounded, fail-closed assembler as EAP-TLS; a
   peer that sends data while server fragments are pending is rejected
 - ✅ §3.10 L flag: set, with the TLS Message Length, on the first fragment of
-  a fragmented message and on no other message (EAP-TLS keeps L on every
-  first packet, which RFC 5216 permits and the interop suite was validated
-  against)
+  a fragmented message and on no other message, as for EAP-TLS
 - ✅ §3.2 / §3.6.3 Phase 2 opens in the TLS message that ends the handshake
-  flight: Basic-Password-Auth-Req TLV (empty prompt) + Identity-Type TLV
+  flight: Basic-Password-Auth-Req TLV (prompt `Password`) + Identity-Type TLV
   (User); the peer answers with a Basic-Password-Auth-Resp (§4.2.15: one-octet
   Userlen / Passlen, trailing octets rejected, password compared in constant
   time over SHA-384 digests, independent of the stored password's length)
@@ -836,12 +926,32 @@ the in-memory `users` list does.
   sends Intermediate-Result (Success), Result (Success) and the Crypto-Binding
   Request in one message; the peer must answer with Intermediate-Result
   (Success), its Crypto-Binding Response and Result (Success). The
-  Crypto-Binding is verified before either result is examined (§3.1); a
-  missing or invalid binding, an Intermediate-Result other than Success or a
-  missing Result ends the conversation. On inner failure the server sends
-  Result (Failure) and waits for the peer's Result before the cleartext
-  EAP-Failure. The MSK is released only when the binding verified and both
-  Results were Success
+  Crypto-Binding is verified before either result is examined (§3.1). The MSK is
+  released only when the binding verified and both Results were Success
+- ✅ §3.6.3, §3.9.3, §4.2.3 to §4.2.6 Protected failure *(unreleased)*: a failure in
+  Phase 2 reaches the peer inside the tunnel, the keys are dropped, and the
+  peer's next message gets the cleartext EAP-Failure:
+
+  | What failed | What the server sends |
+  |-------------|-----------------------|
+  | Wrong password, unknown user, refused identity, certificate binding, inner EAP method | Intermediate-Result=Failure and Result=Failure, the same octets for each |
+  | Wrong Identity-Type | Result=Failure |
+  | Crypto-Binding invalid or missing | Result=Failure, Error 2001 (Tunnel Compromise Error) |
+  | TLVs that are malformed, repeated or not allowed there | Result=Failure, Error 2002 (Unexpected TLVs Exchanged) |
+
+  Tests `every_credential_failure_sends_the_same_octets`,
+  `invalid_crypto_binding_response_fails_closed`,
+  `phase2_tlv_violations_send_a_protected_failure`,
+  `every_packet_after_a_failure_ends_the_conversation`; interop scenarios 13 and 24
+  (credential failures only)
+- ✅ §4.2.4 NAK *(unreleased)*: an unsupported mandatory TLV without a Result gets a NAK
+  TLV and the login goes on; with a Result it is an error (2002). Unsupported optional
+  TLVs are ignored. Tests `unsupported_mandatory_tlv_gets_a_nak_and_login_goes_on`,
+  `nak_flood_ends_at_the_round_limit`
+- ✅ A peer that closes the tunnel (`close_notify`) in Phase 2 gets an Access-Reject,
+  also behind an otherwise valid Result=Success *(unreleased)*; before, that led to an
+  Access-Accept with keys. Test `a_peer_that_closes_the_tunnel_is_rejected`; no interop
+  evidence. **Windows supplicants were not tested** with this rule
 - ✅ §4.2.13 Crypto-Binding TLV: 76-octet Value (Reserved, Version 1,
   Received-Ver, Flags ‖ Sub-Type, 32-octet Nonce, 20-octet EMSK Compound-MAC,
   20-octet MSK Compound-MAC); the request nonce has the LSB of its last octet
@@ -850,6 +960,7 @@ the in-memory `users` list does.
   an EMSK; a response claiming an EMSK Compound-MAC (Flags 1 or 3), another
   Sub-Type, another Version/Received-Ver or another nonce is rejected
 - ✅ §6.1 `session_key_seed` = TLS-Exporter("EXPORTER: teap session key seed", , 40); never from a TLS 1.2 tunnel without Extended Master Secret, which is refused (RFC 7627 §5.4, *v0.14.0*; interop scenario 37b)
+- ❌ **The key schedule over TLS 1.3 is the one for TLS 1.2.** RFC 9930 §1: "When TLS 1.3 is used, the definitions of cryptographic derivations in [RFC9427] MUST be used instead". RFC 9427 §2.2 takes the seed, IMCK, MSK and EMSK from the TLS exporter, with other labels and contexts; this server uses the items §6.1 to §6.4 here for every TLS version. A TLS 1.3 peer that follows RFC 9427 finds the Compound-MAC wrong, and the login fails. wpa_supplicant 2.12, the only TLS 1.3 peer tested, uses the same schedule as this server, so the interop runs and the known-answer vectors do not show conformance here. Accepted gap (project owner, 2026-12-28); `// TODO(gap)` at `derive_session_key_seed` in [eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs)
 - ✅ §6.2 IMCK[j] = TLS-PRF(S-IMCK[j-1], "Inner Methods Compound Keys",
   IMSK[j], 60), S-IMCK[j] / CMK[j] its first 40 / last 20 octets, with
   IMSK = 32 zero octets for Basic-Password-Auth (§6.2.1); the TLS-PRF is
@@ -869,7 +980,9 @@ the in-memory `users` list does.
   lists EAP-TLS (13) or EAP-TEAP (55) is switched to that method once per
   conversation, provided it is configured and no method data was processed
   yet; so a server with both methods enabled (TEAP proposed first) serves
-  EAP-TLS supplicants. Any other Nak ends the conversation
+  EAP-TLS supplicants. A second Nak, or one that names no usable method, ends the
+  conversation; a Nak after the method has begun is ignored with Error-Cause 202
+  *(unreleased)*, see RFC 3748
 - ✅ `eap.teap_tls`: optional TLS configuration of the TEAP tunnel (same
   schema as `eap.tls`), so the tunnel can be server-authenticated only while
   EAP-TLS keeps requiring supplicant certificates
@@ -900,16 +1013,30 @@ the in-memory `users` list does.
   builds `BasicPasswordAuthHandler`), so it is not reachable from the shipped
   server. Before this fix the handler accepted any 16-octet response when
   the inner identity matched (fail-open, CWE-287)
-- ⚠️ Inner EAP-MD5 termination (pre-existing, library only): on a failed
-  inner method the server sends Result(Failure) without the handler's
-  Intermediate-Result(Failure) (§4.2.10); a Legacy Nak or malformed inner
-  Response ends the conversation with an error rather than a protected
-  Result(Failure) (§3.6.6); the inner EAP-Identity Response's Identifier is
-  not checked against the Request (RFC 3748 §4.1)
-- ⚠️ Not sent: Authority-ID TLV, EAP-Key-Name / Session-Id (§3.8), Error TLV
-  with Result (Failure), PAC / Request-Action handling (a Request-Action TLV
-  from the peer is ignored; an unknown mandatory TLV ends the conversation)
-- ⚠️ Peer Outer TLVs in a fragmented first message (O with M) are rejected
+- ⚠️ Inner EAP-MD5 (library only): the Identifier of the inner EAP-Identity Response is
+  not checked against the Request (RFC 3748 §4.1). A failed inner method now ends in
+  Intermediate-Result=Failure and Result=Failure *(unreleased)* (test
+  `phase2_eap_payload_failure_sends_intermediate_result`)
+- ⚠️ Not sent: Authority-ID TLV, EAP-Key-Name / Session-Id (§3.8). Not implemented although
+  RFC 9930 requires it: two inner methods in sequence, and EAP-Payload in the server binary
+- ⚠️ Request-Action TLVs are never carried out (§4.2.9). One with Status Failure ends the
+  login (Error 2002); one with Status Success is passed over. A peer that sends the
+  latter instead of its Result asks for success if the action is refused, but gets
+  Result=Failure (§4.2.9, §3.6.6). It fails closed. Known limitation, `// TODO(gap)` in
+  [eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs)
+- ⚠️ No Error TLV beside Intermediate-Result=Failure (§4.2.11 SHOULD), on purpose: a wrong
+  password, an unknown user and a refused identity must look the same. A constant code
+  would not reveal more, but is not sent either. `// TODO(gap)` at `send_failure_result`
+- ⚠️ A single malformed TLV, such as an Error TLV that is not 4 octets long, ends the login
+  with Error 2002; §4.2.1 says it MUST be discarded. It fails closed. Known limitation
+- ⚠️ An optional PAC TLV is ignored and a mandatory one gets Error 2002 (§4.2.12 SHOULD);
+  a Channel-Binding TLV is ignored
+- ⚠️ Outer TLVs in a fragmented packet (O with M) are refused, in the first message and
+  later (§4.3.1). Outer TLVs in a later, unfragmented packet are ignored, as §4.3.1 requires
+  *(unreleased)* (test `outer_tlvs_count_only_on_the_first_peer_message`)
+- ⚠️ A peer that goes silent after a protected failure leaves no Access-Reject and no
+  `auth_failure` audit record, because the server waits for its next message. An operator who counts
+  failed logins does not see such an attempt; an eviction is logged at debug level only
 - ✅ Identity: the inner (Phase 2) identity is the authorized identity, and a Phase 1 client certificate must name it; see **Identity binding** below *(v0.14.0; until document 3.14 the Phase 1 certificate was bound to no identity and TEAP authorized the outer User-Name as sent)*
 - ⚠️ §3.5 in part *(v0.14.0)*: Phase 1 resumes over TLS 1.3 after the checks listed under Peer Identity Binding, but Phase 2 always runs, with Crypto-Binding. RFC 9427 §4 and §5.1 permit that. The bypass that §3.5 describes is not implemented, because the password may have been changed or disabled since, so the load on the user database remains. The Phase 1 certificate is bound to the inner identity in Phase 2, as on a full handshake. Evidence: `eap_teap_resumes_phase1_and_runs_phase2`. No interop evidence: wpa_supplicant offers no EAP-TEAP session (scenario 35d shows the full handshake)
 - ⚠️ §3.5 over TLS 1.2 *(v0.14.0)*: not resumed, a departure from "All TEAP implementations MUST support resumption". §3.5 bypasses Phase 2 entirely on such a resumption, and this server never bypasses it. The peer gets a full handshake and Phase 2, as §3.5 describes for a server that does not agree to resume. Evidence: `eap_teap_tls12_is_not_resumed`
@@ -917,7 +1044,11 @@ the in-memory `users` list does.
 - ℹ️ wpa_supplicant ≤ 2.11 derives the Basic-Password-Auth MSK from S-IMCK[0]
   (its pre-RFC 9930 reading of RFC 7170 §5.2) and reports an MS-MPPE key
   mismatch against this server; 2.12 and hostap master derive it from
-  S-IMCK[1] as RFC 9930 §6.2.2 / §6.4 specify
+  S-IMCK[1], as this server does. RFC 9930 is ambiguous here: §6.2.1 gives
+  Basic-Password-Auth an all-zero IMSK, so that one round of §6.2.2 is run, but §6.4 also says
+  "If no Inner Method has created an MSK or EMSK, the MSK and EMSK will be generated directly
+  from the session_key_seed meaning S-IMCK[0] = session_key_seed". The choice of S-IMCK[1] rests
+  on interoperability with wpa_supplicant 2.12
 - ✅ §4.2.14 / §4.2.15 Basic-Password-Auth fails closed: a user the inner
   handler has no password for is rejected inside the tunnel (Result=Failure;
   the tunnel still completes, so an unknown user is indistinguishable from a
@@ -1162,14 +1293,25 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 
 ### ✅ Implemented (v0.13.0)
 
-**Status**: ✅ Server and client (health-probe) behaviour per RFC 5997 over UDP and RadSec
+**Status**: ✅ Server and client (health-probe) behaviour per RFC 5997 over UDP and RadSec, with the gaps below
 
 - ✅ Status-Server (Code 12) handled on the authentication socket, the accounting socket and RadSec
-- ✅ **Message-Authenticator required and verified** with the hop secret (per-client secret over UDP, `"radsec"` inside RadSec). A Status-Server without one, with an invalid one, with a value that is not 16 octets, or with more than one Message-Authenticator attribute is **silently discarded** — no reply, a warn log line without secret material (§4.1, §4.2)
+- ✅ **Message-Authenticator required and verified** with the hop secret (per-client secret over UDP, `"radsec"` inside RadSec). A Status-Server without one, with an invalid one, with a value that is not 16 octets, or with more than one Message-Authenticator attribute is **silently discarded** — no reply, a warn log line without secret material (§4.2). Over RadSec a wrong value, a wrong length or a second one also closes the connection *(unreleased)*. Other attributes of the request are not validated (§3) *(unreleased; before, a request with an invalid one was dropped)*
 - ✅ **Reply code follows the port** (§4.2): Access-Accept on the authentication socket and over RadSec, Accounting-Response on the accounting socket
 - ✅ Reply carries a correct Response Authenticator (RFC 2865 §3 / RFC 2866 §3) and a Message-Authenticator (the §5 attribute table permits it on both reply codes; radclient and FreeRADIUS verify it when present); Proxy-State echoed unmodified and in order (RFC 2865 §5.33); nothing else — no State, EAP-Message or Reply-Message
-- ✅ **The proxy never forwards Status-Server** (§4.3): it is answered before any routing decision, so a NAS probing the proxy learns the proxy's liveness only
-- ✅ **Home-server health probes are RFC 5997 clients**: random Request Authenticator (§3), Message-Authenticator under the home server's secret (§4.1; the fixed `"radsec"` over RadSec). Over UDP each probe uses an ephemeral socket and a random Identifier, so concurrent probes cannot mis-attribute replies, and a reply counts only if it comes from the probed address; over a RadSec link *(v0.14.0)* the probe travels on the home server's authenticated TLS connection with the reserved Identifier 0 (RFC 6613 §2.6.5), and the TLS peer authentication stands in for the source-address check. On both transports the reply must carry the probe's Identifier, its Response Authenticator must verify under that secret, and any Message-Authenticator it carries must verify too (§4.4, RFC 3579 §3.2). Access-Accept, Accounting-Response and an authenticated Access-Reject (which §4.2 permits a server to send) count as alive; an undecodable datagram, any other code, or a reply that fails either check is skipped and the probe keeps waiting, so the probe fails only when its deadline passes without a verified reply. Over RadSec the probe is also the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (§4.3): a reply that fails an authenticator check closes the connection, as do two consecutive unanswered probes
+- ✅ **The proxy never forwards Status-Server** (§3, §4.4): it is answered before any routing decision, so a NAS probing the proxy learns the proxy's liveness only
+- ✅ **Home-server health probes are RFC 5997 clients**: random Request Authenticator (§3), Message-Authenticator under the home server's secret (§4.1; the fixed `"radsec"` over RadSec). Over UDP each probe uses an ephemeral socket and a random Identifier, so concurrent probes cannot mis-attribute replies, and a reply counts only if it comes from the probed address; over a RadSec link *(v0.14.0)* the probe travels on the home server's authenticated TLS connection with the reserved Identifier 0 (RFC 6613 §2.6.5), and the TLS peer authentication stands in for the source-address check. On both transports the reply must carry the probe's Identifier, its Response Authenticator must verify under that secret, and any Message-Authenticator it carries must verify too (§4.1, RFC 3579 §3.2). Access-Accept, Accounting-Response and an authenticated Access-Reject (which §2 permits a server to send) count as alive; an undecodable datagram, any other code, or a reply that fails either check is skipped and the probe keeps waiting, so the probe fails only when its deadline passes without a verified reply. Over RadSec the probe is also the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (§4.3): a reply that fails an authenticator check closes the connection, as does a silence of two watchdog intervals (see RFC 6613)
+- ✅ **Up and Down from every verified reply** (§4.2, §4.5 MUST) *(unreleased)*: a home server that answers forwarded requests is not marked Down over UDP because it never answers Status-Server, which it need not support. Any verified reply, a late one too, counts as a sign of life:
+
+  | State | What happens | New state |
+  |-------|--------------|-----------|
+  | Up | `failures_before_down` failed probes; UDP server that has answered a request but never a probe | Up, with one warning in the log |
+  | Up | `failures_before_down` failed probes, any other server | Down |
+  | Down or Dead | `successes_before_up` answered probes | Up |
+  | Down | a verified reply to a request | Up, at the end of the next probe round |
+  | Down | `failures_before_down` more failed probes; UDP server that has never answered a probe | Up, for a trial |
+
+  Before, a server without Status-Server support was Down for good, and a Down server came back only by its probes. Tests `state_table_for_probe_answered_reply_seen_and_failures`, `a_reply_brings_a_down_server_back`, `a_silent_server_goes_down_and_comes_back_with_a_late_reply`, `a_forged_late_reply_is_no_sign_of_life`, `a_radsec_server_gets_no_trial_and_no_exception`; no interop evidence for a slow or silent server
 - ✅ Request rate limiting (on UDP and RadSec *(v0.14.0)*) and the duplicate-request cache apply to Status-Server as to every other code. Status-Server shares the NAS's request budget instead of having its own, so after a burst of other traffic a watchdog can be dropped (UDP) or delayed by backpressure (RadSec); §4.2 allows a server to discard Status-Server when its accepted load is lower than the offered load (MAY). See Rate Limiting under RFC 2865. An identical copy within the cache TTL is dropped: clients do not retransmit Status-Server (§4.1) and get at most one reply (§3); the reply replay covers Access-Request (RFC 5080 §2.2.2) and *(v0.14.0)* Accounting-Request only
 - ✅ Interop (scenario 14): radclient Status-Server to usg-home on 1812 → Access-Accept, on 1813 → Accounting-Response, to the proxy on 1812 → Access-Accept, each reply carrying a Message-Authenticator; wrong secret → no reply. `run.sh` also checks from the logs that the proxy's own probes against its home servers succeed with health checks enabled: FreeRADIUS over UDP, usg-home, and *(v0.14.0)* FreeRADIUS over RadSec (inside the TLS connection)
 
@@ -1177,8 +1319,11 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 
 **Gaps**:
 
-- ⚠️ **No administrative switch.** §4.2 says servers SHOULD let an administrator globally enable or disable the acceptance of Status-Server (per-client control MAY be offered). Acceptance is always on — the default the RFC recommends — and cannot be turned off; use a firewall if a deployment must not answer probes
+- ⚠️ **No administrative switch.** §4.2 says servers SHOULD let an administrator globally enable or disable the acceptance of Status-Server, and SHOULD let them do so for each client. Acceptance is always on — the default the RFC recommends — and cannot be turned off; use a firewall if a deployment must not answer probes
 - ⚠️ Response always indicates healthy; it is not tied to backend (LDAP/PostgreSQL) health. Kubernetes probes use the HTTP `/health/*` endpoints instead
+- ⚠️ Probes are on by default when `health_check.enabled` is `true`. §4.1 has clients send Status-Server only if an administrator has said that the server supports it (SHOULD). Turn them off for one UDP home server with `status_server: false` *(unreleased)*; it then gets no probe and stays Up. Test `a_server_with_status_server_false_gets_no_probe_and_stays_up`
+- ⚠️ A RadSec home server that answers logins but never a Status-Server can go Down in a quiet period, and gets no trial. RFC 6613 §2.6 requires the watchdog there
+- ⚠️ With `health_check.failures_before_down` 1, a home server that answers each probe only after `timeout` changes between Up and Down with every round. With 2 the same happens if its replies take more than about 40 s with the default timers. The default of 3 is not affected. Use at least 2, or a larger `timeout`. Test `with_a_threshold_of_1_a_late_server_is_down_every_other_round` ([health.rs](../../../crates/radius-server/src/proxy/health.rs))
 - ⚠️ Status-Server is still answered while the accounting store is failing *(v0.14.0; deliberate)*: §4.2 allows a server that cannot process requests to stop answering it (MAY), but authentication still works then, so the server keeps answering and only withholds the Accounting-Responses it cannot record (interop 28c). Over RadSec a failed store closes the connection anyway (see RFC 6613)
 
 **Priority**: LOW
@@ -1189,15 +1334,20 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 
 ### ✅ Implemented (v0.10.0)
 
-**Status**: ✅ Server-originated CoA/Disconnect over RadSec
-**Trigger**: Management API `POST /api/v1/coa` (action `disconnect` | `coa`), gated by the `mgmt` mTLS + ABAC layer (`radius:SendCoA`)
+**Status**: ✅ Server-originated CoA/Disconnect over RadSec only. Tested against this codebase and known-answer vectors, **not against a NAS of another vendor**
+**Trigger**: Management API `POST /api/v1/coa` (action `disconnect` | `coa`), gated by the `mgmt` mTLS + ABAC layer (`radius:SendCoA`); see [CoA and Disconnect](../security/mgmt-api-auth.md#coa-and-disconnect)
 
 **Features**:
 
 - ✅ Packet codes Disconnect-Request/ACK/NAK (40-42) and CoA-Request/ACK/NAK (43-45)
-- ✅ Request Authenticator computed per RFC 5176 §3.4 (Accounting-Request style)
-- ✅ `Error-Cause` (Type 101) values for NAK handling
-- ✅ Requests written server→NAS over the NAS's established RadSec connection; ACK/NAK correlated by Identifier with Response Authenticator verification
+- ✅ Request Authenticator computed per RFC 5176 §2.3 (as for an Accounting-Request, RFC 2866 §3). Known-answer vectors from [coa_disconnect_vectors.py](../../../tests/vectors/coa_disconnect_vectors.py) *(unreleased)*
+- ✅ `Error-Cause` (Type 101) values of a NAK are returned to the API caller with their names, and logged *(unreleased; before, only the first value was returned and none was logged)*
+- ✅ Requests written server→NAS over the NAS's established RadSec connection; ACK/NAK correlated by Identifier
+- ✅ **Reply checks** *(unreleased, except the first)*, in `accept_coa_reply` ([radsec.rs](../../../crates/radius-server/src/radsec.rs)): the Response Authenticator; the Message-Authenticator if there is one (§3.4 MUST); the kind of reply, so that a CoA-ACK cannot answer a Disconnect-Request (§2.1, §2.2); and each Event-Timestamp, which must be within 300 s (§6.3 MUST, the window is fixed). A wrong authenticator closes the connection. A reply of the wrong kind or with an old Event-Timestamp is discarded and the request stays open. Tests `coa_reply_message_authenticator_is_checked`, `coa_reply_must_answer_the_request_that_was_sent`, `coa_reply_event_timestamp_is_checked`, `discarded_coa_replies_leave_the_request_pending`, `coa_reply_faults_that_close_the_connection`
+- ✅ **Session and NAS identification** (§3 SHOULD) *(unreleased)*: User-Name, NAS-IP-Address, NAS-IPv6-Address and NAS-Identifier can be sent beside Acct-Session-Id, Calling-Station-Id and NAS-Port-Id. At least one session identifier is required, because a request with only NAS attributes could end every session of the NAS (§3). Test `requests_carry_every_identifier`
+- ✅ **Values that cannot be sent are refused** (§3.6) *(unreleased)*: unknown JSON keys, an identifier that is empty or longer than 253 octets, changes for a Disconnect, a `coa` without a change, and a second value of eleven attribute types that §3.6 allows only once. The API answers 400 and sends nothing. Tests `coa_refuses_bodies_it_cannot_carry_out`, `authorize_only_needs_a_state_and_nothing_else`
+- ✅ **No retransmission**: over TCP the request is not sent again (RFC 6613 §2.6.1). A reply that comes after the 5 s that the caller waits is logged, with the request that it belongs to (`late_coa_answer_is_logged`)
+- ✅ **Record of each request** *(unreleased)*: the log says who asked for what before the request is sent, and later what the NAS answered (`coa_is_logged_with_its_caller_before_it_is_answered`, `coa_reports_and_logs_the_outcome`)
 - ✅ `NasRegistry` maps the NAS identity to its live connection: the client-certificate Subject CN, or the peer IP (`peer:<ip>`) when the certificate carries no CN
 - ✅ `Termination-Action` reply attribute for silent in-place re-auth on Session-Timeout
 - ✅ A change with an empty text or a tunnel integer above 16777215 is refused with 400 *(v0.14.0; before, it was sent empty or truncated)* (test `coa_refuses_changes_that_cannot_be_encoded`)
@@ -1206,7 +1356,17 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 
 - ❌ **CoA/Disconnect over UDP** (RFC 5176 default port 3799). Only the RadSec path exists; a NAS that is not connected via RadSec cannot be reached.
 - ❌ Inbound CoA/Disconnect handling (the server only originates requests; it is not a Dynamic Authorization Server for upstream systems). A CoA-Request / Disconnect-Request that a home server sends down the proxy's outbound RadSec link is answered with CoA-NAK / Disconnect-NAK, `Error-Cause` 406 (§3.5, RFC 6614 §2.5), not relayed to the NAS *(v0.14.0)*. A CoA-Request / Disconnect-Request arriving at an inbound listener (a UDP socket or the RadSec listener) is silently discarded with no NAK
-- ❌ Automatic retransmission / Event-Timestamp replay window on the server side
+- ❌ **No Event-Timestamp in requests** (§3.3 SHOULD). TLS already protects the connection against replay. A NAS that requires the attribute discards the request silently, and the API answers 504. Known limitation
+
+### ⚠️ Partial
+
+- ⚠️ A NAS whose clock differs by more than 300 s and that sends Event-Timestamp: its replies are discarded and the API answers 504, although the NAS has carried out the request. The log has a warning
+- ⚠️ `Tunnel-Private-Group-Id` and the other tunnel changes are always sent with Tag 1. A NAS that expects no Tag may not apply them. Known limitation
+- ⚠️ CoA requests can use Identifier 0, which RFC 6613 §2.6.5 reserves for Status-Server on the connections of a client. This server sends no Status-Server to a NAS, so nothing collides. Known limitation
+- ⚠️ Each process knows only the NASes that are connected to it. With more than one replica the request must reach the one that has the connection, else the API answers 404
+- ⚠️ **Two connections with the same NAS name share one registry entry**, and the last to connect wins: two devices with one certificate CN, or one NAS that opens a second connection (RFC 6613 §2.6.5). When the later one closes, the entry is gone and the API answers 404 although the first is still connected. Give each NAS its own CN. Known limitation, `// TODO(gap)` at `NasRegistry::register` ([coa.rs](../../../crates/radius-server/src/coa.rs))
+- ⚠️ The library function `coa_request` does not check every rule of the table in §3.6: some attributes that may appear once are not limited, Originating-Line-Info and Error-Cause are not refused, and Framed-Interface-Id is not checked against Framed-IPv6-Prefix. The HTTP API is not affected, because it accepts only its own list of changes
+- ⚠️ The API has no field for Chargeable-User-Identity, NAS-Port, Framed-IP-Address, Called-Station-Id or Acct-Multi-Session-Id
 
 **Files**:
 
@@ -1228,15 +1388,16 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 
 - ✅ TLS 1.3 listener on 2083/tcp (default `::`, dual-stack) with ML-KEM-1024-only key exchange (FIPS 203) via `usg-fips-tls`; negotiated parameters re-checked after the handshake, fail closed
 - ✅ Mutual TLS: NAS client certificate verified against `radsec.client_ca_path`; the client-cert Subject CN (or, without a CN, the peer IP) is the NAS identity for the CoA registry
+- ✅ **No TLS session resumption** *(unreleased)* (§2.3 item 3, RFC 5280 §6): the listener keeps no sessions and sends no ticket, so the certificate of the NAS, its validity and its revocation status are checked on every connection. Before, a NAS whose certificate had been revoked or had expired could still connect with a ticket. Open connections are not cut when a certificate is revoked (§2.3 MAY). Tests `radsec_reconnect_verifies_the_nas_certificate_again`, `radsec_reconnect_is_refused_once_the_nas_certificate_is_revoked`; no interop evidence
 - ✅ Connection and request limits *(v0.14.0)*: a global connection cap (`radsec_max_connections`, default 4096) and a per-peer-IP cap (`max_concurrent_connections`, default 100), both taken at TCP accept before any TLS byte; a handshake timeout (`radsec_handshake_timeout_secs`, default 30 s); an idle timeout (`radsec_idle_timeout_secs`, default 300 s), held while a server-originated CoA/Disconnect awaits its reply; a 30 s bound on every write to the peer; and a per-peer-IP and global request rate limit on every request frame, Status-Server included, with CoA/Disconnect-ACK/NAK exempt. An over-limit frame waits for a token (TCP backpressure, at most 5 s per frame); if it still cannot be admitted, the frame is discarded and the connection closed (RFC 6613 §2.6.4, §2.6.1). Details, residual risks and metrics under Rate Limiting (RFC 2865)
-- ✅ RADIUS packets sent as-is on the stream and delimited by their own `Length` field (RFC 6614 §3.4 item 1); a `Length` outside 20..=4096 closes the connection (RFC 6613 §2.6.4)
+- ✅ RADIUS packets sent as-is on the stream and delimited by their own `Length` field (RFC 6614 §3.4 item 1); protocol faults close the connection (RFC 6613 §2.6.4, see below)
 - ✅ Fixed shared secret `"radsec"` for Authenticator / Message-Authenticator math (RFC 6614 §2.3 item 4)
 - ✅ Authentication, accounting, and Status-Server on the single connection (§2.5); a Status-Server inside the tunnel must carry a Message-Authenticator under `"radsec"` and is answered with Access-Accept (RFC 5997 §4.1, §4.2)
 - ✅ Bidirectional connection used for server-originated CoA/Disconnect (RFC 5176)
 
 **Features (outbound link, proxy → home server; v0.14.0)**:
 
-- ✅ Per home server `transport: "udp"` (default) or `"radsec"` in `proxy.pools[].servers[]`, with a `tls` block (`ca_path`, `cert_path`, `key_path`, `server_name`, optional `revocation`). No `secret` is accepted for a RadSec home server: the hop secret is the fixed `"radsec"` (§2.3 item 4), so every re-keying step the proxy already performs (User-Password and Message-Authenticator on the request leg; Response Authenticator, MS-MPPE-Send/Recv-Key, Tunnel-Password and Message-Authenticator on the response leg) is keyed by `"radsec"` on that hop ([crates/radius-server/src/proxy/home_server.rs](../../../crates/radius-server/src/proxy/home_server.rs))
+- ✅ Per home server `transport: "udp"` (default) or `"radsec"` in `proxy.pools[].servers[]`, with a `tls` block (`ca_path`, `cert_path`, `key_path`, `server_name`, optional `revocation`). No `secret` is accepted for a RadSec home server: the hop secret is the fixed `"radsec"` (§2.3 item 4), so every re-keying step the proxy already performs (User-Password and Message-Authenticator on the request leg; Response Authenticator, MS-MPPE-Send/Recv-Key, MS-CHAP-MPPE-Keys *(unreleased)*, Tunnel-Password and Message-Authenticator on the response leg) is keyed by `"radsec"` on that hop ([crates/radius-server/src/proxy/home_server.rs](../../../crates/radius-server/src/proxy/home_server.rs))
 - ✅ **One persistent TLS connection per RadSec home server** (§2.5; "as per RFC 6613", §2.3 item 1) owned by a link task, built with the same `usg-fips-tls` provider as the listener: TLS 1.3 only, ML-KEM-1024-only key exchange, `TLS_AES_256_GCM_SHA384`, session resumption disabled so every reconnect is a full handshake with full certificate verification, no ALPN; `enforce_fips_parameters` re-checks the negotiated version, suite and group before a RADIUS byte is written. Failure to connect leads to continuous retries with exponentially growing, jittered intervals (§2.3 item 1: 500 ms doubling to a 30 s cap, ±25 %) ([crates/radius-server/src/proxy/radsec_client.rs](../../../crates/radius-server/src/proxy/radsec_client.rs))
 - ✅ **Mutual authentication** (§2.3 item 2) with X.509 certificates: the proxy presents `tls.cert_path`/`tls.key_path`; the home server's chain is validated per RFC 5280 against `tls.ca_path` and must be valid for `tls.server_name` (DNS name or IP literal, also sent as SNI) (§2.3 item 3). The TLS connection authenticates the home server, so a proxied response is attributed to the home server by the connection it arrived on, never by source address, and a UDP datagram can never satisfy a RadSec entry
 - ✅ **Fail closed, no UDP fallback**: a TLS verification or parameter failure keeps the link down; while it is down a forwarded request stays in the proxy cache and the retry manager resends it on a new connection or, after `retry.max_retries`, answers the NAS with the signed Access-Reject it already understands (see the timeout limits under RADIUS Proxy in Production Readiness). This is about the link. A login can move to another home server of the pool *(v0.15.0)*, and that can be a UDP server: see ⚠️ Partial below
@@ -1252,8 +1413,11 @@ same principal ([eap_teap.rs](../../../crates/radius-proto/src/eap/eap_teap.rs):
 - ⚠️ **Proxy inactive under inbound `transport = "radsec"`** (pre-existing): `main.rs` runs the RadSec accept loop and never constructs the proxy components, so RadSec-in → RadSec-out proxying is not available; the proxy, and with it the outbound link, run only when the NAS hop is `transport = "udp-insecure"`. A `proxy` block under `transport = "radsec"` is accepted and **silently ignored** (no startup warning or validation error): requests for realms meant to be proxied are then handled locally
 - ⚠️ Stapled OCSP responses (RFC 6066 §8) on the home server's certificate are **ignored**; revocation is decided solely by `tls.revocation`
 - ⚠️ With `crl.fetch = true` or any OCSP mode the revocation fetch runs inside the TLS handshake on every reconnect. Only that link waits: the async worker is free for other work meanwhile *(v0.14.0; test `build_server_verifier_uses_the_gate`)*. The home server's `timeout` cannot interrupt a running fetch, so a handshake can take `timeout` plus the fetch timeout of every CRL and OCSP request its chain needs (5 s more for a request that it shares with another check of the same home server). Static CRLs never wait. `// TODO(gap)` in [crates/radius-server/src/server_verifier.rs](../../../crates/radius-server/src/server_verifier.rs)
-- ⚠️ No TCP keepalive on the link: a half-dead peer is detected by the watchdog (two unanswered probes on the connection: about `2 × health_check.interval + health_check.timeout`) or by a frame write that does not complete within the home server's `timeout` (per-frame write deadline), which closes the connection and reconnects with backoff. With the default timers a new login on it moves to another home server before that, and without one, or in a conversation, most requests are rejected *(v0.15.0)*; see [Dead Home Servers and Lost Connections](../proxy/README.md#dead-home-servers-and-lost-connections). Availability only
+- ⚠️ No TCP keepalive on the link: a half-dead peer is detected by the watchdog (two watchdog intervals without a verified reply, see RFC 6613) or by a frame write that does not complete within the home server's `timeout` (per-frame write deadline), which closes the connection and reconnects with backoff. With the default timers a new login on it moves to another home server before that, and without one, or in a conversation, most requests are rejected *(v0.15.0)*; see [Dead Home Servers and Lost Connections](../proxy/README.md#dead-home-servers-and-lost-connections). Availability only
 - ⚠️ Accounting-Request is not proxied over either transport (pre-existing)
+- ⚠️ The CoA registry names a NAS by its Subject CN alone. §2.4 has the issuer and the serial number identify a client. Two CAs in `radsec.client_ca_path` could issue the same CN
+- ⚠️ A CoA-Request or Disconnect-Request that arrives at the listener is discarded; §2.5 asks for a CoA-NAK or Disconnect-NAK
+- ⚠️ The outbound link does not send the names of its trusted CAs (§2.3 item 2, trusted CA indication), and checks a home server's name only against its subjectAltName
 
 ### ❌ Not Implemented
 
@@ -1281,7 +1445,7 @@ RFC 6613 is a normative reference of RFC 6614: RadSec connections are establishe
 
 - ✅ **No retransmission over the same connection** (§2.6.1): the proxy cache records the link connection a request was written on; the retry manager resends a timed-out request only when the link is down or has moved to a new connection, and otherwise lets the deadline run to the signed Access-Reject after `retry.max_retries` ([crates/radius-server/src/proxy/retry.rs](../../../crates/radius-server/src/proxy/retry.rs)). Modulo a reconnect racing the send: the connection generation is read just before the frame is queued, so a reconnect completing in that window can yield one extra copy on the new connection. *(v0.15.0)* A new login can also move to another home server of the pool while the first connection is up. The last paragraph of §2.6.1 allows that. §2.6.6 allows an EAP retransmission over a different connection only when the previous one is marked DOWN; this is read as subject to the rule of §2.6.1 for another server of the pool, because §2.6.6 applies the rules of §2.6.1 to EAP. The move never goes to the address and port of the first server, also not over the other transport (§2.6.1 SHOULD NOT). At the second server the request is written once per connection too. Tests `a_login_leaves_a_live_link_and_its_late_reply_keeps_the_connection`, `a_login_moves_to_a_live_link_and_is_answered_there`, `a_login_is_written_once_on_the_second_servers_link`, `a_failover_never_goes_to_the_same_address`; interop scenario 43c (from UDP to RadSec; no interop scenario moves a login away from a RadSec server)
 - ✅ **Connection closed on protocol violations** (§2.6.4): bad `Length`, undecodable packet, failed Response Authenticator or Message-Authenticator on a proxied response (the latter also when missing beside EAP-Message, *(v0.14.0)*), failed Response Authenticator or Message-Authenticator on a watchdog reply; re-established with backoff. A response that matches no request (unknown Proxy-State, an Identifier other than the forwarded request's, unknown probe Identifier, a late reply to an earlier probe, a late reply to a login that has moved to another home server *(v0.15.0)*) is discarded and the connection kept
-- ✅ **Application-layer watchdog** (§2.4, §2.6; RFC 3539 §3.4; RFC 5997 §4.3): Status-Server is the watchdog message on every RadSec link, so `health_check.enabled = false` with a RadSec home server is a configuration error; two consecutive unanswered probes on the same connection close it (RFC 3539 §3.4: not before that connection's watchdog timer has expired twice) and the link reconnects. Misses are counted per connection (by link generation): a miss on an earlier connection, or while the link was down, never counts against the current one. The per-server failure count that drives Up/Down is kept separately
+- ✅ **Application-layer watchdog** (§2.4, §2.6; RFC 3539 §3.4; RFC 5997 §4.3): Status-Server is the watchdog message on every RadSec link, so `health_check.enabled = false` with a RadSec home server is a configuration error; the connection is closed when its watchdog timer has expired twice after the first unanswered probe, and the link reconnects. Any verified reply on the connection starts the count again, also the reply to a login or a late one *(unreleased; before, only an answered probe counted, so a home server that worked but did not answer Status-Server lost its connection)* (RFC 3539 §3.4.1 [1], [4]). The timer has a jitter of ±2 s, and `health_check.interval` must be at least 6 s with a RadSec home server *(unreleased)* (§3.4.1: Twinit MUST NOT be below 6 s). With the default timers the connection closes 56 to 64 s after the first unanswered probe. A home server that answers no probe delays the next round by up to `health_check.timeout`. Tests `a_silent_connection_is_closed_after_two_intervals`, `proxied_replies_keep_a_connection_open_that_never_answers_a_probe`, `a_server_that_answers_each_probe_late_stays_up_with_its_connection`, `rounds_over_radsec_have_jitter_and_others_do_not`, `a_radsec_home_server_needs_an_interval_of_at_least_6`; no interop evidence for a silent home server ([health.rs](../../../crates/radius-server/src/proxy/health.rs))
 - ✅ **Identifier management** (§2.6, §2.6.5; RFC 2865 §2.3 step 2, §3): each forwarded request gets an Identifier of the proxy's own from the connection's 1 to 255, held until the request is answered, given up or moved to another home server *(the last v0.15.0)*, and the NAS's Identifier is put back in the reply before its Message-Authenticator and Response Authenticator are computed. Identifier 0 is reserved for Status-Server (§2.6.5 SHOULD), so a full connection can still be probed; it is reused once a probe is answered or has timed out (RFC 5997 §4.2), and a late reply to an earlier probe is recognised by its Request Authenticator and skipped (test `a_late_reply_to_an_earlier_probe_does_not_close_the_connection`). A resend on a new connection keeps the Identifier (§2.6.1 MAY change it). An Identifier whose request got no reply counts as in flight for 60 s after it was given up or moved, or until a late reply or a new connection, and with none free the request is not forwarded. The same allocator serves the UDP hop, with 256 values per home server address. [identifiers.rs](../../../crates/radius-server/src/proxy/identifiers.rs); tests `two_nases_with_the_same_identifier_do_not_collide`, `two_nases_with_the_same_identifier_share_one_radsec_link`, `pools_with_the_same_udp_server_share_its_identifiers`, `forwarding_fails_closed_when_every_identifier_is_in_use`, `a_radsec_link_takes_255_requests_and_never_identifier_0`, `a_reply_under_another_identifier_is_dropped_and_the_entry_kept`, `a_retry_resends_the_same_bytes_and_keeps_the_identifier`, `probes_use_identifier_0_even_when_every_other_one_is_in_flight`; interop scenarios 32 and 33
 
 ### ✅ Implemented (inbound listener; v0.14.0)
@@ -1291,6 +1455,7 @@ RFC 6613 is a normative reference of RFC 6614: RadSec connections are establishe
 - ✅ **Over-limit requests are never silently discarded on an open connection** (§2.6.1, §2.6.4): the frame waits for a rate-limit token while the connection is not read (TCP backpressure, at most 5 s per frame, `RADSEC_BACKPRESSURE_MAX_WAIT`); if it cannot be admitted, it is discarded and the connection closed, after which the NAS may resend on a new connection
 - ✅ **Write bound**: every write to the peer must complete within 30 s (`RADSEC_WRITE_TIMEOUT`, not configurable); a stalled write closes the connection (`radius_radsec_connections_closed_total{reason="write_timeout"}`)
 - ✅ **An Accounting-Request that could not be recorded closes the connection** *(v0.14.0)* (§2.6.1, §2.6.4): the server sends no Accounting-Response (RFC 2866 §2) and closes the connection without writing a frame, so the NAS, which must not retransmit on the same connection or on another one while the first is in the OKAY state, can resend on a new connection, where the request is processed again. Counted in `radius_radsec_connections_closed_total{reason="accounting_not_stored"}`. Test `radsec_unstored_accounting_closes_connection_and_resend_is_processed` (connection OKAY via Status-Server, then the failed store closes it with no reply, then the resend on a new connection is answered with a valid Response Authenticator)
+- ✅ **Connection closed on protocol faults** *(unreleased)* (§2.6.4 MUST): a `Length` outside 20..=4096, an attribute with a bad length, a wrong, short or repeated Message-Authenticator in an Access-Request, a Status-Server or a CoA/Disconnect reply, a wrong Request Authenticator of an Accounting-Request and a wrong Response Authenticator of a CoA/Disconnect reply. Before, only the first did. The peer gets a TLS `close_notify` (at every close, for at most 1 s, RFC 8446 §6.1). Counted in `radius_radsec_connections_closed_total{reason="protocol_fault"}`; the log has at most one line per NAS in 10 s, for up to 1024 names, and further names share one line. Tests `only_protocol_faults_close_the_connection`, `protocol_faults_close_the_connection`, `other_discards_keep_the_connection`, `every_close_sends_close_notify`, `closes_are_logged_once_per_nas_and_counted_each_time`; no interop evidence
 - ✅ **Cached replies are discarded with their connection** *(v0.14.0)* (§2.6.1 "any cached RADIUS response packets ... associated with that connection MUST be discarded"): when a connection that carried a request closes, the request-cache entries of that peer address are purged, so a resend of an answered request on a new connection is processed and recorded again (at-least-once). Tests `purge_source_removes_only_that_address`, part (c) of the test above
 
 ### ⚠️ Partial
@@ -1298,9 +1463,11 @@ RFC 6613 is a normative reference of RFC 6614: RadSec connections are establishe
 - ⚠️ A home server that still works on a request more than 60 s after the proxy gave it up can see its Identifier reused, and then has more than the §2.6.5 maximum in flight. With the default timers this is 75 to 78 s after the request, or 70 to 72 s if the login moved at the second timeout *(v0.15.0; calculated)*. Its late reply carries the old Proxy-State and is dropped, so no NAS gets a wrong answer
 - ⚠️ A home server that silently drops many requests can use up a connection's 255 Identifiers for up to 60 s; requests are then not forwarded to it. Only one connection per home server is opened (§2.6.5 allows more). Availability only
 - ⚠️ No TCP keepalive / `TCP_USER_TIMEOUT`. A write to a peer that stops reading (TCP window closed, socket alive) cannot be pre-empted by the watchdog reset, but every frame write has a deadline (the home server's `timeout`); on expiry the connection is closed and re-established with backoff
-- ⚠️ The inbound listener closes the connection on a bad `Length`, on a request it cannot admit under the rate limit, on an idle timeout and on a write that does not complete in 30 s; an undecodable frame or a failed authenticator on an inbound request is dropped and the connection kept (pre-existing), and so is an Accounting-Request refused at validation (missing or invalid Acct-Status-Type, missing Acct-Session-Id or User-Name), while one whose store failed or whose integer attribute is malformed closes the connection (see RFC 2866); all of these fall short of the §2.6.4 SHOULD to treat "silently discard" as "silently discard and close the connection"
-- ⚠️ Inbound listener: no TCP keepalive on accepted sockets (§2.6 RECOMMENDED; the idle timeout reclaims dead connections instead), no rate limit on new connections and no connection-lifetime limit (§2.6.7 SHOULD)
-- ⚠️ Inbound listener: `radsec_idle_timeout_secs` accepts values below the RFC 3539 watchdog interval; the 5 s backpressure bound is per frame, not cumulative, so a large buffered burst can be answered after the NAS's own response timeout; a CoA/Disconnect still queued when its caller's timeout passes is written anyway (pre-existing)
+- ⚠️ Some discards at the inbound listener leave the connection open, short of the §2.6.4 SHOULD to treat "silently discard" as "silently discard and close the connection": a missing Message-Authenticator, an EAP-Response that is discarded, a CoA/Disconnect reply with an old Event-Timestamp, and an Accounting-Request refused at validation (one whose store failed, or that the store refuses, closes the connection, see RFC 2866). A code that is unknown or not served keeps it open too, which §2.6.4 allows (MAY)
+- ⚠️ Departures of the outbound watchdog from RFC 3539 §3.4.1: probes are sent in every interval, also when there is other traffic and while one is unanswered ([2]); a reopened connection is used at once and not after three answered probes ([5], `// TODO(gap)` at `close_silent_connection`); and only frames that verify count as received
+- ⚠️ A reply to a probe that comes more than eight probes late counts as a protocol fault and closes the connection
+- ⚠️ Inbound listener: no TCP keepalive on accepted sockets (§2.6 RECOMMENDED; the idle timeout reclaims dead connections instead), no rate limit on new connections and no connection-lifetime limit (§2.6.7 SHOULD). A peer that sends faults can reconnect as often as it likes; watch `reason="protocol_fault"`
+- ⚠️ Inbound listener: `radsec_idle_timeout_secs` accepts values below the RFC 3539 watchdog interval; the 5 s backpressure bound is per frame, not cumulative, so a large buffered burst can be answered after the NAS's own response timeout
 - ⚠️ Inbound listener: the requests of one connection run one after another (pre-existing). A request that waits, for example for a slow OCSP responder or CRL server, delays every later frame of the same connection: other users' requests, CoA/Disconnect and the NAS's Status-Server watchdog (§2.4, §2.6). A NAS whose watchdog gets no answer can take the connection for dead and close it. The server does not notice a close until the running request ends, so it goes on processing it (§2.6.1 SHOULD stop). Other connections are not affected. `// TODO(gap)` at `dispatch_inbound` in [crates/radius-server/src/radsec.rs](../../../crates/radius-server/src/radsec.rs)
 
 **Priority**: LOW (availability; no authentication impact)
@@ -1542,6 +1709,8 @@ Set `"audit_log_path": "stdout"` (or `"-"`) to emit JSON Lines on stdout for the
 
 **Limitations**:
 
+- ⚠️ **Off unless configured.** Without a `revocation` block no status is checked, and no warning is logged. RFC 9190 §5.4 (MUST) asks EAP-TLS over TLS 1.3 for a check of every certificate in the chain; a deployment without the block does not meet it
+- ❌ The EAP-TLS and EAP-TEAP server staples no OCSP response for its own certificate (RFC 9190 §5.4 MUST); accepted gap, see EAP-TLS
 - ⚠️ A handshake waits for its CRL/OCSP requests, each for up to `fetch_timeout_secs` (default 5 s), or up to 5 s more, counted from the start of the request, when another check sent it. One check can need several, one after another (OCSP, then each CRL URL, for each certificate of the chain), and their timeouts add up; there is no limit on the total. Size the timeout against the NAS's RADIUS timeout. Neither `radsec_handshake_timeout_secs` nor a home server's `timeout` can interrupt a running request. Static CRLs never wait
 - ⚠️ `fetch_timeout_secs` must cover the whole download *(v0.14.0)*. A CRL that needs longer is not used, and `on_error` decides: with `fail_open` a revoked certificate can then be accepted; with `fail_closed` logins that need that CRL are rejected
 - ⚠️ **Copied certificates can block checks.** The check runs before the peer proves that it holds the private key, so a copy of a valid client certificate, even a revoked one, is enough to take places. TLS 1.2 sends client certificates in clear. Availability only: nobody is admitted, and static CRLs avoid it
@@ -1708,8 +1877,9 @@ MS-MPPE keys
 **Implemented** (`crates/radius-proto/src/validation.rs`):
 
 - ✅ Enumerated value validation (Service-Type, Framed-Protocol, Framed-Routing, Framed-Compression, Login-Service, Termination-Action) in strict mode; Acct-Status-Type presence required on Accounting-Request
-- ✅ Length checks for integer (4 bytes) and IPv4 address (4 bytes) attributes
+- ✅ Length checks, 4 octets each, in both modes: integers NAS-Port (5), Service-Type (6), Framed-Protocol (7), Framed-Routing (10), Framed-MTU (12), Framed-Compression (13), Login-Service (15), Login-TCP-Port (16), Session-Timeout (27), Idle-Timeout (28) and Termination-Action (29); addresses NAS-IP-Address (4), Framed-IP-Address (8), Framed-IP-Netmask (9) and Login-IP-Host (14). So a Framed-MTU that is not 4 octets long is refused, not ignored (test `a_malformed_framed_mtu_is_refused_before_the_conversation`)
 - ✅ String attribute validation
+- ⚠️ User-Name, Filter-Id, Reply-Message, Callback-Number, Callback-Id, Called-Station-Id, Calling-Station-Id and NAS-Identifier must be valid UTF-8, in both modes. RFC 2865 §5.32 says that a robust implementation SHOULD support NAS-Identifier as undistinguished octets, so a name in Latin-1, for example, is refused although it is legal. Known limitation
 
 **Missing**:
 
@@ -1728,7 +1898,28 @@ MS-MPPE keys
 - ✅ NAS-IP-Address or NAS-Identifier required (⚠️ NAS-IPv6-Address alone is not accepted, although RFC 3162 §2.1 allows it)
 - ✅ Message-Authenticator required when EAP-Message is present (RFC 3579 §3.1, §3.2), or when the UDP client sets `require_message_authenticator` *(v0.15.0)*
 
-A request that fails these checks is silently discarded (no reply).
+- ✅ At most one User-Name, User-Password, CHAP-Password, CHAP-Challenge and State *(unreleased)* (RFC 2865 §5.44; test `an_access_request_has_one_of_each_credential_attribute`; interop 44, 44h). ⚠️ Repeats of the other attributes that §5.44 allows once are not refused
+
+**What the NAS gets** *(unreleased)*: an authentic Access-Request that cannot be accepted gets a signed Access-Reject without a reason (RFC 2865 §4.1, §4.3), with an EAP-Failure if it was an EAP login. Before, it got no answer. The reason is in the log and in the `auth_failure` audit record (`access-request refused: …`). The checks run in this order ([access_request.rs](../../../crates/radius-server/src/access_request.rs), [server.rs](../../../crates/radius-server/src/server.rs)):
+
+1. The packet is decoded, and its code must be served on this port. If not: no reply.
+2. A wrong Message-Authenticator: no reply. A missing one: no reply if the request has EAP-Message, if the client must send the attribute, or if the request has no credentials at all (RFC 3579 §3.3 Note 1, SHOULD).
+3. Duplicate cache.
+4. Attribute validation, required and repeated attributes, NAS-Identifier of the client: Access-Reject.
+5. Proxy routing. A User-Password that the proxy cannot decrypt: Access-Reject.
+6. A CHAP-Password that is not 17 octets: Access-Reject. Then the login itself.
+
+A request without User-Password, CHAP-Password and EAP-Message (for example MS-CHAP) gets an Access-Reject also if its realm belongs to a home server. Status-Server skips step 4, because RFC 5997 §3 has other attributes ignored; invalid Accounting-Requests stay without an answer, because accounting has no reject (RFC 2866 §5).
+
+Evidence: known-answer vectors from [access_reject_vector.py](../../../tests/vectors/access_reject_vector.py) in `refusals_match_the_known_answer_vectors`; tests `a_refused_request_gets_a_signed_reject_without_a_reason`, `an_unauthentic_request_is_discarded_silently`, `no_credentials_and_no_message_authenticator_is_silent`, `the_proxy_refuses_what_it_must_not_forward`, `status_server_is_answered_whatever_else_it_carries`, `an_invalid_accounting_request_stays_silent`; interop scenario 44.
+
+**Known limitations**:
+
+- ⚠️ A packet whose attribute list cannot be decoded gets no reply (RFC 2865 §5: SHOULD be an Access-Reject for an Access-Request with an invalid attribute Length). Its authenticity cannot be checked
+- ⚠️ No reply when the proxy has no usable home server, no free Identifier or a full cache. The NAS's retransmission is tried again
+- ⚠️ No reply to a request with five or more Proxy-States, or one that the proxy's own Proxy-State takes over 4096 octets, although RFC 2865 §4.1 says that an appropriate reply MUST be transmitted. Retransmissions are dropped until `request_cache_ttl` has passed
+- ⚠️ Three kinds of legal request now get a final Access-Reject, where a NAS used to time out and could try its next server: only NAS-IPv6-Address, Service-Type above 13 in strict mode, and text attributes that are not UTF-8 (NAS-Identifier included)
+- ⚠️ No State in an Access-Accept for an EAP login (RFC 5080 §2.1.1 SHOULD); no function of this server would use it
 
 ---
 
@@ -1764,8 +1955,14 @@ Measured again on 2026-12-26 with the proxy timeout change and the per-client Me
 **Areas with Limited Coverage**:
 
 - Malformed packet handling (basic tests present)
+- **Windows and Apple supplicants**: none was tested. The stricter EAP-TLS and EAP-TEAP rules for alerts, acknowledgements and data behind the Finished message *(unreleased)* are shown only with eapol_test (wpa_supplicant 2.12) and unit tests
+- CoA/Disconnect: known-answer vectors, unit tests and tests over a live TLS connection, but no NAS of another vendor
+- TEAP over TLS 1.3: the one supplicant tested has the same departure from RFC 9930 §1 as this server
+- Unit tests only, no interop evidence: refused session resumption on RadSec and the management API, closed RadSec connections after protocol faults, home servers that are slow or do not answer Status-Server, MS-CHAP-MPPE-Keys and single MS-MPPE keys through the proxy, EAP-TLS with `strip_realm`
 - Load testing (manual; a Criterion benchmark suite exists in `benches/`)
 - LDAP backend: no test against Active Directory; OpenLDAP 2.6 is exercised end to end by interop scenarios 25, 27a and 28a *(v0.14.0)*. PostgreSQL: the 62 `PGTEST_*` live-database tests are ignored in a plain `cargo test`; the CI job `PostgreSQL Live Tests` (`tests/postgres-live.sh`) runs them against PostgreSQL 18 and fails unless all 62 pass *(v0.14.0)*. The TLS transport, SCRAM-SHA-256 login and the accounting schema and role check are exercised against PostgreSQL 18 by interop scenario 18, and the binary's PostgreSQL authentication backend by scenarios 26, 27b and 28b *(v0.14.0)*. Accounting through PostgreSQL is exercised end to end by interop scenarios 28c and 29 *(v0.14.0)*. Not tested: PostgreSQL versions other than 18, `pg_cron`, the live-database tests over TLS
+
+**Unreleased changes**: interop scenarios 44 (requests that are refused, and PAP with an `eap` block, 44g), 45 (Framed-MTU for EAP-TLS and EAP-TEAP) and 46 (`strip_realm` and the User-Name of the Access-Accept), the third and fourth part of scenario 15 (Responses of the wrong Type, Error-Cause 202) and User-Name checks in scenarios 4, 6, 10 and 11 were added. The run of 2026-12-28 had 857 checks and no failure. The numbers in this section are those of v0.15.0; the unit-test counts have not been measured for this document since.
 
 **Interoperability**: ✅ automated harness (`tests/interop/run.sh`) against FreeRADIUS 3.2.7 and eapol_test / radclient from wpa_supplicant 2.12, covering UDP, RadSec, the proxy, EAP-TLS (including SubjectAltName identity binding and anonymous NAI, scenarios 19–23, the `access_denied` TLS alert on identity rejects, scenarios 20 and 23a–23c, and the alerts of other failed handshakes, scenarios 5, 7, 16 and 31a–31c, *v0.14.0*), EAP-TEAP (including the Phase 1 certificate bound to the inner identity and the anonymous outer identity, scenarios 24a–24e, no TLS alert on its Phase 2 rejects, scenarios 13 and 24b, and the alert of a failed Phase 1 handshake, scenarios 31d and 31e, *v0.14.0*), CRL revocation, Status-Server, the accounting port and proxy realm matching (mixed-case realm routed with the User-Name unchanged, label boundary, scenarios 3a–3b, *v0.14.0*), EAP-TLS session resumption over TLS 1.3 and 1.2, a full handshake with it turned off and EAP-TEAP reauthentication (scenarios 35a–35e, *v0.14.0*), the authorization policy with a sent, missing and repeated attribute, `present`, and a default profile without policy sets (scenarios 36a–36g, *v0.14.0*), a TLS 1.2 client without Extended Master Secret (scenarios 37a–37d, *v0.14.0*), no Reply-Message in a reply to an EAP login (scenarios 23, 24, 31, 36, 37a and 38, *v0.14.0*), an EAP-Message split after its first octet (scenario 38, *v0.14.0*), PAP without Message-Authenticator through the proxy (scenario 39, *v0.14.0*), a home server that never answers (scenario 40, *v0.15.0*), a client that must send a Message-Authenticator (scenario 41, *v0.15.0*), a NAS that lost the proxy's answer (scenario 42, *v0.15.0*), and a pool whose first home server never answers and EAP-TLS in a `round_robin` pool (scenario 43, *v0.15.0*): 450 in-container assertions in scenarios 1–17, 19–24 and 31–43 plus 78 host-side checks (including that the `usg-home-teapcert` server runs as UID/GID 65534); against PostgreSQL 18, the PostgreSQL TLS bridge (scenario 18: 30 in-container assertions plus 10 host-side checks, *v0.14.0*); and the binary's authentication backends against OpenLDAP 2.6 and PostgreSQL 18 (scenarios 25–28: 27 radclient assertions, 13 checks of the directory's, database's and servers' logs, 9 startup refusals against classical-only peers and 4 outage checks, *v0.14.0*); and the binary's accounting stores (scenarios 28c, 29 and 30: 33 assertions from the `nas` container, including a raw NAS that verifies each Response Authenticator and the byte-identical replay, and 49 host-side checks of the PostgreSQL rows and privileges, the startup of over-privileged roles, the JSON Lines file, the logs and the not-stored metric, *v0.14.0*): 703 checks in all, with the 14 of scenarios 32–34 (run passed 703/0 on 2026-12-27 with scenario 43; 667/0 on 2026-12-26 with the default timers in scenario 40; 666/0 the same day with scenario 42; 652/0 the same day with scenarios 40 and 41; 637/0 on 2026-12-23 with scenario 39; 630/0 the same day with scenario 38; 605/0 the same day with scenario 37; 578/0 the same day with scenario 36; 527/0 the same day with the slow revocation checks and on 2026-12-22; 481/0 on 2026-12-22 before scenario 35; earlier runs passed 467/0 the same day with the NAS identity and Acct-Delay-Time checks, 451/0 the same day with the reauthentication scenarios; 451/0 the same day with the alerts of failed handshakes, 393/0 the same day with the append-only checks, merged with the log-escaping and secret-wiping changes, 373/0 the same day before the append-only checks, 295/0 on 2026-12-21 with the backend scenarios, 304/0 the same day with scenarios 3a–3b, 317/0 the same day with the TLS-alert assertions, and 342/0 the same day with the accounting scenarios); runs in CI (`.github/workflows/interop.yml`). See [INTEROP_TESTING.md](../development/INTEROP_TESTING.md)
 
@@ -1809,19 +2006,19 @@ Measured again on 2026-12-26 with the proxy timeout change and the per-client Me
 
 ### Priority 2 (HIGH) - ⚠️ MOSTLY COMPLETE
 
-1. ✅ **EAP Support** (v0.5.0) - EAP-TLS production-ready
-2. ✅ **Accounting** (v0.4.0; persistence v0.14.0) - Protocol complete; `accounting_backend` selects memory, a per-pod JSON Lines file or PostgreSQL; the Accounting-Response is sent only after the durable write (RFC 2866 §2) and replayed for retransmissions; PostgreSQL records append-only for the server's role, with in-database retention; exports remain library API; limitations under RFC 2866
+1. ✅ **EAP Support** (v0.5.0) - EAP-TLS over TLS 1.2 and 1.3; ❌ open RFC 9190 requirements, see EAP-TLS
+2. ✅ **Accounting** (v0.4.0; persistence v0.14.0) - `accounting_backend` selects memory, a per-pod JSON Lines file or PostgreSQL; the Accounting-Response is sent only after the durable write (RFC 2866 §2) and replayed for retransmissions; PostgreSQL records append-only for the server's role, with in-database retention; exports remain library API; limitations under RFC 2866
 3. ✅ **Access-Challenge** (v0.5.0) - Multi-round authentication for EAP
 4. ⚠️ **Authentication Backends** - One backend per server, chosen by `auth_backend`: in-memory `users`, LDAP or PostgreSQL *(LDAP and PostgreSQL v0.14.0)*, both remote backends over TLS 1.3 / ML-KEM-1024; LDAP and PostgreSQL authenticate PAP only (CHAP rejected, any `eap` block refused with either)
 5. ✅ **CHAP Support** (v0.2.0) - Challenge/response with CHAP-Challenge fallback to the Request Authenticator
 6. ✅ **Message-Authenticator** (v0.3.0, required on EAP since v0.10.0) - HMAC-MD5 verification and generation
 7. ✅ **RadSec** (v0.10.0; outbound v0.14.0) - TLS 1.3 / ML-KEM-1024 mutual-TLS transport, default for config files; the proxy (which runs only behind a UDP NAS hop) reaches `transport = "radsec"` home servers over one persistent connection each, watched by Status-Server per RFC 6613
-8. ✅ **CoA/Disconnect** (v0.10.0) - Server-originated over RadSec via the management API
+8. ⚠️ **CoA/Disconnect** (v0.10.0) - Server-originated over RadSec via the management API; replies fully checked *(unreleased)*; no Event-Timestamp is sent, and no NAS of another vendor was tested
 
 ### Priority 3 (MEDIUM) - ⚠️ PARTIAL
 
-1. ✅ **EAP-TLS** (v0.5.0) - Complete
-2. ✅ **EAP-TEAP** (RFC 9930; v0.7.x Phase 1+2, completion and interop
+1. ⚠️ **EAP-TLS** (v0.5.0) - Implemented; no OCSP stapling, and a login can be denied after its success indication over TLS 1.3 (accepted gaps)
+2. ⚠️ **EAP-TEAP** (RFC 9930; v0.7.x Phase 1+2, completion and interop
    v0.13.0) - Phase 1 tunnel and Phase 2 TLV protocol through the RADIUS
    handler: §3.10 fragmentation in both phases and directions, §3.1 version
    negotiation, §4.2.13 Crypto-Binding TLV with §6.3 Compound-MACs over the
@@ -1829,7 +2026,8 @@ Measured again on 2026-12-26 with the proxy timeout change and the per-client Me
    §3.6.6 protected termination with Intermediate-Result + Result +
    Crypto-Binding, RFC 3748 §5.3.1 EAP-Nak method switching. Interoperable
    with wpa_supplicant 2.12 (`eapol_test`, TLS 1.3 and TLS 1.2, direct and
-   through the proxy, MS-MPPE keys matching). Inner methods producing real
+   through the proxy, MS-MPPE keys matching). ❌ Over TLS 1.3 the key schedule
+   is not the one that RFC 9930 §1 requires (accepted gap). Inner methods producing real
    keying material (e.g. EAP-MSCHAPv2) are still pending; the only inner
    method the server runs, Basic-Password-Auth, uses the zero IMSK of §6.2.1
    (the library's inner EAP-MD5 handler verifies the response since an
@@ -1863,38 +2061,38 @@ Measured again on 2026-12-26 with the proxy timeout change and the per-client Me
 
 | Feature | RFC | Status | Version | Priority | Notes |
 |---------|-----|--------|---------|----------|-------|
-| Basic Auth (PAP) | 2865 | ✅ Complete | v0.1.0 | - | Core functionality |
-| Client Validation | 2865 | ✅ Complete | v0.3.0 | CRITICAL | Production-ready; optional per-client `nas_identifier` binding |
+| Basic Auth (PAP) | 2865 | ✅ Complete | v0.1.0 | - | Core functionality; refused with an Access-Reject when an `eap` block is configured *(unreleased)* |
+| Client Validation | 2865 | ✅ Complete | v0.3.0 | CRITICAL | Production-ready; optional per-client `nas_identifier` binding; a NAS-Identifier that is missing or different gets an Access-Reject *(unreleased)* |
 | Per-Client Secrets | 2865 | ✅ Complete | v0.3.0 | CRITICAL | Security requirement |
 | Request Deduplication | 2865 | ✅ Complete | v0.3.0 | HIGH | Replay protection |
 | Access-Challenge | 2865 | ✅ Complete | v0.5.0 | HIGH | For EAP |
 | Rate Limiting | - | ✅ Complete | v0.3.0 / v0.14.0 (both transports) | CRITICAL | Per-source and global token buckets on UDP and RadSec; bounded source map (`rate_limit_max_tracked_sources`, fail closed); UDP authorizes before any limiter state; RadSec backpressure then discard-and-close (RFC 6613 §2.6.4); spoofed UDP sources inside an authorized CIDR can exhaust a NAS's budget (fails closed) |
 | Concurrent Limits | - | ✅ Complete | v0.14.0 | CRITICAL | `max_concurrent_connections` per source IP (UDP in-flight requests, RadSec connections), RadSec global cap and handshake/idle/write timeouts; no TCP keepalive, no new-connection rate limit, no connection-lifetime limit |
 | Bandwidth Throttling | - | ⚠️ Deprecated | v0.14.0 | LOW | `max_bandwidth_bps` accepted, ignored and warned about at load; the per-client request rate bounds traffic |
-| Accounting | 2866 | ✅ Persisted (file / PostgreSQL) | v0.4.0 / v0.14.0 (persistence) | HIGH | `accounting_backend` `memory` (default, not durable) / `file` (per pod, 0600, `O_NOFOLLOW`, escaped JSON Lines, `sync_data`) / `postgres` (one transaction per event, `synchronous_commit = on`, TLS 1.3 / ML-KEM-1024); Accounting-Response only after the durable write, none on a store failure (counter, release, RadSec close); byte-identical retransmissions answered from the cache; PostgreSQL records append-only for the server's role (AU-9), with in-database retention by a separate role; at-least-once; sessions keyed by source address, NAS and Acct-Session-Id, closed by Accounting-On and Accounting-Off, with event times from Acct-Delay-Time; ⚠️ role check at startup only, session table is a summary (events are authoritative), NAS identity within one source address is the sender's claim, malformed integer / missing Acct-Session-Id or User-Name never answered, replay after the cache TTL recorded again; exports library API only |
-| EAP-TLS | 5216 | ✅ Complete | v0.5.0 / v0.14.0 (SAN binding) | HIGH | Modern auth; §5.2 Peer-Id bound to the User-Name by rfc822Name / UPN / dNSName SAN, Subject CN only without such a SAN (v0.14.0; interop scenarios 19–21); binding only with `require_client_cert = true` or a presented certificate; requires identical identities (deviation from the §5.2 SHOULD NOT); §2.1.3 `access_denied` TLS alert before the EAP-Failure on identity rejects, TLS 1.3 and 1.2 (v0.14.0; interop 20, 23a–23c); other failed handshakes send rustls's own alert (v0.14.0; interop 5, 7, 16, 31a–31c); session resumption by session ID after a re-check (§2.1.2, v0.14.0; interop 35c); TLS 1.2 without Extended Master Secret refused (RFC 7627 §5.4, v0.14.0; interop 37a); ASCII/A-label comparison only |
-| EAP-TLS over TLS 1.3 | 9190 | ✅ Complete; §2.1.8 opt-in | v0.11.0 / v0.14.0 (§2.1.8, §2.1.4 alert, re-checked resumption) | HIGH | Exporter labels, §2.5 commitment message, EAP-Key-Name; verified against eapol_test. §2.1.4 / Figure 6: identity rejects send an encrypted fatal `access_denied` alert, then EAP-Failure, no commitment (v0.14.0; interop 20, 23a, 23b). Other failed handshakes send rustls's own alert the same way (v0.14.0; interop 5, 7, 16, 31a). Resumption (§2.1.3, RFC 9427 §4) after certificate, revocation, identity and age are checked again (§5.7), at most 8 hours, off with `eap.tls_session_resumption = false` (v0.14.0; interop 35b, 35e). §2.1.8 anonymous NAI supported — opt-in (`eap.tls.allow_anonymous_identity`, default `false`; requires `require_client_cert = true` and `ca_path`); TLS 1.3 only; recognised forms `@realm` and `anonymous@realm` (case-insensitive `anonymous`); authorized as the certificate Peer-Id (§2.1.7, §2.2), returned as User-Name (interop scenarios 22–23). ⚠️ With the option off (the default), an anonymous outer identity is rejected (`anonymous_identity_disabled`); a deployment serving RFC 9190 peers that hide their identity must enable it. ⚠️ Other privacy-NAI forms are treated as named identities; no CUI |
-| MS-MPPE-Send/Recv-Key | 2548 | ✅ Complete | v0.11.0 | HIGH | Required for the 802.11i 4-way handshake |
+| Accounting | 2866 | ✅ Persisted (file / PostgreSQL) | v0.4.0 / v0.14.0 (persistence) | HIGH | `accounting_backend` `memory` (default, not durable) / `file` (per pod, 0600, `O_NOFOLLOW`, escaped JSON Lines, `sync_data`) / `postgres` (one transaction per event, `synchronous_commit = on`, TLS 1.3 / ML-KEM-1024); Accounting-Response only after the durable write, none on a store failure (counter, release, RadSec close); byte-identical retransmissions answered from the cache; PostgreSQL records append-only for the server's role (AU-9), with in-database retention by a separate role; at-least-once; sessions keyed by source address, NAS and Acct-Session-Id, closed by Accounting-On and Accounting-Off, with event times from Acct-Delay-Time; ⚠️ role check at startup only, session table is a summary (events are authoritative), NAS identity within one source address is the sender's claim, malformed integer / missing Acct-Session-Id or User-Name never answered, replay after the cache TTL recorded again; exports library API only; not every attribute is stored, see RFC 2866 |
+| EAP-TLS | 5216 | ✅ Implemented | v0.5.0 / v0.14.0 (SAN binding) | HIGH | Modern auth; §5.2 Peer-Id bound to the User-Name by rfc822Name / UPN / dNSName SAN, Subject CN only without such a SAN (v0.14.0; interop scenarios 19–21); binding only with `require_client_cert = true` or a presented certificate; requires identical identities (deviation from the §5.2 SHOULD NOT); §2.1.3 `access_denied` TLS alert before the EAP-Failure on identity rejects, TLS 1.3 and 1.2 (v0.14.0; interop 20, 23a–23c); other failed handshakes send rustls's own alert (v0.14.0; interop 5, 7, 16, 31a–31c); session resumption by session ID after a re-check (§2.1.2, v0.14.0; interop 35c); TLS 1.2 without Extended Master Secret refused (RFC 7627 §5.4, v0.14.0; interop 37a); ASCII/A-label comparison only; alerts, `close_notify` and other data no longer count as the acknowledgement, and Framed-MTU is respected (unreleased; interop 4 and 45 for sizes, unit tests for the refusals) |
+| EAP-TLS over TLS 1.3 | 9190 | ⚠️ Partial; §2.1.8 opt-in | v0.11.0 / v0.14.0 (§2.1.8, §2.1.4 alert, re-checked resumption) | HIGH | ❌ No OCSP stapling (§5.4 MUST) and ❌ an EAP-Failure can follow the commitment message when policy denies a login (§2.5), both accepted gaps; ⚠️ revocation checking is off unless configured (§5.4 MUST), and without `require_client_cert` an unauthenticated name is authorized (§2.2 MUST NOT). Exporter labels, §2.5 commitment message, EAP-Key-Name; verified against eapol_test. §2.1.4 / Figure 6: identity rejects send an encrypted fatal `access_denied` alert, then EAP-Failure, no commitment (v0.14.0; interop 20, 23a, 23b). Other failed handshakes send rustls's own alert the same way (v0.14.0; interop 5, 7, 16, 31a). Resumption (§2.1.3, RFC 9427 §4) after certificate, revocation, identity and age are checked again (§5.7), at most 8 hours, off with `eap.tls_session_resumption = false` (v0.14.0; interop 35b, 35e). §2.1.8 anonymous NAI supported — opt-in (`eap.tls.allow_anonymous_identity`, default `false`; requires `require_client_cert = true` and `ca_path`); TLS 1.3 only; recognised forms `@realm` and `anonymous@realm` (case-insensitive `anonymous`); authorized as the certificate Peer-Id (§2.1.7, §2.2), returned as User-Name (interop scenarios 22–23). ⚠️ With the option off (the default), an anonymous outer identity is rejected (`anonymous_identity_disabled`); a deployment serving RFC 9190 peers that hide their identity must enable it. ⚠️ Other privacy-NAI forms are treated as named identities; no CUI |
+| MS-MPPE-Send/Recv-Key | 2548 | ✅ Complete | v0.11.0 | HIGH | Required for the 802.11i 4-way handshake; proxied replies: each key re-keyed on its own, in place, and MS-CHAP-MPPE-Keys (§2.4.1) too *(unreleased; known-answer vectors, no interop)* |
 | Vendor-Specific codec | 2865 §5.26 | ✅ Complete | v0.11.0 | MEDIUM | Sub-attribute encode/decode; no dictionaries |
 | Tunnel attributes | 2868 | ⚠️ Partial | v0.11.0 | LOW | Tunnel-Password codec + proxy re-key; tagged Tunnel-Type / Tunnel-Medium-Type / Tunnel-Private-Group-ID (tag 1) from policy for VLAN assignment; no other tunnel attribute codecs |
-| EAP Framework | 3748 | ✅ Complete | v0.5.0 | HIGH | Infrastructure |
+| EAP Framework | 3748 | ⚠️ Partial | v0.5.0 | HIGH | Lock step, Identifier and Type matching, Nak, bounded sessions; a Response of the wrong Type is ignored up to five times (Error-Cause 202, RFC 3579 §2.2) *(unreleased; interop 15)*; Type 4 (MD5-Challenge) is deliberately not offered (§5 MUST), no Notification is sent |
 | Audit Logging | - | ✅ Complete | v0.3.0 | HIGH | Authentication, rate-limit, unauthorized-client, connection-limit, missing-Message-Authenticator *(v0.15.0)* and duplicate events (drop and refusal events sampled per event type, v0.14.0); accounting, configuration changes and start/stop not audited |
 | LDAP Backend | 4511 §4.14 / 4513 / 4515 | ⚠️ PAP only | v0.6.0 / v0.14.0 | MEDIUM | Wired into the binary through `auth_backend = "ldap"` (v0.14.0), PAP only: CHAP gets Access-Reject, any `eap` block refused, group mappings typed, allow-listed and fail closed; `ldaps://` and StartTLS on TLS 1.3 / AES-256-GCM-SHA384 / ML-KEM-1024 only (usg-fips-tls), `ca_path` required, `verify_tls = false` and mixed TLS/cleartext lists rejected, cleartext Bind only with `allow_cleartext_bind`; User-Name escaped in the search filter (RFC 4515 §3), empty credentials and ambiguous searches rejected; Active Directory (SChannel) unsupported over TLS; no revocation check of the directory certificate; interop against OpenLDAP 2.6 / OpenSSL 3.5 (scenarios 25, 27a, 28a), no Active Directory test |
 | PostgreSQL Backend | 8446 / PostgreSQL protocol v3 / 5802 + 7677 | ⚠️ PAP only | v0.6.0 / v0.14.0 | MEDIUM | Wired into the binary through `auth_backend = "postgres"` (v0.14.0), PAP only (CHAP rejected, any `eap` block refused); stored passwords PBKDF2-HMAC-SHA-512 PHC only, 210000 ≤ i ≤ 10000000, salt ≥ 16 and key ≥ 32 octets; attributes typed, allow-listed and fail closed; TLS 1.3 / AES-256-GCM-SHA384 / ML-KEM-1024 only (usg-fips-tls) through an in-process bridge, parameters re-checked after the handshake, `ca_path` required as the only trust anchors with host-name verification, URL keys removed, cleartext only with `allow_cleartext`; MD5 and cleartext password authentication refused, SCRAM-SHA-256 without channel binding; no revocation check of the database certificate; PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 required; interop against PostgreSQL 18 (scenarios 18, 26, 27b, 28b); parameterized queries |
-| Status-Server | 5997 | ✅ Complete | v0.13.0 | LOW | Message-Authenticator required and verified, Access-Accept / Accounting-Response by port, Proxy-State echoed, proxy answers locally, probes conformant; reply not tied to backend health, no enable/disable switch |
+| Status-Server | 5997 | ✅ Implemented | v0.13.0 | LOW | Message-Authenticator required and verified, Access-Accept / Accounting-Response by port, Proxy-State echoed, proxy answers locally, probes conformant; reply not tied to backend health, no enable/disable switch (§4.2 SHOULD); home servers without Status-Server support stay in use over UDP, and probes can be turned off for each *(unreleased)* |
 | CHAP | 2865 | ✅ Complete | v0.2.0 | LOW | CHAP-Challenge or Request Authenticator |
-| Message-Authenticator | 2869 / 3579 | ✅ Complete | v0.3.0 / v0.10.0 | HIGH | Required on EAP requests since v0.10.0, and on every Access-Request of UDP clients that set `require_message_authenticator` (v0.15.0, default off); no "limit Proxy-State" setting; verified on home server replies, required from UDP home servers and sent on every Access reply (v0.14.0) |
-| RadSec | 6614 | ✅ Complete | v0.10.0 (inbound) / v0.14.0 (outbound) | HIGH | TLS 1.3 + ML-KEM-1024 mTLS, inbound listener and proxy → home-server link (per home server `transport = "radsec"`, fixed `"radsec"` secret, home-server certificate revocation); no DTLS, no certificate pinning/PSK; inbound connection caps, handshake/idle/write timeouts and request rate limiting (v0.14.0); proxy inactive (and a `proxy` block silently ignored) under an inbound RadSec listener, so RadSec-in and RadSec-out cannot be combined |
-| RADIUS over TCP rules | 6613 | ⚠️ On RadSec links | v0.14.0 | LOW | No retransmission on a connection, close on protocol violation, Status-Server watchdog on the reserved Identifier 0, the proxy's own Identifiers (at most 255 in flight); inbound: configurable connection limits and idle timeout (§2.6.7), over-limit requests delayed then discard-and-close; requests of one inbound connection run one after another, so a slow one delays the rest, CoA and the watchdog; no TCP keepalive, new-connection rate limit or connection-lifetime limit inbound |
-| RADIUS Proxy | 2865 §2.3 | ⚠️ Partial | v0.7.x / v0.14.0 | MEDIUM | Only behind a UDP (`udp-insecure`) NAS hop; UDP or (v0.14.0) RadSec upstream; secret re-keying on both legs; Accounting-Request not proxied; Identifiers allocated per upstream path, User-Password re-keyed as octets (v0.14.0; interop 32 to 34); one answer when a reply and the timeout coincide, EAP-Failure in the proxy's own Access-Reject (v0.15.0; interop 40); a request that gets no reply ends in that reject, and a retransmitting NAS gets a proxied reply again (v0.15.0; interop 40, 42); a login without an answer moves once to another server of the pool, and a conversation stays on its server (v0.15.0; interop 43); ⚠️ two servers can process one login, a mixed RadSec and UDP pool can send a login to UDP, resends have no jitter or backoff, a request that the proxy refuses to forward gets no answer; `strip_realm` never forwards an empty User-Name (v0.14.0). v0.14.0: realms compared ASCII case-insensitively (RFC 7542 §3 MAY, all-ASCII realms only; folding per RFC 4343 §3), `suffix` rules match on label boundaries, User-Name forwarded unchanged, ambiguous realm rules refused at load (interop 3a, 3b). Single-label `suffix` rules refused. ⚠️ U-label realms match no rule (IDN as A-labels only); `strip_realm` departs from RFC 7542 §3 |
-| CoA/Disconnect | 5176 | ✅ RadSec only | v0.10.0 | MEDIUM | Server-originated via mgmt API; no UDP path; CoA/Disconnect-Requests arriving at inbound listeners discarded without NAK |
-| NAS Identification | 2865 / 3162 | ⚠️ Partial | v0.2.0 | MEDIUM | NAS-IP-Address or NAS-Identifier enforced; NAS-IPv6-Address alone rejected although RFC 3162 §2.1 allows it |
-| Enumerated Values | 2865 | ✅ Strict mode | v0.2.0 | LOW | Lenient mode accepts unknown values; strict mode discards Service-Type > 13 (e.g. 17 Authorize-Only) |
+| Message-Authenticator | 2869 / 3579 | ✅ Complete | v0.3.0 / v0.10.0 | HIGH | Required on EAP requests since v0.10.0, and on every Access-Request of UDP clients that set `require_message_authenticator` (v0.15.0, default off); no "limit Proxy-State" setting; verified on home server replies, required from UDP home servers and sent on every Access reply (v0.14.0); checked in CoA/Disconnect replies (RFC 5176 §3.4) *(unreleased)*; not checked in an Accounting-Request, where RFC 3579 §3.3 does not allow it |
+| RadSec | 6614 | ✅ Implemented | v0.10.0 (inbound) / v0.14.0 (outbound) | HIGH | TLS 1.3 + ML-KEM-1024 mTLS, inbound listener and proxy → home-server link (per home server `transport = "radsec"`, fixed `"radsec"` secret, home-server certificate revocation); no DTLS, no certificate pinning/PSK; inbound connection caps, handshake/idle/write timeouts and request rate limiting (v0.14.0); proxy inactive (and a `proxy` block silently ignored) under an inbound RadSec listener, so RadSec-in and RadSec-out cannot be combined; no TLS session resumption, so a NAS certificate is checked on every connection *(unreleased)*; NAS identified by its CN alone |
+| RADIUS over TCP rules | 6613 | ⚠️ On RadSec links | v0.14.0 | LOW | No retransmission on a connection, close on protocol violation, Status-Server watchdog on the reserved Identifier 0, the proxy's own Identifiers (at most 255 in flight); inbound: close on protocol faults *(unreleased)*, configurable connection limits and idle timeout (§2.6.7), over-limit requests delayed then discard-and-close; requests of one inbound connection run one after another, so a slow one delays the rest, CoA and the watchdog; no TCP keepalive, new-connection rate limit or connection-lifetime limit inbound; watchdog departures from RFC 3539 §3.4.1 |
+| RADIUS Proxy | 2865 §2.3 | ⚠️ Partial | v0.7.x / v0.14.0 | MEDIUM | Only behind a UDP (`udp-insecure`) NAS hop; UDP or (v0.14.0) RadSec upstream; secret re-keying on both legs; Accounting-Request not proxied; Identifiers allocated per upstream path, User-Password re-keyed as octets (v0.14.0; interop 32 to 34); one answer when a reply and the timeout coincide, EAP-Failure in the proxy's own Access-Reject (v0.15.0; interop 40); a request that gets no reply ends in that reject, and a retransmitting NAS gets a proxied reply again (v0.15.0; interop 40, 42); a login without an answer moves once to another server of the pool, and a conversation stays on its server (v0.15.0; interop 43); ⚠️ two servers can process one login, a mixed RadSec and UDP pool can send a login to UDP, resends have no jitter or backoff, a request with five or more Proxy-States or one that becomes too large gets no answer (RFC 2865 §4.1 MUST); `strip_realm` never forwards an empty User-Name (v0.14.0). v0.14.0: realms compared ASCII case-insensitively (RFC 7542 §3 MAY, all-ASCII realms only; folding per RFC 4343 §3), `suffix` rules match on label boundaries, User-Name forwarded unchanged, ambiguous realm rules refused at load (interop 3a, 3b). Single-label `suffix` rules refused. ⚠️ U-label realms match no rule (IDN as A-labels only); `strip_realm` departs from RFC 7542 §3 |
+| CoA/Disconnect | 5176 | ⚠️ RadSec only | v0.10.0 | MEDIUM | Server-originated via mgmt API; no UDP path; CoA/Disconnect-Requests arriving at inbound listeners discarded without NAK; every reply check of the RFC is done *(unreleased)*; no Event-Timestamp sent (§3.3 SHOULD); no NAS of another vendor tested |
+| NAS Identification | 2865 / 3162 | ⚠️ Partial | v0.2.0 | MEDIUM | NAS-IP-Address or NAS-Identifier enforced, else Access-Reject *(unreleased; before, no reply)*; NAS-IPv6-Address alone rejected although RFC 3162 §2.1 allows it |
+| Enumerated Values | 2865 | ✅ Strict mode | v0.2.0 | LOW | Lenient mode accepts unknown values; strict mode refuses Service-Type > 13 (e.g. 17 Authorize-Only) with an Access-Reject |
 | Certificate Revocation | 5280 / 6960 / 9654 | ✅ Integrated | v0.7.x / v0.12.0 / v0.14.0 | HIGH | `revocation` block for EAP-TLS, the RadSec listener and (v0.14.0) RadSec home servers, fail-closed default; CRL and OCSP signatures verified against the issuing CA (delegated responders need id-kp-OCSPSigning), crlNumber tracked, whole chain checked; a slow CRL server or OCSP responder delays only the handshakes that need its answer; checks that need the same answer share one request; per verifier at most 32 requests and 64 waiting checks, 8 per certificate, more are rejected also with `fail_open` (v0.14.0; unit tests, not interop); no delta / IDP CRLs; stapled OCSP ignored |
 | Accounting Port 1813 | 2866 | ✅ Bound | v0.13.0 | - | `accounting_port`: 1813 (default) / `"shared"` / `"disabled"`; replies from 1813; wrong-port codes discarded |
 | Proxy-State | 2865 | ✅ Complete | v0.x | MEDIUM | Echoed unmodified and in order in every reply; ordering tests on all reply codes; proxy strips only its own |
 | Hot Reload | - | ❌ Deferred | - | MEDIUM | Only mgmt access policy reloads on SIGHUP; authorization policy replaceable via `PUT /api/v1/policy` |
-| EAP-TEAP | 9930 (obsoletes 7170) | ✅ Basic-Password-Auth, off by default; §2 opt-in; ⚠️ resumption partial (§3.5) | v0.7.x / v0.13.0 / v0.14.0 (identity binding) | MEDIUM | §4.2.13 Crypto-Binding TLV, §6.2–§6.4 key schedule (KATs + eapol_test interop over TLS 1.3 and 1.2, direct and via proxy), §3.10 fragmentation both ways (L only on fragmented messages), §3.6.6 protected termination, EAP-Nak switching; Basic-Password-Auth fails closed, Phase 2 rounds bounded; inner methods with real IMSK pending; library `EapPayloadHandler` (inner EAP-MD5) verifies the response per RFC 3748 §5.4 (KATs, not interop-tested, v0.14.0; unused by the server). v0.14.0: inner identity authorized (§8.4.1), Phase 1 certificate bound to it (§3.7) before the Crypto-Binding Request, anonymous outer identity opt-in (§2, `eap.teap_tls.allow_anonymous_identity`) with the inner identity in the outer realm (interop 24a–24e). ⚠️ No Error TLV with the Failure (deliberate, no oracle); no TLS alert on identity rejects (deliberate: Phase 2 decisions end with Result=Failure, §3.6.6; interop 13, 24b); a failed Phase 1 handshake sends its TLS alert (§3.9.2, v0.14.0; interop 31d, 31e, 37b); TLS 1.2 without Extended Master Secret refused (RFC 7627 §5.4, v0.14.0; interop 37b), a TLS error in Phase 2 does not (SHOULD); Phase 1 resumes over TLS 1.3 only and Phase 2 is never bypassed (§3.5 in part; v0.14.0; no interop evidence); no certificate-only TEAP; machine certificate + user password rejected; named path requires inner = outer (deviation from §8.4.1); no privacy for anonymous + client certificate over TLS 1.2 |
+| EAP-TEAP | 9930 (obsoletes 7170) | ✅ Basic-Password-Auth, off by default; §2 opt-in; ⚠️ resumption partial (§3.5); ❌ TLS 1.3 key schedule (§1) | v0.7.x / v0.13.0 / v0.14.0 (identity binding) | MEDIUM | ❌ Over TLS 1.3 the key schedule of §6 is used instead of RFC 9427 (§1 MUST), and policy can deny a login after Result=Success (§3.1 MUST), both accepted gaps. Failures in Phase 2 are protected, with Error TLVs 2001 and 2002 *(unreleased)*; Request-Action not carried out. §4.2.13 Crypto-Binding TLV, §6.2–§6.4 key schedule (KATs + eapol_test interop over TLS 1.3 and 1.2, direct and via proxy), §3.10 fragmentation both ways (L only on fragmented messages), §3.6.6 protected termination, EAP-Nak switching; Basic-Password-Auth fails closed, Phase 2 rounds bounded; inner methods with real IMSK pending; library `EapPayloadHandler` (inner EAP-MD5) verifies the response per RFC 3748 §5.4 (KATs, not interop-tested, v0.14.0; unused by the server). v0.14.0: inner identity authorized (§8.4.1), Phase 1 certificate bound to it (§3.7) before the Crypto-Binding Request, anonymous outer identity opt-in (§2, `eap.teap_tls.allow_anonymous_identity`) with the inner identity in the outer realm (interop 24a–24e). ⚠️ No Error TLV with the Failure (deliberate, no oracle); no TLS alert on identity rejects (deliberate: Phase 2 decisions end with Result=Failure, §3.6.6; interop 13, 24b); a failed Phase 1 handshake sends its TLS alert (§3.9.2, v0.14.0; interop 31d, 31e, 37b); TLS 1.2 without Extended Master Secret refused (RFC 7627 §5.4, v0.14.0; interop 37b), a TLS error in Phase 2 does not (SHOULD); Phase 1 resumes over TLS 1.3 only and Phase 2 is never bypassed (§3.5 in part; v0.14.0; no interop evidence); no certificate-only TEAP; machine certificate + user password rejected; named path requires inner = outer (deviation from §8.4.1); no privacy for anonymous + client certificate over TLS 1.2 |
 
 ---
 
@@ -1948,6 +2146,22 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
      the client secret, dropping any that fail to decrypt, and recomputes
      Message-Authenticator / Response Authenticator for the NAS
      ([crates/radius-server/src/proxy/handler.rs](../../../crates/radius-server/src/proxy/handler.rs))
+   - ✅ Each key is re-encrypted on its own and in place *(unreleased; before, a
+     reply with only one of the two MS-MPPE keys lost it, and the pair moved)*;
+     any Tag of a Tunnel-Password is accepted, and MS-CHAP-MPPE-Keys (RFC 2548
+     §2.4.1, vendor 311 type 12) is re-encrypted too, or removed if the request
+     had a User-Password. A vendor 311 attribute that cannot be decoded is removed
+     with a warning. ⚠️ Type 12 has no check value, so a wrong secret is not
+     noticed there. Known-answer vectors
+     [proxy_rekey_vectors.py](../../../tests/vectors/proxy_rekey_vectors.py); tests
+     `rewrite_rekeys_a_lone_mppe_key`, `rewrite_drops_only_the_key_it_cannot_rekey`,
+     `both_legs_match_the_known_answer_vector_with_ms_chap_mppe_keys`,
+     `kat_rekey_keeps_a_tag_above_0x1f`; no interop evidence
+   - ⚠️ **Attributes of other vendors that are encrypted with the shared secret are
+     relayed unchanged.** The NAS cannot decrypt them. From a RadSec home server to a
+     UDP NAS this also discloses them: they are encrypted under the public secret
+     `"radsec"`, and the UDP hop has no TLS. Filter such attributes at the home
+     server. Known limitation
    - Relayed responses and timeout Access-Rejects are sent from the server's
      listening socket (the port the NAS sent to), so `connect()`ed NAS sockets
      accept them; interop-tested against FreeRADIUS + eapol_test with a
@@ -2080,9 +2294,10 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
        from the request cache (test
        `a_reject_that_cannot_be_sent_is_tried_again_and_then_given_up`)
      - A request that is refused before it reaches the proxy cache: five or more
-       Proxy-States, a User-Password of invalid length, or a packet that the
-       proxy's Proxy-State takes over 4096 octets. Its retransmissions are
-       dropped until `request_cache_ttl` has passed (existed before)
+       Proxy-States, or a packet that the proxy's Proxy-State takes over 4096
+       octets. Its retransmissions are dropped until `request_cache_ttl` has
+       passed (existed before; RFC 2865 §4.1 MUST). A User-Password that cannot
+       be decrypted gets an Access-Reject *(unreleased)*
      - No free Identifier, no usable home server or a full proxy cache: that copy
        is dropped, and a retransmission is tried again (see above)
      - The server stops while requests are waiting
@@ -2123,10 +2338,20 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
      - ⚠️ `exact` rules may have a single label, for the `DOMAIN\user` form. Such a rule also routes `user@DOMAIN`, a form RFC 7542 §3 forbids
      - ⚠️ A TLD-wide regex such as `^.*\.edu$` is still accepted, because the realms a regex covers cannot be judged at load
      - ⚠️ Decorated NAIs (`home!user@other`, RFC 7542 §3.3.1) are routed on the realm after the last `@` and are not converted by the proxy
+   - ✅ `strip_realm` and the Access-Accept *(unreleased)*: if the home server returns the
+     User-Name that the proxy stripped, the NAS gets the one it sent (RFC 3579 §3). Another
+     User-Name is relayed as it is. If the original does not fit in the reply, the stripped
+     one is relayed with a warning. Tests
+     `an_accept_after_strip_realm_has_the_user_name_of_the_nas`,
+     `rewrite_restores_the_user_name_that_was_stripped`; interop scenario 46 (EAP-TEAP
+     with a usg-radius home server only)
+   - ✅ IPv4 home servers work when `listen_address` is an IPv6 address such as `::`
+     *(unreleased; before, every reply was dropped)*. Test
+     `an_ipv4_home_server_answers_a_dual_stack_proxy`
    - An anonymous NAI (`anonymous@usg.test`) routed on its realm to a usg-radius home server is bound and returned with the Peer-Id as User-Name, relayed unchanged by the proxy with the MS-MPPE keys re-keyed (interop scenario 22b) *(v0.14.0)*
 
 2. **Legacy Authentication**
-   - PAP and CHAP supported
+   - PAP and CHAP supported; PAP is refused when an `eap` block is configured *(unreleased)*
    - EAP-MD5 not offered: the top-level handler is a stub that rejects, and the server's TEAP Phase 2 runs Basic-Password-Auth only (the library's inner EAP-MD5 handler verifies the response since a v0.14.0 fix but is not used by the server)
 
 3. **Directory and Database Backends**
@@ -2191,7 +2416,9 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 
 4. **Audit & Compliance**
    - ✅ Audit logging of authentication, rate-limit, unauthorized-client, connection-limit and duplicate events, with drop events sampled per event type (not accounting, configuration changes or start/stop)
-   - ✅ Failed authentication tracking
+   - ✅ Failed authentication tracking, with an `auth_failure` record for refused requests too *(unreleased)*. ⚠️ One text covers a wrong password, a refused method, a revoked certificate and a failed backend; the cause is only in the log
+   - ⚠️ A TEAP peer that goes silent after a protected failure leaves no `auth_failure` record
+   - ✅ Each CoA/Disconnect request and its outcome is logged with the caller *(unreleased)*
    - ✅ Structured logging
    - ✅ Accounting records persisted before the Accounting-Response, with in-database retention and an append-only role for PostgreSQL, verified at startup (AU-9) *(v0.14.0)*; ⚠️ the file store is not tamper-evident
 
@@ -2209,9 +2436,11 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 2. **Protocol Validation**
    - ⚠️ Non-enumerated integer ranges not validated
    - ✅ Status-Server Message-Authenticator required and verified; unsigned probes get no reply (RFC 5997 §4.1)
-   - ✅ Required attributes and enumerations validated (strict mode); ⚠️ NAS-IPv6-Address alone does not satisfy the NAS identification check, and strict mode discards Service-Type values above 13
+   - ✅ Required attributes and enumerations validated (strict mode); an authentic request that fails gets an Access-Reject without a reason, one that is not authentic gets nothing *(unreleased)*; ⚠️ NAS-IPv6-Address alone does not satisfy the NAS identification check, and strict mode refuses Service-Type values above 13
 
 3. **Certificate Lifecycle**
+   - ✅ No TLS session resumption on the RadSec listener and the management API, so a client certificate and its revocation status are checked on every connection *(unreleased)*. ⚠️ Open connections are not cut
+   - ❌ No OCSP stapling for the EAP server certificate, and no revocation check unless configured (RFC 9190 §5.4)
    - ✅ CRL/OCSP revocation checking of supplicant, NAS and RadSec home-server certificates at handshake time (`revocation` block, fail-closed default)
    - ✅ CRL and OCSP response signatures verified against the issuing CA (RFC 5280 §6.3.3, RFC 6960 §3.2), delegated OCSP responders must carry id-kp-OCSPSigning, crlNumber rollback refused, intermediates checked as well as the end entity — for the inbound listeners and the outbound RadSec link alike (same module)
    - ⚠️ Static CRL files read once at startup; crlNumber state not persisted across restarts; stapled OCSP on a home-server certificate ignored
@@ -2227,6 +2456,7 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
    - ✅ A reply is relayed only if it names our Proxy-State, comes from the right home server, has the forwarded request's Identifier and has a valid Response Authenticator; NASes cannot collide on the upstream Identifier *(v0.14.0)*
    - ⚠️ A client that sends many requests can hold all Identifiers of a home server (256 on UDP, 255 on RadSec) until they are answered or given up; other requests for it are then dropped. Per-client rate limits bound this
    - ✅ The home server's Message-Authenticator is verified before a reply is used or relayed, and required from UDP home servers by default, so a Blast-RADIUS forgery (CVE-2024-3596) is dropped and the request stays pending *(v0.14.0)*
+   - ⚠️ Attributes of other vendors that are encrypted with the shared secret are relayed unchanged, and from RadSec to UDP they are disclosed; see RADIUS Proxy
    - ⚠️ `require_message_authenticator: false` reopens that attack for logins without EAP through that home server
    - ✅ Realm routing chooses which home server receives a user's re-encrypted credentials; it is deterministic and one rule owns a realm *(v0.14.0)*: `suffix` rules match on label boundaries (`evilexample.com` no longer reaches the `example.com` pool), realms are compared only when printable ASCII so Unicode look-alikes (U+212A, U+017F) cannot fold onto an ASCII realm, and rules or names that differ only in case are refused at load. Peer-supplied realm and username log fields are escaped (CWE-117); a non-ASCII realm is logged by length only
    - ⚠️ Realms with non-ASCII bytes or spaces match no rule, including a catch-all `regex`, and take `default_realm` (local authentication when unset); set `default_realm` to the intended pool on proxy-only nodes. Regex rules are not anchored for the operator (`example\.com$` matches `evilexample.com`); a startup warning names such rules
@@ -2238,7 +2468,8 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
    - ⚠️ Capacity eviction is LRU, so a peer within the rate limits can still displace in-progress conversations once the cap is reached; size `eap.max_sessions` and the rate limits together
    - ✅ EAP-TEAP Crypto-Binding (RFC 9930 §4.2.13 / §6.3) verified before any Result is examined, fail closed on an invalid binding, nonce, version or Flags, and the MSK released only after a verified binding and both Results Success; version negotiation and EAP-Nak switching bounded to one renegotiation per conversation
    - ⚠️ EAP-TEAP with Basic-Password-Auth binds the inner method with the zero IMSK of RFC 9930 §6.2.1: the password is protected by the server-authenticated tunnel only, which the RFC marks NOT RECOMMENDED without a key-deriving inner method; supplicants must validate the server certificate (`ca_cert` / `domain_match`). The same applies to the library's inner EAP-MD5 handler (`EapPayloadHandler`, not used by the server): EAP-MD5 derives no keying material, so its IMSK is all zero (RFC 9930 §6.2.1) and the binding does not tie the inner exchange to the tunnel; it cannot detect a man-in-the-middle that terminates the peer's tunnel and relays the inner exchange, so the peer must validate the server certificate. The TEAP tunnel uses the aws-lc-rs default TLS offer (TLS 1.2 and 1.3, default suites and groups), not the RadSec CNSA baseline, and EAP-MD5's offline dictionary exposure on a captured challenge/response rests on that tunnel
-   - ⚠️ An Access-Request without EAP-Message (which needs no Message-Authenticator unless the client sets `require_message_authenticator`, *(v0.15.0)*) still starts an EAP conversation, so a spoofer of a client address can allocate sessions and push live ones toward LRU eviction within the rate limits (pre-existing)
+   - ✅ An Access-Request without EAP-Message no longer starts an EAP conversation *(unreleased)*, so a spoofer of a client address cannot use such requests to push live ones out
+   - ✅ Up to five EAP-Responses of the wrong Type are ignored in each conversation *(unreleased)*, so one forged Nak does not end a login. ⚠️ Whoever can send as the NAS and knows State and Identifier can still end it with a sixth, or with invalid TLS data
    - ✅ The proxy verifies the NAS's Message-Authenticator before routing (v0.14.0): an EAP Access-Request with a missing or invalid one is no longer forwarded re-signed under the home secret (RFC 3579 §3.2), nor is any Access-Request without one from a client that must send it *(v0.15.0)*
    - ✅ EAP conversations are named by a 16-octet CSPRNG State bound to the NAS (client address, NAS-IP-Address / NAS-IPv6-Address / NAS-Identifier) and the User-Name; a State from anyone else is rejected without touching the conversation, an Identity Response never resumes or restarts one, and EAP-Responses must answer the outstanding Request's Identifier (others silently discarded, RFC 3748 §4.1); NAS retransmissions get the cached reply (RFC 5080 §2.2.2)
 
@@ -2267,7 +2498,7 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 9. **EAP-TEAP Identity** *(v0.14.0)*
    - ✅ The inner (Phase 2) identity is authorized; the outer User-Name is never authorized unless it equals the authenticated inner identity, and an anonymous-form outer name never authenticates. A Phase 1 client certificate must name the inner identity, checked before the Crypto-Binding Request and whatever the password result; every reject ends with Result=Failure, no MSK and Access-Reject + EAP-Failure
    - ✅ A refused inner identity is indistinguishable on the wire from a wrong password (one SHA-384 comparison, same Result TLV); reject lines carry a static reason and the escaped outer User-Name, never the inner identity or certificate values
-   - ⚠️ No Error TLV with the Failure, by design (no realm or certificate oracle); peers cannot tell the user why an attempt failed
+   - ⚠️ No Error TLV with a credential failure, by design (no realm or certificate oracle); protocol errors have one *(unreleased)*; peers cannot tell the user why an attempt failed
    - ✅ No TLS alert on a TEAP identity reject, by design *(v0.14.0)*: it would distinguish an identity reject from a wrong password; the protected Result=Failure is the failure indication (RFC 9930 §3.6.6)
    - ⚠️ A machine certificate in Phase 1 with a user password in Phase 2 is rejected (breaking for such deployments); certificate-only TEAP is not supported
    - ⚠️ `eap.teap_tls.allow_anonymous_identity` with `require_client_cert` gives no identity privacy to TLS 1.2 peers: the certificate, sent in clear, names the hidden identity. Such conversations are accepted, not rejected
@@ -2317,7 +2548,7 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 2. ✅ **RadSec transport and CoA/Disconnect** - TLS 1.3 / ML-KEM-1024 mutual TLS with server-originated session control
 3. ✅ **Request rate limiting on UDP and RadSec** - Per-source and global token buckets with bounded source tracking, plus in-flight and connection caps *(v0.14.0)*
 4. ✅ **Strong security posture** - Client validation, replay protection, Message-Authenticator, certificate revocation checking, audit logging
-5. ✅ **Test coverage** - 2134 passing unit and integration tests with all features (see Testing), known-answer vectors, and an interop harness with 703 checks in CI (scenarios 1–43) *(v0.15.0; v0.14.0: 2021 and 637)*
+5. ✅ **Test coverage** - 2134 passing unit and integration tests with all features (see Testing), known-answer vectors, and an interop harness with 703 checks in CI (scenarios 1–43) *(v0.15.0; v0.14.0: 2021 and 637)*; 857 interop checks in scenarios 1–46 *(unreleased; run of 2026-12-28)*
 6. ✅ **Documentation** - Protocol, configuration, proxy, security and deployment guides
 
 **Suitable For**:
@@ -2332,14 +2563,17 @@ Production use is supported for **EAP-TLS and EAP-TEAP (Basic-Password-Auth) wit
 - ❌ Environments requiring hot configuration reload
 - ❌ Deployments that need CHAP, EAP-TEAP or EAP authorization against LDAP / Active Directory or PostgreSQL user stores (the binary serves PAP only against them), or Active Directory over TLS
 - ❌ Deployments that need accounting exports or reports from the binary (library API only), or an authenticated NAS identity behind an aggregating proxy
+- ❌ Deployments that need PAP and EAP on one server (PAP is refused with an `eap` block)
+- ❌ Networks that require OCSP stapling, or a TEAP peer that follows RFC 9427 over TLS 1.3
 - ❌ Deployments relying on bandwidth throttling (`max_bandwidth_bps` is deprecated and ignored)
 - ❌ RadSec from the NAS combined with proxying (the proxy runs only behind a UDP NAS hop)
 
 **Next Development Priorities**:
 
-1. EAP-TEAP inner methods with real keying material (EAP-MSCHAPv2, inner EAP-TLS) and the EMSK-based S-IMCK chain (RFC 9930 §6.2.2)
-2. Hot configuration reload (including static CRL files)
-3. Administrative enable/disable switch for Status-Server acceptance (RFC 5997 §4.2 SHOULD)
+1. The accepted gaps: OCSP stapling, authorization before the success indication, the RFC 9427 key schedule of TEAP over TLS 1.3
+2. EAP-TEAP inner methods with real keying material (EAP-MSCHAPv2, inner EAP-TLS) and the EMSK-based S-IMCK chain (RFC 9930 §6.2.2)
+3. Hot configuration reload (including static CRL files)
+4. Administrative enable/disable switch for Status-Server acceptance (RFC 5997 §4.2 SHOULD)
 
 ---
 
@@ -2360,6 +2594,7 @@ Versions before v0.8.0 are not tagged in git. Labels follow CHANGELOG.md where i
 - **v0.11.0**: **MS-MPPE-Send/Recv-Key (RFC 2548)** on EAP Access-Accepts, RFC 9190 TLS 1.3 exporter labels + EAP-Key-Name, EAP-TEAP IMCK/CMK (RFC 7170 §5.2) and MSK (§5.4), Vendor-Specific and Tunnel-Password codecs, proxy re-keying of User-Password / Message-Authenticator (request leg) and MS-MPPE / Tunnel-Password / Message-Authenticator (response leg), signed proxy timeout rejects
 - **v0.12.0**: **Certificate revocation checking (RFC 5280 / RFC 6960)** wired into EAP-TLS and RadSec via the `revocation` block, fail-closed by default; EAP-Failure on EAP Access-Rejects (RFC 3579 §2.6.3; exceptions: see RFC 3748); interop harness (revoked supplicant, 24 assertions) running in CI
 - **v0.13.0**: **EAP-TEAP interoperable with wpa_supplicant (RFC 9930)**: §4.2.13 Crypto-Binding TLV with §6.3 Compound-MACs, §6.2 / §6.4 key schedule with the negotiated cipher suite's hash (pinned by independent known-answer vectors), §3.1 version bits, §3.6.6 Intermediate-Result + Result + Crypto-Binding termination, §4.2.15 one-octet Basic-Password-Auth-Resp lengths, RFC 3748 §5.3.1 EAP-Nak method switching, `eap.teap_tls`; interop harness on wpa_supplicant 2.12 with four TEAP scenarios (57 assertions). EAP-TEAP fragmentation in both phases and directions (§3.3) through the bounded reassembler, L flag only on fragmented TEAP messages, Phase 2 opened with the handshake flight, EAP-Success Identifier echoing the peer's last Response (RFC 3748 §4.2), first EAP-Request Identifier following the NAS's Identity Request (RFC 3748 §4.1); bounded EAP session store (idle timeout enforced on every packet + LRU cap, released on Accept/Reject, fail closed, `radius_eap_sessions_evicted_total`); `eap` block documented; EAP-TEAP Basic-Password-Auth fails closed (fixes an unreleased empty-password bypass), Phase 2 rounds bounded, `eap.enable_teap` default `false`. **Status-Server per RFC 5997**: Message-Authenticator required and verified with silent discard (§4.1), Access-Accept on the authentication port / Accounting-Response on the accounting port (§4.2), Message-Authenticator on every reply, Proxy-State echoed, proxy answers locally and never forwards (§4.3); **dedicated accounting socket** (`accounting_port`: 1813 default / `"shared"` / `"disabled"`, RFC 2866 §2) with per-socket code admission and Accounting-Response from 1813; home-server health probes made RFC 5997 clients (random Request Authenticator, signed, reply source / Identifier / Response Authenticator / Message-Authenticator verified, per-probe socket — fixes probes that conformant home servers discarded and concurrent probes sharing one socket); constant-time authenticator comparison; interop scenario 14 (Status-Server and the accounting port against radclient, proxy probes against FreeRADIUS and usg-home)
+- **Document 3.46** (2026-12-28): statements corrected after an audit against the RFCs, and unreleased changes recorded. **EAP-TLS over TLS 1.3 (RFC 9190) is no longer "Complete" but "Partial"**: no OCSP stapling, denial after the success indication, revocation off by default. EAP Framework (RFC 3748) and CoA/Disconnect (RFC 5176) are now ⚠️; EAP-TLS (5216), Status-Server and RadSec say "Implemented" instead of "Complete". EAP-TEAP: departure from RFC 9930 §1 over TLS 1.3 recorded. Three accepted gaps named. New known limitations for request validation, accounting, the proxy, the watchdog, CoA and TEAP. Wrong citations corrected (RFC 2865 §3, RFC 5176 §2.3, RFC 5997 §2, §4.1, §4.2 and §4.4, RFC 9190 §2.3)
 - **Document 3.45** (2026-12-28): v0.15.0 release. The "unreleased" labels now name the version. No statement and no status changed
 - **v0.15.0**: **A login that a home server does not answer moves to another server of the pool, and a conversation stays on its server** (RFC 2865 §2, §5.24; RFC 6613 §2.6.1, §2.6.6): `proxy.retry.failover_on_timeout`, true by default, had no effect before. The proxy remembers which home server sent an Access-Challenge. Interop scenario 43 (703 checks in all)
 - **Document 3.44** (2026-12-27): the change above recorded. RADIUS Proxy use case: new ✅ items on failover and conversations, new ⚠️ items on the Request Authenticator that is kept and on the failover limits, the ⚠️ item on retries to the same server narrowed to the missing mark-down, a request that always panics added to the exceptions. RFC 6614: new ⚠️ item on pools with RadSec and UDP servers (§6). RFC 6613: move to another server (§2.6.1, reading of §2.6.6), late replies after a move, Identifier management. Matrix row, test and interop totals. No status transition in the Compliance Summary Matrix
@@ -2430,4 +2665,4 @@ Versions before v0.8.0 are not tagged in git. Labels follow CHANGELOG.md where i
 ---
 
 *Last Updated: 2026-12-28*
-*Document Version: 3.45 (v0.15.0 release: "unreleased" labels replaced by the version; no statement changed). 3.44 (a login without an answer moves once to another home server of the pool; a conversation stays on its server; failover limits and mixed RadSec and UDP pools recorded). 3.43 (default proxy timers end in the Access-Reject after 15 to 18 s; jitter and backoff still missing). 3.42 (a proxied request that gets no reply ends in the proxy's Access-Reject; proxied replies replayed to a retransmitting NAS; exceptions recorded). 3.41 (per-client `require_message_authenticator` for UDP clients; departures from the draft recorded). 3.40 (one answer when a home server's reply and the proxy's timeout coincide; EAP-Failure in the proxy's own Access-Reject; three proxy timeout limits recorded). 3.39 (v0.14.0 release: "unreleased" labels replaced by the version; no statement changed). 3.38 (home server replies: Message-Authenticator verified, and required over UDP; sent on every Access reply). 3.37 (no Reply-Message in replies to EAP logins; EAP Identifier of an Access-Reject from the joined EAP-Messages). 3.36 (EAP-TLS and EAP-TEAP refuse TLS 1.2 without Extended Master Secret). 3.35 (checks that need the same CRL or OCSP response share one request; 32 requests, 64 waiting checks, 8 places per certificate; limits recorded). 3.34 (RADIUS authorization policy fails safe; three gaps closed, limits and two RFC 3579 gaps recorded). 3.33 (slow CRL servers and OCSP responders delay only the handshake that waits; bound of 32 waiting requests; limits recorded). 3.32 (management access policy fails safe; three gaps of the RADIUS authorization policy recorded). 3.31 (unknown configuration keys refused; management API request bodies recorded as a limit). 3.30 (re-checked TLS session resumption for EAP-TLS and EAP-TEAP; RFC 9930 §3.5 partial, RFC 7627 recorded). 3.29 (no TLS session resumption for EAP-TLS and EAP-TEAP; RFC 9190 §2.1.4 gap closed, RFC 9930 §3.5 deviation recorded). 3.28 (proxy Identifier management, User-Password as octets, realm rules; limits recorded). 3.27 (RFC 2866 Accounting-On, NAS identity and Acct-Delay-Time). 3.26 (TLS alert on every failed EAP-TLS and EAP-TEAP Phase 1 handshake; resumed-session and TEAP Phase 2 gaps recorded). 3.25 (log escaping completed in the management API, backends and EAP errors; limits recorded). 3.24 (live PostgreSQL tests run in CI). 3.23 (PostgreSQL usage reports read their totals and write valid JSON; CSV formula gap recorded). 3.22 (PostgreSQL accounting append-only for the server's role with a startup check, in-database retention by a separate role, sessions keyed by source address and Acct-Session-Id; limits recorded). 3.21 (secrets, passwords and derived keys wiped on drop, PEM load errors without file content; residuals recorded, including the unwiped base64 copy of private keys). 3.20 (peer-supplied text in the server, EAP, RadSec and proxy logs escaped, bounded and, in structured fields, quoted; management API and backend log gaps recorded). 3.19 (accounting persisted to a file or PostgreSQL through `accounting_backend`, Accounting-Response only after the durable write, Accounting-Response replay with a SHA-384 digest, RadSec close and cache purge on an unrecorded request, PostgreSQL retention; limitations recorded). 3.18 (EAP-TLS identity rejects of full handshakes end with a fatal TLS `access_denied` alert before the EAP-Failure, TLS 1.3 and 1.2; EAP-TEAP sends none by design; resumed-session, rustls-detected and raw-`ServerConfig` gaps recorded). 3.17 (PostgreSQL PBKDF2-HMAC-SHA-512 verification on aws-lc-rs, not a `fips` build; repeated `i`/`l` and a missing `l` with a non-32-octet key refused). 3.16 (proxy realms compared ASCII case-insensitively with label-boundary `suffix` rules, ambiguous realm rules refused at load; U-label, regex, single-label and `strip_realm` limitations recorded). 3.15 (LDAP and PostgreSQL authentication backends wired into the binary through `auth_backend`, PBKDF2-HMAC-SHA-512 stored passwords, typed and allow-listed backend attributes, `CHANGE_ME` placeholders refused; limitations recorded). 3.14 (EAP-TEAP inner identity authorized, Phase 1 certificate bound to it, opt-in RFC 9930 §2 anonymous outer identity; limitations recorded). 3.13 (EAP-TLS peer identity bound to the SubjectAltName with a strict Subject CN fallback, opt-in RFC 9190 §2.1.8 anonymous NAI, Access-Accept User-Name, proxy `strip_realm` and realm-case notes, resumption claim corrected; limitations recorded). 3.12 (PostgreSQL connections over TLS 1.3 / ML-KEM-1024 through the in-process bridge, URL keys replaced by structured `connection` blocks, `${VAR}` single-pass and extended to the PostgreSQL passwords; residual gaps recorded). 3.11 (rate-limit enforcement on UDP and RadSec, bounded source tracking, RadSec connection caps and timeouts, bandwidth throttling deprecated; residual risks recorded). 3.10 (TEAP inner EAP-MD5 library handler verifies the response; zero-IMSK warning extended to inner EAP-MD5); 3.9 (audit against the code at 276b8cc: scoped the overall status; connection and bandwidth limits marked unenforced and rate limiting UDP-only; LDAP/PostgreSQL authentication and file/PostgreSQL accounting marked library-only, PostgreSQL without TLS; proxy only behind a UDP NAS hop; EAP-TLS identity by CN only; TEAP inner EAP-MD5 library defect recorded; Proxy-State, packet-size, authenticator and policy-reload gaps closed; tunnel VLAN attributes, NAS-IPv6-Address gap, accounting no-reply cases recorded; version labels aligned with CHANGELOG; code links fixed; test counts from a test run)*
+*Document Version: 3.46 (audit against the RFCs: RFC 9190 is Partial, accepted gaps and known limitations recorded, unreleased changes added). 3.45 (v0.15.0 release: "unreleased" labels replaced by the version; no statement changed). 3.44 (a login without an answer moves once to another home server of the pool; a conversation stays on its server; failover limits and mixed RadSec and UDP pools recorded). 3.43 (default proxy timers end in the Access-Reject after 15 to 18 s; jitter and backoff still missing). 3.42 (a proxied request that gets no reply ends in the proxy's Access-Reject; proxied replies replayed to a retransmitting NAS; exceptions recorded). 3.41 (per-client `require_message_authenticator` for UDP clients; departures from the draft recorded). 3.40 (one answer when a home server's reply and the proxy's timeout coincide; EAP-Failure in the proxy's own Access-Reject; three proxy timeout limits recorded). 3.39 (v0.14.0 release: "unreleased" labels replaced by the version; no statement changed). 3.38 (home server replies: Message-Authenticator verified, and required over UDP; sent on every Access reply). 3.37 (no Reply-Message in replies to EAP logins; EAP Identifier of an Access-Reject from the joined EAP-Messages). 3.36 (EAP-TLS and EAP-TEAP refuse TLS 1.2 without Extended Master Secret). 3.35 (checks that need the same CRL or OCSP response share one request; 32 requests, 64 waiting checks, 8 places per certificate; limits recorded). 3.34 (RADIUS authorization policy fails safe; three gaps closed, limits and two RFC 3579 gaps recorded). 3.33 (slow CRL servers and OCSP responders delay only the handshake that waits; bound of 32 waiting requests; limits recorded). 3.32 (management access policy fails safe; three gaps of the RADIUS authorization policy recorded). 3.31 (unknown configuration keys refused; management API request bodies recorded as a limit). 3.30 (re-checked TLS session resumption for EAP-TLS and EAP-TEAP; RFC 9930 §3.5 partial, RFC 7627 recorded). 3.29 (no TLS session resumption for EAP-TLS and EAP-TEAP; RFC 9190 §2.1.4 gap closed, RFC 9930 §3.5 deviation recorded). 3.28 (proxy Identifier management, User-Password as octets, realm rules; limits recorded). 3.27 (RFC 2866 Accounting-On, NAS identity and Acct-Delay-Time). 3.26 (TLS alert on every failed EAP-TLS and EAP-TEAP Phase 1 handshake; resumed-session and TEAP Phase 2 gaps recorded). 3.25 (log escaping completed in the management API, backends and EAP errors; limits recorded). 3.24 (live PostgreSQL tests run in CI). 3.23 (PostgreSQL usage reports read their totals and write valid JSON; CSV formula gap recorded). 3.22 (PostgreSQL accounting append-only for the server's role with a startup check, in-database retention by a separate role, sessions keyed by source address and Acct-Session-Id; limits recorded). 3.21 (secrets, passwords and derived keys wiped on drop, PEM load errors without file content; residuals recorded, including the unwiped base64 copy of private keys). 3.20 (peer-supplied text in the server, EAP, RadSec and proxy logs escaped, bounded and, in structured fields, quoted; management API and backend log gaps recorded). 3.19 (accounting persisted to a file or PostgreSQL through `accounting_backend`, Accounting-Response only after the durable write, Accounting-Response replay with a SHA-384 digest, RadSec close and cache purge on an unrecorded request, PostgreSQL retention; limitations recorded). 3.18 (EAP-TLS identity rejects of full handshakes end with a fatal TLS `access_denied` alert before the EAP-Failure, TLS 1.3 and 1.2; EAP-TEAP sends none by design; resumed-session, rustls-detected and raw-`ServerConfig` gaps recorded). 3.17 (PostgreSQL PBKDF2-HMAC-SHA-512 verification on aws-lc-rs, not a `fips` build; repeated `i`/`l` and a missing `l` with a non-32-octet key refused). 3.16 (proxy realms compared ASCII case-insensitively with label-boundary `suffix` rules, ambiguous realm rules refused at load; U-label, regex, single-label and `strip_realm` limitations recorded). 3.15 (LDAP and PostgreSQL authentication backends wired into the binary through `auth_backend`, PBKDF2-HMAC-SHA-512 stored passwords, typed and allow-listed backend attributes, `CHANGE_ME` placeholders refused; limitations recorded). 3.14 (EAP-TEAP inner identity authorized, Phase 1 certificate bound to it, opt-in RFC 9930 §2 anonymous outer identity; limitations recorded). 3.13 (EAP-TLS peer identity bound to the SubjectAltName with a strict Subject CN fallback, opt-in RFC 9190 §2.1.8 anonymous NAI, Access-Accept User-Name, proxy `strip_realm` and realm-case notes, resumption claim corrected; limitations recorded). 3.12 (PostgreSQL connections over TLS 1.3 / ML-KEM-1024 through the in-process bridge, URL keys replaced by structured `connection` blocks, `${VAR}` single-pass and extended to the PostgreSQL passwords; residual gaps recorded). 3.11 (rate-limit enforcement on UDP and RadSec, bounded source tracking, RadSec connection caps and timeouts, bandwidth throttling deprecated; residual risks recorded). 3.10 (TEAP inner EAP-MD5 library handler verifies the response; zero-IMSK warning extended to inner EAP-MD5); 3.9 (audit against the code at 276b8cc: scoped the overall status; connection and bandwidth limits marked unenforced and rate limiting UDP-only; LDAP/PostgreSQL authentication and file/PostgreSQL accounting marked library-only, PostgreSQL without TLS; proxy only behind a UDP NAS hop; EAP-TLS identity by CN only; TEAP inner EAP-MD5 library defect recorded; Proxy-State, packet-size, authenticator and policy-reload gaps closed; tunnel VLAN attributes, NAS-IPv6-Address gap, accounting no-reply cases recorded; version labels aligned with CHANGELOG; code links fixed; test counts from a test run)*

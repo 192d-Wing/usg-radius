@@ -64,7 +64,7 @@ Using the built-in test client:
 cargo run --example simple_client admin '<admin password>' '<shared secret>'
 ```
 
-Using `radtest` (from FreeRADIUS utils):
+Using `radtest` (from FreeRADIUS utils). Both clients use PAP, which a server with an `eap` block refuses *(unreleased)*:
 
 ```bash
 radtest admin '<admin password>' localhost 1812 '<shared secret>'

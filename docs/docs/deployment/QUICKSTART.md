@@ -94,7 +94,7 @@ node withdraws the VIP route while pod-bearing nodes keep advertising it.
 
 ## Test Authentication
 
-After adding a user (here `alice`) to the config Secret, send an Access-Request to the VIP from a host whose source IP matches a configured client (UDP base only; a RadSec deployment needs a RadSec-capable test client):
+After adding a user (here `alice`) to the config Secret, send an Access-Request to the VIP from a host whose source IP matches a configured client (UDP base only; a RadSec deployment needs a RadSec-capable test client). A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
 
 ```bash
 # radtest from freeradius-utils

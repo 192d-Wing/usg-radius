@@ -85,7 +85,7 @@ IP address of the Network Access Server.
 - **Type**: IPv4 Address
 - **Length**: 6
 - **Direction**: Request
-- **Required**: Yes (unless NAS-Identifier present)
+- **Required**: Yes (unless NAS-Identifier present). A request with neither gets an Access-Reject *(unreleased; before, no reply)*. NAS-IPv6-Address alone is not enough
 
 ```rust
 let attr = Attribute::ipv4(4, [192, 168, 1, 1])?;
@@ -111,6 +111,7 @@ String identifying the NAS.
 - **Length**: 3-255
 - **Direction**: Request
 - **Required**: Yes (unless NAS-IP-Address present)
+- **Value**: must be valid UTF-8. If the client has a `nas_identifier`, a missing or different value gets an Access-Reject *(unreleased; before, no reply)*
 
 ```rust
 let attr = Attribute::string(32, "nas01.example.com")?;
@@ -160,6 +161,10 @@ Type of service requested.
 | 7 | NAS Prompt |
 | 8 | Authenticate Only |
 | 9 | Callback NAS Prompt |
+| 10 to 13 | Call Check, Callback Administrative, Voice, Fax |
+
+With `strict_rfc_compliance` a request with a value above 13 gets an Access-Reject
+*(unreleased; before, no reply)*.
 
 #### Framed-Protocol (7)
 
@@ -209,8 +214,12 @@ Maximum Transmission Unit for framed connection.
 
 - **Type**: Integer
 - **Length**: 6
-- **Direction**: Response
+- **Direction**: Request/Response
 - **Range**: 64-65535
+
+In an EAP request it limits the size of the EAP packets that the server sends to its value
+less 4 octets (RFC 3579 §2.4) *(unreleased)*. A value outside the range is ignored; an
+attribute that is not 4 octets long is refused with the whole request.
 
 ### Session Management
 

@@ -42,7 +42,7 @@ What the LDAP backend serves:
 |---------|--------|
 | PAP (User-Password) | Search, then a simple Bind as the user with the supplied password |
 | CHAP | Access-Reject: a directory Bind needs the cleartext password, which CHAP does not carry (RFC 2865 §5.3) |
-| Any `eap` block | **Refused at load.** With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP, and EAP-TLS does not query the directory, so LDAP authorization would be silently absent. Remove the `eap` block, or use `auth_backend = "users"` (EAP is refused with `postgres` too). "LDAP authorization for EAP-TLS identities" on the [ROADMAP](../development/ROADMAP.md) would lift this |
+| Any `eap` block | **Refused at load.** With an `eap` block the server refuses PAP, the only login that LDAP can check, and EAP-TLS does not query the directory, so LDAP authorization would be silently absent. Remove the `eap` block, or use `auth_backend = "users"` (EAP is refused with `postgres` too). "LDAP authorization for EAP-TLS identities" on the [ROADMAP](../development/ROADMAP.md) would lift this |
 | `eap.enable_teap` | Refused at load: Basic-Password-Auth needs a stored cleartext password |
 
 Applications that embed the `radius_server` library can still construct `LdapAuthHandler::new(config)` themselves; the constructor sends nothing to the directory, and `check_connection()` performs the startup connect.
