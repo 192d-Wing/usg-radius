@@ -222,7 +222,7 @@ impl EventSampler {
         self.sample_at(Instant::now())
     }
 
-    fn sample_at(&self, now: Instant) -> Sample {
+    pub(crate) fn sample_at(&self, now: Instant) -> Sample {
         // A poisoned lock never panics here and never loses the event.
         let Ok(mut state) = self.state.lock() else {
             return Sample::Emit { suppressed: 0 };

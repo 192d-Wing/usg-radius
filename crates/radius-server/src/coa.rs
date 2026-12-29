@@ -89,8 +89,16 @@ pub enum CoaError {
 /// Session-Context-Not-Found (503) if nothing matches.
 ///
 /// Only `acct_session_id` names one session. The others can match several, and
-/// the NAS applies the request to all of them: `user_name` alone means every
-/// session of that user.
+/// the NAS applies the request to all of them.
+///
+/// `user_name` is compared with the name that the NAS holds for a session. That
+/// need not be the user's: with an anonymous identity (RFC 9190 §2.1.8, RFC 9930
+/// §2) it can be the outer one, such as `@example.com`, if the NAS does not
+/// take the User-Name of the Access-Accept. Alone, such a name matches the
+/// sessions of many users, and the user's own name matches none. Set
+/// `acct_session_id` too to mean one session.
+///
+/// A new field needs an entry in `SESSION_KEY_TYPES`.
 #[derive(Default, Clone)]
 pub struct SessionKey {
     pub acct_session_id: Option<String>,
@@ -313,6 +321,14 @@ pub fn disconnect_request(session: &SessionKey) -> Result<DynAuthRequest, CoaErr
 const SERVICE_TYPE: u8 = AttributeType::ServiceType as u8;
 const STATE: u8 = AttributeType::State as u8;
 
+// Identification attributes without an `AttributeType`.
+/// Chargeable-User-Identity (RFC 4372).
+const CHARGEABLE_USER_IDENTITY: u8 = 89;
+/// Framed-Interface-Id (RFC 3162 §2.2).
+const FRAMED_INTERFACE_ID: u8 = 96;
+/// Framed-IPv6-Prefix (RFC 3162 §2.3).
+const FRAMED_IPV6_PREFIX: u8 = 97;
+
 /// Service-Type "Authorize Only" (RFC 5176 §3.2, value from RFC 3576).
 const AUTHORIZE_ONLY: u32 = 17;
 
@@ -337,17 +353,29 @@ const SINGLE_CHANGES: [(u8, &str); 11] = [
     (AttributeType::TerminationAction as u8, "Termination-Action"),
     (SERVICE_TYPE, "Service-Type"),
     (STATE, "State"),
-    (5, "NAS-Port"),
-    (8, "Framed-IP-Address"),
-    (30, "Called-Station-Id"),
-    (50, "Acct-Multi-Session-Id"),
-    (89, "Chargeable-User-Identity"),
-    (96, "Framed-Interface-Id"),
+    (AttributeType::NasPort as u8, "NAS-Port"),
+    (AttributeType::FramedIpAddress as u8, "Framed-IP-Address"),
+    (AttributeType::CalledStationId as u8, "Called-Station-Id"),
+    (
+        AttributeType::AcctMultiSessionId as u8,
+        "Acct-Multi-Session-Id",
+    ),
+    (CHARGEABLE_USER_IDENTITY, "Chargeable-User-Identity"),
+    (FRAMED_INTERFACE_ID, "Framed-Interface-Id"),
 ];
 
 /// Identification attributes of RFC 5176 §3 that are allowed beside
 /// "Authorize Only" and that [`SessionKey`] cannot set.
-const OTHER_IDENTIFIERS: [u8; 8] = [5, 8, 26, 30, 50, 89, 96, 97];
+const OTHER_IDENTIFIERS: [u8; 8] = [
+    AttributeType::NasPort as u8,
+    AttributeType::FramedIpAddress as u8,
+    AttributeType::VendorSpecific as u8,
+    AttributeType::CalledStationId as u8,
+    AttributeType::AcctMultiSessionId as u8,
+    CHARGEABLE_USER_IDENTITY,
+    FRAMED_INTERFACE_ID,
+    FRAMED_IPV6_PREFIX,
+];
 
 /// Refuse changes that RFC 5176 does not allow beside a [`SessionKey`]. Other
 /// attribute types, which the management API cannot produce, are up to the
@@ -422,6 +450,11 @@ impl NasRegistry {
     /// Register a connection's job channel under `nas_id`. Returns a guard that
     /// deregisters exactly this registration on drop. A newer registration for
     /// the same id replaces this one (last connection wins).
+    ///
+    /// TODO(gap): of several connections with one name (RFC 6613 §2.6.1 allows
+    /// them), only the newest is known. When it closes, CoA/Disconnect does not
+    /// reach the NAS until it opens another connection, although an older one
+    /// is still open.
     pub fn register(self: &Arc<Self>, nas_id: String, tx: mpsc::Sender<CoaJob>) -> ConnGuard {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         self.conns.insert(nas_id.clone(), (token, tx));
