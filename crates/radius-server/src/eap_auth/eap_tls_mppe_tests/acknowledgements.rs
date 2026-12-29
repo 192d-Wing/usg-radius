@@ -343,3 +343,197 @@ fn a_fragmented_alert_is_sent_to_the_end() {
         assert_eq!(peer.received_alert, Some(AlertDescription::AccessDenied));
     }
 }
+
+/// What a peer adds behind its Finished, in the same message.
+type Extra = fn(&mut rustls::ClientConnection);
+
+/// The peer's second message is the one with the Finished; `extra` queues more
+/// records behind it and `raw` follows those.
+fn login_with_extra(
+    handler: &EapAuthHandler,
+    config: &Arc<ClientConfig>,
+    extra: Extra,
+    raw: &[u8],
+) -> (AuthResult, usize, String) {
+    let mut peer = Supplicant::from_config(Arc::clone(config));
+    let mut responses = 0;
+    let respond = |request: &EapPacket| {
+        let response = peer.respond(request);
+        responses += 1;
+        if responses != 2 {
+            return response;
+        }
+        let mut flight = EapTlsPacket::from_eap_data(&response.data)
+            .unwrap()
+            .tls_data;
+        extra(&mut peer.conn);
+        flight.extend(peer.pending_tls());
+        flight.extend(raw);
+        Supplicant::tls_response(request.identifier, flight)
+    };
+    let ((result, _), log) = capture_logs(|| converse(handler, respond, |_| vec![]));
+    assert_eq!(handler.active_session_count(), 0);
+    (result, responses, log)
+}
+
+fn queue_application_data(conn: &mut rustls::ClientConnection) {
+    use std::io::Write as _;
+    conn.writer().write_all(&[0]).unwrap();
+}
+
+/// RFC 9190 §2.1.1, §2.5: application data and a KeyUpdate have no place in
+/// EAP-TLS, in the message with the Finished no more than in the next one. The
+/// same goes for a record that is not whole, such as a truncated alert.
+#[test]
+fn data_behind_the_finished_ends_the_login() {
+    let nothing: Extra = |_| ();
+    let key_update: Extra = |conn| conn.refresh_traffic_keys().unwrap();
+    let header: &[u8] = &[0x15, 3];
+    let record: &[u8] = &[0x15, 3, 3, 0, 19, 0xAA];
+    let partial = [
+        ("part of a header", nothing, header),
+        ("part of a record", nothing, record),
+    ];
+    let application_data = ("application data", queue_application_data as Extra, &[][..]);
+    let pki = gen_pki();
+    for (version, abbreviated) in [
+        (&rustls::version::TLS13, false),
+        (&rustls::version::TLS12, false),
+        (&rustls::version::TLS12, true),
+    ] {
+        let mut cases = partial.to_vec();
+        // In a full TLS 1.2 handshake rustls holds the peer's data back until
+        // it has the server's Finished.
+        if abbreviated || version.version == rustls::ProtocolVersion::TLSv1_3 {
+            cases.push(application_data);
+        }
+        if version.version == rustls::ProtocolVersion::TLSv1_3 {
+            cases.push(("KeyUpdate", key_update, &[]));
+        }
+        cases.insert(0, ("the control", nothing, &[]));
+        for (what, extra, raw) in cases {
+            let case = format!("{:?}, {abbreviated}, {what}", version.version);
+            let auth = client_cert(&pki, "alice", Vec::new());
+            let config = Supplicant::client_config(&pki, Some(auth), &[version]);
+            let handler = eap_tls_handler(&client_auth_template(&pki));
+            if abbreviated {
+                // Here the peer's Finished is the last message, and the Accept
+                // follows at once.
+                assert_eap_tls_accept(&handler, &config, "alice", FULL, &case);
+            }
+            let (result, responses, log) = login_with_extra(&handler, &config, extra, raw);
+            if what == "the control" {
+                assert!(matches!(result, AuthResult::Accept { .. }), "{case}");
+                assert_eq!(responses == 2, abbreviated, "{case}");
+                continue;
+            }
+            assert_eq!(result, AuthResult::Reject, "{case}");
+            assert_eq!(responses, 2, "{case}: the server went on");
+            let lines = lines_with(&log, "TLS data behind the Finished of the peer");
+            assert_eq!(lines.len(), 1, "{case}");
+            assert!(lines[0].contains("alice"), "{case}");
+        }
+    }
+}
+
+/// EAP-TEAP is not EAP-TLS here: its peer has a use for the tunnel, so a
+/// record behind the Finished does not end the login.
+#[test]
+fn eap_teap_allows_records_behind_the_finished() {
+    let pki = gen_pki();
+    let handler = teap_handler(&pki);
+    let mut peer = TeapPeer::new(&pki, 4096);
+    let mut responses = 0;
+    let respond = |request: &EapPacket| {
+        let response = peer.respond(request);
+        responses += 1;
+        if responses != 2 {
+            return response;
+        }
+        let packet = TeapPacket::from_eap_data(&response.data).unwrap();
+        let mut flight = packet.tls.tls_data;
+        peer.conn.refresh_traffic_keys().unwrap();
+        flight.extend(non_empty(peer.pending_tls()));
+        peer.send_message(request.identifier, flight)
+    };
+    let (result, _) = converse(&handler, respond, |_| vec![]);
+    let AuthResult::Accept { msk, .. } = result else {
+        panic!("expected Accept, got {result:?}");
+    };
+    assert!(msk.expect("MSK") == peer.msk(), "the MSKs differ");
+}
+
+/// The result, the number of Responses and the log of a login whose peer
+/// sends a plaintext alert in the place of its flight with the Finished.
+fn login_with_alert(
+    method: EapType,
+    version: &'static rustls::SupportedProtocolVersion,
+    level: u8,
+    description: u8,
+) -> (AuthResult, usize, String) {
+    let pki = gen_pki();
+    let config = Supplicant::client_config(&pki, None, &[version]);
+    let alert = vec![0x15, 3, 3, 0, 2, level, description];
+    let mut responses = 0;
+    let ((result, _), log) = if method == EapType::Teap {
+        let handler = teap_handler(&pki);
+        let mut peer = TeapPeer::from_config(config, 4096);
+        let respond = |request: &EapPacket| {
+            responses += 1;
+            match responses {
+                2 => peer.send_message(request.identifier, alert.clone()),
+                _ => peer.respond(request),
+            }
+        };
+        capture_logs(|| converse(&handler, respond, |_| vec![]))
+    } else {
+        let handler = eap_handler(&pki);
+        let mut peer = Supplicant::from_config(config);
+        let respond = |request: &EapPacket| {
+            responses += 1;
+            match responses {
+                2 => Supplicant::tls_response(request.identifier, alert.clone()),
+                _ => peer.respond(request),
+            }
+        };
+        capture_logs(|| converse(&handler, respond, |_| vec![]))
+    };
+    (result, responses, log)
+}
+
+/// RFC 9190 §2.5: after an error alert of the peer the server sends an
+/// EAP-Failure and no other EAP-Request, also when the alert has the wrong
+/// level (RFC 8446 §6) and rustls has an alert of its own for that.
+#[test]
+fn no_request_follows_an_error_alert() {
+    const UNKNOWN_CA: u8 = 48;
+    for method in [EapType::Tls, EapType::Teap] {
+        for level in [1, 2, 3] {
+            let case = format!("{method:?}, level {level}");
+            let version = &rustls::version::TLS13;
+            let (result, responses, log) = login_with_alert(method, version, level, UNKNOWN_CA);
+            assert_eq!(result, AuthResult::Reject, "{case}");
+            assert_eq!(responses, 2, "{case}: the server sent another Request");
+            assert!(log.contains("UnknownCA"), "{case}");
+        }
+    }
+}
+
+/// rustls does not report these alerts (`rustls_hides_only_these_alerts` in
+/// radius-proto). Alone in a message they end the login all the same.
+#[test]
+fn a_hidden_alert_alone_ends_the_login() {
+    for (version, description) in [
+        (&rustls::version::TLS13, 90),
+        (&rustls::version::TLS12, 90),
+        (&rustls::version::TLS12, 48),
+        (&rustls::version::TLS12, 0),
+    ] {
+        let case = format!("{:?}, {description}", version.version);
+        let (result, responses, log) = login_with_alert(EapType::Tls, version, 1, description);
+        assert_eq!(result, AuthResult::Reject, "{case}");
+        assert_eq!(responses, 2, "{case}");
+        let lines = lines_with(&log, "no outbound TLS, handshake incomplete");
+        assert_eq!(lines.len(), 1, "{case}");
+    }
+}

@@ -1615,6 +1615,88 @@ pub(super) mod tests {
         }
     }
 
+    /// A plaintext alert record (RFC 5246 §7.2, RFC 8446 §6).
+    fn alert(level: u8, description: u8) -> Vec<u8> {
+        let [major, minor] = LEGACY_RECORD_VERSION;
+        vec![CONTENT_TYPE_ALERT, major, minor, 0, 2, level, description]
+    }
+
+    /// A server that has sent its first flight, and the flight with which
+    /// the peer would complete the handshake.
+    fn server_awaiting_finished(
+        pki: &Pki,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> (EapTlsServer, Vec<u8>) {
+        let auth = client_cert(pki, "device", vec![email_san(&mailbox("alerts"))]);
+        let mut peer = client(client_config(pki, auth, &[version], &[]));
+        let mut server =
+            EapTlsServer::with_identity_binding(&template(pki), named("alerts"), true).unwrap();
+        server.initialize_connection().unwrap();
+        let mut hello = Vec::new();
+        peer.write_tls(&mut hello).unwrap();
+        let reply = server.process_client_message(&message(hello)).unwrap();
+        peer.read_tls(&mut &reply.unwrap()[..]).unwrap();
+        peer.process_new_packets().unwrap();
+        let mut last = Vec::new();
+        peer.write_tls(&mut last).unwrap();
+        (server, last)
+    }
+
+    fn message(data: Vec<u8>) -> EapTlsPacket {
+        EapTlsPacket::new(TlsFlags::new(false, false, false), None, data)
+    }
+
+    /// Which alerts of the peer rustls does not report during the handshake.
+    /// A change here changes which logins fail: see `read_tls_message`. For
+    /// each one it does report the server has no alert of its own to send
+    /// (RFC 9190 §2.5), whatever the level (RFC 8446 §6).
+    #[test]
+    fn rustls_hides_only_these_alerts() {
+        const CLOSE_NOTIFY: u8 = 0;
+        const HANDSHAKE_FAILURE: u8 = 40;
+        const UNKNOWN_CA: u8 = 48;
+        const USER_CANCELED: u8 = 90;
+        let pki = pki();
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let tls13 = version.version == ProtocolVersion::TLSv1_3;
+            for level in [1, ALERT_LEVEL_FATAL, 3] {
+                for description in [CLOSE_NOTIFY, HANDSHAKE_FAILURE, UNKNOWN_CA, USER_CANCELED] {
+                    let case = format!("{:?}, {level}, {description}", version.version);
+                    let hidden = level == 1 && (!tls13 || description == USER_CANCELED);
+                    let (mut server, last) = server_awaiting_finished(&pki, version);
+                    let result = server.process_client_message(&message(alert(level, description)));
+                    if !hidden {
+                        assert!(result.is_err(), "{case}");
+                        assert!(server.is_aborted(), "{case}");
+                        assert_eq!(server.take_fatal_alert(), None, "{case}");
+                        continue;
+                    }
+                    // Nothing to answer: the caller rejects.
+                    assert_eq!(result, Ok(None), "{case}");
+                    assert!(!server.is_handshake_complete(), "{case}");
+                    // In front of handshake records it has no effect.
+                    let flight = [alert(level, description), last].concat();
+                    server.process_client_message(&message(flight)).unwrap();
+                    assert!(server.is_handshake_complete(), "{case}");
+                }
+            }
+            // The limit of rustls: the fifth is an error.
+            let (mut server, last) = server_awaiting_finished(&pki, version);
+            let mut flight = alert(1, USER_CANCELED).repeat(5);
+            flight.extend(last);
+            assert!(server.process_client_message(&message(flight)).is_err());
+            assert!(server.is_aborted());
+        }
+        // Before the version is known the rule of TLS 1.2 applies.
+        for (level, hidden) in [(1, true), (ALERT_LEVEL_FATAL, false)] {
+            let mut server =
+                EapTlsServer::with_identity_binding(&template(&pki), named("early"), true).unwrap();
+            server.initialize_connection().unwrap();
+            let result = server.process_client_message(&message(alert(level, UNKNOWN_CA)));
+            assert_eq!(result.is_ok(), hidden, "level {level}");
+        }
+    }
+
     /// The in-handshake check and the post-handshake binding agree on a
     /// match, and the anonymous Peer-Id is bound after the handshake.
     #[test]
