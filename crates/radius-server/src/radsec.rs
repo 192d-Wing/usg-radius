@@ -18,9 +18,9 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use radius_proto::{
     Code, Packet, PacketError, calculate_accounting_request_authenticator,
@@ -28,14 +28,13 @@ use radius_proto::{
 };
 use rustls::pki_types::CertificateDer;
 use rustls::version::TLS13;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::audit::IdentitySource;
-use crate::audit::{EventSampler, Sample};
+use crate::audit::{AUDIT_SAMPLE_WINDOW, EventSampler, IdentitySource, Sample, bounded_identity};
 use crate::cache::RequestCache;
 use crate::coa::{CoaError, CoaJob, NasRegistry, Origin, error_causes};
 use crate::config::{Config, RadSecConfig};
@@ -87,6 +86,11 @@ pub const RADSEC_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_secs(5);
 /// reading peer drains one RADIUS frame (at most 4096 octets) far faster.
 pub const RADSEC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest a close waits for the peer to take what is still to be written and
+/// the TLS close_notify. Only a peer that does not read uses it up; its
+/// connection slots are held for that long.
+const CLOSE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Extra time a connection is held open past a CoA/Disconnect caller's own
 /// timeout, so the caller sees `CoaError::Timeout` (not `ConnectionClosed`)
 /// when the NAS stays silent.
@@ -112,6 +116,46 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 static ACCEPT_ERROR_LOG: EventSampler = EventSampler::new();
 static COA_REPLY_UNSOLICITED_LOG: EventSampler = EventSampler::new();
 static WRITE_TIMEOUT_LOG: EventSampler = EventSampler::new();
+
+/// How many NASes [`CloseLog`] tells apart.
+const CLOSE_LOG_MAX_NAMES: usize = 1024;
+
+/// Samples the lines about connections closed for a protocol fault, for each
+/// NAS by itself: a faulty NAS that reconnects in a loop gets one line per
+/// [`AUDIT_SAMPLE_WINDOW`] and does not hide the line of another. The counter
+/// has every close.
+///
+/// A NAS without a close in the last window is forgotten when its place is
+/// needed. While [`CLOSE_LOG_MAX_NAMES`] others had one, further NASes share
+/// one line per window.
+#[derive(Debug, Default)]
+struct CloseLog {
+    /// By NAS name: the last close, and the sampler.
+    names: Mutex<HashMap<String, (Instant, EventSampler)>>,
+    others: EventSampler,
+}
+
+impl CloseLog {
+    fn sample(&self, nas: &str, now: Instant) -> Sample {
+        // Names come from certificates and can be long.
+        let nas = bounded_identity(nas);
+        // As in `EventSampler`: a poisoned lock never loses the event.
+        let Ok(mut names) = self.names.lock() else {
+            return Sample::Emit { suppressed: 0 };
+        };
+        if names.len() >= CLOSE_LOG_MAX_NAMES && !names.contains_key(&nas) {
+            names.retain(|_, (last, _)| now.saturating_duration_since(*last) < AUDIT_SAMPLE_WINDOW);
+            if names.len() >= CLOSE_LOG_MAX_NAMES {
+                return self.others.sample_at(now);
+            }
+        }
+        let (last, sampler) = names
+            .entry(nas)
+            .or_insert_with(|| (now, EventSampler::new()));
+        *last = now;
+        sampler.sample_at(now)
+    }
+}
 
 /// Connection bounds of the RadSec listener, from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +312,15 @@ pub(crate) async fn serve(
     serve_with(listener, acceptor, server_config, registry, limits).await
 }
 
+/// What the connections of one listener share.
+struct Shared {
+    acceptor: TlsAcceptor,
+    server_config: Arc<ServerConfig>,
+    registry: Arc<NasRegistry>,
+    limits: RadSecLimits,
+    close_log: CloseLog,
+}
+
 /// [`serve`] with explicit connection bounds (tests shorten them).
 async fn serve_with(
     listener: TcpListener,
@@ -278,6 +331,13 @@ async fn serve_with(
 ) -> Result<(), RadSecError> {
     let _sweeper = server_config.rate_limiter.spawn_sweeper(SWEEP_INTERVAL);
     let connections = Arc::new(Semaphore::new(limits.max_connections));
+    let shared = Arc::new(Shared {
+        acceptor,
+        server_config: Arc::clone(&server_config),
+        registry,
+        limits,
+        close_log: CloseLog::default(),
+    });
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -322,18 +382,14 @@ async fn serve_with(
             continue;
         };
 
-        let acceptor = acceptor.clone();
-        let server_config = Arc::clone(&server_config);
-        let registry = Arc::clone(&registry);
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             // Held through the handshake and the whole connection; released
             // on every exit (EOF, I/O or TLS error, timeout, FIPS-parameter
             // rejection, rate-limit or idle close, panic).
             let _global_slot = global_slot;
             let _conn_slot = conn_slot;
-            if let Err(e) =
-                handle_connection(stream, peer, acceptor, server_config, registry, limits).await
-            {
+            if let Err(e) = handle_connection(stream, peer, &shared).await {
                 debug!(
                     "RadSec connection from {peer} ended: {}",
                     LogEscaped(&e.to_string())
@@ -343,17 +399,15 @@ async fn serve_with(
     }
 }
 
-/// Terminate TLS for one NAS connection, enforce the FIPS/PQ allow-list,
-/// register it for CoA/Disconnect and serve it ([`serve_frames`]).
+/// Terminate TLS for one NAS connection, serve it if the NAS is acceptable
+/// ([`peer_identity`], [`serve_nas`]), and close it.
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
-    acceptor: TlsAcceptor,
-    server_config: Arc<ServerConfig>,
-    registry: Arc<NasRegistry>,
-    limits: RadSecLimits,
+    shared: &Shared,
 ) -> Result<(), RadSecError> {
-    let tls = match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
+    let limit = shared.limits.handshake_timeout;
+    let mut tls = match tokio::time::timeout(limit, shared.acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
             RADSEC_HANDSHAKE_TLS_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -361,31 +415,62 @@ async fn handle_connection(
         }
         Err(_) => {
             RADSEC_HANDSHAKE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-            return Err(RadSecError::HandshakeTimeout(limits.handshake_timeout));
+            return Err(RadSecError::HandshakeTimeout(limit));
         }
     };
 
-    // Fail closed on anything outside the allow-list, and require the client cert.
-    // The cert CN is this NAS's authenticated identity — the CoA registry key.
-    let nas_id = {
-        let (_, conn) = tls.get_ref();
-        usg_fips_tls::params::enforce_fips_parameters(
-            conn.protocol_version(),
-            conn.negotiated_cipher_suite().map(|s| s.suite()),
-            conn.negotiated_key_exchange_group().map(|g| g.name()),
-        )
-        .map_err(|e| {
-            RADSEC_HANDSHAKE_FIPS_PARAMS.fetch_add(1, Ordering::Relaxed);
-            RadSecError::DisallowedParameters(e)
-        })?;
-
-        let Some(leaf) = conn.peer_certificates().and_then(<[_]>::first) else {
-            RADSEC_HANDSHAKE_NO_CLIENT_CERT.fetch_add(1, Ordering::Relaxed);
-            return Err(RadSecError::NoClientCert);
-        };
-        nas_identity(leaf, peer)
+    let served = match peer_identity(tls.get_ref().1, peer) {
+        Ok(nas_id) => serve_nas(&mut tls, peer, nas_id, shared).await,
+        Err(e) => Err(e),
     };
+    // By now the callers of pending requests have their answer, the cache is
+    // purged and the NAS is deregistered; only the connection slots wait.
+    close_tls(&mut tls, peer).await;
+    served
+}
 
+/// The NAS's authenticated identity, its certificate's CN, which is the CoA
+/// registry key. Fails closed on anything outside the FIPS/PQ allow-list, and
+/// requires the client certificate.
+fn peer_identity(conn: &rustls::ServerConnection, peer: SocketAddr) -> Result<String, RadSecError> {
+    usg_fips_tls::params::enforce_fips_parameters(
+        conn.protocol_version(),
+        conn.negotiated_cipher_suite().map(|s| s.suite()),
+        conn.negotiated_key_exchange_group().map(|g| g.name()),
+    )
+    .map_err(|e| {
+        RADSEC_HANDSHAKE_FIPS_PARAMS.fetch_add(1, Ordering::Relaxed);
+        RadSecError::DisallowedParameters(e)
+    })?;
+
+    let Some(leaf) = conn.peer_certificates().and_then(<[_]>::first) else {
+        RADSEC_HANDSHAKE_NO_CLIENT_CERT.fetch_add(1, Ordering::Relaxed);
+        return Err(RadSecError::NoClientCert);
+    };
+    Ok(nas_identity(leaf, peer))
+}
+
+/// RFC 8446 §6.1: send close_notify before closing the write side, so that the
+/// NAS can tell this close from a truncated stream. Best effort, for at most
+/// [`CLOSE_NOTIFY_TIMEOUT`]: the connection ends either way.
+async fn close_tls(tls: &mut (impl AsyncWrite + Unpin), peer: SocketAddr) {
+    match tokio::time::timeout(CLOSE_NOTIFY_TIMEOUT, tls.shutdown()).await {
+        Ok(Ok(())) => {}
+        // Usual if the peer has closed first.
+        Ok(Err(e)) => debug!("RadSec: no close_notify sent to {peer}: {e}"),
+        Err(_) => debug!("RadSec: {peer} did not take the close_notify in time"),
+    }
+}
+
+/// Register a NAS for CoA/Disconnect and serve it ([`serve_frames`]) until the
+/// connection is to be closed. A close for a protocol fault is counted and
+/// logged here.
+async fn serve_nas(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    peer: SocketAddr,
+    nas_id: String,
+    shared: &Shared,
+) -> Result<(), RadSecError> {
     debug!(
         "RadSec connection from {peer} established as NAS '{}' (mTLS verified)",
         LogEscaped(&nas_id)
@@ -393,22 +478,24 @@ async fn handle_connection(
 
     // Channel for server-originated CoA/Disconnect jobs; registered under the NAS
     // identity so a trigger can reach this connection. The guard deregisters on
-    // return (connection close).
+    // return.
     let (coa_tx, coa_rx) = tokio::sync::mpsc::channel::<CoaJob>(32);
-    let _guard = registry.register(nas_id.clone(), coa_tx);
+    let _guard = shared.registry.register(nas_id.clone(), coa_tx);
 
-    let served = serve_frames(tls, peer, &server_config, coa_rx, &limits).await;
-    // Not sampled: one line for each connection, which cost the peer a
-    // handshake. The text names the check and has nothing from the packet but
-    // a bad Length.
+    let served = serve_frames(tls, peer, &shared.server_config, coa_rx, &shared.limits).await;
+    // The text names the check and has nothing from the packet but a bad
+    // Length.
     if let Err(fault @ (RadSecError::ProtocolFault(_) | RadSecError::Frame(_))) = &served {
         RADSEC_CLOSED_PROTOCOL_FAULT.fetch_add(1, Ordering::Relaxed);
-        warn!(
-            nas = ?LogEscaped(&nas_id),
-            %peer,
-            %fault,
-            "RadSec connection closed: protocol fault (RFC 6613 §2.6.4)"
-        );
+        if let Sample::Emit { suppressed } = shared.close_log.sample(&nas_id, Instant::now()) {
+            warn!(
+                suppressed,
+                nas = ?LogEscaped(&nas_id),
+                %peer,
+                %fault,
+                "RadSec connection closed: protocol fault (RFC 6613 §2.6.4)"
+            );
+        }
     }
     served
 }
@@ -418,7 +505,7 @@ async fn handle_connection(
 /// requests from `coa_rx` are written out and their ACK/NAK routed back to the
 /// caller.
 async fn serve_frames(
-    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     peer: SocketAddr,
     server_config: &Arc<ServerConfig>,
     mut coa_rx: tokio::sync::mpsc::Receiver<CoaJob>,
@@ -438,8 +525,7 @@ async fn serve_frames(
     // every path, once a request frame has been seen (see `CachePurge`).
     let mut purge = CachePurge::new(server_config, peer);
 
-    // Outstanding server-originated requests, keyed by RADIUS Identifier.
-    let mut pending: HashMap<u8, Pending> = HashMap::new();
+    let mut sent = SentRequests::default();
     let mut next_id: u8 = 0;
 
     // Accumulating read buffer: `read_buf` is cancel-safe in `select!` (unlike
@@ -449,7 +535,7 @@ async fn serve_frames(
     // RFC 6613 §2.6.7 idle timeout: reset by every complete inbound frame
     // (requests, watchdogs and CoA replies alike), not by partial bytes, so
     // a peer cannot keep a slot by trickling one octet at a time. On expiry
-    // the function returns: `pending` and `coa_rx` are dropped with it, so
+    // the function returns: `sent` and `coa_rx` are dropped with it, so
     // every outstanding or queued server-originated request resolves to
     // `CoaError::ConnectionClosed`.
     //
@@ -479,7 +565,7 @@ async fn serve_frames(
                 peer_ip,
                 server_config,
                 &mut wr,
-                &mut pending,
+                &mut sent,
                 limits,
             )
             .await?;
@@ -497,7 +583,7 @@ async fn serve_frames(
             }
             Some(job) = coa_rx.recv() => {
                 let caller_timeout = job.timeout;
-                if send_coa(job, &mut wr, &mut pending, &mut next_id, limits.write_timeout).await? {
+                if send_coa(job, &mut wr, &mut sent, &mut next_id, limits.write_timeout).await? {
                     coa_hold = coa_hold
                         .max(deadline_after(caller_timeout.saturating_add(COA_REPLY_GRACE)));
                     let deadline = idle.deadline().max(coa_hold);
@@ -568,6 +654,36 @@ struct Pending {
     origin: Origin,
     /// A reply to it was discarded and that is in the log.
     discard_logged: bool,
+}
+
+/// The server-originated requests of one connection, by RADIUS Identifier.
+#[derive(Default)]
+struct SentRequests {
+    /// The latest request with each Identifier, until it is answered.
+    pending: HashMap<u8, Pending>,
+    /// The request that the pending or last answered one replaced, if its
+    /// caller had given up before an answer came. Kept so that a NAS that
+    /// answers it after all is not taken for one that forges replies. At most
+    /// one for each Identifier, so an older one is forgotten.
+    replaced: HashMap<u8, Pending>,
+}
+
+impl SentRequests {
+    /// The table with the request that `reply` is checked against: the
+    /// replaced one only if the reply verifies for it and not for the pending
+    /// one.
+    fn table_for(&mut self, reply: &Packet) -> &mut HashMap<u8, Pending> {
+        let verifies = |table: &HashMap<u8, Pending>| {
+            table.get(&reply.identifier).is_some_and(|request| {
+                verify_response_authenticator(reply, &request.request_authenticator, RADSEC_SECRET)
+            })
+        };
+        if !verifies(&self.pending) && verifies(&self.replaced) {
+            &mut self.replaced
+        } else {
+            &mut self.pending
+        }
+    }
 }
 
 /// Why a CoA/Disconnect reply was not accepted.
@@ -644,23 +760,28 @@ fn accept_coa_reply(packet: &Packet, pending: &Pending, now: u64) -> Result<(), 
 /// one for the discarded replies to a request, and a sampled one for replies
 /// without a request. An accepted reply is always logged, once per request sent.
 ///
+/// A slow NAS can answer a request after a later one has taken its Identifier.
+/// Such a reply verifies under the Request Authenticator of the replaced
+/// request ([`SentRequests`]). It is logged as late, for that request, and the
+/// pending one goes on waiting: RFC 6613 §2.6.4 lets the connection stay open
+/// for a reply that matches no outstanding request.
+///
 /// # Errors
 /// [`RadSecError::ProtocolFault`], which closes the connection, for a reply
 /// that cannot be decoded or whose authenticators are wrong. The callers of all
-/// pending requests then get [`CoaError::ConnectionClosed`]. An answer that
-/// comes after a later request has taken its Identifier fails the Response
-/// Authenticator too: nothing tells it from a forged one.
+/// pending requests then get [`CoaError::ConnectionClosed`].
 fn resolve_coa_reply(
     frame: &[u8],
     peer: SocketAddr,
-    pending: &mut HashMap<u8, Pending>,
+    sent: &mut SentRequests,
 ) -> Result<(), RadSecError> {
     // `is_coa_reply` knows the code and `take_frame` the length, so only the
     // attributes can be wrong.
     let packet = Packet::decode(frame)
         .map_err(|_| RadSecError::ProtocolFault("attribute Length of a CoA/Disconnect reply"))?;
     let (code, id) = (packet.code, packet.identifier);
-    let Some(request) = pending.get_mut(&id) else {
+    let table = sent.table_for(&packet);
+    let Some(request) = table.get_mut(&id) else {
         // RFC 6613 §2.6.4: the connection MAY remain open.
         if let Sample::Emit { suppressed } = COA_REPLY_UNSOLICITED_LOG.sample() {
             debug!(
@@ -691,7 +812,7 @@ fn resolve_coa_reply(
         }
         return Ok(());
     }
-    if let Some(p) = pending.remove(&id) {
+    if let Some(p) = table.remove(&id) {
         log_coa_answer(&packet, &p);
         // An error means that the caller has stopped waiting. The outcome is
         // in the log.
@@ -769,11 +890,11 @@ async fn dispatch_inbound(
     peer_ip: IpAddr,
     server_config: &Arc<ServerConfig>,
     wr: &mut (impl AsyncWriteExt + Unpin),
-    pending: &mut HashMap<u8, Pending>,
+    sent: &mut SentRequests,
     limits: &RadSecLimits,
 ) -> Result<(), RadSecError> {
     if is_coa_reply(frame) {
-        return resolve_coa_reply(frame, peer, pending);
+        return resolve_coa_reply(frame, peer, sent);
     }
 
     // Request rate limit, per peer IP then global. CoA/Disconnect ACK/NAKs
@@ -921,7 +1042,7 @@ async fn write_frame(
 async fn send_coa(
     job: CoaJob,
     wr: &mut (impl AsyncWriteExt + Unpin),
-    pending: &mut HashMap<u8, Pending>,
+    sent: &mut SentRequests,
     next_id: &mut u8,
     write_timeout: Duration,
 ) -> Result<bool, RadSecError> {
@@ -930,7 +1051,7 @@ async fn send_coa(
         log_coa_not_sent(&job.nas, &origin);
         return Ok(false);
     }
-    let Some(id) = alloc_identifier(pending, next_id) else {
+    let Some(id) = alloc_identifier(&sent.pending, next_id) else {
         warn!(
             request_id = origin.request_id,
             "RadSec: no free Identifier for CoA/Disconnect; request not sent"
@@ -955,8 +1076,10 @@ async fn send_coa(
                 origin,
                 discard_logged: false,
             };
-            if let Some(abandoned) = pending.insert(id, request) {
+            if let Some(abandoned) = sent.pending.insert(id, request) {
                 log_coa_given_up(id, &abandoned);
+                // One replaced before it is forgotten; the log has it already.
+                sent.replaced.insert(id, abandoned);
             }
             write_frame(wr, &bytes, write_timeout).await?;
             Ok(true)
@@ -986,8 +1109,9 @@ fn log_coa_not_sent(nas: &str, origin: &Origin) {
     );
 }
 
-/// Log that the outcome of an abandoned request will stay unknown: a later
-/// request has taken its Identifier, so an answer can no longer be matched.
+/// Log that a later request has taken the Identifier of an abandoned one, so
+/// its outcome will probably stay unknown. If the NAS answers it after all, a
+/// line with the outcome follows ([`resolve_coa_reply`]).
 fn log_coa_given_up(identifier: u8, request: &Pending) {
     let origin = &request.origin;
     info!(
@@ -1575,6 +1699,14 @@ mod tests {
         (pending, receiver)
     }
 
+    /// `request`, sent with Identifier `id`, and nothing else.
+    fn one_pending(id: u8, request: Pending) -> SentRequests {
+        SentRequests {
+            pending: HashMap::from([(id, request)]),
+            ..SentRequests::default()
+        }
+    }
+
     /// A reply with these attributes and the right Response Authenticator.
     fn coa_reply(code: Code, attributes: &[(u8, Vec<u8>)]) -> Packet {
         let mut packet = Packet::new(code, 7, [0; 16]);
@@ -1725,12 +1857,12 @@ mod tests {
         ] {
             let (request, mut receiver) = pending_request(Code::DisconnectRequest);
             let number = request.origin.request_id;
-            let mut pending = HashMap::from([(7, request)]);
+            let mut requests = one_pending(7, request);
             let capture = LogCapture::start();
             for packet in discarded {
-                resolve_coa_reply(&packet.encode().unwrap(), peer, &mut pending).unwrap();
+                resolve_coa_reply(&packet.encode().unwrap(), peer, &mut requests).unwrap();
                 assert!(receiver.try_recv().is_err(), "{packet:?}");
-                assert_eq!(pending.len(), 1, "{packet:?}");
+                assert_eq!(requests.pending.len(), 1, "{packet:?}");
             }
             let log = capture.text();
             let lines = lines_with(&log, "CoA/Disconnect reply discarded");
@@ -1739,8 +1871,8 @@ mod tests {
             assert!(lines[0].contains(&request), "{log}");
             assert!(lines[0].contains(reason), "{log}");
 
-            resolve_coa_reply(&current.encode().unwrap(), peer, &mut pending).unwrap();
-            assert!(pending.is_empty());
+            resolve_coa_reply(&current.encode().unwrap(), peer, &mut requests).unwrap();
+            assert!(requests.pending.is_empty());
             let answer = receiver.try_recv().unwrap().unwrap();
             assert_eq!(answer.code, Code::DisconnectAck);
         }
@@ -1751,10 +1883,10 @@ mod tests {
     #[tokio::test]
     async fn coa_without_a_free_identifier_is_reported_as_not_sent() {
         let mut receivers = Vec::new();
-        let mut pending = HashMap::new();
+        let mut requests = SentRequests::default();
         for id in 0..=u8::MAX {
             let (request, receiver) = pending_request(Code::DisconnectRequest);
-            pending.insert(id, request);
+            requests.pending.insert(id, request);
             receivers.push(receiver);
         }
         let (job, outcome) = disconnect_job("sess-1");
@@ -1762,7 +1894,7 @@ mod tests {
         let sent = send_coa(
             job,
             &mut written,
-            &mut pending,
+            &mut requests,
             &mut 0,
             Duration::from_secs(5),
         )
@@ -1780,12 +1912,12 @@ mod tests {
         let (job, caller) = disconnect_job("sess-1");
         drop(caller);
         let number = job.request.origin().request_id;
-        let (mut written, mut pending, mut next_id) = (Vec::new(), HashMap::new(), 9);
+        let (mut written, mut requests, mut next_id) = (Vec::new(), SentRequests::default(), 9);
         let capture = LogCapture::start();
         let wait = Duration::from_secs(5);
-        let sent = send_coa(job, &mut written, &mut pending, &mut next_id, wait).await;
+        let sent = send_coa(job, &mut written, &mut requests, &mut next_id, wait).await;
         assert!(!sent.unwrap());
-        assert!(written.is_empty() && pending.is_empty());
+        assert!(written.is_empty() && requests.pending.is_empty());
         assert_eq!(next_id, 9);
         let log = capture.text();
         let lines = lines_with(
@@ -1810,10 +1942,10 @@ mod tests {
             let (request, caller) = pending_request(Code::DisconnectRequest);
             let caller = (!late).then_some(caller);
             let number = request.origin.request_id;
-            let mut pending = HashMap::from([(7, request)]);
+            let mut requests = one_pending(7, request);
             let capture = LogCapture::start();
-            resolve_coa_reply(&answer, peer, &mut pending).unwrap();
-            assert!(pending.is_empty());
+            resolve_coa_reply(&answer, peer, &mut requests).unwrap();
+            assert!(requests.pending.is_empty());
             assert_eq!(caller.is_some_and(|mut c| c.try_recv().is_ok()), !late);
             let log = capture.text();
             let lines = lines_with(&log, "CoA/Disconnect answered by the NAS");
@@ -1828,12 +1960,12 @@ mod tests {
 
     /// Send [`disconnect_job`] and return its Identifier and the caller's end.
     async fn send_disconnect(
-        pending: &mut HashMap<u8, Pending>,
+        requests: &mut SentRequests,
         next_id: &mut u8,
     ) -> (u8, oneshot::Receiver<Result<Packet, CoaError>>) {
         let (job, caller) = disconnect_job("sess-1");
         let mut written = Vec::new();
-        let sent = send_coa(job, &mut written, pending, next_id, Duration::from_secs(5)).await;
+        let sent = send_coa(job, &mut written, requests, next_id, Duration::from_secs(5)).await;
         assert!(sent.unwrap());
         (written[1], caller)
     }
@@ -1842,50 +1974,223 @@ mod tests {
     /// a valid reply. Abandoned requests do not take theirs out of the rotation.
     #[tokio::test]
     async fn identifiers_keep_rotating_past_abandoned_requests() {
-        let mut pending: HashMap<u8, Pending> = (0..u8::MAX)
-            .map(|id| (id, pending_request(Code::DisconnectRequest).0))
-            .collect();
+        let mut requests = SentRequests {
+            pending: (0..u8::MAX)
+                .map(|id| (id, pending_request(Code::DisconnectRequest).0))
+                .collect(),
+            ..SentRequests::default()
+        };
         let mut next_id = u8::MAX;
         for expected in [255, 0, 1, 2, 3, 4] {
-            let (id, _caller) = send_disconnect(&mut pending, &mut next_id).await;
+            let (id, _caller) = send_disconnect(&mut requests, &mut next_id).await;
             assert_eq!(id, expected);
             // Answered.
-            assert!(pending.remove(&id).is_some());
+            assert!(requests.pending.remove(&id).is_some());
         }
     }
 
     /// An abandoned request keeps its place for 255 further requests, so its
-    /// late answer is still recognised. The next one takes it, and the log says
-    /// that the outcome of the first will stay unknown.
+    /// late answer is still recognised. The next one takes it, and the log says so.
     #[tokio::test]
-    async fn abandoned_request_is_forgotten_after_one_rotation() {
+    async fn abandoned_request_is_replaced_after_one_rotation() {
         use crate::log_escape::test_support::{LogCapture, lines_with};
 
-        let (mut pending, mut next_id) = (HashMap::new(), 0);
-        let (id, caller) = send_disconnect(&mut pending, &mut next_id).await;
+        let (mut requests, mut next_id) = (SentRequests::default(), 0);
+        let (id, caller) = send_disconnect(&mut requests, &mut next_id).await;
         assert_eq!(id, 0);
         drop(caller);
-        let number = pending[&0].origin.request_id;
+        let number = requests.pending[&0].origin.request_id;
         let capture = LogCapture::start();
-        let forgotten = "CoA/Disconnect given up: no valid answer before its Identifier was reused";
+        let given_up = "CoA/Disconnect given up: no valid answer before its Identifier was reused";
         for expected in 1..=u8::MAX {
-            let (id, _caller) = send_disconnect(&mut pending, &mut next_id).await;
+            let (id, _caller) = send_disconnect(&mut requests, &mut next_id).await;
             assert_eq!(id, expected);
-            pending.remove(&id);
+            requests.pending.remove(&id);
         }
-        assert!(pending.contains_key(&0));
-        assert!(lines_with(&capture.text(), forgotten).is_empty());
+        assert!(requests.pending.contains_key(&0));
+        assert!(lines_with(&capture.text(), given_up).is_empty());
 
-        let (id, caller) = send_disconnect(&mut pending, &mut next_id).await;
+        let (id, caller) = send_disconnect(&mut requests, &mut next_id).await;
         assert_eq!(id, 0);
-        assert_eq!(pending.len(), 1);
+        assert_eq!(requests.pending.len(), 1);
         drop(caller);
         let log = capture.text();
-        let lines = lines_with(&log, forgotten);
+        let lines = lines_with(&log, given_up);
         assert_eq!(lines.len(), 1, "{log}");
         let request = format!("request_id={number} nas=\"switch-eth0\" identifier=0 {JOB_ORIGIN}");
         assert!(lines[0].contains(&request), "{log}");
-        assert_ne!(pending[&0].origin.request_id, number);
+        assert_ne!(requests.pending[&0].origin.request_id, number);
+    }
+
+    /// Send a Disconnect-Request for the session `name` with Identifier `id`,
+    /// which is free. The request as the NAS gets it, and the caller's end.
+    async fn send_as(
+        requests: &mut SentRequests,
+        id: u8,
+        name: &str,
+    ) -> (Packet, oneshot::Receiver<Result<Packet, CoaError>>) {
+        let (job, caller) = disconnect_job(name);
+        let (mut written, mut next_id) = (Vec::new(), id);
+        let wait = Duration::from_secs(5);
+        let sent = send_coa(job, &mut written, requests, &mut next_id, wait).await;
+        assert!(sent.unwrap());
+        let request = Packet::decode(&written).unwrap();
+        assert_eq!(request.identifier, id);
+        (request, caller)
+    }
+
+    /// The NAS's reply to `request`, with this attribute, if any.
+    fn reply_to(code: Code, request: &Packet, attribute: Option<(u8, Vec<u8>)>) -> Vec<u8> {
+        let mut reply = Packet::new(code, request.identifier, [0; 16]);
+        if let Some((kind, value)) = attribute {
+            reply.add_attribute(radius_proto::Attribute::new(kind, value).unwrap());
+        }
+        reply.authenticator = radius_proto::calculate_response_authenticator(
+            &reply,
+            &request.authenticator,
+            RADSEC_SECRET,
+        );
+        reply.encode().unwrap()
+    }
+
+    /// The answer to a request that a later one replaced is logged as late, for
+    /// the old request; the new one still gets its own answer, before or after.
+    /// The old answer counts once: a second copy is an ordinary bad reply.
+    #[tokio::test]
+    async fn late_answer_to_a_replaced_request_is_no_fault() {
+        use crate::log_escape::test_support::{LogCapture, lines_with};
+
+        let peer = SocketAddr::new(LOOPBACK, 40_000);
+        for old_first in [true, false] {
+            let mut requests = SentRequests::default();
+            let (old, caller) = send_as(&mut requests, 7, "sess-old").await;
+            let number = requests.pending[&7].origin.request_id;
+            drop(caller);
+            let (new, mut caller) = send_as(&mut requests, 7, "sess-new").await;
+            let late = reply_to(Code::DisconnectNak, &old, Some((101, vec![0, 0, 1, 0xf7])));
+            let right = reply_to(Code::DisconnectAck, &new, None);
+
+            let capture = LogCapture::start();
+            if old_first {
+                resolve_coa_reply(&late, peer, &mut requests).unwrap();
+                assert!(caller.try_recv().is_err(), "not the answer to the new one");
+                assert!(requests.pending.contains_key(&7) && requests.replaced.is_empty());
+                assert!(matches!(
+                    resolve_coa_reply(&late, peer, &mut requests),
+                    Err(RadSecError::ProtocolFault(_))
+                ));
+                resolve_coa_reply(&right, peer, &mut requests).unwrap();
+            } else {
+                resolve_coa_reply(&right, peer, &mut requests).unwrap();
+                // Nothing is pending now, so this copy is only unsolicited.
+                resolve_coa_reply(&right, peer, &mut requests).unwrap();
+                resolve_coa_reply(&late, peer, &mut requests).unwrap();
+            }
+            assert!(requests.pending.is_empty() && requests.replaced.is_empty());
+            let answer = caller.try_recv().unwrap().unwrap();
+            assert_eq!(answer.code, Code::DisconnectAck);
+
+            let log = capture.text();
+            let lines = lines_with(&log, "late=true");
+            assert_eq!(lines.len(), 1, "{log}");
+            let outcome = format!(
+                "request_id={number} nas=\"switch-eth0\" code=DisconnectNak identifier=7 \
+                 error_causes=[503] late=true"
+            );
+            assert!(lines[0].contains(&outcome), "{log}");
+            assert!(lines[0].contains("sess-old"), "{log}");
+        }
+    }
+
+    /// Two equal requests with one Identifier have the same Request
+    /// Authenticator, so the answer to either is for the caller that waits.
+    #[tokio::test]
+    async fn answer_to_the_same_request_again_reaches_its_caller() {
+        let peer = SocketAddr::new(LOOPBACK, 40_000);
+        let mut requests = SentRequests::default();
+        let (old, _) = send_as(&mut requests, 7, "sess-1").await;
+        let (new, mut caller) = send_as(&mut requests, 7, "sess-1").await;
+        assert_eq!(old.authenticator, new.authenticator);
+        let reply = reply_to(Code::DisconnectAck, &old, None);
+        resolve_coa_reply(&reply, peer, &mut requests).unwrap();
+        assert!(caller.try_recv().unwrap().is_ok());
+    }
+
+    /// With a replaced request behind the pending one, a reply is accepted only
+    /// if it is right for one of the two. Of the replaced ones, only the latest
+    /// for an Identifier is kept.
+    #[tokio::test]
+    async fn bad_replies_are_faults_beside_a_replaced_request() {
+        let peer = SocketAddr::new(LOOPBACK, 40_000);
+        let mut requests = SentRequests::default();
+        let (oldest, _) = send_as(&mut requests, 7, "sess-1").await;
+        let (old, _) = send_as(&mut requests, 7, "sess-2").await;
+        let (new, _caller) = send_as(&mut requests, 7, "sess-3").await;
+        assert_eq!((requests.pending.len(), requests.replaced.len()), (1, 1));
+
+        let mut forged = reply_to(Code::DisconnectAck, &old, None);
+        forged[4] ^= 1;
+        let bad_mac = |request| reply_to(Code::DisconnectAck, request, Some((80, vec![0; 16])));
+        for (name, reply) in [
+            ("forged", forged),
+            ("wrong MAC, replaced", bad_mac(&old)),
+            ("wrong MAC, pending", bad_mac(&new)),
+            (
+                "replaced twice",
+                reply_to(Code::DisconnectAck, &oldest, None),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    resolve_coa_reply(&reply, peer, &mut requests),
+                    Err(RadSecError::ProtocolFault(_))
+                ),
+                "{name}"
+            );
+        }
+        // Authentic, but no answer: discarded without closing, as for a
+        // pending request.
+        let family = reply_to(Code::CoaAck, &old, None);
+        resolve_coa_reply(&family, peer, &mut requests).unwrap();
+        assert_eq!((requests.pending.len(), requests.replaced.len()), (1, 1));
+    }
+
+    /// The same over TLS: 256 callers give up, request 257 takes the Identifier
+    /// of the first, and the NAS then answers in order. The connection survives
+    /// and the waiting caller gets its answer.
+    #[tokio::test]
+    async fn slow_nas_that_answers_in_order_keeps_its_connection() {
+        let chain = gen_chain();
+        let (addr, registry, _dir) = start_listener(&chain).await;
+        let mut tls = connect(&chain, addr).await.unwrap();
+        assert!(eventually(|| registry.connected().iter().any(|n| n == "switch-eth0")).await);
+        let job = |n: usize| disconnect_job(&format!("sess-{n}")).0.request;
+
+        let mut requests = Vec::new();
+        for n in 0..=usize::from(u8::MAX) {
+            // The caller stops waiting once the NAS has the request.
+            let send = registry.send("switch-eth0", job(n), Duration::from_secs(60));
+            tokio::select! {
+                outcome = send => panic!("{outcome:?}"),
+                frame = read_frame(&mut tls, Duration::from_secs(5)) => {
+                    requests.push(Packet::decode(&frame.unwrap()).unwrap());
+                }
+            }
+        }
+        let nas = async {
+            let frame = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
+            requests.push(Packet::decode(&frame).unwrap());
+            assert_eq!(requests[0].identifier, requests[256].identifier);
+            let ack = |request| reply_to(Code::DisconnectAck, request, None);
+            let answers: Vec<u8> = requests.iter().flat_map(ack).collect();
+            tls.write_all(&answers).await.unwrap();
+            tls.flush().await.unwrap();
+        };
+        let wait = Duration::from_secs(5);
+        let (outcome, ()) = tokio::join!(registry.send("switch-eth0", job(256), wait), nas);
+        assert_eq!(outcome.unwrap().code, Code::DisconnectAck);
+        send_status(&mut tls, 3).await;
+        assert!(read_frame(&mut tls, wait).await.is_some(), "still open");
     }
 
     /// The first in the rotation that is unused or abandoned. One whose caller
@@ -1955,7 +2260,6 @@ mod tests {
         let mac = "Message-Authenticator check failed";
 
         let chain = gen_chain();
-        let (addr, _registry, _dir) = start_listener(&chain).await;
         for (name, frame, check) in [
             ("Status-Server, wrong MAC", bad_mac, mac),
             ("login, wrong MAC", login.encode().unwrap(), mac),
@@ -1977,6 +2281,8 @@ mod tests {
             ("short", length(19), "invalid RADIUS Length field: 19"),
             ("long", length(4097), "invalid RADIUS Length field: 4097"),
         ] {
+            // A listener of its own: the lines are sampled for each NAS.
+            let (addr, _registry, _dir) = start_listener(&chain).await;
             let mut tls = connect(&chain, addr).await.unwrap();
             send_status(&mut tls, 1).await;
             assert!(read_frame(&mut tls, Duration::from_secs(5)).await.is_some());
@@ -1995,6 +2301,186 @@ mod tests {
             assert!(lines[0].contains(r#"nas="switch-eth0""#), "{name}: {log}");
             assert!(!log.contains("RadSec request rejected"), "{name}: {log}");
         }
+    }
+
+    /// A NAS that reconnects and fails again gets no second line in the window,
+    /// but the counter has every close. Another NAS still gets its own line.
+    #[tokio::test]
+    async fn closes_are_logged_once_per_nas_and_counted_each_time() {
+        use crate::log_escape::test_support::{LogCapture, lines_with};
+
+        let chain = gen_chain();
+        let paths = chain.write_to_tempdir();
+        let other = gen_chain_from(&ChainSpec {
+            client_cn: "switch-eth1",
+            ..ChainSpec::default()
+        });
+        // One listener for both: it trusts both CAs, and both trust its own.
+        let cas = paths._dir.path().join("cas.pem");
+        std::fs::write(&cas, format!("{}{}", chain.ca_pem, other.ca_pem)).unwrap();
+        let other = TestChain {
+            ca_der: chain.ca_der.clone(),
+            ..other
+        };
+        let tls = build_server_config(&RadSecConfig {
+            listen_address: "127.0.0.1".to_string(),
+            listen_port: 0,
+            cert_path: paths.server_cert.clone(),
+            key_path: paths.server_key.clone(),
+            client_ca_path: cas.to_str().unwrap().to_string(),
+            revocation: None,
+        });
+        let addr = serve_tls(Arc::unwrap_or_clone(tls.unwrap())).await;
+
+        let closed = load(&RADSEC_CLOSED_PROTOCOL_FAULT);
+        let capture = LogCapture::start();
+        for nas in [&chain, &chain, &chain, &other] {
+            let mut tls = connect(nas, addr).await.unwrap();
+            tls.write_all(&[0; RADIUS_HEADER_LEN]).await.unwrap();
+            tls.flush().await.unwrap();
+            assert_closed_without_reply(&mut tls).await;
+        }
+        assert!(load(&RADSEC_CLOSED_PROTOCOL_FAULT) >= closed + 4);
+        let log = capture.text();
+        let lines = lines_with(&log, CLOSED);
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines[0].contains(r#"suppressed=0 nas="switch-eth0""#),
+            "{log}"
+        );
+        assert!(
+            lines[1].contains(r#"suppressed=0 nas="switch-eth1""#),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn close_log_samples_each_nas_and_is_bounded() {
+        let log = CloseLog::default();
+        let start = Instant::now();
+        let first = Sample::Emit { suppressed: 0 };
+        assert_eq!(log.sample("a", start), first);
+        assert_eq!(log.sample("a", start), Sample::Suppress);
+        assert_eq!(log.sample("b", start), first);
+        let later = start + AUDIT_SAMPLE_WINDOW;
+        assert_eq!(log.sample("a", later), Sample::Emit { suppressed: 1 });
+
+        // Full of names from this window: "b" (from the last one) makes room
+        // for one more, and the rest share a line.
+        for n in 2..CLOSE_LOG_MAX_NAMES {
+            assert_eq!(log.sample(&n.to_string(), later), first, "{n}");
+        }
+        assert_eq!(log.names.lock().unwrap().len(), CLOSE_LOG_MAX_NAMES);
+        assert_eq!(log.sample("c", later), first);
+        assert_eq!(log.sample("d", later), first);
+        assert_eq!(log.sample("e", later), Sample::Suppress);
+        assert_eq!(log.sample("a", later), Sample::Suppress, "still known");
+        assert_eq!(log.names.lock().unwrap().len(), CLOSE_LOG_MAX_NAMES);
+
+        // A window later, all of them are forgotten when a name needs a place.
+        assert_eq!(log.sample("d", later + AUDIT_SAMPLE_WINDOW), first);
+        assert_eq!(log.names.lock().unwrap().len(), 1);
+    }
+
+    /// RFC 8446 §6.1: every close by the listener sends close_notify, without
+    /// which the client reads `UnexpectedEof`. By then the cache is purged and
+    /// the NAS deregistered.
+    #[tokio::test]
+    async fn every_close_sends_close_notify() {
+        let chain = gen_chain();
+        let server_config = limited_server_config(|c| {
+            c.rate_limit_per_client_rps = Some(1);
+            c.rate_limit_per_client_burst = Some(1);
+        });
+        let cache = Arc::clone(&server_config.request_cache);
+        let limits = limits(|l| {
+            l.idle_timeout = Duration::from_secs(1);
+            l.backpressure_max_wait = Duration::ZERO;
+        });
+        let (addr, registry, _dir) = start_serve_with(&chain, server_config, limits).await;
+        let status = status_server_packet;
+        for (name, octets, answers) in [
+            ("idle", vec![], 0),
+            ("protocol fault", vec![0; RADIUS_HEADER_LEN], 0),
+            ("rate limit", [status(1), status(2)].concat(), 1),
+        ] {
+            let mut tls = connect(&chain, addr).await.unwrap();
+            tls.write_all(&octets).await.unwrap();
+            tls.flush().await.unwrap();
+            let wait = Duration::from_secs(5);
+            for _ in 0..answers {
+                assert!(read_frame(&mut tls, wait).await.is_some(), "{name}");
+            }
+            let end = tokio::time::timeout(wait, tls.read(&mut [0; 1])).await;
+            assert_eq!(end.unwrap().expect(name), 0, "{name}");
+            assert!(registry.connected().is_empty(), "{name}");
+            assert_eq!(cache.len(), 0, "{name}");
+        }
+
+        // The NAS closes first, with a close_notify of its own.
+        let mut tls = connect(&chain, addr).await.unwrap();
+        tls.shutdown().await.unwrap();
+        let wait = Duration::from_secs(5);
+        let end = tokio::time::timeout(wait, tls.read(&mut [0; 1])).await;
+        assert_eq!(end.unwrap().unwrap(), 0);
+    }
+
+    /// The same if the peer is refused after the handshake, here by a listener
+    /// that does not ask for the certificate.
+    #[tokio::test]
+    async fn refusal_after_the_handshake_sends_close_notify() {
+        let chain = gen_chain();
+        let paths = chain.write_to_tempdir();
+        let key = crate::tls_certs::load_private_key(&paths.server_key).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(
+            usg_fips_tls::provider::fips_provider_arc(),
+        )
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            crate::tls_certs::load_cert_chain(&paths.server_cert).unwrap(),
+            key.clone_key(),
+        )
+        .unwrap();
+        let addr = serve_tls(tls).await;
+        let refused = load(&RADSEC_HANDSHAKE_NO_CLIENT_CERT);
+        let mut tls = connect(&chain, addr).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut [0; 1])).await;
+        assert_eq!(end.unwrap().unwrap(), 0);
+        assert!(load(&RADSEC_HANDSHAKE_NO_CLIENT_CERT) > refused);
+    }
+
+    /// A peer that takes nothing delays the close by the limit and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn close_notify_does_not_wait_for_a_peer_that_does_not_read() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct Stuck;
+        impl AsyncWrite for Stuck {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let start = tokio::time::Instant::now();
+        close_tls(&mut Stuck, SocketAddr::new(LOOPBACK, 40_000)).await;
+        let waited = start.elapsed();
+        assert!(waited >= CLOSE_NOTIFY_TIMEOUT, "{waited:?}");
+        assert!(waited < 2 * CLOSE_NOTIFY_TIMEOUT, "{waited:?}");
     }
 
     /// Packets that are discarded or refused for another reason leave the
@@ -2068,40 +2554,27 @@ mod tests {
         use crate::log_escape::test_support::{LogCapture, lines_with};
 
         type Fault = fn(&Packet) -> Vec<u8>;
-        /// A Disconnect-ACK to `request` with this attribute, if any.
-        fn ack(code: Code, request: &Packet, attribute: Option<(u8, Vec<u8>)>) -> Vec<u8> {
-            let mut ack = Packet::new(code, request.identifier, [0; 16]);
-            if let Some((kind, value)) = attribute {
-                ack.add_attribute(radius_proto::Attribute::new(kind, value).unwrap());
-            }
-            ack.authenticator = radius_proto::calculate_response_authenticator(
-                &ack,
-                &request.authenticator,
-                RADSEC_SECRET,
-            );
-            ack.encode().unwrap()
-        }
         let cases: [(Fault, Option<&str>); 5] = [
             (
                 |request| {
-                    let mut forged = ack(Code::DisconnectAck, request, None);
+                    let mut forged = reply_to(Code::DisconnectAck, request, None);
                     forged[4] ^= 1;
                     forged
                 },
                 Some("Response Authenticator of a CoA/Disconnect reply check failed"),
             ),
             (
-                |request| ack(Code::DisconnectAck, request, Some((80, vec![0; 16]))),
+                |request| reply_to(Code::DisconnectAck, request, Some((80, vec![0; 16]))),
                 Some("Message-Authenticator of a CoA/Disconnect reply check failed"),
             ),
             (
-                |request| with_bad_attribute(ack(Code::DisconnectAck, request, None), 0),
+                |request| with_bad_attribute(reply_to(Code::DisconnectAck, request, None), 0),
                 Some("attribute Length of a CoA/Disconnect reply check failed"),
             ),
-            (|request| ack(Code::CoaAck, request, None), None),
+            (|request| reply_to(Code::CoaAck, request, None), None),
             (
                 |request| {
-                    ack(
+                    reply_to(
                         Code::DisconnectAck,
                         request,
                         Some((EVENT_TIMESTAMP, vec![0; 4])),
@@ -2111,10 +2584,10 @@ mod tests {
             ),
         ];
         let chain = gen_chain();
-        let (addr, registry, _dir) = start_listener(&chain).await;
-        let connected = || registry.connected().iter().any(|n| n == "switch-eth0");
         for (fault, closes) in cases {
-            assert!(eventually(|| !connected()).await);
+            // A listener of its own: the lines are sampled for each NAS.
+            let (addr, registry, _dir) = start_listener(&chain).await;
+            let connected = || registry.connected().iter().any(|n| n == "switch-eth0");
             let mut tls = connect(&chain, addr).await.unwrap();
             assert!(eventually(connected).await);
             let capture = LogCapture::start();
@@ -2122,7 +2595,7 @@ mod tests {
             let nas = async {
                 let frame = read_frame(&mut tls, Duration::from_secs(5)).await.unwrap();
                 let request = Packet::decode(&frame).unwrap();
-                let right = ack(Code::DisconnectAck, &request, None);
+                let right = reply_to(Code::DisconnectAck, &request, None);
                 let octets = [fault(&request), right].concat();
                 tls.write_all(&octets).await.unwrap();
                 tls.flush().await.unwrap();
@@ -2785,7 +3258,7 @@ mod tests {
         let lim = limits(|l| l.write_timeout = Duration::from_millis(100));
         let peer = SocketAddr::new(LOOPBACK, 40_000);
         let frame = status_server_packet(1);
-        let mut pending = HashMap::new();
+        let mut requests = SentRequests::default();
 
         // A reading peer gets its response.
         let (mut wr, mut nas) = tokio::io::duplex(RADIUS_MAX_LEN);
@@ -2795,7 +3268,7 @@ mod tests {
             LOOPBACK,
             &server_config,
             &mut wr,
-            &mut pending,
+            &mut requests,
             &lim,
         )
         .await
@@ -2815,7 +3288,7 @@ mod tests {
             LOOPBACK,
             &server_config,
             &mut wr,
-            &mut pending,
+            &mut requests,
             &lim,
         )
         .await
@@ -2829,14 +3302,14 @@ mod tests {
     #[tokio::test]
     async fn radsec_coa_write_to_non_reading_peer_times_out() {
         let (mut wr, _nas) = tokio::io::duplex(8);
-        let mut pending = HashMap::new();
+        let mut requests = SentRequests::default();
         let mut next_id = 0u8;
         let (job, reply_rx) = disconnect_job("sess-3");
         let before = load(&RADSEC_CLOSED_WRITE_TIMEOUT);
         let err = send_coa(
             job,
             &mut wr,
-            &mut pending,
+            &mut requests,
             &mut next_id,
             Duration::from_millis(100),
         )
@@ -2845,9 +3318,9 @@ mod tests {
         assert!(matches!(err, RadSecError::WriteTimeout(_)), "{err:?}");
         assert!(load(&RADSEC_CLOSED_WRITE_TIMEOUT) > before);
 
-        // `handle_connection` returns the error, dropping `pending`: the
+        // `serve_frames` returns the error, dropping its requests: the
         // caller's await resolves (to `CoaError::ConnectionClosed`).
-        drop(pending);
+        drop(requests);
         assert!(reply_rx.await.is_err());
     }
 

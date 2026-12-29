@@ -714,7 +714,9 @@ struct CoaBody {
     nas: String,
     action: CoaAction,
     /// Session-identifying attributes (RFC 5176 §3); at least one is needed,
-    /// up to `user_name`, which alone matches every session of that user.
+    /// up to `user_name`. The NAS compares `user_name` with the name it holds
+    /// for each session. An anonymous identity (such as `@example.com`) can
+    /// match the sessions of many users; set `acct_session_id` too to mean one.
     #[serde(default, deserialize_with = "not_null")]
     acct_session_id: Option<String>,
     #[serde(default, deserialize_with = "not_null")]

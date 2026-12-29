@@ -2324,8 +2324,10 @@ pub mod eap_tls {
                 //
                 // Not reported at all: during the handshake, `user_canceled`
                 // at warning level, and in TLS 1.2 (or before the version is
-                // known) every warning alert, `close_notify` included. Neither
-                // is a TLS Error alert, and RFC 5246 §7.2.2 lets the
+                // known) every warning alert, `close_notify` included. The
+                // first is not a TLS Error alert. In TLS 1.2 a warning can be
+                // one (RFC 9190 §2.1.4), `unknown_ca` for example, but the
+                // rule above is for TLS 1.3 only, and RFC 5246 §7.2.2 lets the
                 // connection continue. Alone in its message such an alert ends
                 // the login, because the server has nothing to answer. In
                 // front of handshake records it has no effect: the peer must

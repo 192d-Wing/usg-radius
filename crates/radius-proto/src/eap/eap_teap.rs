@@ -1659,10 +1659,17 @@ impl EapTeapServer {
     /// the definitions of cryptographic derivations in \[RFC9427\] MUST be used
     /// instead". RFC 9427 §2.2 exports this seed with the Type (0x37) as
     /// context, and takes IMCK, MSK and EMSK from the TLS exporter instead of
-    /// the TLS 1.2 PRF. A TLS 1.3 peer that does so finds the server's
-    /// Compound MAC wrong, and the login fails. wpa_supplicant 2.12, the only
-    /// TLS 1.3 peer tested, uses the schedule implemented here. Accepted by the
-    /// project owner (CRYPTO-011).
+    /// the TLS 1.2 PRF. Changing the function alone is not enough: the labels
+    /// of those three start with `"EXPORTER: "`, and the context of IMCK\[j\]
+    /// is S-IMCK\[j-1\] || IMSK\[j\], where the PRF has S-IMCK\[j-1\] as its
+    /// secret and IMSK\[j\] in its seed; MSK and EMSK have S-IMCK\[n\] as
+    /// context. The section also redefines IMSK for inner methods with an
+    /// EMSK; this server has none.
+    ///
+    /// A TLS 1.3 peer that follows RFC 9427 finds the server's Compound MAC
+    /// wrong, and the login fails. wpa_supplicant 2.12, the only TLS 1.3 peer
+    /// tested, uses the schedule implemented here. Accepted by the project
+    /// owner (CRYPTO-011).
     fn derive_session_key_seed(&mut self) -> Result<Zeroizing<Vec<u8>>, EapError> {
         #[cfg(test)]
         if let Some(ref seed) = self.test_session_key_seed {
