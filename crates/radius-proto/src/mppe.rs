@@ -35,16 +35,22 @@
 //! the EAP handler.
 
 use crate::attributes::{Attribute, VendorSpecific};
+use crate::auth::rekey_user_password;
 use crate::packet::{Packet, PacketError};
 use thiserror::Error;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Microsoft's IANA Private Enterprise Number.
 pub const MICROSOFT_VENDOR_ID: u32 = 311;
+/// MS-CHAP-MPPE-Keys vendor type (RFC 2548 §2.4.1).
+pub const MS_CHAP_MPPE_KEYS: u8 = 12;
 /// MS-MPPE-Send-Key vendor type (RFC 2548 §2.4.2).
 pub const MS_MPPE_SEND_KEY: u8 = 16;
 /// MS-MPPE-Recv-Key vendor type (RFC 2548 §2.4.3).
 pub const MS_MPPE_RECV_KEY: u8 = 17;
+/// Size of the Keys field of MS-CHAP-MPPE-Keys (RFC 2548 §2.4.1): LM-Key (8),
+/// NT-Key (16) and padding (8).
+pub const MS_CHAP_MPPE_KEYS_LENGTH: usize = 32;
 /// Size of the Salt that prefixes the encrypted String.
 pub const SALT_LENGTH: usize = 2;
 /// Size of the Key-Length octet that prefixes the plaintext key.
@@ -70,7 +76,8 @@ pub enum MppeError {
     /// Salt without its most significant bit set (RFC 2548 §2.4.2).
     #[error("MPPE salt {0:#06x} must have its most significant bit set")]
     InvalidSalt(u16),
-    /// Encrypted String not `2 + 16·n` octets with `n ≥ 1`.
+    /// Encrypted String not `2 + 16·n` octets with `n ≥ 1`, or the Keys field
+    /// of MS-CHAP-MPPE-Keys not [`MS_CHAP_MPPE_KEYS_LENGTH`] octets.
     #[error("MPPE encrypted key has invalid length {0}")]
     InvalidLength(usize),
     /// Decrypted Key-Length octet exceeds the available plaintext — wrong
@@ -192,6 +199,33 @@ pub fn decrypt_key(
     Ok(Zeroizing::new(
         plaintext[KEY_LENGTH_FIELD..KEY_LENGTH_FIELD + declared].to_vec(),
     ))
+}
+
+/// Re-encrypt the Keys field of an MS-CHAP-MPPE-Keys attribute
+/// ([`MS_CHAP_MPPE_KEYS`]) from one shared secret to another under the same
+/// Request Authenticator, as a proxy must (RFC 2548 §4).
+///
+/// RFC 2548 §2.4.1: the field "MUST be encrypted by the RADIUS server using the
+/// same method defined for the User-Password Attribute". That method has no
+/// salt and no length or check octet, so a value encrypted under another pair
+/// cannot be recognised here. The keys in the clear do not leave
+/// [`rekey_user_password`], which wipes them.
+///
+/// # Errors
+/// The field is not [`MS_CHAP_MPPE_KEYS_LENGTH`] octets long.
+pub fn rekey_ms_chap_mppe_keys(
+    encrypted: &[u8],
+    from_secret: &[u8],
+    to_secret: &[u8],
+    request_authenticator: &[u8; 16],
+) -> Result<Vec<u8>, MppeError> {
+    let invalid_length = || MppeError::InvalidLength(encrypted.len());
+    if encrypted.len() != MS_CHAP_MPPE_KEYS_LENGTH {
+        return Err(invalid_length());
+    }
+    // The length is the only thing `rekey_user_password` refuses.
+    rekey_user_password(encrypted, from_secret, to_secret, request_authenticator)
+        .map_err(|_| invalid_length())
 }
 
 /// Encrypt `key` and wrap it as a Microsoft Vendor-Specific attribute of the
@@ -373,6 +407,29 @@ mod tests {
             decrypt_key(&enc, SECRET, &REQ_AUTH).unwrap().as_slice() == key,
             "round trip changed the key"
         );
+    }
+
+    /// RFC 2548 §2.4.1 publishes no example either: LM-Key, NT-Key and padding
+    /// hidden under both secrets by the RFC 2865 §5.2 formula in Python.
+    #[test]
+    fn kat_ms_chap_mppe_keys_from_one_secret_to_another() {
+        let from = "97ec0ace71fb7d12194c0c280d1a8d9b9c70a7d91508ab70af02874991f3e314";
+        let to = "49c6cbac36fbed1bc2d986def5e79c2b4a302fc78a2f9c8e16dfe78734c7f8f8";
+        let hidden = hex::decode(from).unwrap();
+        let rekeyed = rekey_ms_chap_mppe_keys(&hidden, SECRET, b"radsec", &REQ_AUTH).unwrap();
+        assert_eq!(hex::encode(rekeyed), to);
+    }
+
+    /// RFC 2548 §2.4.1: Vendor-Length is 34. A User-Password can have other
+    /// lengths, this field cannot.
+    #[test]
+    fn ms_chap_mppe_keys_are_32_octets() {
+        for len in [0, 1, 16, 24, 31, 33, 48, 128, 247] {
+            assert!(matches!(
+                rekey_ms_chap_mppe_keys(&vec![0; len], SECRET, SECRET, &REQ_AUTH),
+                Err(MppeError::InvalidLength(n)) if n == len
+            ));
+        }
     }
 
     #[test]

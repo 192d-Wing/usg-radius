@@ -16,6 +16,8 @@
 //!
 //! The Tag (`0x00` when unused, `0x01..=0x1F` otherwise) groups the attribute
 //! with the other Tunnel-* attributes of one tunnel and is sent in the clear.
+//! A receiver ignores any other value, so [`decrypt`] and [`rekey`] accept it
+//! and [`encrypt`] does not.
 //! The Salt is chosen by the sender, must have its most significant bit set
 //! and must be unique among the salt-encrypted attributes of one packet.
 //!
@@ -49,7 +51,7 @@ pub enum TunnelPasswordError {
     /// Password longer than [`MAX_PASSWORD_LENGTH`].
     #[error("Tunnel-Password too long: {0} octets (max {MAX_PASSWORD_LENGTH})")]
     PasswordTooLong(usize),
-    /// Tag outside `0x00..=0x1F` (RFC 2868 §3.1).
+    /// Tag to send outside `0x00..=0x1F` (RFC 2868 §3.5).
     #[error("Tunnel-Password tag {0:#04x} exceeds 0x1f")]
     InvalidTag(u8),
     /// Salt without its most significant bit set (RFC 2868 §3.5).
@@ -91,6 +93,17 @@ pub fn encrypt(
     if tag > MAX_TAG {
         return Err(TunnelPasswordError::InvalidTag(tag));
     }
+    encrypt_with_any_tag(tag, password, secret, request_authenticator, salt)
+}
+
+/// [`encrypt`] without the limit on the Tag, for a Tag that was received.
+fn encrypt_with_any_tag(
+    tag: u8,
+    password: &[u8],
+    secret: &[u8],
+    request_authenticator: &[u8; 16],
+    salt: [u8; 2],
+) -> Result<Vec<u8>, TunnelPasswordError> {
     if password.len() > MAX_PASSWORD_LENGTH {
         return Err(TunnelPasswordError::PasswordTooLong(password.len()));
     }
@@ -123,6 +136,9 @@ pub fn encrypt(
 /// Decrypt a Tunnel-Password value produced by [`encrypt`] (or by any
 /// RFC 2868 conformant server), returning `(tag, password)`
 /// with the password in [`Zeroizing`] storage.
+///
+/// RFC 2868 §3.5: a Tag above [`MAX_TAG`] SHOULD be ignored. It is no error,
+/// and is returned as received.
 pub fn decrypt(
     value: &[u8],
     secret: &[u8],
@@ -134,9 +150,6 @@ pub fn decrypt(
         return Err(TunnelPasswordError::InvalidLength(value.len()));
     }
     let tag = value[0];
-    if tag > MAX_TAG {
-        return Err(TunnelPasswordError::InvalidTag(tag));
-    }
     let salt = [value[1], value[2]];
     if salt[0] & 0x80 == 0 {
         return Err(TunnelPasswordError::InvalidSalt(u16::from_be_bytes(salt)));
@@ -166,10 +179,28 @@ pub fn decrypt(
     ))
 }
 
+/// Re-encrypt a Tunnel-Password value from one shared secret to another under
+/// the same Request Authenticator, as a proxy must. `salt` is the new Salt, with
+/// the same rules as for [`encrypt`].
+///
+/// The Tag octet is relayed as received, also above [`MAX_TAG`]: what it means
+/// is for the receiver to decide (RFC 2868 §3.5).
+pub fn rekey(
+    value: &[u8],
+    from_secret: &[u8],
+    to_secret: &[u8],
+    request_authenticator: &[u8; 16],
+    salt: [u8; 2],
+) -> Result<Vec<u8>, TunnelPasswordError> {
+    let (tag, password) = decrypt(value, from_secret, request_authenticator)?;
+    encrypt_with_any_tag(tag, &password, to_secret, request_authenticator, salt)
+}
+
 /// A decrypted Tunnel-Password: the tunnel group Tag and the password itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TunnelPassword {
-    /// Tunnel group tag, `0x00` when unused (RFC 2868 §3.1).
+    /// Tunnel group tag, `0x00` when unused (RFC 2868 §3.5). A received one can
+    /// be above [`MAX_TAG`]; it means nothing then and cannot be sent.
     pub tag: u8,
     /// The password in the clear, wiped on drop.
     pub password: Zeroizing<Vec<u8>>,
@@ -327,18 +358,43 @@ mod tests {
         ));
     }
 
+    /// RFC 2868 §3.5: a Tag above 0x1F SHOULD be ignored. The re-key relays it.
+    /// Both values are from Python `hashlib.md5`, like the vectors above.
     #[test]
-    fn tag_must_be_at_most_0x1f() {
+    fn kat_rekey_keeps_a_tag_above_0x1f() {
+        let hidden = hex::decode("20800139d07123647f4915bf46c318b2ba15f3").unwrap();
+        let rekeyed = rekey(&hidden, SECRET, b"radsec", &REQ_AUTH, [0x9a, 0xbc]).unwrap();
+        assert_eq!(
+            hex::encode(&rekeyed),
+            "209abc88dfea5938ece368e5ac0c3e329ccf2f"
+        );
+    }
+
+    #[test]
+    fn rekey_refuses_what_it_cannot_decrypt_and_a_bad_new_salt() {
+        let hidden = encrypt(1, b"p", SECRET, &REQ_AUTH, [0x80, 0x00]).unwrap();
+        let to = |value: &[u8], salt| rekey(value, SECRET, b"radsec", &REQ_AUTH, salt);
+        assert!(to(&hidden, [0x80, 0x01]).is_ok());
+        assert!(matches!(
+            to(&hidden[..18], [0x80, 0x01]),
+            Err(TunnelPasswordError::InvalidLength(18))
+        ));
+        assert!(matches!(
+            to(&hidden, [0, 0]),
+            Err(TunnelPasswordError::InvalidSalt(0))
+        ));
+    }
+
+    #[test]
+    fn a_tag_to_send_must_be_at_most_0x1f() {
         assert!(matches!(
             encrypt(0x20, b"p", SECRET, &REQ_AUTH, [0x80, 0x00]),
             Err(TunnelPasswordError::InvalidTag(0x20))
         ));
         let mut enc = encrypt(0x01, b"p", SECRET, &REQ_AUTH, [0x80, 0x00]).unwrap();
         enc[0] = 0xff;
-        assert!(matches!(
-            decrypt(&enc, SECRET, &REQ_AUTH),
-            Err(TunnelPasswordError::InvalidTag(0xff))
-        ));
+        let (tag, password) = decrypt(&enc, SECRET, &REQ_AUTH).unwrap();
+        assert!(tag == 0xff && password.as_slice() == b"p");
     }
 
     #[test]

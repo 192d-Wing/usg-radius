@@ -7,7 +7,7 @@ use crate::proxy::conversations::Conversations;
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
 use crate::proxy::identifiers::IdentifierLease;
-use crate::proxy::pool::HomeServerPool;
+use crate::proxy::pool::{HomeServerPool, canonical};
 use crate::server::{
     MessageAuthenticatorCheck, add_message_authenticator, check_message_authenticator,
 };
@@ -15,8 +15,11 @@ use radius_proto::attributes::{Attribute, AttributeType, VendorSpecific};
 use radius_proto::auth::{
     calculate_response_authenticator, rekey_user_password, verify_response_authenticator,
 };
-use radius_proto::mppe::{MICROSOFT_VENDOR_ID, MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY, generate_salts};
-use radius_proto::{Code, MppeKeys, Packet, TunnelPassword};
+use radius_proto::mppe::{
+    MICROSOFT_VENDOR_ID, MS_CHAP_MPPE_KEYS, MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY, MppeError,
+    decrypt_key, encrypt_key, generate_salts, rekey_ms_chap_mppe_keys,
+};
+use radius_proto::{Code, Packet, tunnel_password};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -300,9 +303,9 @@ impl ProxyHandler {
     ///    server secret). A reply that fails is dropped and the request stays
     ///    pending
     /// 4. Remove our Proxy-State attribute and restore the NAS's Identifier
-    /// 5. Re-encrypt MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4) and
-    ///    Tunnel-Password (RFC 2868 §3.5) from the home server secret to the
-    ///    client secret
+    /// 5. Re-encrypt MS-CHAP-MPPE-Keys, MS-MPPE-Send-Key and MS-MPPE-Recv-Key
+    ///    (RFC 2548 §2.4) and Tunnel-Password (RFC 2868 §3.5) from the home
+    ///    server secret to the client secret
     /// 6. Remove Reply-Message beside EAP-Message (RFC 3579 §2.6.5)
     /// 7. Recalculate Message-Authenticator and Response-Authenticator (with
     ///    client secret)
@@ -521,11 +524,13 @@ enum ResponseOrigin {
 
 impl ResponseOrigin {
     /// Whether `expected` sent the reply: over UDP by its configured address,
-    /// over a link by identity.
+    /// over a link by identity. An IPv4 reply on a `[::]` socket comes from an
+    /// IPv4-mapped address (RFC 4291 §2.5.5.2), so both are canonical first.
     fn is_from(&self, expected: &Arc<HomeServer>) -> bool {
         match self {
             Self::Udp(addr) => {
-                expected.transport() == HomeServerTransport::Udp && *addr == expected.address
+                expected.transport() == HomeServerTransport::Udp
+                    && canonical(*addr) == canonical(expected.address)
             }
             Self::Link { home_server, .. } => Arc::ptr_eq(home_server, expected),
         }
@@ -665,11 +670,14 @@ pub(crate) fn rekey_request(
 /// 2. Restore the NAS's Identifier, which both authenticators computed below
 ///    cover, and remove the Proxy-State we appended and the home server's
 ///    Message-Authenticator, which has done its work.
-/// 3. MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4.2) are encrypted with
-///    `MD5(secret || Request-Authenticator || Salt)`, so they are opaque to the
-///    NAS unless re-encrypted: decrypt under the home server secret, re-encrypt
-///    under the client secret with fresh salts. Keys that do not decrypt are
-///    dropped rather than forwarded as garbage.
+/// 3. MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4.2, §2.4.3) are
+///    encrypted with `MD5(secret || Request-Authenticator || Salt)`, so they are
+///    opaque to the NAS unless re-encrypted: decrypt under the home server
+///    secret, re-encrypt under the client secret with fresh salts.
+///    MS-CHAP-MPPE-Keys (§2.4.1) is hidden like User-Password and re-encrypted
+///    the same way (§4). Each keeps its position. Keys that do not decrypt are
+///    dropped rather than forwarded as garbage. Attributes of other vendors
+///    with their own encryption are relayed as they are.
 /// 4. Tunnel-Password (RFC 2868 §3.5) uses the same salted chain with a Tag
 ///    octet in front: each one is decrypted under the home server secret and
 ///    re-encrypted under the client secret with a fresh salt, keeping its Tag
@@ -785,104 +793,124 @@ fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> Pro
     }
 }
 
-/// Decrypt the RFC 2548 MS-MPPE keys under the home server pair and re-encrypt
-/// them under the client pair, replacing the sub-attributes in place. A packet
-/// without MPPE keys is left untouched; keys that fail to decrypt (or an
-/// unpaired key) are removed so the NAS never receives undecryptable material.
+/// Re-encrypt the Microsoft key attributes (RFC 2548 §2.4) from the home server
+/// pair to the client pair, each one on its own and where it stands: RFC 2865 §5
+/// forbids a proxy to change the order of attributes of one type, and all
+/// vendors share type 26.
+///
+/// A key that does not decrypt is removed, so the NAS never receives
+/// undecryptable material. Other sub-attributes are kept, as is a
+/// Vendor-Specific attribute that cannot be decoded.
 fn rekey_mppe_attributes(response: &mut Packet, entry: &ProxyCacheEntry) {
-    let request_authenticator = &entry.original_request.authenticator;
+    let salted_keys = [MS_MPPE_SEND_KEY, MS_MPPE_RECV_KEY]
+        .map(|key| response.find_vendor_attributes(MICROSOFT_VENDOR_ID, key))
+        .map(|found| found.len());
+    let mut salts = fresh_salts(salted_keys.iter().sum(), &[]).into_iter();
 
-    let keys =
-        match MppeKeys::from_packet(response, entry.home_server.secret(), request_authenticator) {
-            Ok(None) => return,
-            Ok(Some(keys)) => Some(keys),
-            Err(e) => {
-                warn!(
-                    home_server = %entry.home_server.name,
-                    identifier = response.identifier,
-                    error = %e,
-                    "Failed to decrypt MS-MPPE keys from home server; dropping them"
-                );
-                None
-            }
-        };
-
-    strip_mppe_attributes(response);
-
-    if let Some(keys) = keys {
-        match keys.to_attributes(&entry.client_secret, request_authenticator) {
-            Ok(attrs) => {
-                for attr in attrs {
-                    response.add_attribute(attr);
-                }
-                debug!(
-                    home_server = %entry.home_server.name,
-                    identifier = response.identifier,
-                    "Re-encrypted MS-MPPE keys for NAS"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    home_server = %entry.home_server.name,
-                    identifier = response.identifier,
-                    error = %e,
-                    "Failed to re-encrypt MS-MPPE keys for NAS; dropping them"
-                );
-            }
-        }
-    }
+    let identifier = response.identifier;
+    response
+        .attributes
+        .retain_mut(|attr| rekey_microsoft_attribute(attr, entry, identifier, &mut salts));
 }
 
-/// Remove every Microsoft MS-MPPE-Send-Key / MS-MPPE-Recv-Key sub-attribute.
-/// Other sub-attributes sharing a Vendor-Specific attribute are preserved;
-/// a Vendor-Specific attribute that cannot be decoded is left as is.
-fn strip_mppe_attributes(response: &mut Packet) {
-    let is_mppe_key = |v: &VendorSpecific| {
+/// Re-encrypt the keys in `attr`, if it is a Microsoft Vendor-Specific attribute
+/// with keys. Returns whether anything is left of the attribute. `salts` has one
+/// salt for each MS-MPPE-Send-Key and MS-MPPE-Recv-Key of the packet.
+fn rekey_microsoft_attribute(
+    attr: &mut Attribute,
+    entry: &ProxyCacheEntry,
+    identifier: u8,
+    salts: &mut impl Iterator<Item = [u8; 2]>,
+) -> bool {
+    let is_key = |v: &VendorSpecific| {
         v.vendor_id == MICROSOFT_VENDOR_ID
-            && (v.vendor_type == MS_MPPE_SEND_KEY || v.vendor_type == MS_MPPE_RECV_KEY)
+            && matches!(
+                v.vendor_type,
+                MS_CHAP_MPPE_KEYS | MS_MPPE_SEND_KEY | MS_MPPE_RECV_KEY
+            )
     };
-
-    let mut rewritten = Vec::with_capacity(response.attributes.len());
-    for attr in response.attributes.drain(..) {
-        if attr.attr_type != AttributeType::VendorSpecific as u8 {
-            rewritten.push(attr);
-            continue;
-        }
-        let Ok(subs) = VendorSpecific::from_attribute(&attr) else {
-            rewritten.push(attr);
-            continue;
-        };
-        if !subs.iter().any(is_mppe_key) {
-            rewritten.push(attr);
-            continue;
-        }
-        let remaining: Vec<VendorSpecific> = subs.into_iter().filter(|v| !is_mppe_key(v)).collect();
-        if remaining.is_empty() {
-            continue;
-        }
-        match VendorSpecific::to_attribute_combined(&remaining) {
-            Ok(a) => rewritten.push(a),
-            // Re-encoding a subset of a decodable VSA cannot grow it; keep the
-            // original rather than lose the vendor's other sub-attributes.
-            Err(_) => rewritten.push(attr),
-        }
+    // An error: another type, or a Vendor-Specific attribute we cannot decode.
+    let Ok(mut subs) = VendorSpecific::from_attribute(attr) else {
+        return true;
+    };
+    if !subs.iter().any(is_key) {
+        return true;
     }
-    response.attributes = rewritten;
+
+    subs.retain_mut(|sub| {
+        if !is_key(sub) {
+            return true;
+        }
+        match rekey_microsoft_key(sub, entry, salts) {
+            Ok(value) => {
+                sub.value = value;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    home_server = %entry.home_server.name,
+                    identifier,
+                    vendor_type = sub.vendor_type,
+                    error = %e,
+                    "Failed to re-encrypt MPPE key from home server; dropping it"
+                );
+                false
+            }
+        }
+    });
+
+    // An error: no sub-attribute is left. The size cannot be the reason, because
+    // no key gets longer. Either way nothing under the home server's secret
+    // goes to the NAS.
+    match VendorSpecific::to_attribute_combined(&subs) {
+        Ok(rekeyed) => {
+            *attr = rekeyed;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
-/// Decrypt every RFC 2868 Tunnel-Password under the home server pair and
-/// re-encrypt it under the client pair with a fresh salt, in place and with its
-/// Tag preserved. A password that fails to decrypt (wrong secret, bad framing,
-/// invalid Tag or Salt) is removed and logged so the NAS never receives
-/// undecryptable material; every other attribute is left untouched.
+/// The value of the Microsoft key attribute `sub` for the NAS. The Request
+/// Authenticator is the same on both hops; only the secret changes.
+fn rekey_microsoft_key(
+    sub: &VendorSpecific,
+    entry: &ProxyCacheEntry,
+    salts: &mut impl Iterator<Item = [u8; 2]>,
+) -> Result<Vec<u8>, MppeError> {
+    let request_authenticator = &entry.original_request.authenticator;
+    let home_secret = entry.home_server.secret();
+
+    // RFC 2548 §2.4.1: hidden like a User-Password, without a salt.
+    if sub.vendor_type == MS_CHAP_MPPE_KEYS {
+        return rekey_ms_chap_mppe_keys(
+            &sub.value,
+            home_secret,
+            &entry.client_secret,
+            request_authenticator,
+        );
+    }
+
+    // RFC 2548 §2.4.2, §2.4.3. There is a salt for each key; without one, the
+    // zero salt is refused by `encrypt_key` and the key is dropped.
+    let salt = salts.next().unwrap_or_default();
+    let key = decrypt_key(&sub.value, home_secret, request_authenticator)?;
+    encrypt_key(&key, &entry.client_secret, request_authenticator, salt)
+}
+
+/// Re-encrypt every RFC 2868 Tunnel-Password from the home server pair to the
+/// client pair with a fresh salt, in place and with its Tag as received. A
+/// password that fails to decrypt (wrong secret, bad framing, invalid Salt) is
+/// removed and logged so the NAS never receives undecryptable material; every
+/// other attribute is left untouched.
 fn rekey_tunnel_passwords(response: &mut Packet, entry: &ProxyCacheEntry) {
     let request_authenticator = &entry.original_request.authenticator;
-    let tunnel_password = AttributeType::TunnelPassword as u8;
+    let is_tunnel_password = |a: &Attribute| a.attr_type == AttributeType::TunnelPassword as u8;
 
     let count = response
         .attributes
         .iter()
-        .filter(|a| a.attr_type == tunnel_password)
+        .filter(|a| is_tunnel_password(a))
         .count();
     if count == 0 {
         return;
@@ -898,50 +926,35 @@ fn rekey_tunnel_passwords(response: &mut Packet, entry: &ProxyCacheEntry) {
         .collect();
     let mut salts = fresh_salts(count, &in_use).into_iter();
 
-    let mut rewritten = Vec::with_capacity(response.attributes.len());
-    for attr in response.attributes.drain(..) {
-        if attr.attr_type != tunnel_password {
-            rewritten.push(attr);
-            continue;
+    let identifier = response.identifier;
+    response.attributes.retain_mut(|attr| {
+        if !is_tunnel_password(attr) {
+            return true;
         }
-        let password = match TunnelPassword::from_attribute(
-            &attr,
+        // There is a salt for each password; the zero salt would be refused.
+        let salt = salts.next().unwrap_or_default();
+        match tunnel_password::rekey(
+            &attr.value,
             entry.home_server.secret(),
+            &entry.client_secret,
             request_authenticator,
+            salt,
         ) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(
-                    home_server = %entry.home_server.name,
-                    identifier = response.identifier,
-                    error = %e,
-                    "Failed to decrypt Tunnel-Password from home server; dropping it"
-                );
-                continue;
-            }
-        };
-        let salt = salts.next().expect("one fresh salt per Tunnel-Password");
-        match password.to_attribute_with_salt(&entry.client_secret, request_authenticator, salt) {
-            Ok(a) => {
-                debug!(
-                    home_server = %entry.home_server.name,
-                    identifier = response.identifier,
-                    tag = password.tag,
-                    "Re-encrypted Tunnel-Password for NAS"
-                );
-                rewritten.push(a);
+            Ok(value) => {
+                attr.value = value;
+                true
             }
             Err(e) => {
                 warn!(
                     home_server = %entry.home_server.name,
-                    identifier = response.identifier,
+                    identifier,
                     error = %e,
-                    "Failed to re-encrypt Tunnel-Password for NAS; dropping it"
+                    "Failed to re-encrypt Tunnel-Password from home server; dropping it"
                 );
+                false
             }
         }
-    }
-    response.attributes = rewritten;
+    });
 }
 
 /// `count` distinct salts (MSB set) none of which appears in `in_use`.
@@ -984,7 +997,7 @@ mod tests {
     use crate::proxy::identifiers::test_lease;
     use radius_proto::auth::{decrypt_user_password, encrypt_user_password};
     use radius_proto::calculate_message_authenticator;
-    use radius_proto::mppe::encrypt_key;
+    use radius_proto::{MppeKeys, TunnelPassword};
     use std::time::Duration;
 
     const HOME_SECRET: &[u8] = b"home_secret";
@@ -1287,6 +1300,134 @@ mod tests {
         );
     }
 
+    fn microsoft(vendor_type: u8, value: Vec<u8>) -> VendorSpecific {
+        VendorSpecific::new(MICROSOFT_VENDOR_ID, vendor_type, value).unwrap()
+    }
+
+    /// An Access-Accept of the home server with these attributes, rewritten.
+    fn relay(entry: &ProxyCacheEntry, attributes: Vec<Attribute>) -> Packet {
+        let mut response = Packet::new(Code::AccessAccept, UPSTREAM_IDENTIFIER, [0u8; 16]);
+        for attribute in attributes {
+            response.add_attribute(attribute);
+        }
+        rewrite_response_for_nas(finalize_home_response(response), entry).unwrap()
+    }
+
+    /// (vendor, vendor type) of the sub-attributes, one list per attribute 26.
+    fn vendor_layout(packet: &Packet) -> Vec<Vec<(u32, u8)>> {
+        packet
+            .attributes
+            .iter()
+            .filter_map(|a| VendorSpecific::from_attribute(a).ok())
+            .map(|subs| subs.iter().map(|s| (s.vendor_id, s.vendor_type)).collect())
+            .collect()
+    }
+
+    /// RFC 2865 §5: a proxy keeps the order of attributes of the same type.
+    #[test]
+    fn rewrite_keeps_the_order_of_vendor_attributes() {
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let mut attributes = test_keys()
+            .to_attributes(HOME_SECRET, &REQUEST_AUTH)
+            .unwrap();
+        let ms_chap = microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 32]);
+        attributes.push(ms_chap.to_attribute().unwrap());
+        let other_vendor = VendorSpecific::new(9, 1, b"shell:priv-lvl=1".to_vec()).unwrap();
+        attributes.push(other_vendor.to_attribute().unwrap());
+        // The keys between other sub-attributes of one attribute.
+        let salts = [[0x80, 0x71], [0x80, 0x72]];
+        let key = |salt| encrypt_key(&test_keys().send_key, HOME_SECRET, &REQUEST_AUTH, salt);
+        let shared = [
+            microsoft(7, vec![0, 0, 0, 1]),
+            microsoft(MS_MPPE_SEND_KEY, key(salts[0]).unwrap()),
+            microsoft(8, vec![0, 0, 0, 6]),
+            microsoft(MS_MPPE_RECV_KEY, key(salts[1]).unwrap()),
+        ];
+        attributes.push(VendorSpecific::to_attribute_combined(&shared).unwrap());
+
+        let relayed = relay(&entry, attributes);
+
+        assert_eq!(
+            vendor_layout(&relayed),
+            [
+                vec![(311, 16)],
+                vec![(311, 17)],
+                vec![(311, 12)],
+                vec![(9, 1)],
+                vec![(311, 7), (311, 16), (311, 8), (311, 17)],
+            ]
+        );
+        // Every key is for the NAS, and every salt is used once.
+        let (send, recv) = mppe_ciphertexts(&relayed);
+        let mut seen = std::collections::HashSet::new();
+        for (value, plain) in [
+            (&send[0], test_keys().send_key),
+            (&recv[0], test_keys().recv_key),
+            (&send[1], test_keys().send_key),
+            (&recv[1], test_keys().send_key),
+        ] {
+            assert!(decrypt_key(value, CLIENT_SECRET, &REQUEST_AUTH).unwrap() == plain);
+            assert!(seen.insert([value[0], value[1]]), "salt used twice");
+        }
+    }
+
+    /// RFC 2548 §2.4.2 and §2.4.3 define the two keys separately, so one alone
+    /// is relayed. The home server's value was computed outside this codebase
+    /// (Python hashlib) from §2.4.2, with test_keys().recv_key as the key.
+    #[test]
+    fn rewrite_rekeys_a_lone_mppe_key() {
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let from_home = "81230aa93a4ec75713c21decebe6b1f2d3e59737dea28448033082f4cd81ff81\
+                         f8dfe716ad1afa675cf27a45ae2b67c36e56";
+        let key = microsoft(MS_MPPE_RECV_KEY, hex::decode(from_home).unwrap());
+
+        let relayed = relay(&entry, vec![key.to_attribute().unwrap()]);
+
+        let (send, recv) = mppe_ciphertexts(&relayed);
+        assert_eq!((send.len(), recv.len()), (0, 1));
+        assert_ne!(recv[0], key.value);
+        assert!(
+            decrypt_key(&recv[0], CLIENT_SECRET, &REQUEST_AUTH).unwrap() == test_keys().recv_key,
+            "Recv-Key under the client pair"
+        );
+    }
+
+    /// One bad key costs only itself: not the other keys, nor what shares its
+    /// attribute.
+    #[test]
+    fn rewrite_drops_only_the_key_it_cannot_rekey() {
+        let entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        for bad in [
+            microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 24]),
+            microsoft(MS_CHAP_MPPE_KEYS, vec![0x77; 48]),
+            microsoft(MS_CHAP_MPPE_KEYS, Vec::new()),
+            microsoft(MS_MPPE_SEND_KEY, vec![0x80; 19]),
+            microsoft(MS_MPPE_SEND_KEY, vec![0x00; 18]),
+        ] {
+            let case = (bad.vendor_type, bad.value.len());
+            let shared = [microsoft(7, vec![0, 0, 0, 1]), bad.clone()];
+            let mut attributes = vec![
+                bad.to_attribute().unwrap(),
+                VendorSpecific::to_attribute_combined(&shared).unwrap(),
+            ];
+            attributes.extend(
+                test_keys()
+                    .to_attributes(HOME_SECRET, &REQUEST_AUTH)
+                    .unwrap(),
+            );
+
+            let relayed = relay(&entry, attributes);
+
+            assert_eq!(
+                vendor_layout(&relayed),
+                [[(311, 7)], [(311, 16)], [(311, 17)]],
+                "{case:?}"
+            );
+            let keys = MppeKeys::from_packet(&relayed, CLIENT_SECRET, &REQUEST_AUTH).unwrap();
+            assert!(keys == Some(test_keys()), "{case:?}");
+        }
+    }
+
     fn test_tunnel_passwords() -> Vec<TunnelPassword> {
         vec![
             TunnelPassword {
@@ -1354,7 +1495,7 @@ mod tests {
             CLIENT_SECRET
         ));
         // ... attribute order is intact, so the tagged tunnel groups still line
-        // up (MPPE keys get re-appended, which keeps them last) ...
+        // up ...
         let relayed_types: Vec<u8> = relayed.attributes.iter().map(|a| a.attr_type).collect();
         assert_eq!(relayed_types, home_types);
 
@@ -1429,12 +1570,13 @@ mod tests {
             .to_attribute_with_salt(HOME_SECRET, &[0x11; 16], [0x80, 0x15])
             .unwrap(),
         );
-        // ... and one whose Tag is out of range.
-        let mut bad_tag = good
+        // ... and one whose Tag means nothing, which is no reason to drop it
+        // (RFC 2868 §3.5).
+        let mut other_tag = good
             .to_attribute_with_salt(HOME_SECRET, &REQUEST_AUTH, [0x80, 0x12])
             .unwrap();
-        bad_tag.value[0] = 0x20;
-        response.add_attribute(bad_tag);
+        other_tag.value[0] = 0x20;
+        response.add_attribute(other_tag);
         response
             .add_attribute(Attribute::integer(AttributeType::SessionTimeout as u8, 3600).unwrap());
         let home_response = finalize_home_response(response);
@@ -1453,16 +1595,17 @@ mod tests {
                 AttributeType::MessageAuthenticator as u8,
                 64,
                 AttributeType::TunnelPassword as u8,
+                AttributeType::TunnelPassword as u8,
                 AttributeType::SessionTimeout as u8
             ]
         );
-        let forwarded = relayed
-            .find_attribute(AttributeType::TunnelPassword as u8)
-            .unwrap();
-        assert_eq!(
-            TunnelPassword::from_attribute(forwarded, CLIENT_SECRET, &REQUEST_AUTH).unwrap(),
-            good
-        );
+        let values = tunnel_password_values(&relayed);
+        for (value, tag) in values.iter().zip([good.tag, 0x20]) {
+            let (got, password) =
+                tunnel_password::decrypt(value, CLIENT_SECRET, &REQUEST_AUTH).unwrap();
+            assert_eq!(got, tag);
+            assert!(password == good.password, "password with Tag {tag:#04x}");
+        }
     }
 
     #[test]
@@ -1792,6 +1935,13 @@ mod tests {
     #[test]
     fn both_legs_match_the_known_answer_vector_without_message_authenticators() {
         check_known_answer_vector(include_str!("../../testdata/proxy-hop-unsigned.txt"), false);
+    }
+
+    /// RFC 2548 §2.4.1, §4: an MS-CHAP login whose reply has MS-CHAP-MPPE-Keys,
+    /// in the middle of a Microsoft attribute and before another vendor's.
+    #[test]
+    fn both_legs_match_the_known_answer_vector_with_ms_chap_mppe_keys() {
+        check_known_answer_vector(include_str!("../../testdata/proxy-ms-chap-keys.txt"), true);
     }
 
     fn check_known_answer_vector(vector: &str, require_message_authenticator: bool) {
@@ -2859,6 +3009,63 @@ mod tests {
         );
     }
 
+    /// RFC 4291 §2.5.5.2: the IPv4-mapped form is the same address, whichever
+    /// side has it. Another host, port or transport is another server.
+    #[test]
+    fn a_udp_reply_is_matched_by_its_canonical_address() {
+        let address = |a: &str| a.parse::<SocketAddr>().unwrap();
+        let (plain, mapped) = ("10.0.1.10:1812", "[::ffff:10.0.1.10]:1812");
+        for configured in [plain, mapped] {
+            let server = home_server_at(address(configured));
+            for from in [plain, mapped] {
+                let origin = ResponseOrigin::Udp(address(from));
+                assert!(origin.is_from(&server), "{from} for {configured}");
+            }
+            for from in [
+                "10.0.1.11:1812",
+                "[::ffff:10.0.1.11]:1812",
+                "10.0.1.10:1813",
+                "[::ffff:10.0.1.10]:1813",
+                "[::10.0.1.10]:1812",
+            ] {
+                let origin = ResponseOrigin::Udp(address(from));
+                assert!(!origin.is_from(&server), "{from} for {configured}");
+            }
+        }
+    }
+
+    /// With `listen_address` "::" the home-server socket is `[::]`, and the
+    /// reply of an IPv4 home server comes from an IPv4-mapped address.
+    #[tokio::test]
+    async fn an_ipv4_home_server_answers_a_dual_stack_proxy() {
+        let cache = Arc::new(ProxyCache::new(1000));
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let handler = ProxyHandler::new(cache.clone(), "[::]:0".parse().unwrap())
+            .await
+            .unwrap()
+            .with_nas_socket(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut entry = create_test_entry(nas.local_addr().unwrap());
+        entry.home_server = home_server_at(home.local_addr().unwrap());
+        cache.insert(entry).unwrap();
+
+        let upstream = handler.socket();
+        let port = upstream.local_addr().unwrap().port();
+        let reply = home_access_accept_with_keys().encode().unwrap();
+        home.send_to(&reply, ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let received = upstream.recv_from(&mut buf);
+        let (len, from) = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("the reply within 5 s")
+            .unwrap();
+        assert!(from.is_ipv6(), "a dual-stack socket: {from}");
+
+        let reply = Packet::decode(&buf[..len]).unwrap();
+        handler.handle_response(reply, from).await.unwrap();
+        assert_eq!(receive(&nas).await.code, Code::AccessAccept);
+    }
+
     #[tokio::test]
     async fn link_response_for_a_udp_entry_is_rejected() {
         // A RadSec link cannot answer for a UDP home server, even one at the
@@ -2989,7 +3196,7 @@ mod tests {
         }
 
         #[test]
-        fn response_leg_rekeys_mppe_and_tunnel_password_from_radsec_to_client_secret() {
+        fn response_leg_rekeys_keys_and_tunnel_password_from_radsec_to_client_secret() {
             let entry = radsec_entry("192.168.1.100:12345".parse().unwrap());
             let mut response = Packet::new(Code::AccessAccept, 7, [0u8; 16]);
             response.add_attribute(
@@ -3019,10 +3226,19 @@ mod tests {
                 tp.to_attribute_with_salt(RADSEC_SECRET, &REQUEST_AUTH, salts[2])
                     .unwrap(),
             );
+            let ms_chap_keys: [u8; 32] = rand::random();
+            let hide = |secret| encrypt_user_password(ms_chap_keys, secret, &REQUEST_AUTH).unwrap();
+            let ms_chap = microsoft(MS_CHAP_MPPE_KEYS, hide(RADSEC_SECRET));
+            response.add_attribute(ms_chap.to_attribute().unwrap());
             let home_response = home_response_under_radsec(response);
 
             let relayed = rewrite_response_for_nas(home_response, &entry).unwrap();
 
+            let forwarded = relayed.find_vendor_attributes(MICROSOFT_VENDOR_ID, MS_CHAP_MPPE_KEYS);
+            assert!(
+                forwarded == [microsoft(MS_CHAP_MPPE_KEYS, hide(CLIENT_SECRET))],
+                "MS-CHAP-MPPE-Keys must not cross under the public RadSec secret"
+            );
             assert!(verify_response_authenticator(
                 &relayed,
                 &REQUEST_AUTH,
