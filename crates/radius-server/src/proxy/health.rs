@@ -6,11 +6,13 @@
 //!
 //! Each probe is a conformant RFC 5997 client: random Request Authenticator
 //! (§3), a Message-Authenticator under the home server's secret (§4.1), and the
-//! reply's Response Authenticator (§4.4) and — when present — its
+//! reply's Response Authenticator (§4.1) and — when present — its
 //! Message-Authenticator (RFC 2869 §5.14 / RFC 3579 §3.2) verified before the
-//! probe counts. Access-Accept or Accounting-Response (§4.2), or an
-//! authenticated Access-Reject (which §4.2 permits as the reply), marks the
-//! server alive; Access-Challenge is NOT RECOMMENDED there and is not accepted.
+//! probe counts. Access-Accept or Accounting-Response, or an authenticated
+//! Access-Reject, marks the server alive. §2 permits the Access-Reject as the
+//! reply, but §4.1 tells the client to discard every code except the first two;
+//! this client follows §2. Access-Challenge is NOT RECOMMENDED there and is not
+//! accepted.
 //! A datagram that fails any check is discarded and the probe keeps waiting
 //! until its deadline, so a stray datagram cannot fail a healthy server.
 //!
@@ -682,7 +684,7 @@ impl HealthChecker {
             return;
         }
 
-        // Wait for a verified reply until the deadline. RFC 5997 §4.4 /
+        // Wait for a verified reply until the deadline. RFC 5997 §4.1 /
         // RFC 2865 §3: a datagram that fails any check is silently discarded
         // and the client keeps waiting, so one stray or forged datagram cannot
         // fail an otherwise healthy probe; only the deadline does. A socket
@@ -731,7 +733,7 @@ impl HealthChecker {
     /// The probe over a RadSec link — the RFC 6613 §2.6 watchdog message
     /// (RFC 3539 §3.4, RFC 5997 §4.3). Its Identifier is always 0, which no
     /// forwarded request on the link ever has (RFC 6613 §2.6.5 SHOULD).
-    /// RFC 5997 §4.2 lets the client reuse it once a probe is answered or has
+    /// RFC 5997 §4.1 lets the client reuse it once a probe is answered or has
     /// timed out. A link that is down fails the probe at once (nothing to wait
     /// for); a link lost while waiting fails it as soon as the link task says
     /// so. A reply with the wrong Identifier or an unexpected code is discarded
@@ -831,7 +833,7 @@ impl HealthChecker {
             }
         };
 
-        // Over UDP every failure is a silent discard (RFC 5997 §4.4).
+        // Over UDP every failure is a silent discard (RFC 5997 §4.1).
         verify_probe_packet(server, &response, identifier, request_auth).ok()
     }
 
@@ -1191,9 +1193,10 @@ enum ProbeReject {
     /// Not the Identifier of the outstanding probe (another request's reply,
     /// or a stale one).
     Identifier,
-    /// A code RFC 5997 §4.2 does not allow as the reply to a Status-Server.
+    /// Not a code that is accepted as the reply to a Status-Server (RFC 5997
+    /// §2).
     Code,
-    /// RFC 5997 §4.4 / RFC 2865 §3: Response Authenticator does not verify.
+    /// RFC 5997 §4.1 / RFC 2865 §3: Response Authenticator does not verify.
     ResponseAuthenticator,
     /// RFC 2869 §5.14 / RFC 3579 §3.2: Message-Authenticator does not verify.
     MessageAuthenticator,
@@ -1229,7 +1232,7 @@ impl std::fmt::Display for ProbeReject {
 
 /// Every check a decoded probe reply must pass before `server` counts as
 /// alive, whatever transport it arrived on: Identifier, Code, Response
-/// Authenticator (RFC 5997 §4.4) and, when present, Message-Authenticator.
+/// Authenticator (RFC 5997 §4.1) and, when present, Message-Authenticator.
 /// Returns the reply code on success; on any failure logs at `debug!` (naming
 /// the check — never the secret or the MAC bytes) and returns which check
 /// failed, so the RadSec probe can tell a stray reply (discard, RFC 6613
@@ -1250,10 +1253,10 @@ fn verify_probe_packet(
         return Err(ProbeReject::Identifier);
     }
 
-    // RFC 5997 §4.2: Access-Accept from an authentication port,
+    // RFC 5997 §2: Access-Accept from an authentication port,
     // Accounting-Response from an accounting port; an Access-Reject "MAY be
-    // used" and, once authenticated, still proves the server is up.
-    // Access-Challenge is NOT RECOMMENDED there and is not accepted.
+    // used" and, once authenticated, still proves the server is up (§4.1 would
+    // discard it). Access-Challenge is NOT RECOMMENDED and is not accepted.
     if !matches!(
         response.code,
         Code::AccessAccept | Code::AccessReject | Code::AccountingResponse
@@ -1266,7 +1269,7 @@ fn verify_probe_packet(
         return Err(ProbeReject::Code);
     }
 
-    // RFC 5997 §4.4 / RFC 2865 §3: a reply whose Response Authenticator
+    // RFC 5997 §4.1 / RFC 2865 §3: a reply whose Response Authenticator
     // does not verify under the secret is discarded.
     if !verify_response_authenticator(response, request_auth, server.secret()) {
         debug!(
@@ -1765,7 +1768,7 @@ mod tests {
 
     /// What a conformant home server does with a probe: decode, require a
     /// non-zero Request Authenticator and a valid Message-Authenticator under
-    /// `secret` (RFC 5997 §4.1), and hand back the decoded request. Returns
+    /// `secret` (RFC 5997 §4.2), and hand back the decoded request. Returns
     /// `None` (no reply) when the probe fails those checks.
     fn verify_probe(bytes: &[u8], secret: &[u8]) -> Option<Packet> {
         let request = Packet::decode(bytes).ok()?;
@@ -1788,7 +1791,7 @@ mod tests {
     }
 
     /// A signed reply to `request`: Response Authenticator under `secret`
-    /// (RFC 2865 §3) and a Message-Authenticator (RFC 5997 §4.1).
+    /// (RFC 2865 §3) and a Message-Authenticator (RFC 5997 §5).
     fn signed_reply(request: &Packet, code: Code, identifier: u8, secret: &[u8]) -> Vec<u8> {
         let mut reply = Packet::new(code, identifier, request.authenticator);
         reply.add_attribute(
@@ -1823,7 +1826,7 @@ mod tests {
             let mut buf = vec![0u8; 4096];
             let (len, from) = sock.recv_from(&mut buf).await.unwrap();
             let Some(request) = verify_probe(&buf[..len], secret.as_bytes()) else {
-                return; // RFC 5997 §4.1: silent discard
+                return; // RFC 5997 §4.2: silent discard
             };
             if let Some(reply) = respond(&request, secret.as_bytes()) {
                 tokio::time::sleep(delay).await;
@@ -2011,7 +2014,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_accepts_authenticated_access_reject() {
-        // RFC 5997 §4.2: "An Access-Reject response MAY be used." A server
+        // RFC 5997 §2: "An Access-Reject response MAY be used." A server
         // that answers with an authenticated Access-Reject is alive.
         let secret = home_secret();
         let (addr, home) = spawn_fake_home(&secret, Duration::ZERO, |req, key| {
@@ -2047,7 +2050,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_rejects_access_challenge() {
-        // RFC 5997 §4.2: Access-Challenge is NOT RECOMMENDED as the reply and
+        // RFC 5997 §2: Access-Challenge is NOT RECOMMENDED as the reply and
         // is not accepted, however well it is signed.
         let secret = home_secret();
         let (addr, home) = spawn_fake_home(&secret, Duration::ZERO, |req, key| {
@@ -2122,7 +2125,7 @@ mod tests {
 
     #[tokio::test]
     async fn stray_datagrams_do_not_fail_a_probe_the_real_reply_answers() {
-        // RFC 5997 §4.4 / RFC 2865 §3: the client discards what does not
+        // RFC 5997 §4.1 / RFC 2865 §3: the client discards what does not
         // verify and keeps waiting. Three bad datagrams from the home server's
         // own address — garbage, a wrong Identifier, a wrong secret — arrive
         // before the genuine reply; the probe still succeeds.
@@ -2288,7 +2291,7 @@ mod tests {
         #[cfg(feature = "tls")]
         assert!(!reject.closes_connection());
 
-        // Access-Challenge is not accepted (RFC 5997 §4.2).
+        // Access-Challenge is not accepted (RFC 5997 §2).
         let reply = Packet::decode(&signed_reply(
             &req,
             Code::AccessChallenge,
@@ -2467,7 +2470,7 @@ mod tests {
 
         #[tokio::test]
         async fn stray_frames_do_not_fail_a_probe_the_real_reply_answers() {
-            // RFC 5997 §4.4: the fake home answers each probe first with a
+            // RFC 5997 §4.1: the fake home answers each probe first with a
             // correctly signed reply under the wrong Identifier, then a
             // correctly signed Access-Challenge (not a permitted code), then
             // the genuine reply. Neither stray is "ours" (RFC 6613 §2.6.4 lets
@@ -2536,7 +2539,7 @@ mod tests {
         #[tokio::test]
         async fn probe_over_the_link_rejects_a_reply_with_a_bad_message_authenticator_and_closes_the_connection()
          {
-            // RFC 5997 §4.4 / RFC 3579 §3.2: the Response Authenticator verifies
+            // RFC 5997 §4.1 / RFC 3579 §3.2: the Response Authenticator verifies
             // under "radsec" but the Message-Authenticator does not. The TLS
             // peer is authenticated; the RADIUS-layer check still applies, the
             // probe fails and (RFC 6613 §2.6.4) the connection is closed.
@@ -2760,7 +2763,7 @@ mod tests {
 
         #[tokio::test]
         async fn probe_over_the_link_rejects_an_access_challenge() {
-            // RFC 5997 §4.2: only Access-Accept / Access-Reject (or
+            // RFC 5997 §2: only Access-Accept / Access-Reject (or
             // Accounting-Response) answer a Status-Server; a correctly signed
             // Access-Challenge is not a healthy reply.
             let chain = gen_chain();
