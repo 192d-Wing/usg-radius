@@ -451,7 +451,7 @@ impl NasRegistry {
     /// deregisters exactly this registration on drop. A newer registration for
     /// the same id replaces this one (last connection wins).
     ///
-    /// TODO(gap): of several connections with one name (RFC 6613 §2.6.1 allows
+    /// TODO(gap): of several connections with one name (RFC 6613 §2.6.5 allows
     /// them), only the newest is known. When it closes, CoA/Disconnect does not
     /// reach the NAS until it opens another connection, although an older one
     /// is still open.
