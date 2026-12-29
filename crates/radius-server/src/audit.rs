@@ -3,6 +3,7 @@
 //! Provides structured JSON logging for security compliance and forensic analysis.
 //! All authentication attempts, access decisions, and security events are logged.
 
+use crate::log_escape::TRUNCATION_MARKER;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -73,6 +74,19 @@ impl IdentitySource {
             IdentitySource::None => "none",
         }
     }
+}
+
+/// Upper bound, in bytes, on one identity value in the audit record
+/// and with a pending CoA/Disconnect, truncation marker included.
+pub(crate) const AUDIT_IDENTITY_MAX_BYTES: usize = 512;
+
+/// `value`, cut at a char boundary to [`AUDIT_IDENTITY_MAX_BYTES`].
+pub(crate) fn bounded_identity(value: &str) -> String {
+    if value.len() <= AUDIT_IDENTITY_MAX_BYTES {
+        return value.to_string();
+    }
+    let end = value.floor_char_boundary(AUDIT_IDENTITY_MAX_BYTES - TRUNCATION_MARKER.len());
+    format!("{}{TRUNCATION_MARKER}", &value[..end])
 }
 
 /// Audit log entry

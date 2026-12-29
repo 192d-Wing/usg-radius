@@ -15,7 +15,7 @@ pub fn generate_request_authenticator() -> [u8; 16] {
 /// Request Authenticator = MD5(Code + ID + Length + 16 zero octets + Attributes + Secret)
 ///
 /// This is used for Accounting-Request packets (Code 4), and — by the same
-/// algorithm (RFC 5176 §3.4) — for Disconnect-Request (40) and CoA-Request (43).
+/// algorithm (RFC 5176 §2.3) — for Disconnect-Request (40) and CoA-Request (43).
 /// The function keys off `packet.code`, so it is correct for all of them.
 /// The authenticator field should be set to all zeros before calling this function.
 pub fn calculate_accounting_request_authenticator(packet: &Packet, secret: &[u8]) -> [u8; 16] {
@@ -123,7 +123,7 @@ pub fn verify_response_authenticator(
 }
 
 /// Verify the Request Authenticator of an Accounting-Request (RFC 2866 §3),
-/// Disconnect-Request or CoA-Request (RFC 5176 §3.4): recompute
+/// Disconnect-Request or CoA-Request (RFC 5176 §2.3): recompute
 /// `MD5(Code + ID + Length + 16 zero octets + Attributes + Secret)` and compare
 /// it with the packet's Authenticator field in constant time. The packet's own
 /// Authenticator is not part of the input, so no copy is needed.
@@ -565,9 +565,10 @@ mod tests {
         }
     }
 
-    /// RFC 2865 §3 and RFC 2866 §3 computed over the encoded packet:
-    /// `MD5(Code + ID + Length + Authenticator + Attributes + Secret)`, with
-    /// the Request Authenticator, or 16 zero octets for accounting.
+    /// RFC 2865 §3, RFC 2866 §3 and RFC 5176 §2.3 computed over the encoded
+    /// packet: `MD5(Code + ID + Length + Authenticator + Attributes + Secret)`,
+    /// with the Request Authenticator for a reply, or 16 zero octets for an
+    /// Accounting-Request, Disconnect-Request or CoA-Request.
     #[test]
     fn authenticators_match_the_formula_over_the_encoded_packet() {
         use crate::attributes::Attribute;
@@ -579,20 +580,39 @@ mod tests {
                 let value: [u8; 250] = rand::random();
                 packet.add_attribute(Attribute::new(18, value.to_vec()).unwrap());
             }
-            let wire = packet.encode().unwrap();
-            assert!(
-                calculate_response_authenticator(&packet, &request_authenticator, &secret)
-                    == other_md5(&[&wire[..4], &request_authenticator, &wire[20..], &secret]),
-                "Response Authenticator, {attributes} attributes"
-            );
-
-            packet.code = Code::AccountingRequest;
-            let wire = packet.encode().unwrap();
-            assert!(
-                calculate_accounting_request_authenticator(&packet, &secret)
-                    == other_md5(&[&wire[..4], &[0u8; 16], &wire[20..], &secret]),
-                "Accounting Request Authenticator, {attributes} attributes"
-            );
+            for code in [
+                Code::AccessAccept,
+                Code::DisconnectAck,
+                Code::DisconnectNak,
+                Code::CoaAck,
+                Code::CoaNak,
+            ] {
+                packet.code = code;
+                let wire = packet.encode().unwrap();
+                packet.authenticator =
+                    other_md5(&[&wire[..4], &request_authenticator, &wire[20..], &secret]);
+                assert!(
+                    verify_response_authenticator(&packet, &request_authenticator, &secret),
+                    "Response Authenticator, {code:?}, {attributes} attributes"
+                );
+            }
+            for code in [
+                Code::AccountingRequest,
+                Code::DisconnectRequest,
+                Code::CoaRequest,
+            ] {
+                packet.code = code;
+                let wire = packet.encode().unwrap();
+                let expected = other_md5(&[&wire[..4], &[0u8; 16], &wire[20..], &secret]);
+                assert!(
+                    calculate_accounting_request_authenticator(&packet, &secret) == expected,
+                    "Request Authenticator, {code:?}, {attributes} attributes"
+                );
+                packet.authenticator = expected;
+                assert!(verify_accounting_request_authenticator(&packet, &secret));
+                packet.authenticator[15] ^= 1;
+                assert!(!verify_accounting_request_authenticator(&packet, &secret));
+            }
         }
     }
 }
