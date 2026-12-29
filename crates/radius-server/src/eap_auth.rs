@@ -7487,9 +7487,8 @@ mod eap_tls_mppe_tests {
     }
 
     /// A peer that answers Basic-Password-Auth-Req with an Identity-Type TLV
-    /// only (no inner-method response) gets nothing further to answer and the
-    /// conversation ends in Access-Reject; a second Identity-Type TLV would
-    /// be a protocol error (`phase2_repeated_identity_type_is_an_error`).
+    /// only (no inner-method response) breaks RFC 9930 §4.2.3: it gets the
+    /// protected Result=Failure of §3.9.3, then Access-Reject.
     #[test]
     fn eap_teap_rejects_identity_type_without_inner_response() {
         let pki = gen_pki();
@@ -7497,10 +7496,131 @@ mod eap_tls_mppe_tests {
         let mut peer = TeapPeer::new(&pki, 4096);
         peer.answer_password_request_with_identity_type = true;
         assert_teap_rejected(&handler, &mut peer);
+        assert_eq!(peer.server_result, Some(TeapResult::Failure));
+    }
+
+    // ----- Protected failures in EAP-TEAP Phase 2 (RFC 9930 §3.9.3) -----
+
+    /// Read the TLVs in the server's `request`.
+    fn teap_read_tlvs(peer: &mut TeapPeer, request: &EapPacket) -> Vec<u8> {
+        use std::io::Read as _;
+        let teap = TeapPacket::from_eap_data(&request.data).unwrap();
+        peer.conn.read_tls(&mut &teap.tls.tls_data[..]).unwrap();
+        peer.conn.process_new_packets().unwrap();
+        let mut tlvs = Vec::new();
+        // `WouldBlock` ends the plaintext of an open connection.
+        let _ = peer.conn.reader().read_to_end(&mut tlvs);
+        tlvs
+    }
+
+    /// Answer `request` with `tlvs`; the server's next EAP-Request and State,
+    /// or its final result.
+    fn teap_send_tlvs(
+        handler: &EapAuthHandler,
+        peer: &mut TeapPeer,
+        state: &[u8],
+        request: &EapPacket,
+        tlvs: &[TeapTlv],
+    ) -> Result<(EapPacket, Vec<u8>), AuthResult> {
+        use std::io::Write as _;
+        peer.conn
+            .writer()
+            .write_all(&TeapTlv::encode_tlvs(tlvs))
+            .unwrap();
+        let data = peer.pending_tls();
+        let response = peer.send_message(request.identifier, data);
+        match handler.authenticate_request(&access_request(7, &response, Some(state)), secret()) {
+            AuthResult::Challenge {
+                state, attributes, ..
+            } => {
+                let challenge = packet_with(Code::AccessChallenge, 7, attributes);
+                Ok((eap_from_radius_packet(&challenge).unwrap().unwrap(), state))
+            }
+            end => Err(end),
+        }
+    }
+
+    fn teap_password_tlv(password: &str) -> TeapTlv {
+        let mut value = vec![TEAP_USER.len() as u8];
+        value.extend_from_slice(TEAP_USER.as_bytes());
+        value.push(password.len() as u8);
+        value.extend_from_slice(password.as_bytes());
+        TeapTlv::new(TlvType::BasicPasswordAuthResp, true, value)
+    }
+
+    /// The peer gets the reason inside the tunnel, as octets of RFC 9930
+    /// §4.2.4, §4.2.6 and §4.2.11, and then Access-Reject, also when it
+    /// answers with Result=Success.
+    #[test]
+    fn eap_teap_phase2_failures_reach_the_peer_in_the_tunnel() {
+        let pki = gen_pki();
+        let wrong = teap_password_tlv(&format!("{}x", teap_password()));
+        let nak = TeapTlv::new(TlvType::Nak, true, vec![0, 0, 0, 0, 0, 13]);
+        for (name, tlvs, expected) in [
+            (
+                "wrong password",
+                vec![wrong, IdentityType::User.to_tlv()],
+                "800a00020002800300020002",
+            ),
+            (
+                "password declined",
+                vec![nak],
+                "80030002000280050004000007d2",
+            ),
+            (
+                "machine identity",
+                vec![
+                    teap_password_tlv(teap_password()),
+                    IdentityType::Machine.to_tlv(),
+                ],
+                "800300020002",
+            ),
+        ] {
+            let (handler, mut peer, state, request) = teap_into_phase2(&pki, 4096);
+            teap_read_tlvs(&mut peer, &request);
+            let (request, state) =
+                teap_send_tlvs(&handler, &mut peer, &state, &request, &tlvs).unwrap();
+            assert_eq!(
+                hex::encode(teap_read_tlvs(&mut peer, &request)),
+                expected,
+                "{name}"
+            );
+            let answer = [TeapResult::Success.to_result_tlv()];
+            let end = teap_send_tlvs(&handler, &mut peer, &state, &request, &answer);
+            assert_eq!(end, Err(AuthResult::Reject), "{name}");
+            assert_eq!(handler.active_session_count(), 0, "{name}");
+            assert!(handler.teap_sessions.read().unwrap().is_empty(), "{name}");
+        }
+    }
+
+    /// RFC 9930 §4.2: an unsupported mandatory TLV is answered with a NAK,
+    /// after which the peer can still log in.
+    #[test]
+    fn eap_teap_login_after_a_nak() {
+        let pki = gen_pki();
+        let (handler, mut peer, state, request) = teap_into_phase2(&pki, 4096);
+        let opening = TeapTlv::parse_tlvs(&teap_read_tlvs(&mut peer, &request)).unwrap();
+        let password = teap_password_tlv(teap_password());
+        let unknown = TeapTlv::new_raw(0x3FFE, true, vec![1]);
+        let message = [password, unknown];
+        let (request, state) =
+            teap_send_tlvs(&handler, &mut peer, &state, &request, &message).unwrap();
         assert_eq!(
-            peer.server_result, None,
-            "conversation ended before any Result TLV"
+            hex::encode(teap_read_tlvs(&mut peer, &request)),
+            "80040006000000003ffe"
         );
+
+        let answer = peer.answer_tlvs(&opening);
+        let (request, state) =
+            teap_send_tlvs(&handler, &mut peer, &state, &request, &answer).unwrap();
+        let results = TeapTlv::parse_tlvs(&teap_read_tlvs(&mut peer, &request)).unwrap();
+        let answer = peer.answer_tlvs(&results);
+        match teap_send_tlvs(&handler, &mut peer, &state, &request, &answer) {
+            Err(AuthResult::Accept { msk, .. }) => {
+                assert!(msk.expect("MSK") == peer.msk(), "the MSKs differ");
+            }
+            _ => panic!("expected Accept"),
+        }
     }
 
     /// The Phase 2 round bound ends the conversation: with a bound of one,

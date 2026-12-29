@@ -133,6 +133,9 @@ impl TeapPacket {
     /// in a fragmented message (O with M) is rejected: the §4.1 "O only on the
     /// first fragment" layout would need the TLVs reassembled across
     /// fragments, which no known peer sends, so it fails closed.
+    ///
+    /// The Outer TLVs are not checked to be well-formed (§3.9.1), only that
+    /// their announced length fits the packet.
     pub fn from_eap_data(data: &[u8]) -> Result<Self, EapError> {
         let Some(&raw_flags) = data.first() else {
             return Err(EapError::PacketTooShort {
@@ -183,8 +186,9 @@ impl TeapPacket {
             }
             let split = payload.len() - outer_len;
             outer_tlvs = payload[split..].to_vec();
-            // The Outer TLVs must themselves be well-formed TLVs.
-            TeapTlv::parse_tlvs(&outer_tlvs)?;
+            // RFC 9930 §3.9.1: invalid Outer TLVs are ignored, not an error.
+            // Nothing here reads their content; the octets count only for
+            // the Compound-MAC BUFFER (§6.3).
             if let Some(len) = tls_message_length {
                 let tls_len = (len as usize)
                     .checked_sub(4 + outer_len)
@@ -521,7 +525,167 @@ impl TeapTlv {
     pub fn get_type(&self) -> Option<TlvType> {
         TlvType::from_u16(self.tlv_type)
     }
+
+    /// NAK TLV (RFC 9930 §4.2.5) for this unsupported TLV: the Vendor-Id
+    /// (zero unless this is a Vendor-Specific TLV) and the NAK-Type.
+    ///
+    /// # Errors
+    ///
+    /// [`EapError::InvalidLength`] for a Vendor-Specific TLV without a whole
+    /// Vendor-Id (§4.2.8).
+    pub fn to_nak_tlv(&self) -> Result<TeapTlv, EapError> {
+        let vendor_id = if self.get_type() == Some(TlvType::VendorSpecific) {
+            *self
+                .value
+                .first_chunk::<4>()
+                .ok_or(EapError::InvalidLength(self.value.len()))?
+        } else {
+            [0; 4]
+        };
+        let mut value = vendor_id.to_vec();
+        value.extend_from_slice(&(self.tlv_type & Self::TYPE_MASK).to_be_bytes());
+        Ok(TeapTlv::new(TlvType::Nak, true, value))
+    }
 }
+
+/// Error-Code values of the Error TLV (RFC 9930 §4.2.6) this server sends.
+/// Both are fatal and go with a Result=Failure. Neither says anything about
+/// credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TeapErrorCode {
+    /// Tunnel Compromise Error: the Crypto-Binding is missing or invalid.
+    TunnelCompromise = 2001,
+    /// Unexpected TLVs Exchanged: a violation of the TLV rules.
+    UnexpectedTlvs = 2002,
+}
+
+impl TeapErrorCode {
+    /// Lowest fatal Error-Code (§4.2.6: 2000-2999 are fatal). Undefined
+    /// higher values count as fatal too.
+    const FIRST_FATAL: u32 = 2000;
+
+    /// Encode as an Error TLV
+    pub fn to_tlv(self) -> TeapTlv {
+        TeapTlv::new(TlvType::Error, true, (self as u32).to_be_bytes().to_vec())
+    }
+
+    /// Whether the peer's Error TLV is fatal; `None` if it is malformed.
+    fn is_fatal(tlv: &TeapTlv) -> Option<bool> {
+        let code: [u8; 4] = tlv.value.as_slice().try_into().ok()?;
+        Some(u32::from_be_bytes(code) >= Self::FIRST_FATAL)
+    }
+}
+
+/// What the TLV rules that hold in every Phase 2 state say about a message
+/// from the peer.
+#[derive(Debug, PartialEq, Eq)]
+enum TlvScreening {
+    /// No rule broken.
+    Pass,
+    /// An unsupported mandatory TLV: answer with this NAK TLV, ignore the
+    /// rest of the message.
+    Nak(TeapTlv),
+    /// A rule broken: Unexpected TLVs Exchanged.
+    Unexpected,
+    /// The peer ended the conversation with Result=Failure and a fatal Error.
+    PeerFailed,
+}
+
+/// Apply the TLV rules of RFC 9930 §4.2 and §4.3 that do not depend on the
+/// state of Phase 2.
+fn screen_tlvs(tlvs: &[TeapTlv]) -> TlvScreening {
+    let find = |t: TlvType| tlvs.iter().find(|tlv| tlv.get_type() == Some(t));
+    let result = find(TlvType::Result);
+
+    // §4.2: an unsupported mandatory TLV MUST be answered with a NAK TLV and
+    // all others ignored, so this comes first; §4.2.5: but not if the
+    // message holds a Result TLV.
+    if let Some(unsupported) = tlvs.iter().find(|tlv| is_unsupported_mandatory(tlv)) {
+        return match unsupported.to_nak_tlv() {
+            Ok(nak) if result.is_none() => TlvScreening::Nak(nak),
+            _ => TlvScreening::Unexpected,
+        };
+    }
+    if tlvs.iter().any(is_forbidden_from_peer) || has_repeated_tlvs(tlvs) {
+        return TlvScreening::Unexpected;
+    }
+
+    // §4.2.6: a fatal Error TLV goes with a Result=Failure. §3.9.3: that ends
+    // the conversation at once.
+    let peer_failed = result
+        .is_some_and(|tlv| matches!(TeapResult::from_result_tlv(tlv), Ok(TeapResult::Failure)));
+    let mut errors = tlvs
+        .iter()
+        .filter(|tlv| tlv.get_type() == Some(TlvType::Error))
+        .map(TeapErrorCode::is_fatal);
+    if errors.clone().any(|fatal| fatal.is_none()) {
+        return TlvScreening::Unexpected;
+    }
+    match errors.any(|fatal| fatal == Some(true)) {
+        true if peer_failed => TlvScreening::PeerFailed,
+        true => TlvScreening::Unexpected,
+        false => TlvScreening::Pass,
+    }
+}
+
+/// Mandatory TLVs this server does not support. The Channel-Binding TLV is
+/// not one: §4.2.7 forbids a NAK for it and has it ignored instead.
+fn is_unsupported_mandatory(tlv: &TeapTlv) -> bool {
+    tlv.mandatory
+        && matches!(
+            tlv.get_type(),
+            None | Some(
+                TlvType::VendorSpecific
+                    | TlvType::Pkcs7
+                    | TlvType::Pkcs10
+                    | TlvType::TrustedServerRoot
+            )
+        )
+}
+
+/// TLVs a peer may not send in Phase 2, or that this server cannot go on
+/// after.
+fn is_forbidden_from_peer(tlv: &TeapTlv) -> bool {
+    match tlv.get_type() {
+        // §4.2.5: the peer does not support a TLV of ours. All of them are
+        // needed (§3.6.3: it can decline a password that way).
+        Some(TlvType::Nak) => true,
+        // Requests only (§4.3.2).
+        Some(TlvType::BasicPasswordAuthReq) => true,
+        // Outer TLV only (§4.3.1). §4.2.12: PAC is deprecated and answered
+        // with this error. Optional ones are ignored, as older peers send them.
+        Some(TlvType::AuthorityId | TlvType::Pac) => tlv.mandatory,
+        // §4.2.9: this server processes no requested action, and then the
+        // Status field (1 = Success) names the result. Success leaves the
+        // outcome to the normal exchange; anything else is a failure.
+        // TODO(gap): no Request-Action is ever carried out.
+        Some(TlvType::RequestAction) => tlv.value.first() != Some(&(TeapResult::Success as u8)),
+        _ => false,
+    }
+}
+
+/// Whether a TLV that §4.3.2 allows once occurs again. EAP-Payload and
+/// Basic-Password-Auth-Resp count together (§4.3).
+fn has_repeated_tlvs(tlvs: &[TeapTlv]) -> bool {
+    let count = |wanted: &[TlvType]| {
+        tlvs.iter()
+            .filter(|tlv| tlv.get_type().is_some_and(|t| wanted.contains(&t)))
+            .count()
+    };
+    count(&INNER_METHOD_TLVS) > 1
+        || [
+            TlvType::IdentityType,
+            TlvType::Result,
+            TlvType::IntermediateResult,
+            TlvType::CryptoBinding,
+        ]
+        .iter()
+        .any(|t| count(&[*t]) > 1)
+}
+
+/// The TLVs that carry the peer's side of an inner method.
+const INNER_METHOD_TLVS: [TlvType; 2] = [TlvType::EapPayload, TlvType::BasicPasswordAuthResp];
 
 /// TEAP Result values (for Result and Intermediate-Result TLVs)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1073,7 +1237,8 @@ pub enum TeapPhase {
     /// Crypto-Binding TLVs on success) and waits for the peer's Result TLV,
     /// Crypto-Binding Response and Intermediate-Result (RFC 9930 §3.6.6).
     /// Only after that does the conversation complete and EAP-Success/Failure
-    /// go out.
+    /// go out. After a Result=Failure the peer's answer is not read: whatever
+    /// it is, EAP-Failure follows (§3.9.3).
     Phase2ResultSent,
     /// Authentication complete
     Complete,
@@ -1129,8 +1294,11 @@ pub struct EapTeapServer {
     /// protocol error.
     identity_type_received: bool,
 
-    /// The Result the server sent (RFC 9930 §3.6.6).
+    /// The Result the server sent (RFC 9930 §3.6.6). `Failure` is final.
     sent_result: Option<TeapResult>,
+
+    /// The Error TLV that went with a Result=Failure (§3.9.3), if one did.
+    sent_error: Option<TeapErrorCode>,
 
     /// The Result the peer answered with.
     peer_result: Option<TeapResult>,
@@ -1162,8 +1330,8 @@ pub struct EapTeapServer {
     #[cfg(test)]
     test_hash: Option<TeapHash>,
 
-    /// When set, Phase 2 TLVs are returned in plaintext instead of being
-    /// written to the TLS connection (unit tests without a handshake).
+    /// When set, Phase 2 TLVs are sent and received in plaintext instead of
+    /// through the TLS connection (unit tests without a handshake).
     #[cfg(test)]
     test_plaintext: bool,
 }
@@ -1250,6 +1418,7 @@ impl EapTeapServer {
             max_phase2_rounds: Self::MAX_PHASE2_ROUNDS,
             identity_type_received: false,
             sent_result: None,
+            sent_error: None,
             peer_result: None,
             peer_version: None,
             server_outer_tlvs: Vec::new(),
@@ -1282,17 +1451,6 @@ impl EapTeapServer {
         if self.phase2_rounds > self.max_phase2_rounds {
             return Err(EapError::Phase2LimitExceeded("Phase 2 rounds"));
         }
-        Ok(())
-    }
-
-    /// Note the peer's Identity-Type TLV (§4.2.3). The peer answers the
-    /// server's Identity-Type once, alongside its first inner-method
-    /// response; a second one is a protocol error.
-    fn note_identity_type_received(&mut self) -> Result<(), EapError> {
-        if self.identity_type_received {
-            return Err(EapError::Phase2LimitExceeded("repeated Identity-Type TLV"));
-        }
-        self.identity_type_received = true;
         Ok(())
     }
 
@@ -1351,6 +1509,13 @@ impl EapTeapServer {
             && self.crypto_binding.is_some()
             && self.sent_result == Some(TeapResult::Success)
             && self.peer_result == Some(TeapResult::Success)
+    }
+
+    /// The Error TLV the server sent with its Result=Failure (RFC 9930
+    /// §3.9.3), for the caller's log. `None` when the inner method, the
+    /// certificate binding or the Identity-Type failed.
+    pub fn sent_error(&self) -> Option<TeapErrorCode> {
+        self.sent_error
     }
 
     /// The inner method's authenticated identity (RFC 9930 §3.7: the Peer-Id
@@ -1583,9 +1748,13 @@ impl EapTeapServer {
     /// answers each such packet with an empty EAP-TEAP Request (ACK). Any
     /// error ends the conversation.
     ///
+    /// Fatal errors in Phase 2 are answered inside the tunnel with a
+    /// Result=Failure (§3.9.3) and are not an `Err`. The packet after it ends
+    /// the conversation without being read.
+    ///
     /// The first peer packet negotiates the version (§3.1): only version 1
-    /// is accepted. Outer TLVs are accepted on that packet only (§4.3.1) and
-    /// enter the Compound-MAC BUFFER (§6.3).
+    /// is accepted. Its Outer TLVs enter the Compound-MAC BUFFER (§6.3);
+    /// those of later packets are ignored (§4.3.1).
     ///
     /// Returns `Ok(Some(tls_bytes))` when the server has a TLS message to
     /// send (the caller fragments it to the EAP MTU with
@@ -1596,6 +1765,19 @@ impl EapTeapServer {
         &mut self,
         packet: &TeapPacket,
     ) -> Result<Option<Vec<u8>>, EapError> {
+        if self.sent_result == Some(TeapResult::Failure) {
+            // RFC 9930 §3.9.3: "The server MUST discard any data it receives
+            // from the peer and reply with an EAP Failure."
+            self.phase = TeapPhase::Complete;
+            // `Ok(None)` for a non-final fragment would have the caller ask
+            // for the next one.
+            return if packet.tls.flags.more_fragments() {
+                Err(EapError::AuthenticationFailed)
+            } else {
+                Ok(None)
+            };
+        }
+
         // RFC 9930 §3.1 version negotiation on the peer's first response.
         match self.peer_version {
             None => {
@@ -1606,7 +1788,9 @@ impl EapTeapServer {
                 self.peer_outer_tlvs = packet.outer_tlvs.clone();
             }
             Some(version) => {
-                if packet.version != version || !packet.outer_tlvs.is_empty() {
+                // RFC 9930 §4.3.1: Outer TLVs after the first message MUST
+                // be ignored; they stay out of the Compound-MAC BUFFER.
+                if packet.version != version {
                     return Err(EapError::InvalidResponseFormat);
                 }
             }
@@ -1635,49 +1819,65 @@ impl EapTeapServer {
                 Ok(response)
             }
             TeapPhase::Phase2InnerAuth | TeapPhase::Phase2ResultSent => {
-                // RFC 5216 §3.2 (TEAP reuses the flags, RFC 9930 §4.1): S is
-                // only valid on the server's Start.
-                if tls_packet.flags.start() {
-                    return Err(EapError::InvalidState);
-                }
-
-                // Reassemble the peer's message with the same bounded
-                // assembler Phase 1 uses; wait for more fragments if needed.
-                let Some(encrypted) = self.tls_server.context_mut().process_incoming(tls_packet)?
-                else {
-                    return Ok(None);
-                };
-
-                // One more reassembled Phase 2 message from the peer, bounded
-                // so a peer cannot keep the conversation alive indefinitely.
-                self.count_phase2_round()?;
-
-                if encrypted.is_empty() {
-                    // An empty packet that is not a fragment ACK (the caller
-                    // handles those before reaching here). Before the first
-                    // Phase 2 TLV it is the peer acknowledging the handshake
-                    // flight: open Phase 2. Afterwards it is a protocol
-                    // error.
-                    if !self.phase2_started {
-                        return self.open_phase2();
-                    }
-                    return Err(EapError::InvalidState);
-                }
-
-                // Decrypt TLS application data to get TLVs
-                let tlv_data = self.decrypt_tls_data(&encrypted)?;
-
-                // Parse TLVs from decrypted data
-                let tlvs = TeapTlv::parse_tlvs(&tlv_data)?;
-
-                if self.phase == TeapPhase::Phase2ResultSent {
-                    return self.process_result_ack(&tlvs);
-                }
-
-                // Process Phase 2 TLVs
-                self.process_phase2_tlvs(&tlvs)
+                self.process_phase2_packet(tls_packet)
             }
             TeapPhase::Complete => Err(EapError::InvalidState),
+        }
+    }
+
+    /// Phase 2 half of [`Self::process_client_message`]: reassemble, decrypt
+    /// and parse one message. Errors of the TEAP packet or of TLS itself are
+    /// an `Err`; errors in the TLVs get a protected failure.
+    fn process_phase2_packet(
+        &mut self,
+        tls_packet: &EapTlsPacket,
+    ) -> Result<Option<Vec<u8>>, EapError> {
+        // RFC 5216 §3.2 (TEAP reuses the flags, RFC 9930 §4.1): S is only
+        // valid on the server's Start.
+        if tls_packet.flags.start() {
+            return Err(EapError::InvalidState);
+        }
+
+        // Reassemble the peer's message with the same bounded assembler
+        // Phase 1 uses; wait for more fragments if needed.
+        let Some(encrypted) = self.tls_server.context_mut().process_incoming(tls_packet)? else {
+            return Ok(None);
+        };
+
+        // One more reassembled Phase 2 message from the peer, bounded so a
+        // peer cannot keep the conversation alive indefinitely.
+        self.count_phase2_round()?;
+
+        if encrypted.is_empty() {
+            // An empty packet that is not a fragment ACK (the caller handles
+            // those before reaching here).
+            return self.process_tlvs(&[]);
+        }
+
+        let tlv_data = self.decrypt_tls_data(&encrypted)?;
+        match TeapTlv::parse_tlvs(&tlv_data) {
+            Ok(tlvs) => self.process_tlvs(&tlvs),
+            Err(_) => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+        }
+    }
+
+    /// Act on the TLVs of one message from the peer.
+    fn process_tlvs(&mut self, tlvs: &[TeapTlv]) -> Result<Option<Vec<u8>>, EapError> {
+        // Before the first Phase 2 TLV an empty message is the peer
+        // acknowledging the handshake flight.
+        if tlvs.is_empty() && !self.phase2_started {
+            return self.open_phase2();
+        }
+        match screen_tlvs(tlvs) {
+            // The state does not change: the peer can send its message again
+            // without the TLV, within the round bound.
+            TlvScreening::Nak(nak) => self.send_tlvs(&[nak]),
+            TlvScreening::Unexpected => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+            TlvScreening::PeerFailed => Ok(self.complete(TeapResult::Failure)),
+            TlvScreening::Pass if self.phase == TeapPhase::Phase2ResultSent => {
+                self.process_result_ack(tlvs)
+            }
+            TlvScreening::Pass => self.process_phase2_tlvs(tlvs),
         }
     }
 
@@ -1689,6 +1889,11 @@ impl EapTeapServer {
     /// is wiped on drop.
     fn decrypt_tls_data(&mut self, encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>, EapError> {
         use std::io::{Cursor, Read};
+
+        #[cfg(test)]
+        if self.test_plaintext {
+            return Ok(Zeroizing::new(encrypted.to_vec()));
+        }
 
         // Get mutable access to TLS connection
         let conn = self.tls_server.get_connection_mut()?;
@@ -1736,54 +1941,81 @@ impl EapTeapServer {
         Ok(plaintext)
     }
 
-    /// Handle the peer's answer to the server's Result TLV (RFC 9930 §3.6.6).
+    /// Handle the peer's answer to the server's Result=Success (RFC 9930
+    /// §3.6.6): its Result TLV, its Crypto-Binding Response and an
+    /// Intermediate-Result=Success. (The answer to a Result=Failure is never
+    /// read, see [`Self::process_client_message`].)
     ///
-    /// After a Result=Success the answer must carry the peer's Result TLV,
-    /// its Crypto-Binding Response and an Intermediate-Result=Success; the
-    /// Crypto-Binding is verified before either result is examined (§3.1).
-    /// After a Result=Failure only the peer's Result TLV is expected. The
-    /// conversation is then complete; the MSK is released only if both
+    /// The conversation is then complete; the MSK is released only if both
     /// Results were Success and the binding verified.
     fn process_result_ack(&mut self, tlvs: &[TeapTlv]) -> Result<Option<Vec<u8>>, EapError> {
         let find = |t: TlvType| tlvs.iter().find(|tlv| tlv.get_type() == Some(t));
+        let result = find(TlvType::Result).map(TeapResult::from_result_tlv);
 
-        if find(TlvType::Nak).is_some() {
-            return Err(EapError::InvalidResponseFormat);
-        }
-        let Some(result_tlv) = find(TlvType::Result) else {
-            return Err(EapError::InvalidState);
+        // RFC 9930 §4.2.13: the Crypto-Binding TLV is validated before any
+        // Intermediate-Result or Result TLV counts.
+        let Some(cb_tlv) = find(TlvType::CryptoBinding) else {
+            return match result {
+                // §4.2.4: a peer that reports failure sends no binding.
+                Some(Ok(TeapResult::Failure)) => Ok(self.complete(TeapResult::Failure)),
+                // §3.9: a missing Crypto-Binding is a tunnel compromise.
+                Some(Ok(TeapResult::Success)) => self.fail_phase2(TeapErrorCode::TunnelCompromise),
+                // §4.2.4: an unknown Status is Unexpected TLVs Exchanged.
+                Some(Err(_)) | None => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+            };
         };
-        let result = TeapResult::from_result_tlv(result_tlv)?;
-
-        if self.sent_result == Some(TeapResult::Success) {
-            // RFC 9930 §3.1: the Crypto-Binding TLV is validated before any
-            // Intermediate-Result or Result TLV is examined.
-            let Some(cb_tlv) = find(TlvType::CryptoBinding) else {
-                return Err(EapError::InvalidState);
-            };
-            self.verify_crypto_binding_response_tlv(cb_tlv)?;
-
-            let Some(iresult_tlv) = find(TlvType::IntermediateResult) else {
-                return Err(EapError::InvalidState);
-            };
-            if TeapResult::from_intermediate_result_tlv(iresult_tlv)? != TeapResult::Success {
-                return Err(EapError::AuthenticationFailed);
-            }
+        if self.verify_crypto_binding_response_tlv(cb_tlv).is_err() {
+            return self.fail_phase2(TeapErrorCode::TunnelCompromise);
         }
 
-        self.peer_result = Some(result);
-        self.phase = TeapPhase::Complete;
-        Ok(None)
+        let inner = find(TlvType::IntermediateResult).map(TeapResult::from_intermediate_result_tlv);
+        match (result, inner) {
+            (Some(Ok(TeapResult::Failure)), _) => Ok(self.complete(TeapResult::Failure)),
+            (Some(Ok(TeapResult::Success)), Some(Ok(TeapResult::Success))) => {
+                Ok(self.complete(TeapResult::Success))
+            }
+            _ => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+        }
     }
 
-    /// Send the server's final Result=Failure TLV (RFC 9930 §3.6.6) and wait
-    /// for the peer's acknowledgement.
-    fn send_failure_result(&mut self) -> Result<Option<Vec<u8>>, EapError> {
-        // TODO(gap): no Error TLV accompanies the Failure (RFC 9930 §4.2.6,
-        // e.g. 1021 realm mismatch); the reason is in the server log only.
+    /// The peer has answered with its final Result: nothing is left to send
+    /// but EAP-Success or EAP-Failure.
+    fn complete(&mut self, peer_result: TeapResult) -> Option<Vec<u8>> {
+        self.peer_result = Some(peer_result);
+        self.phase = TeapPhase::Complete;
+        None
+    }
+
+    /// Send a Result=Failure with `tlvs` (RFC 9930 §3.6.6 protected
+    /// termination). Final: the keys are dropped, and nothing the peer sends
+    /// afterwards is read.
+    fn send_failure(&mut self, tlvs: &[TeapTlv]) -> Result<Option<Vec<u8>>, EapError> {
         self.sent_result = Some(TeapResult::Failure);
         self.phase = TeapPhase::Phase2ResultSent;
-        self.send_tlvs(&[TeapResult::Failure.to_result_tlv()])
+        self.crypto_binding = None;
+        self.crypto_binding_verified = false;
+        self.send_tlvs(tlvs)
+    }
+
+    /// The inner method failed: Intermediate-Result=Failure (RFC 9930 §3.6.3,
+    /// §4.2.11) and Result=Failure.
+    ///
+    /// TODO(gap): the Error TLV that §4.2.11 recommends here is left out. The
+    /// message is the same for a wrong password, an unknown user, a refused
+    /// identity and a failed certificate binding (§4.2.6: error messages must
+    /// not reveal too much); the reason is in the server log only.
+    fn send_failure_result(&mut self) -> Result<Option<Vec<u8>>, EapError> {
+        self.send_failure(&[
+            TeapResult::Failure.to_intermediate_result_tlv(),
+            TeapResult::Failure.to_result_tlv(),
+        ])
+    }
+
+    /// A fatal error in the TLVs: "MUST send a Result TLV of failure and an
+    /// Error TLV" (RFC 9930 §3.9.3).
+    fn fail_phase2(&mut self, error: TeapErrorCode) -> Result<Option<Vec<u8>>, EapError> {
+        self.sent_error = Some(error);
+        self.send_failure(&[TeapResult::Failure.to_result_tlv(), error.to_tlv()])
     }
 
     /// The inner method succeeded: send the Intermediate-Result=Success,
@@ -1807,8 +2039,8 @@ impl EapTeapServer {
     /// inner method succeeded, and the two outcomes are combined without
     /// short-circuit: certificate parsing must not happen only when the
     /// password was right (a timing oracle for password correctness). On
-    /// any failure the server sends Result=Failure (RFC 9930 §3.6.6
-    /// protected termination): no Crypto-Binding Request, so no MSK.
+    /// any failure the server sends the same Intermediate-Result=Failure and
+    /// Result=Failure: no Crypto-Binding Request, so no MSK.
     fn finish_inner_method(
         &mut self,
         inner_result: TeapResult,
@@ -1854,68 +2086,70 @@ impl EapTeapServer {
 
     /// Process the peer's Phase 2 TLVs while the inner method runs.
     fn process_phase2_tlvs(&mut self, tlvs: &[TeapTlv]) -> Result<Option<Vec<u8>>, EapError> {
-        if tlvs.is_empty() {
-            if !self.phase2_started {
-                return self.open_phase2();
-            }
-            return Err(EapError::InvalidState);
+        let find = |t: TlvType| tlvs.iter().find(|tlv| tlv.get_type() == Some(t));
+
+        // RFC 9930 §3.6.6: the server concludes the conversation; a peer
+        // Result, Crypto-Binding or Intermediate-Result before the server's
+        // is out of order.
+        if find(TlvType::Result)
+            .or(find(TlvType::CryptoBinding))
+            .or(find(TlvType::IntermediateResult))
+            .is_some()
+        {
+            return self.fail_phase2(TeapErrorCode::UnexpectedTlvs);
         }
 
-        // Pre-checks over the whole message before acting on any TLV.
-        for tlv in tlvs {
-            match tlv.get_type() {
-                // RFC 9930 §3.6.6: the server concludes the conversation; a
-                // peer Result, Crypto-Binding or Intermediate-Result before
-                // the server's is out of order. Fail closed.
-                Some(TlvType::Result)
-                | Some(TlvType::CryptoBinding)
-                | Some(TlvType::IntermediateResult) => return Err(EapError::InvalidState),
-                // The peer rejected a mandatory TLV of ours (§4.2.5).
-                Some(TlvType::Nak) => return Err(EapError::InvalidResponseFormat),
-                // We asked for a User identity (§4.2.3).
-                Some(TlvType::IdentityType) => {
-                    if IdentityType::from_tlv(tlv)? != IdentityType::User {
-                        return Err(EapError::InvalidResponseFormat);
-                    }
-                    self.note_identity_type_received()?;
+        // Checked before the credentials, so that the answer to a wrong
+        // Identity-Type says nothing about them.
+        if let Some(tlv) = find(TlvType::IdentityType) {
+            match IdentityType::from_tlv(tlv) {
+                // The peer answers the server's Identity-Type once, with its
+                // first inner-method response.
+                Ok(IdentityType::User) if !self.identity_type_received => {
+                    self.identity_type_received = true;
                 }
-                // Unknown mandatory TLVs are not understood: fail closed
-                // rather than silently continue (§4.3.2).
-                None if tlv.mandatory => return Err(EapError::InvalidResponseFormat),
-                _ => {}
-            }
-        }
-
-        for tlv in tlvs {
-            match tlv.get_type() {
-                Some(TlvType::BasicPasswordAuthResp) => {
-                    let Some(handler) = self.inner_method.as_mut() else {
-                        return Err(EapError::InvalidState);
-                    };
-                    handler.process_inner_request(tlv)?;
-                    if handler.is_complete() {
-                        let result = handler.get_result();
-                        return self.finish_inner_method(result);
-                    }
+                Ok(IdentityType::User) | Err(EapError::InvalidLength(_)) => {
+                    return self.fail_phase2(TeapErrorCode::UnexpectedTlvs);
                 }
-                Some(TlvType::EapPayload) => {
-                    let Some(handler) = self.inner_method.as_mut() else {
-                        return Err(EapError::InvalidState);
-                    };
-                    let response_tlv = handler.process_inner_request(tlv)?;
-                    if response_tlv.get_type() == Some(TlvType::IntermediateResult) {
-                        // The inner EAP method finished (RFC 9930 §3.6.2).
-                        let result = TeapResult::from_intermediate_result_tlv(&response_tlv)?;
-                        return self.finish_inner_method(result);
-                    }
-                    // Next inner EAP request.
-                    return self.send_tlvs(&[response_tlv]);
+                // §4.2.3: not the type asked for (we ask for a User):
+                // "the server MUST respond with a Result TLV of Failure".
+                Ok(IdentityType::Machine) | Err(_) => {
+                    return self.send_failure(&[TeapResult::Failure.to_result_tlv()]);
                 }
-                _ => continue,
             }
         }
 
-        Ok(None)
+        match tlvs.iter().find(|tlv| {
+            tlv.get_type()
+                .is_some_and(|t| INNER_METHOD_TLVS.contains(&t))
+        }) {
+            Some(tlv) => self.run_inner_method(tlv),
+            // §4.2.3: an Identity-Type alone is not allowed. §4.2: a message
+            // with nothing we understand is answered with a Result TLV.
+            None => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+        }
+    }
+
+    /// Give the peer's EAP-Payload or Basic-Password-Auth-Resp TLV to the
+    /// inner method, and send its next request or the result.
+    fn run_inner_method(&mut self, tlv: &TeapTlv) -> Result<Option<Vec<u8>>, EapError> {
+        let Some(handler) = self.inner_method.as_mut() else {
+            return self.fail_phase2(TeapErrorCode::UnexpectedTlvs);
+        };
+        let reply = handler.process_inner_request(tlv);
+        if handler.is_complete() {
+            // RFC 9930 §3.6.2. An error that ended the method is a failure.
+            let result = match reply {
+                Ok(_) => handler.get_result(),
+                Err(_) => TeapResult::Failure,
+            };
+            return self.finish_inner_method(result);
+        }
+        match reply {
+            Ok(next_request) => self.send_tlvs(&[next_request]),
+            // A TLV the method could not parse or did not expect.
+            Err(_) => self.fail_phase2(TeapErrorCode::UnexpectedTlvs),
+        }
     }
 
     /// Open Phase 2 (RFC 9930 §3.6.3 / Appendix C.1): the inner method's
@@ -2235,10 +2469,17 @@ impl BasicPasswordAuthHandler {
         Ok(())
     }
 
-    /// Create Basic-Password-Auth-Req TLV (RFC 9930 §4.2.14) with an empty
-    /// prompt.
+    /// Text a supplicant can show when it asks its user for the password.
+    const PROMPT: &str = "Password";
+
+    /// Create Basic-Password-Auth-Req TLV (RFC 9930 §4.2.14). §3.6.3: the
+    /// first request of a session "MUST include a prompt".
     pub(crate) fn create_password_request() -> TeapTlv {
-        TeapTlv::new(TlvType::BasicPasswordAuthReq, true, vec![])
+        TeapTlv::new(
+            TlvType::BasicPasswordAuthReq,
+            true,
+            Self::PROMPT.as_bytes().to_vec(),
+        )
     }
 }
 
@@ -3102,7 +3343,8 @@ mod tests {
 
         assert_eq!(request_tlv.tlv_type, TlvType::BasicPasswordAuthReq as u16);
         assert!(request_tlv.mandatory);
-        assert_eq!(request_tlv.value.len(), 0); // Empty prompt
+        // RFC 9930 §3.6.3: the first request MUST include a prompt.
+        assert_eq!(request_tlv.to_bytes(), b"\x80\x0D\x00\x08Password");
     }
 
     #[test]
@@ -3211,14 +3453,18 @@ mod tests {
         assert_eq!(parsed.outer_tlvs, outer);
         assert_eq!(parsed.to_eap_data(), with_len);
 
-        // Outer TLV Length larger than the payload, or malformed Outer TLVs.
+        // Outer TLV Length larger than the payload.
         let mut too_long = data.clone();
         too_long[4] = 0xFF;
         assert!(TeapPacket::from_eap_data(&too_long).is_err());
+        // RFC 9930 §3.9.1: malformed Outer TLVs are ignored. The octets are
+        // kept as received for the Compound-MAC BUFFER.
         let mut junk = data.clone();
-        let n = junk.len();
-        junk[n - outer.len()] = 0xC0; // sets the reserved R bit of the TLV
-        assert!(TeapPacket::from_eap_data(&junk).is_err());
+        let split = junk.len() - outer.len();
+        junk[split] = 0xC0; // sets the reserved R bit of the TLV
+        let parsed = TeapPacket::from_eap_data(&junk).unwrap();
+        assert_eq!(parsed.tls.tls_data, tls_data);
+        assert_eq!(parsed.outer_tlvs, junk[split..]);
 
         // Outer TLVs on a fragmented message are not supported: fail closed.
         let mut fragmented = data;
@@ -3574,6 +3820,61 @@ mod tests {
         )))
     }
 
+    /// One message from the peer to a [`phase2_server`], through the same
+    /// entry point the EAP handler uses.
+    fn deliver_bytes(server: &mut EapTeapServer, tlvs: &[u8]) -> Result<Option<Vec<u8>>, EapError> {
+        let tls = EapTlsPacket::new(TlsFlags::new(false, false, false), None, tlvs.to_vec());
+        server.process_client_message(&TeapPacket::new(tls))
+    }
+
+    fn deliver(server: &mut EapTeapServer, tlvs: &[TeapTlv]) -> Result<Option<Vec<u8>>, EapError> {
+        deliver_bytes(server, &TeapTlv::encode_tlvs(tlvs))
+    }
+
+    // Server messages, octet by octet from RFC 9930 §4.2.4 to §4.2.6 and
+    // §4.2.11.
+    /// Result=Failure.
+    const RESULT_FAILURE: &str = "800300020002";
+    /// Intermediate-Result=Failure, Result=Failure.
+    const INNER_FAILED: &str = "800a00020002800300020002";
+    /// Result=Failure, Error 2002 (Unexpected TLVs Exchanged).
+    const UNEXPECTED_TLVS: &str = "80030002000280050004000007d2";
+    /// Result=Failure, Error 2001 (Tunnel Compromise Error).
+    const TUNNEL_COMPROMISE: &str = "80030002000280050004000007d1";
+
+    fn sent(reply: Result<Option<Vec<u8>>, EapError>) -> String {
+        hex::encode(reply.unwrap().expect("server message"))
+    }
+
+    /// The most a peer could claim: every Success, and the right password.
+    fn hopeful_answer() -> Vec<u8> {
+        let binding = CryptoBindingTlv::new(1, 2, 1, CryptoBinding::generate_nonce());
+        TeapTlv::encode_tlvs(&[
+            TeapResult::Success.to_intermediate_result_tlv(),
+            binding.to_tlv(),
+            TeapResult::Success.to_result_tlv(),
+            password_response(b"alice", test_password().as_bytes()),
+        ])
+    }
+
+    /// `server` has just sent a failure. RFC 9930 §3.9.3: whatever the peer
+    /// answers, however often, EAP-Failure follows, without key material.
+    fn assert_failure_is_final(mut server: EapTeapServer, name: &str) {
+        assert_eq!(server.phase, TeapPhase::Phase2ResultSent, "{name}");
+        assert_eq!(server.sent_result, Some(TeapResult::Failure), "{name}");
+        assert!(server.crypto_binding.is_none(), "{name}: keys dropped");
+        for _ in 0..2 {
+            assert!(server.get_msk().is_none(), "{name}");
+            let reply = deliver_bytes(&mut server, &hopeful_answer());
+            assert!(matches!(reply, Ok(None)), "{name}");
+            // Complete and not authenticated: the caller sends EAP-Failure.
+            assert!(server.is_complete(), "{name}");
+            assert!(!server.is_authenticated(), "{name}");
+            assert!(server.get_msk().is_none(), "{name}");
+            assert!(server.authenticated_identity().is_none(), "{name}");
+        }
+    }
+
     fn parse(bytes: Option<Vec<u8>>) -> Vec<TeapTlv> {
         TeapTlv::parse_tlvs(&bytes.expect("server message")).unwrap()
     }
@@ -3613,7 +3914,7 @@ mod tests {
     #[test]
     fn phase2_opens_with_password_request_and_identity_type() {
         let mut server = password_server();
-        let tlvs = parse(server.process_phase2_tlvs(&[]).unwrap());
+        let tlvs = parse(deliver(&mut server, &[]).unwrap());
         assert_eq!(
             types(&tlvs),
             [
@@ -3627,30 +3928,34 @@ mod tests {
         );
         assert!(server.phase2_started);
         // A second empty message is a protocol error, not another opening.
-        assert!(matches!(
-            server.process_phase2_tlvs(&[]),
-            Err(EapError::InvalidState)
-        ));
+        // RFC 9930 §3.9.3: fatal errors in Phase 2 get a protected failure.
+        assert_eq!(sent(deliver(&mut server, &[])), UNEXPECTED_TLVS);
+        assert_failure_is_final(server, "empty");
     }
 
     /// The peer answers the server's Identity-Type once; a second
     /// Identity-Type TLV is a protocol error, not a prompt to re-send the
-    /// inner method request.
+    /// inner method request. So is one without the inner-method response it
+    /// must come with (RFC 9930 §4.2.3).
     #[test]
-    fn phase2_repeated_identity_type_is_an_error() {
-        let mut server = password_server();
-        server.open_phase2().unwrap();
-        assert!(matches!(
-            server.process_phase2_tlvs(&[IdentityType::User.to_tlv()]),
-            Ok(None)
-        ));
-        assert!(
-            matches!(
-                server.process_phase2_tlvs(&[IdentityType::User.to_tlv()]),
-                Err(EapError::Phase2LimitExceeded("repeated Identity-Type TLV"))
-            ),
-            "a repeated Identity-Type TLV must fail with Phase2LimitExceeded"
-        );
+    fn phase2_repeated_or_lone_identity_type_is_an_error() {
+        let user = IdentityType::User.to_tlv();
+        let password = password_response(b"alice", test_password().as_bytes());
+        for tlvs in [
+            vec![user.clone()],
+            vec![user.clone(), password, user.clone()],
+        ] {
+            let mut server = password_server();
+            server.open_phase2().unwrap();
+            assert_eq!(sent(deliver(&mut server, &tlvs)), UNEXPECTED_TLVS);
+            assert_failure_is_final(server, "identity");
+        }
+
+        // Again in a later message of an inner EAP conversation.
+        let (mut server, md5_request) = eap_server_at_challenge();
+        let answer = md5_response_for(&md5_request, test_password());
+        assert_eq!(sent(deliver(&mut server, &[answer, user])), UNEXPECTED_TLVS);
+        assert_failure_is_final(server, "identity-again");
     }
 
     /// Every reassembled Phase 2 message counts as a round; past the bound
@@ -3658,6 +3963,7 @@ mod tests {
     #[test]
     fn phase2_round_limit() {
         let mut server = password_server();
+        server.test_plaintext = false;
         server.set_max_phase2_rounds(2);
         let packet = TeapPacket::new(EapTlsPacket::new(
             crate::eap::eap_tls::TlsFlags::new(false, false, false),
@@ -3754,43 +4060,91 @@ mod tests {
         assert_eq!(hex::encode(msk), SHA256_MSK);
     }
 
+    /// RFC 9930 §3.6.3, Appendix C.2: a failed Basic-Password-Auth ends with
+    /// Intermediate-Result=Failure and Result=Failure. The octets are the
+    /// same for a wrong password, an unknown user, a refused identity, and a
+    /// failed certificate binding, with the password right or wrong.
     #[test]
-    fn wrong_password_sends_result_failure_and_withholds_msk() {
-        let mut server = password_server();
-        server.open_phase2().unwrap();
-        let tlvs = parse(
-            server
-                .process_phase2_tlvs(&[password_response(b"alice", wrong_password().as_bytes())])
-                .unwrap(),
-        );
-        assert_eq!(types(&tlvs), [Some(TlvType::Result)]);
-        assert_eq!(
-            TeapResult::from_result_tlv(&tlvs[0]).unwrap(),
-            TeapResult::Failure
-        );
-        assert_eq!(server.phase, TeapPhase::Phase2ResultSent);
-        assert!(
-            server.crypto_binding.is_none(),
-            "no binding after a failed inner method"
-        );
+    fn every_credential_failure_sends_the_same_octets() {
+        let right = test_password().as_bytes();
+        let wrong = wrong_password();
+        let wrong = wrong.as_bytes();
+        let known = || BasicPasswordAuthHandler::new("alice".into(), test_password().into());
+        let unknown = || BasicPasswordAuthHandler::without_password("alice".into());
+        let refused = || BasicPasswordAuthHandler::with_password_lookup(counting_lookup(None).0);
+        type Case<'a> = (&'a str, BasicPasswordAuthHandler, bool, &'a [u8], &'a [u8]);
+        let cases: Vec<Case> = vec![
+            ("wrong password", known(), false, b"alice", wrong),
+            ("empty password", known(), false, b"alice", b""),
+            ("other user", known(), false, b"mallory", right),
+            ("unknown user", unknown(), false, b"alice", right),
+            ("refused identity", refused(), false, b"alice", right),
+            ("no certificate", known(), true, b"alice", right),
+            ("neither", known(), true, b"alice", wrong),
+        ];
+        for (name, handler, cert_required, username, password) in cases {
+            let mut server = phase2_server(Box::new(handler));
+            server.set_client_cert_required(cert_required);
+            server.open_phase2().unwrap();
+            let before = PASSWORD_COMPARISONS.with(std::cell::Cell::get);
+            let response = [
+                password_response(username, password),
+                IdentityType::User.to_tlv(),
+            ];
+            assert_eq!(
+                sent(deliver(&mut server, &response)),
+                INNER_FAILED,
+                "{name}"
+            );
+            // No early return: the password is always compared, and the
+            // certificate binding always runs where it applies.
+            let compared = PASSWORD_COMPARISONS.with(std::cell::Cell::get) - before;
+            assert_eq!(compared, 1, "{name}");
+            assert_eq!(server.phase1_binding.is_some(), cert_required, "{name}");
+            assert_eq!(server.sent_error(), None, "{name}");
+            assert_failure_is_final(server, name);
+        }
+    }
 
-        // Whatever the peer answers, no key material.
-        server
-            .process_result_ack(&[TeapResult::Failure.to_result_tlv()])
-            .unwrap();
-        assert!(server.is_complete());
-        assert!(server.get_msk().is_none());
-
-        let mut server = password_server();
-        server.open_phase2().unwrap();
-        server
-            .process_phase2_tlvs(&[password_response(b"alice", wrong_password().as_bytes())])
-            .unwrap();
-        server
-            .process_result_ack(&[TeapResult::Success.to_result_tlv()])
-            .unwrap();
-        assert!(server.is_complete());
-        assert!(server.get_msk().is_none());
+    /// RFC 9930 §3.9.3: the answer to a failure is discarded unread, so no
+    /// packet can be an error or keep the conversation open. A non-final
+    /// fragment is an `Err`: the caller acknowledges it on `Ok(None)`.
+    #[test]
+    fn every_packet_after_a_failure_ends_the_conversation() {
+        let packet = |flags: TlsFlags, len, data: Vec<u8>| {
+            TeapPacket::new(EapTlsPacket::new(flags, len, data))
+        };
+        let plain = || TlsFlags::new(false, false, false);
+        let mut version = packet(plain(), None, hopeful_answer());
+        version.version = 7;
+        for (name, packet, ends_ok) in [
+            ("empty", packet(plain(), None, Vec::new()), true),
+            ("junk", packet(plain(), None, vec![0xFF; 3]), true),
+            ("version", version, true),
+            (
+                "start",
+                packet(TlsFlags::new(false, false, true), None, Vec::new()),
+                true,
+            ),
+            (
+                "fragment",
+                packet(TlsFlags::new(true, true, false), Some(9), vec![0x17; 4]),
+                false,
+            ),
+        ] {
+            let mut server = password_server();
+            server.open_phase2().unwrap();
+            let wrong = password_response(b"alice", wrong_password().as_bytes());
+            deliver(&mut server, &[wrong]).unwrap();
+            match server.process_client_message(&packet) {
+                Ok(None) => assert!(ends_ok, "{name}"),
+                Err(EapError::AuthenticationFailed) => assert!(!ends_ok, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+            assert!(server.is_complete(), "{name}");
+            assert!(!server.is_authenticated(), "{name}");
+            assert!(server.get_msk().is_none(), "{name}");
+        }
     }
 
     /// Server positioned after sending its binding message; returns the
@@ -3811,12 +4165,17 @@ mod tests {
         // Wrong MAC.
         let (mut server, request) = server_awaiting_binding();
         let answer = peer_binding_answer(&server, &request, false);
-        assert!(matches!(
-            server.process_result_ack(&answer),
-            Err(EapError::AuthenticationFailed)
-        ));
+        assert_eq!(sent(deliver(&mut server, &answer)), TUNNEL_COMPROMISE);
+        assert_eq!(server.sent_error(), Some(TeapErrorCode::TunnelCompromise));
         assert!(!server.crypto_binding_verified);
-        assert!(server.get_msk().is_none());
+        assert_failure_is_final(server, "wrong MAC");
+
+        // Wrong length.
+        let (mut server, request) = server_awaiting_binding();
+        let mut answer = peer_binding_answer(&server, &request, true);
+        answer[1].value.pop();
+        assert_eq!(sent(deliver(&mut server, &answer)), TUNNEL_COMPROMISE);
+        assert_failure_is_final(server, "wrong length");
 
         // Field-level checks (§4.2.13), each on a fresh server.
         type Mutator = Box<dyn Fn(&mut CryptoBindingTlv)>;
@@ -3852,105 +4211,316 @@ mod tests {
             cb.msk_compound_mac =
                 CryptoBinding::compound_mac(keys.hash, &keys.cmk, &cb.mac_buffer(&[], &[]));
             answer[1] = cb.to_tlv();
-            assert!(
-                server.process_result_ack(&answer).is_err(),
-                "{name} must be rejected"
+            assert_eq!(
+                sent(deliver(&mut server, &answer)),
+                TUNNEL_COMPROMISE,
+                "{name}"
             );
-            assert!(server.get_msk().is_none(), "{name}: no MSK");
+            assert_failure_is_final(server, name);
         }
     }
 
+    /// The answer to Result=Success needs all three TLVs. RFC 9930 §3.9.3: a
+    /// violation gets a protected failure, §3.9 item 5: a missing
+    /// Crypto-Binding is a tunnel compromise.
     #[test]
     fn result_ack_requires_binding_iresult_and_result() {
-        // Missing Crypto-Binding.
-        let (mut server, _) = server_awaiting_binding();
-        assert!(matches!(
-            server.process_result_ack(&[
-                TeapResult::Success.to_intermediate_result_tlv(),
-                TeapResult::Success.to_result_tlv()
-            ]),
-            Err(EapError::InvalidState)
-        ));
-
-        // Missing Intermediate-Result.
-        let (mut server, request) = server_awaiting_binding();
-        let mut answer = peer_binding_answer(&server, &request, true);
-        answer.remove(0);
-        assert!(matches!(
-            server.process_result_ack(&answer),
-            Err(EapError::InvalidState)
-        ));
-
-        // Intermediate-Result Failure with a valid binding.
-        let (mut server, request) = server_awaiting_binding();
-        let mut answer = peer_binding_answer(&server, &request, true);
-        answer[0] = TeapResult::Failure.to_intermediate_result_tlv();
-        assert!(matches!(
-            server.process_result_ack(&answer),
-            Err(EapError::AuthenticationFailed)
-        ));
-
-        // Missing Result.
-        let (mut server, request) = server_awaiting_binding();
-        let mut answer = peer_binding_answer(&server, &request, true);
-        answer.pop();
-        assert!(matches!(
-            server.process_result_ack(&answer),
-            Err(EapError::InvalidState)
-        ));
-
-        // Peer Result=Failure with a valid binding: complete, no MSK.
-        let (mut server, request) = server_awaiting_binding();
-        let mut answer = peer_binding_answer(&server, &request, true);
-        answer[2] = TeapResult::Failure.to_result_tlv();
-        server.process_result_ack(&answer).unwrap();
-        assert!(server.is_complete());
-        assert!(server.get_msk().is_none());
-
-        // A NAK TLV ends it.
-        let (mut server, request) = server_awaiting_binding();
-        let mut answer = peer_binding_answer(&server, &request, true);
-        answer.push(TeapTlv::new(TlvType::Nak, true, vec![0; 6]));
-        assert!(server.process_result_ack(&answer).is_err());
+        type Mutator = Box<dyn Fn(&mut Vec<TeapTlv>)>;
+        let cases: Vec<(&str, Mutator, &str)> = vec![
+            (
+                "missing binding",
+                Box::new(|a| drop(a.remove(1))),
+                TUNNEL_COMPROMISE,
+            ),
+            (
+                "missing intermediate result",
+                Box::new(|a| drop(a.remove(0))),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "intermediate result failure",
+                Box::new(|a| a[0] = TeapResult::Failure.to_intermediate_result_tlv()),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "missing result",
+                Box::new(|a| drop(a.remove(2))),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "invalid status",
+                Box::new(|a| a[2].value = vec![0, 3]),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "invalid status without binding",
+                Box::new(|a| *a = vec![TeapTlv::new(TlvType::Result, true, vec![0, 0])]),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "second result",
+                Box::new(|a| a.push(TeapResult::Failure.to_result_tlv())),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "nak",
+                Box::new(|a| a.push(TeapTlv::new(TlvType::Nak, true, vec![0; 6]))),
+                UNEXPECTED_TLVS,
+            ),
+            (
+                "success with a fatal error",
+                Box::new(|a| a.push(TeapErrorCode::TunnelCompromise.to_tlv())),
+                UNEXPECTED_TLVS,
+            ),
+            ("nothing", Box::new(Vec::clear), UNEXPECTED_TLVS),
+        ];
+        for (name, mutate, expected) in cases {
+            let (mut server, request) = server_awaiting_binding();
+            let mut answer = peer_binding_answer(&server, &request, true);
+            mutate(&mut answer);
+            assert_eq!(sent(deliver(&mut server, &answer)), expected, "{name}");
+            assert_failure_is_final(server, name);
+        }
     }
 
+    /// The peer reports failure itself: EAP-Failure follows at once (RFC 9930
+    /// §3.6.6, §3.9.3), with nothing more to send.
     #[test]
-    fn out_of_order_or_unknown_mandatory_tlvs_are_rejected() {
-        for tlv in [
-            TeapResult::Success.to_result_tlv(),
-            TeapResult::Success.to_intermediate_result_tlv(),
-            CryptoBindingTlv::new(
-                CryptoBindingTlv::SUBTYPE_RESPONSE,
-                2,
-                1,
-                CryptoBinding::generate_nonce(),
-            )
-            .to_tlv(),
-            TeapTlv::new(TlvType::Nak, true, vec![0; 6]),
-            TeapTlv::new_raw(0x3FFE, true, vec![1, 2, 3]),
-            IdentityType::Machine.to_tlv(),
+    fn peer_failure_completes_without_msk() {
+        let failure = TeapResult::Failure.to_result_tlv();
+        let error = TeapErrorCode::TunnelCompromise.to_tlv();
+        for name in ["valid binding", "result only", "with error"] {
+            let (mut server, request) = server_awaiting_binding();
+            let mut answer = peer_binding_answer(&server, &request, true);
+            match name {
+                "valid binding" => answer[2] = failure.clone(),
+                "result only" => answer = vec![failure.clone()],
+                _ => answer = vec![error.clone(), failure.clone()],
+            }
+            assert!(deliver(&mut server, &answer).unwrap().is_none(), "{name}");
+            assert!(server.is_complete(), "{name}");
+            assert!(!server.is_authenticated(), "{name}");
+            assert!(server.get_msk().is_none(), "{name}");
+        }
+        // Also before the server has sent a Result.
+        let mut server = password_server();
+        server.open_phase2().unwrap();
+        assert!(deliver(&mut server, &[error, failure]).unwrap().is_none());
+        assert!(server.is_complete());
+        assert!(server.get_msk().is_none());
+    }
+
+    /// RFC 9930 §3.9.3: a fatal error in the TLVs "MUST" be answered with a
+    /// Result=Failure and an Error TLV. A peer ignores a cleartext
+    /// EAP-Failure before that (§3.6.6).
+    #[test]
+    fn phase2_tlv_violations_send_a_protected_failure() {
+        let password = || password_response(b"alice", test_password().as_bytes());
+        let binding = CryptoBindingTlv::new(1, 2, 1, CryptoBinding::generate_nonce()).to_tlv();
+        let unknown = TeapTlv::new_raw(0x3FFE, true, vec![1, 2, 3]);
+        let raw = |t: TlvType, value: &[u8]| TeapTlv::new(t, true, value.to_vec());
+        // Each comes with the right password, which must not help.
+        let cases: Vec<(&str, Vec<TeapTlv>)> = vec![
+            ("early Result", vec![TeapResult::Success.to_result_tlv()]),
+            (
+                "early Result=Failure",
+                vec![TeapResult::Failure.to_result_tlv()],
+            ),
+            (
+                "early Intermediate-Result",
+                vec![TeapResult::Success.to_intermediate_result_tlv()],
+            ),
+            ("early Crypto-Binding", vec![binding]),
+            // §3.6.3: the peer declines password authentication.
+            ("NAK", vec![raw(TlvType::Nak, &[0, 0, 0, 0, 0, 13])]),
+            (
+                "short Identity-Type",
+                vec![raw(TlvType::IdentityType, &[1])],
+            ),
+            ("second password", vec![password()]),
+            ("EAP-Payload too", vec![raw(TlvType::EapPayload, &[2; 5])]),
+            (
+                "password request",
+                vec![raw(TlvType::BasicPasswordAuthReq, &[])],
+            ),
+            // §4.2.12: not a NAK.
+            ("mandatory PAC", vec![raw(TlvType::Pac, &[0; 6])]),
+            ("Request-Action", vec![raw(TlvType::RequestAction, &[2, 1])]),
+            (
+                "fatal Error alone",
+                vec![TeapErrorCode::UnexpectedTlvs.to_tlv()],
+            ),
+            ("short Error", vec![raw(TlvType::Error, &[0, 0, 7])]),
+            // §4.2.5: no NAK in answer to a message with a Result TLV.
+            (
+                "unknown TLV and Result",
+                vec![unknown, TeapResult::Failure.to_result_tlv()],
+            ),
+            // No whole Vendor-Id to put into a NAK.
+            (
+                "short Vendor-Specific",
+                vec![raw(TlvType::VendorSpecific, &[0; 3])],
+            ),
+        ];
+        for (name, tlvs) in cases {
+            let mut server = password_server();
+            server.open_phase2().unwrap();
+            let mut message = vec![password()];
+            message.extend(tlvs);
+            assert_eq!(
+                sent(deliver(&mut server, &message)),
+                UNEXPECTED_TLVS,
+                "{name}"
+            );
+            assert_eq!(server.sent_error(), Some(TeapErrorCode::UnexpectedTlvs));
+            assert_failure_is_final(server, name);
+        }
+    }
+
+    /// Octets that are no TLVs, and a Basic-Password-Auth-Resp whose fields
+    /// do not fit.
+    #[test]
+    fn phase2_malformed_tlvs_send_a_protected_failure() {
+        for bytes in [
+            "80",             // no whole header
+            "800e0005016100", // Length past the end
+            "c00e0000",       // R bit
+            "800e0000",       // no Userlen
+            "800e0003056100", // Userlen past the end
+            "800e000301ff00", // Username not UTF-8
+            "3ffe000101",     // nothing this server understands (§4.2)
         ] {
             let mut server = password_server();
             server.open_phase2().unwrap();
-            assert!(
-                server
-                    .process_phase2_tlvs(std::slice::from_ref(&tlv))
-                    .is_err(),
-                "{tlv:?} must be rejected"
-            );
+            let reply = deliver_bytes(&mut server, &unhex(bytes));
+            assert_eq!(sent(reply), UNEXPECTED_TLVS, "{bytes}");
+            assert_failure_is_final(server, bytes);
         }
-        // An unknown optional TLV is ignored.
+    }
+
+    /// RFC 9930 §4.2.3: another Identity-Type than the requested one "MUST"
+    /// be answered with a Result=Failure, whatever the password.
+    #[test]
+    fn wrong_identity_type_sends_result_failure() {
+        for value in [2u16, 0, 3] {
+            for password in [test_password().to_string(), wrong_password()] {
+                let mut server = password_server();
+                server.open_phase2().unwrap();
+                let value = value.to_be_bytes().to_vec();
+                let tlvs = [
+                    password_response(b"alice", password.as_bytes()),
+                    TeapTlv::new(TlvType::IdentityType, true, value),
+                ];
+                assert_eq!(sent(deliver(&mut server, &tlvs)), RESULT_FAILURE);
+                assert_failure_is_final(server, "identity type");
+            }
+        }
+    }
+
+    /// RFC 9930 §4.2, §4.2.5: an unsupported mandatory TLV gets a NAK TLV and
+    /// nothing else in the message counts, so the peer can go on without it.
+    #[test]
+    fn unsupported_mandatory_tlv_gets_a_nak_and_login_goes_on() {
+        let vendor = [0x00, 0x00, 0x01, 0x37, 0xAA];
+        for (tlv, nak) in [
+            (
+                TeapTlv::new_raw(0x3FFE, true, vec![1, 2, 3]),
+                "80040006000000003ffe",
+            ),
+            (
+                TeapTlv::new(TlvType::VendorSpecific, true, vendor.to_vec()),
+                "80040006000001370007",
+            ),
+            (
+                TeapTlv::new(TlvType::Pkcs10, true, vec![0x30]),
+                "80040006000000000010",
+            ),
+            (
+                TeapTlv::new(TlvType::Pkcs7, true, Vec::new()),
+                "8004000600000000000f",
+            ),
+            (
+                TeapTlv::new(TlvType::TrustedServerRoot, true, Vec::new()),
+                "80040006000000000011",
+            ),
+        ] {
+            let mut server = password_server();
+            server.open_phase2().unwrap();
+            let mut message = vec![
+                password_response(b"alice", wrong_password().as_bytes()),
+                IdentityType::User.to_tlv(),
+                tlv,
+            ];
+            assert_eq!(sent(deliver(&mut server, &message)), nak);
+            assert_eq!(server.phase, TeapPhase::Phase2InnerAuth);
+
+            // The wrong password and the Identity-Type were not looked at.
+            message[0] = password_response(b"alice", test_password().as_bytes());
+            message.pop();
+            let tlvs = parse(deliver(&mut server, &message).unwrap());
+            assert_eq!(types(&tlvs)[2], Some(TlvType::CryptoBinding));
+            let answer = peer_binding_answer(&server, &tlvs[2], true);
+            assert!(deliver(&mut server, &answer).unwrap().is_none());
+            assert!(server.get_msk().is_some());
+        }
+    }
+
+    /// A NAK also leaves the exchange of results open, and does not stand in
+    /// for the Crypto-Binding.
+    #[test]
+    fn nak_after_result_success_does_not_authenticate() {
+        let (mut server, request) = server_awaiting_binding();
+        let answer = peer_binding_answer(&server, &request, true);
+        let unknown = TeapTlv::new_raw(0x3FFE, true, Vec::new());
+        // With the binding, but without a Result TLV.
+        let message = [answer[0].clone(), answer[1].clone(), unknown];
+        assert_eq!(sent(deliver(&mut server, &message)), "80040006000000003ffe");
+        assert!(!server.crypto_binding_verified);
+        assert!(server.get_msk().is_none());
+        assert!(deliver(&mut server, &answer).unwrap().is_none());
+        assert!(server.get_msk().is_some());
+    }
+
+    /// A peer that sends nothing but unsupported TLVs is held to the bound on
+    /// Phase 2 messages.
+    #[test]
+    fn nak_flood_ends_at_the_round_limit() {
         let mut server = password_server();
         server.open_phase2().unwrap();
-        let tlvs = parse(
-            server
-                .process_phase2_tlvs(&[
-                    TeapTlv::new_raw(0x3FFE, false, vec![1, 2, 3]),
-                    password_response(b"alice", test_password().as_bytes()),
-                ])
-                .unwrap(),
-        );
+        let unknown = [TeapTlv::new_raw(0x3FFE, true, Vec::new())];
+        for round in 1..=EapTeapServer::MAX_PHASE2_ROUNDS {
+            let nak = sent(deliver(&mut server, &unknown));
+            assert_eq!(nak, "80040006000000003ffe", "round {round}");
+        }
+        assert!(matches!(
+            deliver(&mut server, &unknown),
+            Err(EapError::Phase2LimitExceeded("Phase 2 rounds"))
+        ));
+        assert!(server.get_msk().is_none());
+    }
+
+    /// Optional TLVs this server does not support are ignored, and so is a
+    /// Channel-Binding TLV, for which §4.2.7 forbids a NAK. The last message
+    /// is what wpa_supplicant before 2.12 sends: a request for a PAC beside
+    /// its Result=Success.
+    #[test]
+    fn unsupported_optional_tlvs_are_ignored() {
+        let mut server = password_server();
+        server.open_phase2().unwrap();
+        let message = [
+            TeapTlv::new_raw(0x3FFE, false, vec![1, 2, 3]),
+            TeapTlv::new(TlvType::VendorSpecific, false, Vec::new()),
+            TeapTlv::new(TlvType::ChannelBinding, true, vec![1]),
+            password_response(b"alice", test_password().as_bytes()),
+        ];
+        let tlvs = parse(deliver(&mut server, &message).unwrap());
         assert_eq!(tlvs.len(), 3);
+
+        let mut answer = peer_binding_answer(&server, &tlvs[2], true);
+        answer.push(TeapTlv::new(TlvType::RequestAction, false, vec![1, 1]));
+        answer.push(TeapTlv::new(TlvType::Pac, false, vec![0; 6]));
+        assert!(deliver(&mut server, &answer).unwrap().is_none());
+        assert!(server.get_msk().is_some());
     }
 
     #[test]
@@ -3973,8 +4543,9 @@ mod tests {
         assert_eq!(server.negotiated_version(), None);
     }
 
+    /// RFC 9930 §4.3.1: Outer TLVs after the first message "MUST be ignored".
     #[test]
-    fn outer_tlvs_only_on_the_first_peer_message() {
+    fn outer_tlvs_count_only_on_the_first_peer_message() {
         let mut server = EapTeapServer::new(test_config());
         server.initialize_connection().unwrap();
         let outer = TeapTlv::new(TlvType::AuthorityId, false, b"x".to_vec()).to_bytes();
@@ -3989,13 +4560,34 @@ mod tests {
         let _ = server.process_client_message(&first);
         assert_eq!(server.peer_outer_tlvs, outer);
         assert_eq!(server.negotiated_version(), Some(1));
-        // Later messages may not carry Outer TLVs.
-        let mut later = first.clone();
-        later.outer_tlvs = outer;
-        assert!(matches!(
-            server.process_client_message(&later),
-            Err(EapError::InvalidResponseFormat)
-        ));
+
+        // A whole Phase 2 with late Outer TLVs, one of them malformed: the
+        // login succeeds and the binding does not cover them (the peer of
+        // `peer_binding_answer` computes its MAC without any).
+        let mut server = password_server();
+        server.open_phase2().unwrap();
+        let mut deliver_late = |tlvs: &[TeapTlv], outer: &[u8]| {
+            let mut packet = TeapPacket::new(EapTlsPacket::new(
+                TlsFlags::new(false, false, false),
+                None,
+                TeapTlv::encode_tlvs(tlvs),
+            ));
+            packet.outer_tlvs = outer.to_vec();
+            let packet = TeapPacket::from_eap_data(&packet.to_eap_data()).unwrap();
+            assert_eq!(packet.outer_tlvs, outer);
+            let reply = server.process_client_message(&packet).unwrap();
+            let answer = reply.clone().map(|bytes| {
+                let request = &TeapTlv::parse_tlvs(&bytes).unwrap()[2];
+                peer_binding_answer(&server, request, true)
+            });
+            (answer, server.get_msk().is_some())
+        };
+        let password = password_response(b"alice", test_password().as_bytes());
+        let (answer, _) = deliver_late(&[password], &outer);
+        let (end, authenticated) = deliver_late(&answer.unwrap(), &[0xC0, 0x01]);
+        assert!(end.is_none());
+        assert!(authenticated);
+        assert!(server.peer_outer_tlvs.is_empty());
     }
 
     #[test]
@@ -4887,104 +5479,72 @@ mod tests {
         }
     }
 
-    /// Server-level: a TEAP Phase 2 run with EAP-Payload(MD5) and the wrong
-    /// password ends with Result(Failure), no Crypto-Binding and no MSK.
-    #[test]
-    fn phase2_eap_payload_wrong_password_fails_without_msk() {
-        for peer_ack in [TeapResult::Failure, TeapResult::Success] {
-            let mut server = phase2_server(Box::new(EapPayloadHandler::new(
-                "alice".to_string(),
-                test_password().to_string(),
-            )));
-            let tlvs1 = parse(server.open_phase2().unwrap());
-            let eap1 = EapPayloadTlv::from_tlv(&tlvs1[0])
+    /// A server whose inner EAP-MD5 has sent its challenge, which is
+    /// returned.
+    fn eap_server_at_challenge() -> (EapTeapServer, super::super::EapPacket) {
+        let inner_eap = |tlvs: &[TeapTlv]| {
+            EapPayloadTlv::from_tlv(&tlvs[0])
                 .unwrap()
                 .parse_eap_packet()
-                .unwrap();
-            let identity_response = super::super::EapPacket::new(
-                super::super::EapCode::Response,
-                eap1.identifier,
-                Some(super::super::EapType::Identity),
-                b"alice".to_vec(),
-            );
-            let tlvs2 = parse(
-                server
-                    .process_phase2_tlvs(&[
-                        EapPayloadTlv::new(identity_response.to_bytes()).to_tlv(),
-                        IdentityType::User.to_tlv(),
-                    ])
-                    .unwrap(),
-            );
-            let eap2 = EapPayloadTlv::from_tlv(&tlvs2[0])
                 .unwrap()
-                .parse_eap_packet()
-                .unwrap();
-            assert_eq!(eap2.eap_type, Some(super::super::EapType::Md5Challenge));
-
-            let tlvs3 = parse(
-                server
-                    .process_phase2_tlvs(&[md5_response_for(&eap2, &wrong_password())])
-                    .unwrap(),
-            );
-            assert_eq!(types(&tlvs3), [Some(TlvType::Result)]);
-            assert_eq!(
-                TeapResult::from_result_tlv(&tlvs3[0]).unwrap(),
-                TeapResult::Failure
-            );
-            assert_eq!(server.phase, TeapPhase::Phase2ResultSent);
-            assert!(server.crypto_binding.is_none(), "no binding after failure");
-
-            server
-                .process_result_ack(&[peer_ack.to_result_tlv()])
-                .unwrap();
-            assert!(server.is_complete());
-            assert!(server.get_msk().is_none(), "no MSK after inner failure");
-        }
-    }
-
-    /// Server-level: a malformed MD5 Response is an error, and the correct
-    /// response afterwards cannot rescue the conversation (no MSK).
-    #[test]
-    fn phase2_eap_payload_malformed_md5_fails_closed() {
+        };
         let mut server = phase2_server(Box::new(EapPayloadHandler::new(
             "alice".to_string(),
             test_password().to_string(),
         )));
-        let tlvs1 = parse(server.open_phase2().unwrap());
-        let eap1 = EapPayloadTlv::from_tlv(&tlvs1[0])
-            .unwrap()
-            .parse_eap_packet()
-            .unwrap();
-        let identity_response = super::super::EapPacket::new(
+        let request = inner_eap(&parse(server.open_phase2().unwrap()));
+        let identity = super::super::EapPacket::new(
             super::super::EapCode::Response,
-            eap1.identifier,
+            request.identifier,
             Some(super::super::EapType::Identity),
             b"alice".to_vec(),
         );
-        let tlvs2 = parse(
-            server
-                .process_phase2_tlvs(&[
-                    EapPayloadTlv::new(identity_response.to_bytes()).to_tlv(),
-                    IdentityType::User.to_tlv(),
-                ])
-                .unwrap(),
+        let message = [
+            EapPayloadTlv::new(identity.to_bytes()).to_tlv(),
+            IdentityType::User.to_tlv(),
+        ];
+        let challenge = inner_eap(&parse(deliver(&mut server, &message).unwrap()));
+        assert_eq!(
+            challenge.eap_type,
+            Some(super::super::EapType::Md5Challenge)
         );
-        let eap2 = EapPayloadTlv::from_tlv(&tlvs2[0])
-            .unwrap()
-            .parse_eap_packet()
-            .unwrap();
-        assert!(
-            server
-                .process_phase2_tlvs(&[md5_response_raw(eap2.identifier, vec![15; 16])])
-                .is_err()
+        (server, challenge)
+    }
+
+    /// Server-level: a wrong or malformed MD5 Response ends the inner method,
+    /// which RFC 9930 §3.6.2 has reported in an Intermediate-Result TLV; no
+    /// Crypto-Binding and no MSK.
+    #[test]
+    fn phase2_eap_payload_failure_sends_intermediate_result() {
+        for malformed in [false, true] {
+            let (mut server, challenge) = eap_server_at_challenge();
+            let response = if malformed {
+                md5_response_raw(challenge.identifier, vec![15; 16])
+            } else {
+                md5_response_for(&challenge, &wrong_password())
+            };
+            assert_eq!(sent(deliver(&mut server, &[response])), INNER_FAILED);
+            assert_failure_is_final(server, "inner EAP");
+        }
+    }
+
+    /// EAP-Payload errors that do not end the inner method: no EAP packet,
+    /// and a second one in the message, which RFC 9930 §4.3 has terminate the
+    /// connection "with the Result TLV".
+    #[test]
+    fn phase2_eap_payload_violations_send_a_protected_failure() {
+        let (mut server, _) = eap_server_at_challenge();
+        let short = TeapTlv::new(TlvType::EapPayload, true, vec![2]);
+        assert_eq!(sent(deliver(&mut server, &[short])), UNEXPECTED_TLVS);
+        assert_failure_is_final(server, "short");
+
+        let (mut server, challenge) = eap_server_at_challenge();
+        let response = md5_response_for(&challenge, test_password());
+        assert_eq!(
+            sent(deliver(&mut server, &[response.clone(), response])),
+            UNEXPECTED_TLVS
         );
-        assert!(
-            server
-                .process_phase2_tlvs(&[md5_response_for(&eap2, test_password())])
-                .is_err()
-        );
-        assert!(server.crypto_binding.is_none());
-        assert!(server.get_msk().is_none());
+        assert_failure_is_final(server, "twice");
     }
 
     #[test]
@@ -5276,7 +5836,8 @@ mod tests {
     }
 
     /// A required certificate that is missing after the handshake fails
-    /// closed: Result=Failure only, no Crypto-Binding, no MSK, no identity.
+    /// closed: the failure of a wrong password, no Crypto-Binding, no MSK, no
+    /// identity.
     #[test]
     fn phase1_binding_required_without_certificate_sends_failure() {
         let mut server = password_server();
@@ -5292,17 +5853,8 @@ mod tests {
             server.phase1_identity_binding(),
             Some(Ok(PeerIdentity::NoMatch(NoMatchReason::NoPeerCertificate)))
         );
-        assert_eq!(types(&tlvs), [Some(TlvType::Result)]);
-        assert_eq!(
-            TeapResult::from_result_tlv(&tlvs[0]).unwrap(),
-            TeapResult::Failure
-        );
-        assert!(server.crypto_binding.is_none());
-        let ack = [TeapResult::Failure.to_result_tlv()];
-        assert!(server.process_result_ack(&ack).unwrap().is_none());
-        assert!(server.is_complete());
-        assert!(server.get_msk().is_none());
-        assert!(server.authenticated_identity().is_none());
+        assert_eq!(hex::encode(TeapTlv::encode_tlvs(&tlvs)), INNER_FAILED);
+        assert_failure_is_final(server, "no certificate");
     }
 
     /// The binding runs even when the password is wrong (no timing oracle
