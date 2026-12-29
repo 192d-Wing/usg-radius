@@ -19,7 +19,7 @@ type MtuPlan<'a> = &'a dyn Fn(usize) -> MtuValues;
 
 /// A test PKI whose server certificate does not fit in one EAP packet of
 /// 1020 octets, so that every conversation has a full-size fragment.
-fn large_cert_pki() -> TestPki {
+pub(super) fn large_cert_pki() -> TestPki {
     let pki = gen_pki();
     let key = rcgen::KeyPair::generate().unwrap();
     let mut names = vec![SERVER_NAME.to_string()];
@@ -52,7 +52,7 @@ fn mtu(value: u32) -> MtuValues {
 /// Drive a conversation whose request number `n` (from 0) carries the
 /// Framed-MTU values `framed_mtu(n)`. Returns the final result and every EAP
 /// packet the server sent before it.
-fn converse(
+pub(super) fn converse(
     handler: &EapAuthHandler,
     mut respond: impl FnMut(&EapPacket) -> EapPacket,
     framed_mtu: impl Fn(usize) -> MtuValues,

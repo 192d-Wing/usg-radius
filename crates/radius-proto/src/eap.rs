@@ -493,7 +493,7 @@ pub mod eap_md5 {
         response_hash: &[u8; 16],
     ) -> bool {
         let expected = compute_response_hash(identifier, password, challenge);
-        expected == *response_hash
+        crate::auth::constant_time_eq(&expected, response_hash)
     }
 }
 
@@ -689,6 +689,17 @@ pub mod eap_tls {
             })
         }
 
+        /// Whether this is an acknowledgement: no TLS data, none announced,
+        /// and neither M nor S. RFC 5216 §2.1.5 (fragments) and RFC 9190
+        /// §2.1.1 (the last Response before EAP-Success) call it an
+        /// EAP-Response of the method's Type "with no data".
+        pub fn is_acknowledgement(&self) -> bool {
+            self.tls_data.is_empty()
+                && self.tls_message_length.unwrap_or(0) == 0
+                && !self.flags.more_fragments()
+                && !self.flags.start()
+        }
+
         /// Convert to EAP packet data
         pub fn to_eap_data(&self) -> Vec<u8> {
             let mut data = Vec::new();
@@ -848,6 +859,11 @@ pub mod eap_tls {
                 return Err(EapError::InvalidLength(total));
             }
             Ok(())
+        }
+
+        /// Whether some, but not all, fragments of a message have arrived.
+        pub fn is_partial(&self) -> bool {
+            self.expected_length.is_some() || !self.fragments.is_empty()
         }
 
         /// Reset the assembler
@@ -2157,6 +2173,10 @@ pub mod eap_tls {
         /// # Returns
         /// * `Some(response_data)` - TLS response to send back
         /// * `None` - No response needed (waiting for more fragments)
+        ///
+        /// Once the handshake is complete the peer has nothing more to send:
+        /// a TLS alert, `close_notify` included, or any other data is an
+        /// error, and the conversation is aborted.
         pub fn process_client_message(
             &mut self,
             eap_tls_packet: &EapTlsPacket,
@@ -2179,47 +2199,21 @@ pub mod eap_tls {
                 None => return Ok(None), // Need more fragments
             };
 
-            // Get or create connection
-            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+            let after_handshake = self.is_handshake_complete();
 
-            // Feed the whole message to rustls, which takes at most 4096
-            // octets per `read_tls` call: a longer client flight (a
-            // certificate chain) needs several.
-            let mut unread = tls_data.as_slice();
-            loop {
-                let read = match conn.read_tls(&mut unread) {
-                    Ok(read) => read,
-                    Err(e) => {
-                        self.abort(None);
-                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
-                    }
-                };
+            self.read_tls_message(&tls_data)?;
 
-                // The identity verifier needs the negotiated version (RFC
-                // 9190 §2.1.8); the client's Certificate always arrives at
-                // least one round after the ServerHello, so it is known by
-                // then.
-                if let Some(verifier) = &self.binding_verifier {
-                    verifier.note_version(conn.protocol_version());
-                }
-
-                // Process TLS messages
-                if let Err(e) = conn.process_new_packets() {
-                    let alert = drain_tls(conn);
-                    self.abort(alert);
-                    return Err(tls_processing_error(&e));
-                }
-                if unread.is_empty() {
-                    break;
-                }
-                if read == 0 {
-                    // rustls reads nothing after a close_notify.
-                    self.abort(None);
-                    return Err(EapError::TlsError(
-                        "TLS data after the end of the connection".to_string(),
-                    ));
-                }
+            // RFC 9190 §2.1.1, RFC 5216 §2.1.1: after its Finished the peer
+            // only acknowledges. rustls accepts some records here without an
+            // error, for example a warning alert or a KeyUpdate.
+            if after_handshake && !tls_data.is_empty() {
+                self.abort(None);
+                return Err(EapError::TlsError(
+                    "TLS data after the end of the handshake".to_string(),
+                ));
             }
+
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
 
             // Update handshake state
             if conn.is_handshaking() {
@@ -2240,6 +2234,64 @@ pub mod eap_tls {
             } else {
                 Ok(Some(response_buffer))
             }
+        }
+
+        /// Give a reassembled TLS message to rustls. An error of rustls or a
+        /// `close_notify` of the peer aborts the conversation.
+        fn read_tls_message(&mut self, tls_data: &[u8]) -> Result<(), EapError> {
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+
+            // Feed the whole message to rustls, which takes at most 4096
+            // octets per `read_tls` call: a longer client flight (a
+            // certificate chain) needs several.
+            let mut unread = tls_data;
+            loop {
+                let read = match conn.read_tls(&mut unread) {
+                    Ok(read) => read,
+                    Err(e) => {
+                        self.abort(None);
+                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
+                    }
+                };
+
+                // The identity verifier needs the negotiated version (RFC
+                // 9190 §2.1.8); the client's Certificate always arrives at
+                // least one round after the ServerHello, so it is known by
+                // then.
+                if let Some(verifier) = &self.binding_verifier {
+                    verifier.note_version(conn.protocol_version());
+                }
+
+                // Process TLS messages
+                let peer_has_closed = match conn.process_new_packets() {
+                    Ok(state) => state.peer_has_closed(),
+                    Err(e) => {
+                        let alert = drain_tls(conn);
+                        self.abort(alert);
+                        return Err(tls_processing_error(&e));
+                    }
+                };
+                // RFC 9190 §2.5: only an EAP-Failure follows an alert of the
+                // peer. rustls reports `close_notify` as a state, not as an
+                // error, also when it came right behind the Finished.
+                if peer_has_closed {
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "the peer closed the TLS connection (close_notify)".to_string(),
+                    ));
+                }
+                if unread.is_empty() {
+                    break;
+                }
+                if read == 0 {
+                    // rustls reads nothing after a close_notify.
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "TLS data after the end of the connection".to_string(),
+                    ));
+                }
+            }
+            Ok(())
         }
 
         /// End the conversation after a TLS error: drop the connection, and
@@ -2323,6 +2375,18 @@ pub mod eap_tls {
         /// whatever the peer sends next.
         pub fn is_aborted(&self) -> bool {
             self.aborted
+        }
+
+        /// Whether the server has processed a Response of the peer, be it one
+        /// fragment of the ClientHello. From then on the peer may not decline
+        /// the method any more (RFC 3748 §2.1).
+        pub fn has_peer_answered(&self) -> bool {
+            self.aborted
+                || self.context.assembler.is_partial()
+                || !matches!(
+                    self.context.handshake_state,
+                    TlsHandshakeState::Initial | TlsHandshakeState::Started
+                )
         }
 
         /// The TLS record carrying the fatal alert rustls produced when the
@@ -2924,7 +2988,9 @@ pub struct EapSession {
     pub eap_method: Option<EapType>,
     /// User identity (from Identity response)
     pub identity: Option<String>,
-    /// Last sent packet (for retransmission)
+    /// The EAP-Request sent last, set by [`next_request`](Self::next_request).
+    /// It is sent again after an invalid Response
+    /// ([`ResponseClaim::UnexpectedType`]).
     pub last_request: Option<EapPacket>,
     /// Challenge data (method-specific)
     pub challenge: Option<Vec<u8>>,
@@ -2960,6 +3026,10 @@ pub struct EapSession {
         serde(default = "EapSession::default_max_eap_packet")
     )]
     max_eap_packet: usize,
+    /// Responses of a Type the outstanding Request does not allow, counted by
+    /// [`EapSessionManager::claim_response`] over the whole conversation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    invalid_responses: u8,
 }
 
 impl EapSession {
@@ -2971,6 +3041,10 @@ impl EapSession {
     /// Octets of an EAP Request before its Type-Data: Code, Identifier,
     /// Length (2) and Type (RFC 3748 §4.1).
     pub const REQUEST_HEADER_LEN: usize = 5;
+
+    /// Invalid Responses that a conversation survives. RFC 3579 §2.2: "By
+    /// default a value of 5 invalid EAP packets is recommended."
+    pub const MAX_INVALID_RESPONSES: u8 = 5;
 
     #[cfg(feature = "serde")]
     fn default_max_eap_packet() -> usize {
@@ -3014,6 +3088,7 @@ impl EapSession {
             outstanding_identifier: None,
             peer_binding: Vec::new(),
             max_eap_packet: Self::DEFAULT_MAX_EAP_PACKET,
+            invalid_responses: 0,
         }
     }
 
@@ -3049,6 +3124,16 @@ impl EapSession {
         self.outstanding_identifier = Some(id);
         self.update_activity();
         id
+    }
+
+    /// The next EAP-Request, of Type `eap_type` with `data`, under a new
+    /// Identifier ([`next_identifier`](Self::next_identifier)). The session
+    /// keeps a copy in [`last_request`](Self::last_request).
+    pub fn next_request(&mut self, eap_type: EapType, data: Vec<u8>) -> EapPacket {
+        let identifier = self.next_identifier();
+        let request = EapPacket::new(EapCode::Request, identifier, Some(eap_type), data);
+        self.last_request = Some(request.clone());
+        request
     }
 
     /// Update last activity timestamp
@@ -3109,6 +3194,14 @@ pub enum ResponseClaim {
     /// duplicated or out of order, or another Response is being processed).
     /// The session is left untouched.
     IdentifierMismatch,
+    /// The Response answers the outstanding Request, but with a Type that it
+    /// does not allow (RFC 3748 §4.1). It is only counted: the Request stays
+    /// outstanding, so the peer's valid Response is still accepted.
+    UnexpectedType,
+    /// As [`Self::UnexpectedType`], after
+    /// [`EapSession::MAX_INVALID_RESPONSES`] others. The outstanding
+    /// Identifier has been consumed; the caller ends the conversation.
+    TooManyInvalid,
 }
 
 /// Why [`EapSessionManager`] evicted a session.
@@ -3264,12 +3357,20 @@ impl EapSessionManager {
     /// silently discarded, which also catches stale duplicates). On success the
     /// outstanding Identifier is consumed, so a second copy of the Response
     /// (a duplicate, or one racing it) is refused until the server has sent
-    /// its next Request. Any refusal leaves the session exactly as it was.
+    /// its next Request. Any refusal so far leaves the session exactly as it
+    /// was.
+    ///
+    /// Last, `type_allowed` says whether the Type of the Response may answer
+    /// the outstanding Request. It sees the session before the Identifier is
+    /// consumed. A Response it refuses changes only the count of invalid
+    /// ones, up to [`EapSession::MAX_INVALID_RESPONSES`]. Nobody who does not
+    /// pass the checks before it can raise that count.
     pub fn claim_response(
         &mut self,
         session_id: &str,
         binding: &[u8],
         identifier: u8,
+        type_allowed: impl FnOnce(&EapSession) -> bool,
     ) -> ResponseClaim {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return ResponseClaim::UnknownSession;
@@ -3279,6 +3380,14 @@ impl EapSessionManager {
         }
         if session.outstanding_identifier != Some(identifier) {
             return ResponseClaim::IdentifierMismatch;
+        }
+        if !type_allowed(session) {
+            if session.invalid_responses < EapSession::MAX_INVALID_RESPONSES {
+                session.invalid_responses += 1;
+                return ResponseClaim::UnexpectedType;
+            }
+            session.outstanding_identifier = None;
+            return ResponseClaim::TooManyInvalid;
         }
         session.outstanding_identifier = None;
         ResponseClaim::Claimed
@@ -3933,6 +4042,61 @@ mod tests {
     /// RFC 3748 §4.1: only a Response carrying the outstanding
     /// Request's Identifier, from the binding that started the session, is
     /// admitted, once; every refusal leaves the session untouched.
+    /// RFC 3748 §4.1, RFC 3579 §2.2: a Response of the wrong Type is counted
+    /// and leaves the Request outstanding, five times. Only a Response that
+    /// passed the other checks gets that far.
+    #[test]
+    fn claim_response_counts_only_the_wrong_type() {
+        let mut manager = EapSessionManager::new();
+        let session = manager.create_session("s".to_string());
+        session.peer_binding = b"nas-a/alice".to_vec();
+        let request = session.next_request(EapType::Tls, vec![0x20]);
+        assert_eq!(request.to_bytes(), [1, 0, 0, 6, 13, 0x20]);
+        assert_eq!(session.last_request, Some(request));
+        let id = session.outstanding_identifier.unwrap();
+        let (lru_seq, last_activity) = (session.lru_seq, session.last_activity);
+
+        let not_asked = |_: &EapSession| -> bool { panic!("the Type must be checked last") };
+        for (session, binding, id) in [
+            ("nobody", "nas-a/alice", id),
+            ("s", "nas-b/alice", id),
+            ("s", "nas-a/alice", id + 1),
+        ] {
+            let claim = manager.claim_response(session, binding.as_bytes(), id, not_asked);
+            assert_ne!(claim, ResponseClaim::Claimed);
+        }
+
+        for _ in 0..5 {
+            assert_eq!(
+                manager.claim_response("s", b"nas-a/alice", id, |_| false),
+                ResponseClaim::UnexpectedType
+            );
+        }
+        let session = manager.get_session("s").unwrap();
+        assert_eq!(session.outstanding_identifier, Some(id));
+        assert_eq!(
+            (session.lru_seq, session.last_activity),
+            (lru_seq, last_activity)
+        );
+
+        // A valid Response is still accepted, and does not reset the count.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::Claimed
+        );
+        let next = manager.get_session_mut("s").unwrap();
+        let id = next.next_request(EapType::Tls, vec![0]).identifier;
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| false),
+            ResponseClaim::TooManyInvalid
+        );
+        // Nothing can slip in before the caller ends the conversation.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::IdentifierMismatch
+        );
+    }
+
     #[test]
     fn claim_response_checks_binding_then_identifier_and_consumes_it() {
         let mut manager = EapSessionManager::new();
@@ -3942,15 +4106,15 @@ mod tests {
         let (seq, activity) = (session.lru_seq, session.last_activity);
 
         assert_eq!(
-            manager.claim_response("nobody", b"nas-a/alice", id),
+            manager.claim_response("nobody", b"nas-a/alice", id, |_| true),
             ResponseClaim::UnknownSession
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-b/alice", id),
+            manager.claim_response("s", b"nas-b/alice", id, |_| true),
             ResponseClaim::BindingMismatch
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1)),
+            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1), |_| true),
             ResponseClaim::IdentifierMismatch
         );
         let s = manager.get_session("s").unwrap();
@@ -3962,12 +4126,12 @@ mod tests {
         assert_eq!((s.lru_seq, s.last_activity), (seq, activity));
 
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::Claimed
         );
         // A duplicate of the claimed Response is refused.
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::IdentifierMismatch
         );
         assert_eq!(manager.get_session("s").unwrap().lru_seq, seq);
@@ -3975,7 +4139,7 @@ mod tests {
         // The next Request re-arms it.
         let next = manager.get_session_mut("s").unwrap().next_identifier();
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", next),
+            manager.claim_response("s", b"nas-a/alice", next, |_| true),
             ResponseClaim::Claimed
         );
     }
@@ -5547,6 +5711,27 @@ mod tests {
             // Should fail before handshake complete
             let result = server.extract_keys();
             assert!(matches!(result, Err(EapError::InvalidState)));
+        }
+
+        /// RFC 5216 §2.1.5: an acknowledgement has no data. L may be set if
+        /// the length is 0 (RFC 9190 §2.1.9); reserved flag bits are ignored.
+        #[test]
+        fn only_an_empty_packet_is_an_acknowledgement() {
+            let cases: [(&[u8], bool); 9] = [
+                (&[0x00], true),
+                (&[0x80, 0, 0, 0, 0], true),
+                (&[0x1F], true),
+                (&[0x00, 0x15], false),
+                (&[0x80, 0, 0, 0, 1, 0x15], false),
+                (&[0x80, 0, 0, 0, 1], false),
+                (&[0x40], false),
+                (&[0x20], false),
+                (&[0x80, 0, 0, 0, 0, 0x15], false),
+            ];
+            for (data, expected) in cases {
+                let packet = EapTlsPacket::from_eap_data(data).unwrap();
+                assert_eq!(packet.is_acknowledgement(), expected, "{data:02x?}");
+            }
         }
 
         /// A TLS 1.2 ClientHello record (RFC 5246 §7.4.1.2), with or without
