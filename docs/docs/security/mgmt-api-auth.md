@@ -551,8 +551,11 @@ NAS's reply and the log lines. Before, an unknown key was ignored.)*
 | `changes` | Required for `coa`, not allowed for `disconnect`. A list of `name` and `value` |
 
 - **All identifiers must match the same session** (RFC 5176 §3). `user_name` alone can
-  select every session of that user on the NAS. To end one session, send
-  `acct_session_id`.
+  select every session of that user on the NAS, and `nas_port_id` alone every session
+  on that port. To end one session, send `acct_session_id`.
+- **`user_name` is compared by the NAS with the name that it knows**, which can be the outer
+  EAP identity. Many users can share an anonymous one, such as `anonymous@example.com`,
+  and then all their sessions match.
 - Text values have 1 to 253 octets. An unknown key, a `null`, or a second value for a
   change that may appear only once is an error; nothing is sent.
 
