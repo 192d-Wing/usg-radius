@@ -3085,6 +3085,8 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     assert_eq!(live.link.connections(), connections);
+                    // Reconnecting takes longer than the wait for the first one.
+                    assert!(live.link.is_connected(), "{connections}");
                 }
                 assert_eq!(s.servers[0].health_stats().consecutive_failures(), 1);
                 assert_eq!(s.cache.len(), 1, "the second server still has it");

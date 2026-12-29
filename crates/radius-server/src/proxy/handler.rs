@@ -615,8 +615,8 @@ fn handle_unexpected_origin(response: &Packet, entry: &ProxyCacheEntry, origin: 
 
 /// RFC 5997 §4.5: a reply of `first`, the server that a failover left, shows that
 /// it works, once it has passed the same checks as any other reply. That server
-/// had the request with the same Request Authenticator. It is
-/// no answer for the NAS any more, because another server has the request.
+/// had the request with the same Request Authenticator. It is no answer for the
+/// NAS any more, because another server has the request.
 fn count_late_reply(
     response: &Packet,
     entry: &ProxyCacheEntry,
