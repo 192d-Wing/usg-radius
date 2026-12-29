@@ -3,7 +3,7 @@
 //! The packet [`crate::Code`]s (Disconnect-Request/ACK/NAK 40-42, CoA-Request/
 //! ACK/NAK 43-45) live with the other codes. The Request Authenticator for a
 //! Disconnect-Request / CoA-Request is computed exactly like an Accounting-Request
-//! (RFC 5176 §3.4 → RFC 2866): see
+//! (RFC 5176 §2.3 → RFC 2866 §3): see
 //! [`crate::auth::calculate_accounting_request_authenticator`]. This module adds
 //! the [`ErrorCause`] values a NAS returns in a NAK's `Error-Cause` (101)
 //! attribute.
@@ -44,7 +44,9 @@ pub enum ErrorCause {
     OtherProxyProcessingError = 505,
     /// 506 — resources to honor the request are unavailable.
     ResourcesUnavailable = 506,
-    /// 507 — the request has been accepted and acted on.
+    /// 507 — the CoA-Request with Service-Type "Authorize Only" has not been
+    /// honored, but the NAS is sending an Access-Request with that Service-Type
+    /// to the RADIUS server. Always in a CoA-NAK (RFC 5176 §3.2, §3.5).
     RequestInitiated = 507,
     /// 508 — selecting among multiple sessions is not supported.
     MultipleSessionSelectionUnsupported = 508,
