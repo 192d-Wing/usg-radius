@@ -70,8 +70,8 @@ pub mod stats;
 pub use cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey};
 pub use error::ProxyError;
 pub use handler::ProxyHandler;
-use health::MIN_WATCHDOG_INTERVAL_SECS;
 pub use health::{HealthCheckConfig, HealthChecker};
+use health::{MAX_TIMEOUT_SECS, MIN_WATCHDOG_INTERVAL_SECS};
 pub use home_server::{
     HomeServer, HomeServerConfig, HomeServerState, HomeServerStats, HomeServerTlsConfig,
     HomeServerTransport,
@@ -263,12 +263,8 @@ impl ProxyConfig {
 
     /// Validate `health_check` against the home servers.
     fn validate_health_check(&self) -> Result<(), ProxyError> {
-        // Zero is no period for the health check task. The other timers are
-        // corrected where they are used.
-        if self.health_check.enabled && self.health_check.interval == 0 {
-            return Err(ProxyError::Configuration(
-                "health_check.interval must be at least 1".to_string(),
-            ));
+        if self.health_check.enabled {
+            self.validate_health_check_values()?;
         }
 
         let radsec_server = self
@@ -306,6 +302,41 @@ impl ProxyConfig {
         }
 
         Ok(())
+    }
+
+    /// Refuse the values of `health_check` that would make every probe or every
+    /// decision wrong, whatever the home servers do.
+    fn validate_health_check_values(&self) -> Result<(), ProxyError> {
+        let HealthCheckConfig {
+            interval,
+            timeout,
+            failures_before_down,
+            successes_before_up,
+            ..
+        } = self.health_check;
+        let reason = if interval == 0 {
+            "interval must be at least 1: it is the time between two probes".to_string()
+        } else if timeout == 0 {
+            "timeout must be at least 1: with 0 no probe can be answered in time and every home \
+             server is marked down"
+                .to_string()
+        } else if timeout > MAX_TIMEOUT_SECS {
+            format!(
+                "timeout is {timeout}, but at most {MAX_TIMEOUT_SECS} is allowed: the next probes \
+                 of all home servers wait until a silent one has timed out"
+            )
+        } else if failures_before_down == 0 {
+            "failures_before_down must be at least 1: a home server cannot be marked down \
+             without a failed probe"
+                .to_string()
+        } else if successes_before_up == 0 {
+            "successes_before_up must be at least 1: a home server cannot be marked up without \
+             an answered probe"
+                .to_string()
+        } else {
+            return Ok(());
+        };
+        Err(ProxyError::Configuration(format!("health_check.{reason}")))
     }
 }
 
@@ -575,6 +606,63 @@ mod tests {
         // The interval of a health checker that never runs does not matter.
         config.health_check.enabled = false;
         assert!(config.validate().is_ok());
+    }
+
+    /// 0 and the maximum of the other health check values. A `timeout` above
+    /// `interval` is allowed.
+    #[test]
+    fn health_check_values_that_cannot_work_are_refused() {
+        let validate = |change: fn(&mut HealthCheckConfig)| {
+            let mut config = with_realms(vec![]);
+            change(&mut config.health_check);
+            config.validate().map_err(|e| e.to_string())
+        };
+        for (change, parts) in [
+            (
+                (|h| h.timeout = 0) as fn(&mut HealthCheckConfig),
+                ["health_check.timeout must be at least 1", "marked down"],
+            ),
+            (
+                |h| h.timeout = 61,
+                [
+                    "health_check.timeout is 61, but at most 60",
+                    "all home servers",
+                ],
+            ),
+            (
+                |h| h.timeout = u64::MAX,
+                ["health_check.timeout is", "at most 60"],
+            ),
+            (
+                |h| h.failures_before_down = 0,
+                [
+                    "health_check.failures_before_down must be at least 1",
+                    "failed probe",
+                ],
+            ),
+            (
+                |h| h.successes_before_up = 0,
+                [
+                    "health_check.successes_before_up must be at least 1",
+                    "answered probe",
+                ],
+            ),
+        ] {
+            let error = validate(change).expect_err(parts[0]);
+            assert!(parts.iter().all(|part| error.contains(part)), "{error}");
+        }
+
+        let accepted: [fn(&mut HealthCheckConfig); 4] = [
+            |h| (h.timeout, h.failures_before_down, h.successes_before_up) = (1, 1, 1),
+            |h| (h.timeout, h.failures_before_down, h.successes_before_up) = (60, 255, 255),
+            // The default timeout with the shortest interval over RadSec.
+            |h| h.interval = 6,
+            // Nothing uses the values.
+            |h| (h.enabled, h.timeout, h.failures_before_down) = (false, 0, 0),
+        ];
+        for change in accepted {
+            assert_eq!(validate(change), Ok(()));
+        }
     }
 
     #[test]

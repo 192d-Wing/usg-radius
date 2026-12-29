@@ -660,7 +660,10 @@ mod tests {
         assert_eq!(reply.code, Code::AccessReject);
         let text = reply.find_attribute(AttributeType::ReplyMessage as u8);
         assert!(text.is_some());
-        assert_eq!(nas.failures(), ["Invalid credentials"]);
+        assert_eq!(
+            nas.failures(),
+            ["access-reject sent: authentication failed or was not completed"]
+        );
     }
 
     /// RFC 5997 §3: attributes without a meaning in a Status-Server are
