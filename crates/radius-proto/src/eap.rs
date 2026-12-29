@@ -777,6 +777,7 @@ pub mod eap_tls {
         /// (RFC 5216 §2.1.5 / §3.1, fail closed):
         /// - the first fragment of a fragmented message must carry L and a
         ///   non-zero TLS Message Length no larger than [`Self::MAX_MESSAGE_LENGTH`];
+        ///   an empty, unfragmented packet (an ACK) may carry L with length 0;
         /// - a fragment may not carry the message past the announced length;
         /// - a fragment with M set must carry data (otherwise the peer could
         ///   hold the session open with ACK round trips that never progress).
@@ -829,7 +830,10 @@ pub mod eap_tls {
             }
             if packet.flags.length_included() {
                 let announced = packet.tls_message_length.unwrap_or(0) as usize;
-                if announced == 0 || announced > Self::MAX_MESSAGE_LENGTH {
+                // RFC 9190 §2.1.9: unfragmented messages MUST be accepted with
+                // and without L, so an empty one may announce length 0.
+                let empty_message = !packet.flags.more_fragments() && packet.tls_data.is_empty();
+                if (announced == 0 && !empty_message) || announced > Self::MAX_MESSAGE_LENGTH {
                     return Err(EapError::InvalidLength(announced));
                 }
             }
@@ -864,32 +868,33 @@ pub mod eap_tls {
     /// first packet of an outbound TLS message.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub enum LengthFlagPolicy {
-        /// L on the first packet of every message, fragmented or not. This
-        /// is what EAP-TLS sends: RFC 5216 §2.1.5 requires L on the first
-        /// fragment of a fragmented message and does not forbid it elsewhere,
-        /// and it is the behaviour the interop suite was validated against.
-        #[default]
+        /// L on the first packet of every message, fragmented or not. RFC
+        /// 9190 §2.1.9 forbids this for EAP-TLS and RFC 7170 §3.7 for
+        /// EAP-TEAP; the server never uses it. It is kept for library users
+        /// with a peer that needs L on every message.
         Always,
         /// L only on the first fragment of a message that is actually split.
-        /// RFC 7170 §3.7 (EAP-TEAP): L "MUST be set for the first fragment of
-        /// a fragmented TLS message or set of messages. It MUST NOT be present
-        /// for any other message."
+        /// RFC 9190 §2.1.9 (EAP-TLS): "Implementations MUST NOT set the L bit
+        /// in unfragmented messages". RFC 7170 §3.7 (EAP-TEAP): L "MUST be
+        /// set for the first fragment of a fragmented TLS message or set of
+        /// messages. It MUST NOT be present for any other message."
+        #[default]
         FragmentedOnly,
     }
 
     /// Fragment a large TLS message into EAP-TLS packets, with the L flag on
-    /// the first packet of every message ([`LengthFlagPolicy::Always`], the
-    /// EAP-TLS behaviour). EAP-TEAP uses
-    /// [`fragment_tls_message_with`] and [`LengthFlagPolicy::FragmentedOnly`].
+    /// the first fragment of a fragmented message only
+    /// ([`LengthFlagPolicy::FragmentedOnly`], RFC 9190 §2.1.9).
     ///
     /// # Arguments
     /// * `tls_data` - Complete TLS message to fragment
-    /// * `max_fragment_size` - Maximum size of each fragment (typically 1020 bytes for Ethernet)
+    /// * `max_fragment_size` - Maximum EAP-TLS Type-Data of each packet: the
+    ///   EAP MTU less the 5-octet EAP header (1015 for an EAP MTU of 1020)
     ///
     /// # Returns
     /// Vector of EAP-TLS packets
     pub fn fragment_tls_message(tls_data: &[u8], max_fragment_size: usize) -> Vec<EapTlsPacket> {
-        fragment_tls_message_with(tls_data, max_fragment_size, LengthFlagPolicy::Always)
+        fragment_tls_message_with(tls_data, max_fragment_size, LengthFlagPolicy::default())
     }
 
     /// [`fragment_tls_message`] with an explicit [`LengthFlagPolicy`].
@@ -1067,7 +1072,7 @@ pub mod eap_tls {
         /// Current fragment index being sent
         pub current_fragment_index: usize,
         /// Where the L flag goes on outbound messages (see
-        /// [`LengthFlagPolicy`]); EAP-TLS keeps the default, EAP-TEAP sets
+        /// [`LengthFlagPolicy`]). EAP-TLS and EAP-TEAP both use the default,
         /// [`LengthFlagPolicy::FragmentedOnly`].
         pub length_flag_policy: LengthFlagPolicy,
         /// Client random from TLS handshake (for key derivation)
@@ -1112,7 +1117,7 @@ pub mod eap_tls {
                 assembler: TlsFragmentAssembler::new(),
                 outgoing_fragments: Vec::new(),
                 current_fragment_index: 0,
-                length_flag_policy: LengthFlagPolicy::Always,
+                length_flag_policy: LengthFlagPolicy::default(),
                 client_random: None,
                 server_random: None,
                 master_secret: None,
@@ -2435,9 +2440,9 @@ pub mod eap_tls {
             self.context.queue_tls_data(tls_data, max_fragment_size);
         }
 
-        /// Choose where the L flag goes on outbound messages. EAP-TLS keeps
-        /// the default ([`LengthFlagPolicy::Always`]); EAP-TEAP must use
-        /// [`LengthFlagPolicy::FragmentedOnly`] (RFC 7170 §3.7).
+        /// Choose where the L flag goes on outbound messages. The default,
+        /// [`LengthFlagPolicy::FragmentedOnly`], is the only one RFC 9190
+        /// §2.1.9 (EAP-TLS) and RFC 7170 §3.7 (EAP-TEAP) allow.
         pub fn set_length_flag_policy(&mut self, policy: LengthFlagPolicy) {
             self.context.length_flag_policy = policy;
         }
@@ -2947,9 +2952,43 @@ pub struct EapSession {
     /// [`EapSessionManager::claim_response`] without touching the session.
     #[cfg_attr(feature = "serde", serde(default))]
     pub peer_binding: Vec<u8>,
+    /// Largest EAP packet, header included, that may be sent to the peer in
+    /// this conversation. Lowered by [`limit_eap_packet`](Self::limit_eap_packet).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "EapSession::default_max_eap_packet")
+    )]
+    pub max_eap_packet: usize,
 }
 
 impl EapSession {
+    /// Largest EAP packet sent when the link's MTU is not known. RFC 3748
+    /// §3.1 \[4\]: a method can assume an EAP MTU of at least 1020 octets
+    /// "in the absence of other information".
+    pub const DEFAULT_MAX_EAP_PACKET: usize = 1020;
+
+    /// Octets of an EAP Request before its Type-Data: Code, Identifier,
+    /// Length (2) and Type (RFC 3748 §4.1).
+    pub const REQUEST_HEADER_LEN: usize = 5;
+
+    #[cfg(feature = "serde")]
+    fn default_max_eap_packet() -> usize {
+        Self::DEFAULT_MAX_EAP_PACKET
+    }
+
+    /// Send no EAP packet above `max_eap_packet` octets from now on. The
+    /// limit only shrinks: RFC 3579 §2.4 applies a Framed-MTU to "any
+    /// subsequent packet in this EAP conversation".
+    pub fn limit_eap_packet(&mut self, max_eap_packet: usize) {
+        self.max_eap_packet = self.max_eap_packet.min(max_eap_packet);
+    }
+
+    /// Largest Type-Data that fits in an EAP Request of
+    /// [`max_eap_packet`](Self::max_eap_packet) octets.
+    pub fn max_type_data(&self) -> usize {
+        self.max_eap_packet.saturating_sub(Self::REQUEST_HEADER_LEN)
+    }
+
     /// Create a new EAP session
     pub fn new(session_id: String) -> Self {
         let now = unix_now_secs();
@@ -2968,6 +3007,7 @@ impl EapSession {
             lru_seq: 0,
             outstanding_identifier: None,
             peer_binding: Vec::new(),
+            max_eap_packet: Self::DEFAULT_MAX_EAP_PACKET,
         }
     }
 
@@ -4896,9 +4936,10 @@ mod tests {
             let fragments = fragment_tls_message(&data, 1000);
 
             assert_eq!(fragments.len(), 1);
-            assert!(fragments[0].flags.length_included());
+            // RFC 9190 §2.1.9: no L bit on an unfragmented message.
+            assert!(!fragments[0].flags.length_included());
             assert!(!fragments[0].flags.more_fragments());
-            assert_eq!(fragments[0].tls_message_length, Some(5));
+            assert_eq!(fragments[0].tls_message_length, None);
             assert_eq!(fragments[0].tls_data, data);
         }
 
@@ -4961,25 +5002,78 @@ mod tests {
             assert_eq!(out, Some(data));
         }
 
-        /// EAP-TLS behaviour is unchanged: the default policy keeps L on the
-        /// first packet of every message, and a server context created with
-        /// `new()` uses it.
+        /// RFC 9190 §2.1.9: "Implementations MUST NOT set the L bit in
+        /// unfragmented messages". The default policy, and with it a context
+        /// created with `new()`, omits L there and keeps it on the first
+        /// fragment of a split message (RFC 5216 §2.1.5). `Always` is opt-in.
         #[test]
-        fn default_policy_is_always_and_matches_eap_tls_context() {
-            assert_eq!(LengthFlagPolicy::default(), LengthFlagPolicy::Always);
+        fn default_policy_omits_length_on_unfragmented_eap_tls_message() {
+            assert_eq!(
+                LengthFlagPolicy::default(),
+                LengthFlagPolicy::FragmentedOnly
+            );
             let mut context = EapTlsContext::new();
-            assert_eq!(context.length_flag_policy, LengthFlagPolicy::Always);
+            assert_eq!(context.length_flag_policy, LengthFlagPolicy::FragmentedOnly);
             context.queue_tls_data(vec![9, 9, 9], 1000);
+            // Flags 0x00, then the TLS data at once.
             let first = context.get_next_fragment().unwrap();
-            assert!(first.flags.length_included());
-            assert_eq!(first.tls_message_length, Some(3));
+            assert_eq!(first.to_eap_data(), [0x00, 9, 9, 9]);
+            assert!(!context.has_pending_fragments());
+
+            // Flags L|M and the four-octet length on the first of several.
+            context.queue_tls_data(vec![9; 12], 10);
+            let first = context.get_next_fragment().unwrap();
+            assert_eq!(first.to_eap_data(), [0xC0, 0, 0, 0, 12, 9, 9, 9, 9, 9]);
+            let last = context.get_next_fragment().unwrap();
+            assert_eq!(last.to_eap_data(), [0x00, 9, 9, 9, 9, 9, 9, 9]);
 
             let mut context = EapTlsContext::new();
-            context.length_flag_policy = LengthFlagPolicy::FragmentedOnly;
+            context.length_flag_policy = LengthFlagPolicy::Always;
             context.queue_tls_data(vec![9, 9, 9], 1000);
             let first = context.get_next_fragment().unwrap();
-            assert!(!first.flags.length_included());
-            assert_eq!(first.tls_message_length, None);
+            assert_eq!(first.to_eap_data(), [0x80, 0, 0, 0, 3, 9, 9, 9]);
+        }
+
+        /// RFC 9190 §2.1.9: unfragmented messages are accepted with and
+        /// without L, the empty one (an ACK) included. Length 0 stays an
+        /// error on anything else.
+        #[test]
+        fn fragment_assembler_accepts_empty_message_with_zero_length() {
+            let packet = |raw: &[u8]| EapTlsPacket::from_eap_data(raw).unwrap();
+            let mut assembler = TlsFragmentAssembler::new();
+            for ack in [&[0x00][..], &[0x80, 0, 0, 0, 0]] {
+                assert_eq!(
+                    assembler.add_fragment(&packet(ack)).unwrap(),
+                    Some(Vec::new())
+                );
+            }
+            // Nothing is left over from it: the next message is whole.
+            assert_eq!(
+                assembler.add_fragment(&packet(&[0x00, 7])).unwrap(),
+                Some(vec![7])
+            );
+            for bad in [
+                &[0x80, 0, 0, 0, 0, 1][..], // data
+                &[0xC0, 0, 0, 0, 0],        // M
+                &[0xC0, 0, 0, 0, 0, 1],     // M and data
+                &[0x80, 0, 0, 0, 1],        // announces data it does not have
+            ] {
+                assert!(
+                    matches!(
+                        assembler.add_fragment(&packet(bad)),
+                        Err(EapError::InvalidLength(_))
+                    ),
+                    "{bad:?}"
+                );
+            }
+            // It does not end a fragmented message early either.
+            let first = packet(&[0xC0, 0, 0, 0, 5, 1, 2]);
+            assert_eq!(assembler.add_fragment(&first).unwrap(), None);
+            assert!(
+                assembler
+                    .add_fragment(&packet(&[0x80, 0, 0, 0, 0]))
+                    .is_err()
+            );
         }
 
         /// The master secret, MSK and EMSK never appear in `Debug` output.
