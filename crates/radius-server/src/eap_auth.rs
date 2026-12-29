@@ -2820,36 +2820,10 @@ impl EapAuthHandler {
             return AuthResult::Reject;
         }
 
-        // An EAP-Response/Identity always starts a new conversation (creating
-        // the session, after the reaper has made room); a State it carries is
-        // ignored, so replaying a State can never restart a live
-        // conversation. Any other EAP-Response must name a live conversation
-        // through State, come from the NAS and for the User-Name that started
-        // it, and answer the outstanding EAP-Request; see the match below.
-        let conversation = match eap_packet.eap_type {
-            Some(EapType::Identity) => {
-                let Some(session_id) = self.start_session(binding) else {
-                    return AuthResult::Reject;
-                };
-                let conversation = ActiveConversation::new(self, session_id);
-                // RFC 3748 §4.1: the NAS chose the Identifier of its
-                // EAP-Request/Identity, which the peer echoed here; our first
-                // Request must carry a different one, so continue the NAS's
-                // sequence instead of starting at 0.
-                if let Some(session) = self
-                    .session_manager
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_session_mut(&conversation.session_id)
-                {
-                    session.seed_identifier_after(eap_packet.identifier);
-                }
-                conversation
-            }
-            _ => match self.claim_conversation(&username, state, &binding, client, &eap_packet) {
-                Ok(conversation) => conversation,
-                Err(refusal) => return refusal,
-            },
+        let found = self.find_conversation(&username, state, binding, client, &eap_packet);
+        let conversation = match found {
+            Ok(conversation) => conversation,
+            Err(refusal) => return refusal,
         };
 
         let session_id = conversation.session_id.as_str();
@@ -2918,31 +2892,96 @@ impl EapAuthHandler {
         AuthResult::Reject
     }
 
-    /// The conversation that `response`, any EAP-Response but Identity,
-    /// continues, or the answer to a request that continues none.
-    fn claim_conversation(
+    /// The conversation that `response` belongs to, or the answer to a request
+    /// that belongs to none.
+    ///
+    /// An EAP-Response must name a live conversation through State, come from
+    /// the NAS and for the User-Name that started it, and answer the
+    /// outstanding EAP-Request. An EAP-Response/Identity that does not do so
+    /// answers a Request of the NAS and starts a new conversation; its State is
+    /// ignored, so replaying one never restarts a live conversation. An
+    /// Identity that does has the wrong Type like any other (RFC 3748 §4.1):
+    /// this server never asks for it.
+    fn find_conversation(
         &self,
         username: &str,
         state: Option<&[u8]>,
-        binding: &[u8],
+        binding: Vec<u8>,
         client: Option<IpAddr>,
         response: &EapPacket,
     ) -> Result<ActiveConversation<'_>, AuthResult> {
         let session_id = Self::session_id_for_state(state).unwrap_or_default();
-        let (claim, last_request) = self.claim(&session_id, binding, response);
+        let (claim, last_request) = self.claim(&session_id, &binding, response);
+        let is_identity = response.eap_type == Some(EapType::Identity);
         match claim {
+            // An Identity is admitted only when the method is over (see
+            // `type_allowed`). RFC 9190 §2.5: only an EAP-Failure follows.
+            ResponseClaim::Claimed if is_identity => Err(self.end_failed(
+                username,
+                session_id,
+                response,
+                "EAP-Response/Identity in a conversation that has failed",
+            )),
             ResponseClaim::Claimed => Ok(ActiveConversation::new(self, session_id)),
-            // Expired, evicted, finished, forged or malformed State:
-            // rejected without allocating anything, so stale or bogus
-            // State cannot churn the session store.
-            ResponseClaim::UnknownSession => {
+            ResponseClaim::UnexpectedType => {
                 warn!(
                     username = ?LogEscaped(username),
+                    session_id,
                     eap_type = ?response.eap_type,
-                    has_state = state.is_some(),
-                    "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
+                    expected = ?last_request.as_ref().and_then(|r| r.eap_type),
+                    "EAP-Response of a Type the outstanding Request does not allow; ignored"
                 );
-                Err(AuthResult::Reject)
+                Err(Self::ignore_invalid_response(&session_id, last_request))
+            }
+            ResponseClaim::TooManyInvalid => Err(self.end_failed(
+                username,
+                session_id,
+                response,
+                "too many EAP-Responses of a Type the outstanding Request does not allow",
+            )),
+            ResponseClaim::UnknownSession
+            | ResponseClaim::BindingMismatch
+            | ResponseClaim::IdentifierMismatch => {
+                if is_identity {
+                    return self
+                        .open_conversation(binding, response.identifier)
+                        .ok_or(AuthResult::Reject);
+                }
+                let has_state = state.is_some();
+                Err(Self::refuse_unmatched(
+                    username,
+                    client,
+                    has_state,
+                    &session_id,
+                    response,
+                    claim,
+                ))
+            }
+        }
+    }
+
+    /// The answer to a Response, other than an Identity, that `claim` says
+    /// fits no live conversation. None is touched.
+    fn refuse_unmatched(
+        username: &str,
+        client: Option<IpAddr>,
+        has_state: bool,
+        session_id: &str,
+        response: &EapPacket,
+        claim: ResponseClaim,
+    ) -> AuthResult {
+        match claim {
+            // RFC 3748 §4.1: a Response whose Identifier does not match
+            // the outstanding Request is silently discarded, and so is a
+            // duplicate of one already processed. The conversation is
+            // untouched, so the matching Response still proceeds.
+            ResponseClaim::IdentifierMismatch => {
+                debug!(
+                    session_id,
+                    identifier = response.identifier,
+                    "EAP-Response does not answer the outstanding Request; silently discarded"
+                );
+                AuthResult::Discard
             }
             // A State presented by another NAS, or for another user,
             // is refused without touching the live conversation
@@ -2954,41 +2993,62 @@ impl EapAuthHandler {
                     "EAP State presented by a different NAS or for a different User-Name; \
                      rejecting without touching the conversation"
                 );
-                Err(AuthResult::Reject)
+                AuthResult::Reject
             }
-            // RFC 3748 §4.1: a Response whose Identifier does not match
-            // the outstanding Request is silently discarded, and so is a
-            // duplicate of one already processed. The conversation is
-            // untouched, so the matching Response still proceeds.
-            ResponseClaim::IdentifierMismatch => {
-                debug!(
-                    session_id,
-                    identifier = response.identifier,
-                    "EAP-Response does not answer the outstanding Request; silently discarded"
-                );
-                Err(AuthResult::Discard)
-            }
-            ResponseClaim::UnexpectedType => {
+            // Expired, evicted, finished, forged or malformed State:
+            // rejected without allocating anything, so stale or bogus
+            // State cannot churn the session store.
+            _ => {
                 warn!(
                     username = ?LogEscaped(username),
-                    session_id,
                     eap_type = ?response.eap_type,
-                    expected = ?last_request.as_ref().and_then(|r| r.eap_type),
-                    "EAP-Response of a Type the outstanding Request does not allow; ignored"
+                    has_state,
+                    "EAP-Response for no live session (expired, evicted or unknown State); rejecting"
                 );
-                Err(Self::ignore_invalid_response(&session_id, last_request))
-            }
-            ResponseClaim::TooManyInvalid => {
-                warn!(
-                    username = ?LogEscaped(username),
-                    session_id,
-                    eap_type = ?response.eap_type,
-                    "too many EAP-Responses of a Type the outstanding Request does not allow; rejecting"
-                );
-                drop(ActiveConversation::new(self, session_id));
-                Err(AuthResult::Reject)
+                AuthResult::Reject
             }
         }
+    }
+
+    /// End the conversation `session_id` because of `response`, and reject.
+    fn end_failed(
+        &self,
+        username: &str,
+        session_id: String,
+        response: &EapPacket,
+        reason: &'static str,
+    ) -> AuthResult {
+        warn!(
+            username = ?LogEscaped(username),
+            session_id,
+            eap_type = ?response.eap_type,
+            "{reason}; rejecting"
+        );
+        drop(ActiveConversation::new(self, session_id));
+        AuthResult::Reject
+    }
+
+    /// Start a new conversation for an EAP-Response/Identity with
+    /// `identifier`. `None`, already logged, if that is not possible.
+    fn open_conversation(
+        &self,
+        binding: Vec<u8>,
+        identifier: u8,
+    ) -> Option<ActiveConversation<'_>> {
+        let conversation = ActiveConversation::new(self, self.start_session(binding)?);
+        // RFC 3748 §4.1: the NAS chose the Identifier of its
+        // EAP-Request/Identity, which the peer echoed here; our first
+        // Request must carry a different one, so continue the NAS's
+        // sequence instead of starting at 0.
+        if let Some(session) = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_session_mut(&conversation.session_id)
+        {
+            session.seed_identifier_after(identifier);
+        }
+        Some(conversation)
     }
 
     /// Claim `response` for the session `session_id`. If only its Type is
@@ -3038,7 +3098,10 @@ impl EapAuthHandler {
         }
         // Not reached: `publish` stores each Request, and it was encoded
         // before. RFC 3748 §4.1: discard, and the conversation goes on.
-        error!(session_id, "no EAP-Request to send again; discarding");
+        error!(
+            session_id,
+            "the last EAP-Request is missing or cannot be encoded again; discarding"
+        );
         AuthResult::Discard
     }
 }
