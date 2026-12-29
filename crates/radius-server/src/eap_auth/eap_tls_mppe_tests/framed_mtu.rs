@@ -11,6 +11,9 @@ const MAX_ROUNDS: usize = 256;
 /// The Framed-MTU attribute values of one request, well-formed or not.
 type MtuValues = Vec<Vec<u8>>;
 
+/// Makes a peer do something wrong.
+type PreparePeer<'a> = &'a dyn Fn(&mut TeapPeer);
+
 /// The Framed-MTU values of each request of a conversation, from 0.
 type MtuPlan<'a> = &'a dyn Fn(usize) -> MtuValues;
 
@@ -192,6 +195,89 @@ fn configured_fragment_size_and_framed_mtu_the_smaller_applies() {
             );
         }
     }
+}
+
+/// The protected EAP-TEAP failures (RFC 9930 §3.9.3) at the smallest
+/// Framed-MTU: the peer reads the server's Result=Failure inside the tunnel,
+/// in one unfragmented packet without the L bit, and nothing exceeds the limit.
+#[test]
+fn teap_failures_reach_the_peer_at_the_smallest_framed_mtu() {
+    let pki = large_cert_pki();
+    let wrong_password = |peer: &mut TeapPeer| {
+        peer.password = Some(format!("{}x", teap_password()));
+    };
+    let no_password = |peer: &mut TeapPeer| {
+        peer.answer_password_request_with_identity_type = true;
+    };
+    let cases: [(&str, PreparePeer); 2] = [
+        ("wrong password", &wrong_password),
+        ("Identity-Type without a password", &no_password),
+    ];
+    for (case, prepare) in cases {
+        let handler = teap_handler(&pki);
+        let mut peer = TeapPeer::new(&pki, 4096);
+        prepare(&mut peer);
+        let (result, sent) = converse(&handler, |eap| peer.respond(eap), |_| mtu(64));
+        assert_eq!(result, AuthResult::Reject, "{case}");
+        assert_eq!(peer.server_result, Some(TeapResult::Failure), "{case}");
+        assert_eq!(largest(&sent), 60, "{case}");
+        let failure = EapTlsPacket::from_eap_data(&sent.last().unwrap().data).unwrap();
+        assert!(!failure.tls_data.is_empty(), "{case}");
+        assert!(!failure.flags.length_included(), "{case}");
+        assert!(!failure.flags.more_fragments(), "{case}");
+        assert_eq!(handler.active_session_count(), 0, "{case}");
+    }
+}
+
+/// Through the server's request path: a Framed-MTU that is not four octets
+/// long is a malformed attribute, so the request is refused with EAP-Failure
+/// (RFC 2865 §5, RFC 3579 §2.6.3) and never reaches the conversation, which a
+/// corrected request can go on with. A well-formed value out of range is ignored.
+#[tokio::test]
+async fn a_malformed_framed_mtu_is_refused_before_the_conversation() {
+    let pki = gen_pki();
+    let handler = Arc::new(eap_handler(&pki));
+    let config = Arc::new(ServerConfig::from_config(Config::default(), handler.clone()).unwrap());
+    let send = async |request: &Packet| {
+        let source = "10.0.0.1:1812".parse().unwrap();
+        let data = request.encode().unwrap();
+        let reply =
+            RadiusServer::process_request(&data, source, secret(), PortRole::Auth, &config).await;
+        Packet::decode(&reply.unwrap().expect("a reply")).unwrap()
+    };
+    let assert_refused = |reply: &Packet, eap_identifier: u8| {
+        assert_eq!(reply.code, Code::AccessReject);
+        let eap = eap_from_radius_packet(reply).unwrap().unwrap();
+        assert_eq!(
+            (eap.code, eap.identifier),
+            (EapCode::Failure, eap_identifier)
+        );
+    };
+
+    let malformed = with_framed_mtu(identity_request(), &[vec![3, 232]]);
+    assert_refused(&send(&malformed).await, 1);
+    assert_eq!(handler.active_session_count(), 0);
+
+    let out_of_range = with_framed_mtu(identity_request(), &mtu(0));
+    let challenge = send(&out_of_range).await;
+    assert_eq!(challenge.code, Code::AccessChallenge);
+    let state = challenge
+        .find_attribute(AttributeType::State as u8)
+        .unwrap()
+        .value
+        .clone();
+    assert_eq!(limit_of(&handler, &state), 1020);
+
+    let start = eap_from_radius_packet(&challenge).unwrap().unwrap();
+    let hello = Supplicant::new(&pki).respond(&start);
+    let next = |id: u8, value: Vec<u8>| {
+        with_framed_mtu(access_request(id, &hello, Some(&state)), &[value])
+    };
+    assert_refused(&send(&next(2, vec![0; 5])).await, hello.identifier);
+    assert_eq!(limit_of(&handler, &state), 1020);
+    let reply = send(&next(3, 1000u32.to_be_bytes().to_vec())).await;
+    assert_eq!(reply.code, Code::AccessChallenge);
+    assert_eq!(limit_of(&handler, &state), 996);
 }
 
 /// An EAP-Start (RFC 3579 §2.1: an EAP-Message without data) also opens a

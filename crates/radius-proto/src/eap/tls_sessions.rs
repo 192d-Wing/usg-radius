@@ -1055,28 +1055,27 @@ pub(super) mod tests {
         assert!(conversation.state.lock().unwrap().pending.is_none());
     }
 
-    fn session(owner: &str, mono: Instant) -> StoredSession {
+    fn session(owner: &str, origin: Stamp) -> StoredSession {
         StoredSession {
             value: Zeroizing::new(encoded(TLS13, false)),
             tls13: true,
             chain: None,
             owner: Owner::InnerIdentity(owner.to_owned()),
-            origin: Stamp {
-                mono,
-                wall: UnixTime::now(),
-            },
+            origin,
         }
     }
 
+    /// Both clocks are read once, so the result does not depend on how long
+    /// the inserts take.
     #[test]
     fn eviction_drops_oldest_origin() {
         let cache = EapSessionCache::new();
-        let start = Instant::now();
-        let at = |ms: usize| start + Duration::from_millis(ms as u64);
-        let now = Stamp {
-            mono: at(MAX_SESSIONS + 1),
-            wall: UnixTime::since_unix_epoch(Duration::from_secs(UnixTime::now().as_secs() + 1)),
+        let (start, wall) = (Instant::now(), UnixTime::now());
+        let at = |ms: usize| Stamp {
+            mono: start + Duration::from_millis(ms as u64),
+            wall,
         };
+        let now = at(MAX_SESSIONS + 1);
         // Inserted out of order: the oldest origin is not the first insert.
         for i in (0..MAX_SESSIONS).rev() {
             let id = i.to_be_bytes().to_vec();

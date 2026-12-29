@@ -3446,6 +3446,88 @@ mod tests {
         t.home_receives(&good).await;
     }
 
+    /// The refusals that a proxied EAP or MS-CHAP client meets: signed by the
+    /// proxy for the NAS, with EAP-Failure for EAP and the NAS's Proxy-States
+    /// in order, and only if the request's own Message-Authenticator is right.
+    /// Nothing of them stays pending in the proxy.
+    #[tokio::test]
+    async fn the_proxy_answers_a_refused_request_itself_if_it_is_authentic() {
+        let t = ProxiedNas::with_config(|config| {
+            config.clients[0].nas_identifier = Some("branch-ap".to_string());
+        })
+        .await;
+        let raw =
+            |kind: AttributeType, value: &[u8]| Attribute::new(kind as u8, value.to_vec()).unwrap();
+        let nas_id = |value: &str| raw(AttributeType::NasIdentifier, value.as_bytes());
+        // EAP-Response/Identity "a", EAP Identifier 7.
+        let eap = || raw(AttributeType::EapMessage, &[2, 7, 0, 6, 1, b'a']);
+        // MS-CHAP-Challenge (RFC 2548 §2.1.2): not a credential here.
+        let ms_chap = || {
+            let value = [&[0, 0, 1, 0x37, 11, 18][..], &[0x5a; 16]].concat();
+            raw(AttributeType::VendorSpecific, &value)
+        };
+        let request = |id: u8, attributes: Vec<Attribute>, secret: Option<&str>| {
+            let mut p = Packet::new(Code::AccessRequest, id, generate_request_authenticator());
+            p.add_attribute(raw(AttributeType::UserName, b"alice@home.test"));
+            p.attributes.extend(attributes);
+            p.add_attribute(raw(AttributeType::ProxyState, b"hop-1"));
+            p.add_attribute(raw(AttributeType::ProxyState, b"hop-2"));
+            if let Some(secret) = secret {
+                let authenticator = p.authenticator;
+                add_message_authenticator(&mut p, &authenticator, secret.as_bytes()).unwrap();
+            }
+            p
+        };
+        let wrong_secret = random_secret_hex();
+        let cases = [
+            (
+                "EAP, another NAS-Identifier",
+                vec![nas_id("core-vpn"), eap()],
+            ),
+            ("MS-CHAP only", vec![nas_id("branch-ap"), ms_chap()]),
+            (
+                "State only",
+                vec![nas_id("branch-ap"), raw(AttributeType::State, &[1])],
+            ),
+        ];
+        for (id, (case, attributes)) in (1u8..).zip(cases) {
+            // Neither gets an answer: the first reply is for the signed one.
+            let forged = request(id + 100, attributes.clone(), Some(&wrong_secret));
+            let unsigned = request(id + 200, attributes.clone(), None);
+            let sent = request(id, attributes, Some(&t.nas_secret));
+            for p in [&forged, &unsigned, &sent] {
+                t.nas.send_to(&p.encode().unwrap(), t.proxy).await.unwrap();
+            }
+            let reply = Packet::decode(&ProxiedNas::receive(&t.nas).await.0).unwrap();
+            assert_eq!(
+                (reply.code, reply.identifier),
+                (Code::AccessReject, id),
+                "{case}"
+            );
+            let secret = t.nas_secret.as_bytes();
+            assert!(
+                verify_response_authenticator(&reply, &sent.authenticator, secret),
+                "{case}"
+            );
+            let mut attributes = reply.attributes.iter().map(|a| (a.attr_type, &a.value[..]));
+            assert_eq!(attributes.next().map(|(kind, _)| kind), Some(80), "{case}");
+            if case.starts_with("EAP") {
+                assert_eq!(attributes.next(), Some((79, &[4, 7, 0, 4][..])), "{case}");
+            }
+            let rest: Vec<_> = attributes.collect();
+            assert_eq!(rest, [(33, &b"hop-1"[..]), (33, &b"hop-2"[..])], "{case}");
+        }
+        assert!(t.config.proxy_handler.as_ref().unwrap().cache().is_empty());
+
+        // The first thing the home server gets is the acceptable request.
+        let good = request(9, vec![nas_id("branch-ap"), eap()], Some(&t.nas_secret));
+        t.nas
+            .send_to(&good.encode().unwrap(), t.proxy)
+            .await
+            .unwrap();
+        t.home_receives(&good).await;
+    }
+
     /// A running proxy, its NAS and its home server.
     struct ProxiedNas {
         nas: UdpSocket,
