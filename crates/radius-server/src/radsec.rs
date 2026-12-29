@@ -188,7 +188,8 @@ pub enum RadSecError {
 
 /// Build the rustls `ServerConfig` for the RadSec listener: the ML-KEM-1024-only
 /// FIPS provider, TLS 1.3 only, server cert, and a required client-cert verifier
-/// (mTLS) against the configured NAS CA bundle.
+/// (mTLS) against the configured NAS CA bundle. No session is resumed, so the
+/// NAS certificate is verified on every connection.
 pub fn build_server_config(cfg: &RadSecConfig) -> Result<Arc<rustls::ServerConfig>, RadSecError> {
     let provider = usg_fips_tls::provider::fips_provider_arc();
 
@@ -207,10 +208,11 @@ pub fn build_server_config(cfg: &RadSecConfig) -> Result<Arc<rustls::ServerConfi
     }
     let verifier = verifier.into_arc();
 
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key.clone_key())?;
+    crate::tls_certs::disable_resumption(&mut config);
 
     Ok(Arc::new(config))
 }
@@ -950,6 +952,129 @@ mod tests {
             tls.read_exact(&mut resp).await.is_err(),
             "a revoked NAS must not get a RADIUS response"
         );
+    }
+
+    /// The configuration of the RadSec listener with `chain`'s files.
+    fn listener_tls(
+        paths: &TestPaths,
+        revocation: Option<crate::config::RevocationConfig>,
+    ) -> rustls::ServerConfig {
+        let config = build_server_config(&RadSecConfig {
+            listen_address: "127.0.0.1".to_string(),
+            listen_port: 0,
+            cert_path: paths.server_cert.clone(),
+            key_path: paths.server_key.clone(),
+            client_ca_path: paths.ca.clone(),
+            revocation,
+        });
+        Arc::unwrap_or_clone(config.unwrap())
+    }
+
+    /// Run the RadSec listener with `tls` on an ephemeral loopback port.
+    async fn serve_tls(tls: rustls::ServerConfig) -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        tokio::spawn(serve(
+            listener,
+            acceptor,
+            lenient_server_config(&[]),
+            NasRegistry::new(),
+        ));
+        addr
+    }
+
+    /// Connect, and exchange a Status-Server request for its answer, which the
+    /// client reads after any session ticket. The kind of handshake, or `None`
+    /// if the server refuses the connection. Connections through one
+    /// `connector` share its session cache.
+    async fn served(
+        connector: &tokio_rustls::TlsConnector,
+        addr: SocketAddr,
+    ) -> Option<rustls::HandshakeKind> {
+        let exchange = async {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from("localhost").unwrap();
+            // TLS 1.3: the client may finish before the server refuses it.
+            let mut tls = connector.connect(name, stream).await.ok()?;
+            tls.write_all(&status_server_packet(1)).await.ok()?;
+            tls.flush().await.ok()?;
+            let mut header = [0u8; RADIUS_HEADER_LEN];
+            tls.read_exact(&mut header).await.ok()?;
+            assert_eq!(header[0], 2, "expected Access-Accept");
+            tls.get_ref().1.handshake_kind()
+        };
+        tokio::time::timeout(crate::test_pki::PROMPT, exchange)
+            .await
+            .expect("answered or refused")
+    }
+
+    fn nas(chain: &TestChain) -> tokio_rustls::TlsConnector {
+        Arc::new(client_config(
+            chain,
+            usg_fips_tls::provider::fips_provider(),
+        ))
+        .into()
+    }
+
+    /// RFC 6614 §2.3 item 3: a NAS that reconnects makes a full handshake, in
+    /// which its certificate is verified, and is refused once the certificate
+    /// has expired although it was connected before.
+    #[tokio::test]
+    async fn radsec_reconnect_verifies_the_nas_certificate_again() {
+        let chain = gen_chain_from(&ChainSpec {
+            client_expires: Some(2100),
+            ..ChainSpec::default()
+        });
+        let paths = chain.write_to_tempdir();
+        let mut tls = listener_tls(&paths, None);
+        crate::test_pki::assert_no_resumption(&tls);
+        let clock = Arc::new(crate::test_pki::TestClock::default());
+        tls.time_provider = clock.clone();
+        let addr = serve_tls(tls).await;
+
+        let known = nas(&chain);
+        for connection in 1..=3 {
+            assert_eq!(
+                served(&known, addr).await,
+                Some(rustls::HandshakeKind::Full),
+                "connection {connection}"
+            );
+        }
+
+        clock.advance_years(100);
+        assert_eq!(served(&nas(&chain), addr).await, None, "a new client");
+        assert_eq!(served(&known, addr).await, None, "a known client");
+    }
+
+    /// The same for a certificate that a CRL lists since the first connection.
+    /// CRL files are read at startup, so the second listener stands for the
+    /// first one with a newer CRL: it takes over the sessions, if there are any.
+    #[cfg(feature = "revocation")]
+    #[tokio::test]
+    async fn radsec_reconnect_is_refused_once_the_nas_certificate_is_revoked() {
+        let chain = gen_chain();
+        let paths = chain.write_to_tempdir();
+        let before = listener_tls(&paths, None);
+        let mut after = listener_tls(
+            &paths,
+            Some(crate::config::RevocationConfig {
+                crl: crate::config::CrlSettings {
+                    static_files: vec![paths.crl.clone()],
+                    fetch: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        after.session_storage = Arc::clone(&before.session_storage);
+        let (before, after) = (serve_tls(before).await, serve_tls(after).await);
+
+        let known = nas(&chain);
+        let full = Some(rustls::HandshakeKind::Full);
+        assert_eq!(served(&known, before).await, full);
+        assert_eq!(served(&nas(&chain), after).await, None, "a new client");
+        assert_eq!(served(&known, after).await, None, "a known client");
     }
 
     #[cfg(feature = "revocation")]

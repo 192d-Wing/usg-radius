@@ -1129,6 +1129,7 @@ fn log_connection_end(peer: SocketAddr, error: &dyn std::fmt::Display) {
 /// Build a rustls `ServerConfig` for the management listener. When
 /// `client_ca_path` is set, client certificates are required and verified against
 /// that CA bundle (mTLS); otherwise the listener is server-authenticated only.
+/// No session is resumed, so a client certificate is verified on every connection.
 #[cfg(all(feature = "observability", feature = "tls"))]
 fn build_mgmt_server_config(
     tls: &crate::config::MgmtTlsConfig,
@@ -1144,7 +1145,9 @@ fn build_mgmt_server_config(
     } else {
         builder.with_no_client_auth()
     };
-    Ok(config.with_single_cert(certs, key.clone_key())?)
+    let mut config = config.with_single_cert(certs, key.clone_key())?;
+    crate::tls_certs::disable_resumption(&mut config);
+    Ok(config)
 }
 
 /// Parse the leaf client certificate into a [`CertIdentity`] (CN, OU, SANs, and a
@@ -3289,6 +3292,92 @@ mod tests {
             for caller in ["127.0.0.1", "::1"] {
                 let server = listen("[::]:0", Some((config.clone(), MgmtLimits::default()))).await;
                 assert_ip_rules(&server, caller, &via).await;
+            }
+        }
+    }
+
+    /// Connect, and send a request. The kind of handshake, or `None` if the
+    /// server refuses the connection. Connections through one `connector`
+    /// share its session cache.
+    #[cfg(feature = "tls")]
+    async fn served(
+        connector: &tokio_rustls::TlsConnector,
+        server: &Listening,
+    ) -> Option<rustls::HandshakeKind> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exchange = async {
+            let stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            // TLS 1.3: the client may finish before the server refuses it.
+            let mut tls = connector.connect(name, stream).await.ok()?;
+            tls.write_all(b"GET /api/v1/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .ok()?;
+            tls.flush().await.ok()?;
+            let mut answer = [0u8; 8];
+            tls.read_exact(&mut answer).await.ok()?;
+            assert_eq!(&answer, b"HTTP/1.1");
+            tls.get_ref().1.handshake_kind()
+        };
+        tokio::time::timeout(crate::test_pki::PROMPT, exchange)
+            .await
+            .expect("answered or refused")
+    }
+
+    /// Every connection is a full handshake, with TLS 1.2 session IDs and
+    /// TLS 1.3 tickets alike, and a client certificate that has expired since
+    /// the first one is refused.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_reconnect_verifies_the_client_certificate_again() {
+        use crate::test_pki::{ChainSpec, TestClock, assert_no_resumption, gen_chain_from};
+        use rustls::version::{TLS12, TLS13};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let chain = gen_chain_from(&ChainSpec {
+            client_expires: Some(2100),
+            ..ChainSpec::default()
+        });
+        let paths = chain.write_to_tempdir();
+        let full = Some(rustls::HandshakeKind::Full);
+        for version in [&TLS12, &TLS13] {
+            let client = || -> tokio_rustls::TlsConnector {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(chain.ca_der.clone()).unwrap();
+                let config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        vec![chain.client_cert_der.clone()],
+                        chain.client_key_der.clone_key(),
+                    );
+                Arc::new(config.unwrap()).into()
+            };
+            for client_ca_path in [None, Some(paths.ca.clone())] {
+                let mtls = client_ca_path.is_some();
+                let mut config = build_mgmt_server_config(&crate::config::MgmtTlsConfig {
+                    cert_path: paths.server_cert.clone(),
+                    key_path: paths.server_key.clone(),
+                    client_ca_path,
+                })
+                .unwrap();
+                assert_no_resumption(&config);
+                let clock = Arc::new(TestClock::default());
+                config.time_provider = clock.clone();
+                let server = listen("127.0.0.1:0", Some((config, MgmtLimits::default()))).await;
+
+                let known = client();
+                for connection in 1..=3 {
+                    let kind = served(&known, &server).await;
+                    assert_eq!(kind, full, "{version:?} mTLS {mtls} {connection}");
+                }
+
+                clock.advance_years(100);
+                let expected = if mtls { None } else { full };
+                for (name, client) in [("new", client()), ("known", known)] {
+                    let kind = served(&client, &server).await;
+                    assert_eq!(kind, expected, "{version:?} mTLS {mtls} {name} client");
+                }
             }
         }
     }
