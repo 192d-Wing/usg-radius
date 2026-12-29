@@ -10,7 +10,7 @@ use radius_proto::eap::{
     EapCode, EapPacket, EapSession, EapSessionManager, EapState, EapType, EvictionReason,
     ResponseClaim,
 };
-use radius_proto::{Attribute, AttributeType, Code, ErrorCause, Packet};
+use radius_proto::{Attribute, AttributeType, ErrorCause, Packet};
 #[cfg(feature = "tls")]
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -2596,27 +2596,13 @@ impl AuthHandler for EapAuthHandler {
     fn authenticate_with_challenge(
         &self,
         username: &str,
-        _password: Option<&str>,
-        state: Option<&[u8]>,
+        password: Option<&str>,
+        _state: Option<&[u8]>,
     ) -> AuthResult {
-        // A continuation carries EAP-Message attributes, which this entry
-        // point cannot see: use authenticate_request. Reject without looking
-        // up or touching the session.
-        if state.is_some() {
-            return AuthResult::Reject;
-        }
-
-        // Initial request - start EAP-Identity
-        let mut request = Packet::new(Code::AccessRequest, 0, [0u8; 16]);
-        if let Ok(a) = Attribute::string(AttributeType::UserName as u8, username) {
-            request.add_attribute(a);
-        }
-        let Some(session_id) = self.start_session(conversation_binding(&request, None)) else {
-            return AuthResult::Reject;
-        };
-        let conversation = ActiveConversation::new(self, session_id);
-        let result = self.handle_identity(username, &conversation.session_id);
-        conversation.conclude(result)
+        // EAP-Message attributes start and continue every conversation, and
+        // this entry point cannot see them: use authenticate_request. No
+        // session is looked up, created or touched.
+        Self::reject_without_eap_message(username, None, password.is_some())
     }
 
     /// Without the client's address the conversation is bound to the NAS
@@ -2718,6 +2704,19 @@ fn conversation_binding(request: &Packet, client: Option<IpAddr>) -> Vec<u8> {
     out
 }
 
+/// The EAP packet of `request`, joined from its EAP-Message attributes in
+/// order (RFC 3579 §3.1). `None` without any; empty for an EAP-Start (§2.1:
+/// an EAP-Message without data).
+fn eap_message(request: &Packet) -> Option<Vec<u8>> {
+    let mut parts = request
+        .attributes
+        .iter()
+        .filter(|attr| attr.attr_type == AttributeType::EapMessage as u8)
+        .peekable();
+    parts.peek()?;
+    Some(parts.flat_map(|attr| attr.value.iter().copied()).collect())
+}
+
 /// The Framed-MTU of `request`: the smallest one if there are several, `None`
 /// without a usable one. A value that is not four octets long or is outside
 /// RFC 2865 §5.12 is a mistake of the NAS and says nothing about the link, so
@@ -2777,26 +2776,18 @@ impl EapAuthHandler {
 
         let binding = conversation_binding(request, client);
 
-        // Reassemble EAP packet from EAP-Message attributes
-        let eap_data: Vec<u8> = request
-            .attributes
-            .iter()
-            .filter(|attr| attr.attr_type == 79) // EAP-Message
-            .flat_map(|attr| attr.value.iter().copied())
-            .collect();
+        // RFC 2865 §2.2: a server that cannot perform the requested
+        // authentication MUST return an Access-Reject. An EAP challenge would
+        // have the NAS ask a PAP user again and again.
+        let Some(eap_data) = eap_message(request) else {
+            let pap = request
+                .find_attribute(AttributeType::UserPassword as u8)
+                .is_some();
+            return Self::reject_without_eap_message(&username, client, pap);
+        };
 
         if eap_data.is_empty() {
-            // No EAP-Message, or RFC 3579 §2.1 EAP-Start (one EAP-Message of
-            // length 2, no data): an initial request, start a new
-            // conversation. A State here is ignored; it never resumes or
-            // restarts one.
-            let Some(session_id) = self.start_session(binding) else {
-                return AuthResult::Reject;
-            };
-            let conversation = ActiveConversation::new(self, session_id);
-            self.apply_framed_mtu(request, &conversation.session_id);
-            let result = self.handle_identity(&username, &conversation.session_id);
-            return conversation.conclude(result);
+            return self.answer_eap_start(request, &username, binding);
         }
 
         // Parse EAP packet
@@ -2882,6 +2873,39 @@ impl EapAuthHandler {
 
         // Release the conversation's state on Accept / Reject.
         conversation.conclude(result)
+    }
+
+    /// Answer an EAP-Start (RFC 3579 §2.1: one EAP-Message of length 2, no
+    /// data): an initial request, so start a new conversation. A State in it
+    /// is ignored; it never resumes or restarts one.
+    fn answer_eap_start(&self, request: &Packet, username: &str, binding: Vec<u8>) -> AuthResult {
+        let Some(session_id) = self.start_session(binding) else {
+            return AuthResult::Reject;
+        };
+        let conversation = ActiveConversation::new(self, session_id);
+        self.apply_framed_mtu(request, &conversation.session_id);
+        let result = self.handle_identity(username, &conversation.session_id);
+        conversation.conclude(result)
+    }
+
+    /// Refuse a request without EAP-Message, with the reason in the log. With
+    /// an `eap` block this handler decides every login but CHAP, which the
+    /// server verifies before it gets here ([`AuthHandler::authenticate_chap`]).
+    /// Passing PAP on to the inner handler would open password logins on a
+    /// server that is configured for EAP.
+    fn reject_without_eap_message(username: &str, client: Option<IpAddr>, pap: bool) -> AuthResult {
+        let reason = if pap {
+            "PAP (User-Password) is not accepted when an `eap` block is configured"
+        } else {
+            "no EAP-Message"
+        };
+        warn!(
+            username = ?LogEscaped(username),
+            client_ip = ?client,
+            reason,
+            "Access-Request without EAP-Message on an EAP server; rejecting"
+        );
+        AuthResult::Reject
     }
 
     /// The conversation that `response`, any EAP-Response but Identity,
@@ -3013,6 +3037,7 @@ impl EapAuthHandler {
 mod tests {
     use super::*;
     use crate::server::SimpleAuthHandler;
+    use radius_proto::Code;
 
     #[test]
     fn test_eap_auth_handler_creation() {
@@ -3151,6 +3176,7 @@ mod eap_tls_mppe_tests {
     mod extended_master_secret;
     mod framed_mtu;
     mod invalid_responses;
+    mod no_eap_message;
     mod slow_revocation;
 
     /// The shared secret the fake NAS and the handler agree on: random bytes
@@ -8831,9 +8857,9 @@ mod eap_tls_mppe_tests {
         );
     }
 
-    /// An EAP-Response/Identity, or an Access-Request without EAP-Message,
-    /// always starts a new conversation: presenting a live conversation's
-    /// State with it neither resumes nor restarts that conversation.
+    /// An EAP-Response/Identity, or an EAP-Start, always starts a new
+    /// conversation: presenting a live conversation's State with it neither
+    /// resumes nor restarts that conversation.
     #[test]
     fn identity_response_never_resumes_or_restarts_a_live_conversation() {
         let pki = gen_pki();
@@ -8849,28 +8875,20 @@ mod eap_tls_mppe_tests {
         };
         assert_ne!(b, a);
 
-        // Without EAP-Message, and with RFC 3579 §2.1 EAP-Start (an
-        // EAP-Message of length 2): new conversations as well.
-        let mut seen = vec![a.clone(), b];
-        for with_eap_start in [false, true] {
-            let mut p = Packet::new(Code::AccessRequest, 3, generate_request_authenticator());
-            p.add_attribute(Attribute::string(AttributeType::UserName as u8, "alice").unwrap());
-            p.add_attribute(
-                Attribute::string(AttributeType::NasIdentifier as u8, "test-nas").unwrap(),
-            );
-            p.add_attribute(Attribute::new(AttributeType::State as u8, a.clone()).unwrap());
-            if with_eap_start {
-                p.add_attribute(Attribute::new(AttributeType::EapMessage as u8, vec![]).unwrap());
-            }
-            let AuthResult::Challenge { state: c, .. } = handler.authenticate_request(&p, secret())
-            else {
-                panic!("expected a new conversation (EAP-Start: {with_eap_start})");
-            };
-            assert!(!seen.contains(&c));
-            seen.push(c);
-        }
+        // RFC 3579 §2.1 EAP-Start (an EAP-Message of length 2): a new
+        // conversation as well.
+        let mut p = Packet::new(Code::AccessRequest, 3, generate_request_authenticator());
+        p.add_attribute(Attribute::string(AttributeType::UserName as u8, "alice").unwrap());
+        p.add_attribute(Attribute::string(AttributeType::NasIdentifier as u8, "test-nas").unwrap());
+        p.add_attribute(Attribute::new(AttributeType::State as u8, a.clone()).unwrap());
+        p.add_attribute(Attribute::new(AttributeType::EapMessage as u8, vec![]).unwrap());
+        let AuthResult::Challenge { state: c, .. } = handler.authenticate_request(&p, secret())
+        else {
+            panic!("expected a new conversation");
+        };
+        assert!(c != a && c != b);
 
-        assert_eq!(handler.active_session_count(), 4);
+        assert_eq!(handler.active_session_count(), 3);
         assert_eq!(session_snapshot(&handler, &a), before);
     }
 
