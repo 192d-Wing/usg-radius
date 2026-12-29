@@ -177,7 +177,10 @@ Users of the Rust crates: see *Library API* under *Changed*.
   failed login at once instead of timing out. This takes one more round trip. An
   unknown mandatory TLV gets a NAK instead of ending the login. A new warning, `Phase 2
   failed; sending Result=Failure with an Error TLV`, has the error code; 2001 (Tunnel
-  Compromise) can mean a man in the middle.
+  Compromise) can mean a man in the middle. The `auth_failure` audit record is written
+  when the failure is sent, once per login, so somebody who guesses passwords cannot
+  avoid it by not answering. Its `details` is `authentication failed: failure sent in the
+  EAP tunnel, access-reject follows the peer's answer`.
 - **Library API, `radius-server`** (breaking)**.**
   - `coa`: `disconnect_request` and `coa_request` return `Result<DynAuthRequest,
     CoaError>` and refuse requests that identify no session. `NasRegistry::send` takes a
@@ -189,6 +192,9 @@ Users of the Rust crates: see *Library API* under *Changed*.
   - `ServerError` has the new variants `Undecodable` and `AuthenticatorFailed`, which
     replace `Packet` and `Validation` for these requests, and `RadSecError` has
     `ProtocolFault`.
+  - `AuthHandler` has the method `failure_record_due`, with a default that keeps one audit
+    record per Access-Reject. A handler that wraps `EapAuthHandler` must forward it, or an
+    EAP-TEAP login whose client goes silent leaves no `auth_failure`.
   - `eap_auth::DEFAULT_MAX_FRAGMENT_SIZE` is 1015 (was 1020), because it does not count the
     EAP header. `EapAuthHandler::authenticate_with_challenge` always rejects; before, it opened
     an EAP conversation.
@@ -204,7 +210,7 @@ Users of the Rust crates: see *Library API* under *Changed*.
   - `validate_packet` refuses repeated credential attributes and accepts every Status-Server.
     `tunnel_password::decrypt` accepts any Tag.
   - New are `TeapErrorCode`, `TeapTlv::to_nak_tlv`, `EapTeapServer::sent_error`,
-    `mppe::rekey_ms_chap_mppe_keys` and `tunnel_password::rekey`.
+    `EapTeapServer::has_sent_failure`, `mppe::rekey_ms_chap_mppe_keys` and `tunnel_password::rekey`.
 
 ### Fixed
 

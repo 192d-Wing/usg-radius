@@ -45,6 +45,15 @@ impl AuthHandler for PapOrEap {
     fn accept_decided(&self, request: &Packet, accepted: bool) {
         self.eap.accept_decided(request, accepted);
     }
+
+    fn failure_record_due(
+        &self,
+        request: &Packet,
+        client: IpAddr,
+        challenge: Option<&[u8]>,
+    ) -> bool {
+        self.eap.failure_record_due(request, client, challenge)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
