@@ -80,15 +80,15 @@ pub enum RevocationCheckMode {
     /// CRL checking only
     CrlOnly,
 
-    /// OCSP checking only (not yet implemented)
+    /// OCSP checking only
     #[allow(dead_code)]
     OcspOnly,
 
-    /// Check both CRL and OCSP (not yet implemented)
+    /// Check both CRL and OCSP
     #[allow(dead_code)]
     Both,
 
-    /// Prefer OCSP, fallback to CRL (not yet implemented)
+    /// Prefer OCSP, fallback to CRL
     #[allow(dead_code)]
     PreferOcsp,
 

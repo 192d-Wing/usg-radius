@@ -1569,7 +1569,13 @@ pub mod eap_tls {
             None => config.with_no_client_auth(),
         };
 
-        // Set server certificate and key
+        // Set server certificate and key.
+        // TODO(gap): no OCSP stapling. RFC 9190 §5.4: "EAP-TLS servers
+        // supporting TLS 1.3 MUST implement Certificate Status Requests (OCSP
+        // stapling)". `with_single_cert` carries no OCSP response, so the
+        // `status_request` of a peer stays unanswered, and a peer that insists
+        // on a status aborts the handshake. Accepted by the project owner
+        // (RFC-EAP-004, CRYPTO-003).
         let mut server_config = config
             .with_single_cert(certs, private_key)
             .map_err(|e| EapError::TlsError(format!("Failed to configure server: {}", e)))?;
@@ -2296,7 +2302,7 @@ pub mod eap_tls {
 
         /// End the conversation after a TLS error: drop the connection, and
         /// keep what rustls queued if it ends in a fatal alert.
-        fn abort(&mut self, queued: Option<Vec<u8>>) {
+        pub(super) fn abort(&mut self, queued: Option<Vec<u8>>) {
             self.connection = None;
             self.aborted = true;
             self.commitment_sent = false;
