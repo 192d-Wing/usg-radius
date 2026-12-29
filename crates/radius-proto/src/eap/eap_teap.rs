@@ -1522,6 +1522,12 @@ impl EapTeapServer {
         self.sent_error
     }
 
+    /// Whether the login has failed in Phase 2 and the server has said so with
+    /// Result=Failure (RFC 9930 §3.6.6). Final: only EAP-Failure can follow.
+    pub fn has_sent_failure(&self) -> bool {
+        self.sent_result == Some(TeapResult::Failure)
+    }
+
     /// The inner method's authenticated identity (RFC 9930 §3.7: the Peer-Id
     /// comes from the inner method). `Some` only when [`Self::get_msk`] is
     /// `Some`: inner success, Phase 1 binding passed or not applicable,

@@ -130,6 +130,23 @@ struct UndecidedAccept {
     session: AcceptedSession,
 }
 
+/// EAP-TEAP logins that failed in Phase 2, by session ID.
+#[cfg(feature = "tls")]
+type FailedLogins = HashMap<String, FailedLogin>;
+
+/// A login that failed in EAP-TEAP Phase 2, see
+/// [`AuthHandler::failure_record_due`]. It outlives the conversation, so that
+/// an answer of the peer after an eviction is not recorded as another login.
+#[cfg(feature = "tls")]
+struct FailedLogin {
+    /// Unix time of the last request that belonged to it.
+    last_used: u64,
+    /// Who the conversation belongs to ([`conversation_binding`]).
+    binding: Vec<u8>,
+    /// The server has been told to write the `auth_failure` record.
+    recorded: bool,
+}
+
 /// Method state of the conversations that wait for their peer, by session ID.
 ///
 /// A server is boxed before it can hold any key, so moving it out of the map
@@ -231,6 +248,11 @@ pub struct EapAuthHandler {
     #[cfg(feature = "tls")]
     undecided_accepts: Mutex<UndecidedAccepts>,
 
+    /// Logins that failed in EAP-TEAP Phase 2: at most as many as there may be
+    /// conversations, each for two idle timeouts after its last request.
+    #[cfg(feature = "tls")]
+    failed_logins: Mutex<FailedLogins>,
+
     /// Unix time of the last purge of expired TLS sessions.
     #[cfg(feature = "tls")]
     last_tls_session_purge: AtomicU64,
@@ -313,6 +335,8 @@ impl EapAuthHandler {
             teap_sessions: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(feature = "tls")]
             undecided_accepts: Mutex::new(HashMap::new()),
+            #[cfg(feature = "tls")]
+            failed_logins: Mutex::new(HashMap::new()),
             #[cfg(feature = "tls")]
             last_tls_session_purge: AtomicU64::new(0),
             max_fragment_size: DEFAULT_MAX_FRAGMENT_SIZE,
@@ -403,7 +427,10 @@ impl EapAuthHandler {
     /// Also wipes expired TLS sessions, at most once a minute.
     pub fn reap_idle_at(&self, now_secs: u64) -> usize {
         #[cfg(feature = "tls")]
-        self.purge_tls_sessions_at(now_secs);
+        {
+            self.purge_tls_sessions_at(now_secs);
+            self.purge_failed_logins_at(now_secs);
+        }
         let evicted = {
             let mut manager = self
                 .session_manager
@@ -441,6 +468,80 @@ impl EapAuthHandler {
     #[cfg(feature = "tls")]
     fn drop_overdue(undecided: &mut UndecidedAccepts, now_secs: u64) {
         undecided.retain(|_, a| now_secs.abs_diff(a.added) <= ACCEPT_DECISION_SECS);
+    }
+
+    /// Forget the failed logins that no request has named for two idle
+    /// timeouts. A live conversation ends after one, so its login stays.
+    #[cfg(feature = "tls")]
+    fn purge_failed_logins_at(&self, now_secs: u64) {
+        let keep_secs = self.session_limits().0.saturating_mul(2);
+        self.failed_logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, login| now_secs.abs_diff(login.last_used) <= keep_secs);
+    }
+
+    /// Log and remember the login if `teap_server` has failed it in Phase 2.
+    #[cfg(feature = "tls")]
+    fn note_phase2_failure(&self, teap_server: &EapTeapServer, username: &str, session_id: &str) {
+        if teap_server.has_sent_failure() {
+            log_teap_phase2_error(teap_server, username, session_id);
+            self.remember_failed_login(session_id);
+        }
+    }
+
+    /// Remember that the login of `session_id` failed in EAP-TEAP Phase 2. Call
+    /// it before the failure is published. If there is no room, the oldest
+    /// entry goes, one that has its audit record if possible: should that peer
+    /// still answer, its login gets a second record, which is better than none.
+    #[cfg(feature = "tls")]
+    fn remember_failed_login(&self, session_id: &str) {
+        let (binding, max_logins) = {
+            let manager = self
+                .session_manager
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(session) = manager.get_session(session_id) else {
+                // Evicted meanwhile: this request itself gets the reject.
+                return;
+            };
+            (session.peer_binding.clone(), manager.max_sessions())
+        };
+        let mut logins = self
+            .failed_logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if logins.len() >= max_logins {
+            let oldest = logins
+                .iter()
+                .min_by_key(|(_, login)| (!login.recorded, login.last_used));
+            if let Some(id) = oldest.map(|(id, _)| id.clone()) {
+                logins.remove(&id);
+            }
+        }
+        let login = FailedLogin {
+            last_used: Self::now_secs(),
+            binding,
+            recorded: false,
+        };
+        logins.insert(session_id.to_owned(), login);
+    }
+
+    /// Whether the login that `state` names failed in Phase 2 and has no audit
+    /// record yet; it counts as recorded from now on. `None` if there is no
+    /// such login or it is not the sender's.
+    #[cfg(feature = "tls")]
+    fn claim_failure_record(&self, state: Option<&[u8]>, binding: &[u8]) -> Option<bool> {
+        let session_id = Self::session_id_for_state(state)?;
+        let mut logins = self
+            .failed_logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let login = logins
+            .get_mut(&session_id)
+            .filter(|login| login.binding == binding)?;
+        login.last_used = Self::now_secs();
+        Some(!std::mem::replace(&mut login.recorded, true))
     }
 
     /// Keep the TLS session of the conversation `session_id`, which the
@@ -2309,7 +2410,7 @@ impl EapAuthHandler {
         Self::log_resumption_refusal(session_id, teap_server.resumption_refusal());
         match processed {
             Ok(Some(response_data)) => {
-                log_teap_phase2_error(&teap_server, username, session_id);
+                self.note_phase2_failure(&teap_server, username, session_id);
                 teap_server.queue_outgoing_tls(response_data, self.fragment_size(session_id));
                 let Some(frag) = teap_server.next_outgoing_fragment() else {
                     error!(session_id, "continue_eap_teap: queue produced no fragments");
@@ -2539,9 +2640,8 @@ fn log_teap_identity_binding(
 /// stays silent would leave no trace. That is also once per failure, because
 /// the server sends nothing after it but EAP-Failure.
 ///
-/// There is no audit record here. The audit log has outcomes, and the login
-/// still gets its Access-Reject, with a record, when the peer answers; a second
-/// record would count one failed login twice.
+/// The audit record, one for every failed login, is written by the server when
+/// it sends the failure ([`AuthHandler::failure_record_due`]).
 #[cfg(feature = "tls")]
 fn log_teap_phase2_error(teap_server: &EapTeapServer, username: &str, session_id: &str) {
     if let Some(error) = teap_server.sent_error() {
@@ -2672,6 +2772,36 @@ impl AuthHandler for EapAuthHandler {
             }
         }
         self.inner_handler.accept_decided(request, accepted);
+    }
+
+    /// One record per login. A login that failed in EAP-TEAP Phase 2 gets it
+    /// with the Challenge that tells the peer, and none with the Challenges and
+    /// the Reject that follow, also if the conversation was evicted before the
+    /// peer answered. Reaping would be too late for the record: it runs only
+    /// when another EAP packet arrives, and a restart would lose it.
+    fn failure_record_due(
+        &self,
+        request: &Packet,
+        client: IpAddr,
+        challenge: Option<&[u8]>,
+    ) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            // A CHAP or PAP login is not part of the conversation whose State
+            // it may carry.
+            let state = challenge.or_else(|| {
+                eap_message(request)?;
+                let state = request.find_attribute(AttributeType::State as u8)?;
+                Some(state.value.as_slice())
+            });
+            let binding = conversation_binding(request, Some(client));
+            if let Some(due) = self.claim_failure_record(state, &binding) {
+                return due;
+            }
+        }
+        #[cfg(not(feature = "tls"))]
+        let _ = (request, client);
+        challenge.is_none()
     }
 }
 
@@ -3261,6 +3391,7 @@ mod eap_tls_mppe_tests {
 
     mod acknowledgements;
     mod extended_master_secret;
+    mod failure_records;
     mod framed_mtu;
     mod invalid_responses;
     mod no_eap_message;

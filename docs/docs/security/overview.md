@@ -428,12 +428,14 @@ For compliance and forensic analysis, enable JSON audit logging:
 | `details` | Meaning |
 |-----------|---------|
 | `access-reject sent: authentication failed or was not completed` | The login itself failed. **One text for every cause**: a wrong password, a refused EAP method, a revoked certificate, a failed LDAP or PostgreSQL server, or PAP on a server with an `eap` block. The cause is only in the log |
+| `authentication failed: failure sent in the EAP tunnel, access-reject follows the peer's answer` | An EAP-TEAP login failed inside the tunnel, for example with a wrong password. The record is written when the server tells the client, so also if the client never answers. The Access-Reject that follows an answer gets no second record |
 | `authorization policy denied: …` | The authorization policy denied the login |
 | `access-reject sent: …` with another text | The login was good, but the server could not build the reply (keys, identity, attributes, or more than 4096 octets) |
 | `access-request refused: …` | The request was malformed or incomplete, its NAS-Identifier was missing or different, its password could not be decrypted, or it had no usable User-Name |
 
 - **Order of the log lines.** `Authentication successful` in the log comes before the authorization policy and before the reply is built, so a login can have that line and still be rejected. The audit record is the one to count.
-- **Attempts without a record.** An EAP-TEAP peer that goes silent after a wrong password gets no Access-Reject, because the server waits for its next message, and leaves no `auth_failure`. Alerts that count failed logins do not see it. Watch the warning `Phase 2 failed` as well. With `error_code=2001` the tunnel binding was wrong, which can mean a man in the middle; `2002` means unexpected or malformed TLVs.
+- **Logins that end before a result.** A client that stops before the server has decided leaves only `auth_attempt`. The same holds for one that does not answer the TLS alert of a failed handshake, see [EAP-TLS](../protocol/EAP-TLS.md).
+- **EAP-TEAP protocol errors.** Watch the warning `Phase 2 failed` as well. With `error_code=2001` the tunnel binding was wrong, which can mean a man in the middle; `2002` means unexpected or malformed TLVs.
 
 **CoA and Disconnect** *(unreleased)* are written to the log, not to the audit trail; see [CoA and Disconnect](mgmt-api-auth.md#coa-and-disconnect).
 

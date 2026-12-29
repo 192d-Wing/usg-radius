@@ -260,6 +260,10 @@ const SINGLE_VALUED_REPLY_ATTRS: &[u8] = &[
 const HANDLER_REJECT_DETAIL: &str =
     "access-reject sent: authentication failed or was not completed";
 
+/// The audit text for a login whose failure the peer is told in an
+/// Access-Challenge. The Access-Reject follows only if the peer answers.
+const FAILED_IN_TUNNEL_DETAIL: &str = "authentication failed: failure sent in the EAP tunnel, access-reject follows the peer's answer";
+
 /// The User-Name of an Access-Accept. Call it after policy and before signing.
 ///
 /// RFC 2865 §5.1: the NAS SHOULD use it in its Accounting-Requests. If the
@@ -619,6 +623,28 @@ pub trait AuthHandler: Send + Sync {
     /// resumes a session. The default does nothing. Implementations must not
     /// block or panic.
     fn accept_decided(&self, _request: &Packet, _accepted: bool) {}
+
+    /// Whether an `auth_failure` audit record is due for `request`, which this
+    /// handler answered with a Challenge that has the State `challenge`, or
+    /// with a Reject (`None`). The server calls it when that reply is ready and
+    /// writes the record if it returns true, so the call counts as "recorded".
+    ///
+    /// The default is one record per Reject. The EAP handler asks for it
+    /// earlier when an EAP-TEAP login fails in Phase 2: the peer is told inside
+    /// the tunnel, in a Challenge, and may never send the message that the
+    /// Access-Reject would answer. The later Reject then needs no second one.
+    ///
+    /// **A handler that wraps another one must forward this call.** With the
+    /// default, a login whose peer goes silent leaves no record.
+    /// Implementations must not block or panic.
+    fn failure_record_due(
+        &self,
+        _request: &Packet,
+        _client: std::net::IpAddr,
+        challenge: Option<&[u8]>,
+    ) -> bool {
+        challenge.is_none()
+    }
 
     /// Get additional attributes to include in Access-Reject response
     fn get_reject_attributes(&self, _username: &str) -> Vec<Attribute> {
@@ -2475,12 +2501,20 @@ impl RadiusServer {
             AuthResult::Challenge {
                 message,
                 state,
-                attributes,
+                mut attributes,
             } => {
-                let mut attributes = attributes;
                 attributes.extend(config.auth_handler.get_challenge_attributes(&username));
-                match Self::build_access_challenge(request, message, state, attributes, secret) {
+                let built = Self::build_access_challenge(
+                    request,
+                    message,
+                    state.clone(),
+                    attributes,
+                    secret,
+                );
+                match built {
                     Ok(response) => {
+                        Self::audit_failed_login(request, config, source_ip, &username, &state)
+                            .await;
                         info!(
                             username = ?LogEscaped(&username),
                             client_ip = %source_ip,
@@ -2500,14 +2534,11 @@ impl RadiusServer {
                             error = %e,
                             "Access-Challenge cannot be encoded; an Access-Reject is sent instead"
                         );
-                        let failure = Self::auth_failure_entry(
-                            request,
-                            config,
-                            source_ip,
-                            &username,
-                            "access-reject sent: access-challenge not encodable",
-                        );
-                        Self::reject_and_audit(request, config, &username, secret, failure).await
+                        let detail = "access-reject sent: access-challenge not encodable";
+                        Self::reject_once_audited(
+                            request, config, source_ip, &username, secret, detail,
+                        )
+                        .await
                     }
                 }
             }
@@ -2528,16 +2559,47 @@ impl RadiusServer {
                     "Authentication failed"
                 );
 
-                let failure = Self::auth_failure_entry(
-                    request,
-                    config,
-                    source_ip,
-                    &username,
-                    HANDLER_REJECT_DETAIL,
-                );
-                Self::reject_and_audit(request, config, &username, secret, failure).await
+                let detail = HANDLER_REJECT_DETAIL;
+                Self::reject_once_audited(request, config, source_ip, &username, secret, detail)
+                    .await
             }
         }
+    }
+
+    /// Audit the login if the Access-Challenge with `state` only tells the peer
+    /// that it has failed. The peer may never answer, so this cannot wait for
+    /// the Access-Reject.
+    async fn audit_failed_login(
+        request: &Packet,
+        config: &ServerConfig,
+        source_ip: IpAddr,
+        username: &str,
+        state: &[u8],
+    ) {
+        let handler = &config.auth_handler;
+        if handler.failure_record_due(request, source_ip, Some(state)) {
+            let detail = FAILED_IN_TUNNEL_DETAIL;
+            let failure = Self::auth_failure_entry(request, config, source_ip, username, detail);
+            config.audit_logger.log(failure).await;
+        }
+    }
+
+    /// Answer with an Access-Reject, and audit it with `detail` unless the
+    /// failure of this login has its record already.
+    async fn reject_once_audited(
+        request: &Packet,
+        config: &ServerConfig,
+        source_ip: IpAddr,
+        username: &str,
+        secret: &[u8],
+        detail: &str,
+    ) -> Result<Packet, ServerError> {
+        let handler = &config.auth_handler;
+        if !handler.failure_record_due(request, source_ip, None) {
+            return Self::build_access_reject(request, config, username, secret);
+        }
+        let failure = Self::auth_failure_entry(request, config, source_ip, username, detail);
+        Self::reject_and_audit(request, config, username, secret, failure).await
     }
 
     /// The audit record of an Access-Reject for `request`.
