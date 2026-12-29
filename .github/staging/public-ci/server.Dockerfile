@@ -11,7 +11,9 @@ COPY benches benches
 RUN rustc -Vv && cargo build --release --locked -p radius-server --no-default-features --features observability,tls,revocation --bin usg-radius && strip target/release/usg-radius
 FROM docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime
 # Upstream Alpine uses GID 999 for ping. Reserve that ID for this service.
-RUN apk add --no-cache ca-certificates libgcc \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates libgcc \
+       'busybox>=1.37.0-r24' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' \
     && delgroup ping \
     && addgroup -g 999 radius \
     && adduser -D -H -u 999 -G radius -s /sbin/nologin radius \

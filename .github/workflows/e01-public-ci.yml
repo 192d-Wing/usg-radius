@@ -31,6 +31,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Enable OCI archive imports on the test daemon
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and accept the native OCI archives
         shell: bash
