@@ -43,7 +43,7 @@ are allowed **only on the path listed**.
 | HMAC-MD5 Message-Authenticator | RFC 2869 §5.14, RFC 3579 §3.2, RFC 5176 §3.4 | Message-Authenticator attribute, also in a CoA/Disconnect reply (checked if present) |
 | MD5 salt chain | RFC 2548 §2.4.2–2.4.3 | MS-MPPE-Send-Key / MS-MPPE-Recv-Key |
 | MD5 salt chain | RFC 2868 §3.5 | Tunnel-Password |
-| MD5-Challenge | RFC 3748 §5.4 | EAP-MD5 method (the default only in non-`tls` builds) |
+| MD5-Challenge | RFC 3748 §5.4 | EAP-MD5 as a TEAP inner method only (`EapPayloadHandler` in `radius-proto`, not used by the server). Not as an outer method: that handler is a stub that always rejects |
 | TLS 1.2 PRF and Compound MAC with the negotiated suite hash (HMAC-SHA-256 / HMAC-SHA-384) | RFC 7170, RFC 9930 | EAP-TEAP key schedule and Crypto-Binding |
 | EAP-TLS / EAP-TEAP server TLS offer (aws-lc-rs default provider: TLS 1.2 + 1.3, default suites and groups) | RFC 5216, RFC 9190, RFC 9930 | Supplicant-facing EAP TLS, for supplicant interoperability |
 | SHA-1 KeyHash in a byKey ResponderID | RFC 6960 §4.2.1 | OCSP responder matching only |
