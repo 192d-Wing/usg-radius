@@ -121,6 +121,18 @@ check_no_tls_alert() { # check_no_tls_alert <log>
     check "$MSG_NO_TLS_ALERT" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$_cnta_log'"
 }
 
+# The server's failure inside the EAP-TEAP tunnel: a failed inner method gets an
+# Intermediate-Result TLV (Failure) with the Result TLV (Failure), RFC 9930 3.6.3
+# and 4.2.11. wpa_supplicant logs each as it reads it.
+PAT_INTERMEDIATE_FAILURE='EAP-TEAP: Intermediate Result: Failure'
+check_teap_failure() { # check_teap_failure <log>
+    _ctf_log=$1
+    check "peer saw the server's Result TLV (Failure) inside the tunnel" \
+        grep -q 'EAP-TEAP: Server rejected authentication' "$_ctf_log"
+    check "peer saw the server's Intermediate-Result TLV (Failure) inside the tunnel (RFC 9930 4.2.11)" \
+        grep -qF "$PAT_INTERMEDIATE_FAILURE" "$_ctf_log"
+}
+
 # RADIUS attribute types.
 ATTR_REPLY_MESSAGE=18
 ATTR_VENDOR=26
@@ -149,6 +161,68 @@ attr_count_is() { # attr_count_is <log> <code> <type> <count>
         inmsg && index($0, attr) { cnt++ }
         END { flush(); exit !(n > 0 && !bad) }
     ' "$_aci_log"
+}
+# The EAP packet of each Access-Challenge in an eapol_test log, one per line in
+# hex: the values of the message's EAP-Message attributes, joined (RFC 3579 3.1).
+server_eap_packets() { # server_eap_packets <log>
+    _sep_log=$1
+    awk -v attr="Attribute $ATTR_EAP_MESSAGE (" '
+        function flush() { if (eap != "") print eap; eap = "" }
+        /RADIUS message: code=/ { flush(); inmsg = index($0, "code=11 "); hit = 0; next }
+        inmsg && index($0, attr) { hit = 1; next }
+        hit && /Value: / { v = $0; sub(/.*Value: /, "", v); sub(/[ \t\r]+$/, "", v); eap = eap v }
+        { hit = 0 }
+        END { flush() }
+    ' "$_sep_log"
+}
+# Octets of the server's largest EAP packet.
+largest_server_eap() { # largest_server_eap <log>
+    _lse_log=$1
+    server_eap_packets "$_lse_log" | awk '{ n = length($0) / 2; if (n > max) max = n } END { print max + 0 }'
+}
+# The L bit is set on the first fragment of each fragmented server message and on
+# no other packet (RFC 9190 2.1.9, RFC 5216 2.1.5, RFC 9930 3.3), and every EAP
+# Length is the packet's. Prints "ok" or "wrong", and how many messages came whole
+# and how many in fragments.
+l_bit_summary() { # l_bit_summary <log>
+    _lbf_log=$1
+    server_eap_packets "$_lbf_log" | awk '
+        function hex(s,  i, n) {
+            n = 0
+            for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+            return n
+        }
+        { if (hex(substr($0, 5, 4)) != length($0) / 2) bad = 1 }
+        substr($0, 9, 2) == "0d" || substr($0, 9, 2) == "37" {
+            flags = hex(substr($0, 11, 1))
+            l = flags >= 8; m = flags % 8 >= 4
+            first = m && !within
+            if (l != first) bad = 1
+            if (first) nsplit++
+            if (!m && !within && length($0) > 12) nwhole++
+            within = m
+        }
+        END { print (bad ? "wrong" : "ok"), nwhole + 0, nsplit + 0 }
+    '
+}
+check_l_bit() { # check_l_bit <log> <fragmented|whole>: what the certificate flight must be
+    _clb_log=$1 _clb_flight=$2
+    # shellcheck disable=SC2046 # three words
+    set -- $(l_bit_summary "$_clb_log")
+    _clb_state=$1 _clb_whole=$2 _clb_split=$3
+    check "the server set the L bit on first fragments only (messages: $_clb_whole whole, $_clb_split fragmented; RFC 9190 2.1.9, RFC 9930 3.3)" \
+        test "$_clb_state" = ok -a "$_clb_whole" -gt 0
+    if [ "$_clb_flight" = fragmented ]; then
+        check "control: the server fragmented a message" test "$_clb_split" -gt 0
+    else
+        check "control: the server fragmented no message" test "$_clb_split" -eq 0
+    fi
+}
+check_server_eap_size() { # check_server_eap_size <log> <largest EAP packet allowed>
+    _cse_log=$1 _cse_limit=$2
+    _cse_largest=$(largest_server_eap "$_cse_log")
+    check "no EAP packet of the server exceeds $_cse_limit octets, and one is that large (largest: $_cse_largest)" \
+        test "$_cse_largest" -eq "$_cse_limit"
 }
 MSG_NO_REPLY_MESSAGE='no Reply-Message in the reply to an EAP login (RFC 3579 2.6.5)'
 
@@ -329,6 +403,8 @@ check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-
 # success logs the commitment ACK.
 check "peer ACKed the RFC 9190 commitment (control for the rejected scenarios)" \
     grep -qF "$PAT_COMMITMENT_ACK" "$LOG"
+# This server's messages fit in one EAP packet each; scenario 45 makes it fragment.
+check_l_bit "$LOG" whole
 check "peer received no TLS alert on success" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$LOG'"
 # usg-home enforces certs/ca.crl (fail-closed), so this success also shows the
 # unrevoked certificate passes the CRL check; scenario 5 shows the revoked one fails.
@@ -420,6 +496,8 @@ check "EAP-Success received" grep -q 'EAP: Status notification: completion (para
 check "MS-MPPE keys from usg-radius match the supplicant TEAP MSK (RFC 9930 6.4, S-IMCK[1] from the zero IMSK)" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 
+check_l_bit "$LOG" whole
+
 # ---------------------------------------------------------------------------
 section "11. EAP-TEAP: eapol_test -> usg-radius proxy -> usg-radius home server"
 LOG=$LOGDIR/eap-teap-via-proxy.log
@@ -457,7 +535,7 @@ rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check "$MSG_PRINTED_FAILURE" sh -c "grep -qx 'FAILURE' '$LOG' && ! grep -qx 'SUCCESS' '$LOG'"
-check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
+check_teap_failure "$LOG"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 check_no_tls_alert "$LOG"
@@ -738,7 +816,7 @@ eapol_test -c /etc/eapol_test/eap-teap-usg-cert-mismatch.conf -a "$USG_HOME_TEAP
 rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
-check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
+check_teap_failure "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 check_no_tls_alert "$LOG"
 
@@ -752,7 +830,7 @@ eapol_test -c /etc/eapol_test/eap-teap-usg-cert-wrongrealm.conf -a "$USG_HOME_TE
 rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
-check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
+check_teap_failure "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 
 # ---------------------------------------------------------------------------
@@ -793,7 +871,7 @@ rc=$?
 summarize_eapol "$LOG"
 check_anon_rejected "$LOG" "$rc"
 check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
-check "peer saw the server's Result TLV (Failure) inside the tunnel" grep -q 'EAP-TEAP: Server rejected authentication' "$LOG"
+check_teap_failure "$LOG"
 check "no key material was emitted" sh -c "! grep -q 'MS-MPPE-' '$LOG'"
 
 # ---------------------------------------------------------------------------
@@ -1164,6 +1242,58 @@ check "control: the Access-Request carries two EAP-Messages" \
 check "Access-Reject received (radclient verified its authenticators)" grep -q "$PAT_ACCESS_REJECT" "$LOG.reply"
 check "the Access-Reject carries EAP-Failure with Identifier 0x2a" grep -qE 'EAP-Message = 0x042a0004$' "$LOG.reply"
 check "the Access-Reject carries no Reply-Message (RFC 3579 2.6.5)" sh -c "! grep -q 'Reply-Message' '$LOG.reply'"
+
+# ---------------------------------------------------------------------------
+# Requests that are authentic but cannot be accepted get an Access-Reject, the
+# others nothing (scenario 44; refusal-tests.sh prints its headings). run.sh
+# checks that the proxy did not forward those of 44a.
+PROXY=$PROXY NAS_PROXY_SECRET=$NAS_PROXY_SECRET USG_HOME=$USG_HOME \
+    USG_HOME_POLICY_PAP=$USG_HOME_POLICY_PAP NAS_USGHOME_SECRET=$NAS_USGHOME_SECRET refusal-tests.sh
+failures=$((failures + $?))
+
+# ---------------------------------------------------------------------------
+# Framed-MTU (scenario 45): no EAP packet of the server is larger than Framed-MTU
+# less the 4 octets of the IEEE 802.1X header (RFC 3579 2.4). -N replaces the
+# Framed-MTU 1400 that eapol_test sends by itself. The certificate flight is
+# smaller than the 1020 octets a server sends without a limit (956 for EAP-TLS),
+# so the values here are well below that: the flight fills at least one packet,
+# and the largest one is exactly the limit.
+ATTR_FRAMED_MTU=12
+framed_mtu_login() { # framed_mtu_login <log> <config> <server> <secret> <Framed-MTU>: sets rc
+    LOG=$1 _fml_mtu=$5
+    eapol_test -c "/etc/eapol_test/$2" -a "$3" -p 1812 -s "$4" -r 0 -t 15 \
+        -N "$ATTR_FRAMED_MTU:d:$_fml_mtu" >"$LOG" 2>&1
+    rc=$?
+    summarize_eapol "$LOG"
+    check "control: every Access-Request carries one Framed-MTU, $_fml_mtu" sh -c \
+        "[ '$(radius_attr_values "$LOG" 1 $ATTR_FRAMED_MTU | sort -u)' = '$_fml_mtu' ]"
+    check "control: no Access-Request has a second Framed-MTU" attr_count_is "$LOG" 1 $ATTR_FRAMED_MTU 1
+    check_server_eap_size "$LOG" $((_fml_mtu - 4))
+    check_l_bit "$LOG" fragmented
+}
+check_framed_mtu_accept() { # check_framed_mtu_accept <log> <rc>
+    _cfa_log=$1 _cfa_rc=$2
+    check "eapol_test exit status 0 and SUCCESS (rc=$_cfa_rc)" \
+        sh -c "[ $_cfa_rc -eq 0 ] && grep -qx 'SUCCESS' '$_cfa_log'"
+    check "MS-MPPE keys match the supplicant MSK" grep -q 'MPPE keys OK: 1  mismatch: 0' "$_cfa_log"
+}
+section "45a. EAP-TLS with Framed-MTU 500 -> usg-radius home server (RFC 3579 2.4)"
+framed_mtu_login "$LOGDIR/eap-tls-mtu-usg-home.log" eap-tls-usg.conf "$USG_HOME" "$NAS_USGHOME_SECRET" 500
+check_framed_mtu_accept "$LOG" "$rc"
+
+section "45b. EAP-TEAP with Framed-MTU 500 -> usg-radius home server"
+framed_mtu_login "$LOGDIR/eap-teap-mtu-usg-home.log" eap-teap-usg.conf "$USG_HOME" "$NAS_USGHOME_SECRET" 500
+check_framed_mtu_accept "$LOG" "$rc"
+
+section "45c. EAP-TLS with Framed-MTU 500 -> usg-radius proxy, which relays the attribute -> usg-radius home server"
+framed_mtu_login "$LOGDIR/eap-tls-mtu-via-proxy.log" eap-tls-usg.conf "$PROXY" "$NAS_PROXY_SECRET" 500
+check_framed_mtu_accept "$LOG" "$rc"
+
+section "45d. EAP-TEAP, wrong password, Framed-MTU 200 -> usg-radius home server (the protected failure arrives)"
+framed_mtu_login "$LOGDIR/eap-teap-mtu-badpass-usg-home.log" eap-teap-usg-badpass.conf "$USG_HOME" "$NAS_USGHOME_SECRET" 200
+check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
+check_teap_failure "$LOG"
+check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
 
 # ---------------------------------------------------------------------------
 section "result"

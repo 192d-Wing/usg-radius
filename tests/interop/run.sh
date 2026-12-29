@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-43 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-45 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -364,6 +364,18 @@ for nas_id in replay-accept replay-reject; do
     count=$(requests_from "$nas_id")
     host_check "FreeRADIUS got the request of $nas_id once (${count})" test "$count" -eq 1
 done
+
+# A request the proxy refuses never reaches the home server (scenario 44a). The
+# control differs from it only in the Service-Type.
+echo "== checking that the refused requests of scenario 44 were not forwarded"
+count=$(requests_from refused-nas)
+host_check "FreeRADIUS got no request of refused-nas (${count})" test "$count" -eq 0
+count=$(requests_from refused-control)
+host_check "control: FreeRADIUS got the request of refused-control once (${count})" test "$count" -eq 1
+# Every UDP home server is IPv4, so the answered probes and logins above show
+# RFC-PROXY-001 only if the proxy's socket is dual-stack.
+host_check "control: usg-proxy listens on [::]:1812" \
+    grep -qF 'RADIUS server listening on [::]:1812' <<<"$proxy_log"
 
 # Failover (scenarios 43a to 43c) and the round-robin pool (43d), from the
 # servers' side. The NAS sees only that the logins succeed.

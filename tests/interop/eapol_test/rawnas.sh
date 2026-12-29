@@ -1,7 +1,7 @@
 #!/bin/bash
 # Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
-# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 43) and backend-tests.sh
-# (scenarios 29 and 30). radclient and
+# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 43), refusal-tests.sh
+# (scenario 44) and backend-tests.sh (scenarios 29 and 30). radclient and
 # eapol_test never resend a request that was answered and cannot put
 # arbitrary octets in a string attribute, so these build, sign and send the
 # packets themselves (openssl for MD5 / HMAC-MD5) over a bash /dev/udp
@@ -64,14 +64,15 @@ response_auth_ok() {
     [ "${r:8:32}" = "$want" ]
 }
 
-# access_request <id> <request authenticator hex> <attributes hex>: an
-# Access-Request whose last attribute is a Message-Authenticator (RFC 3579
-# §3.2) computed under $SECRET.
+# access_request <id> <request authenticator hex> <attributes hex> [code hex]: an
+# Access-Request, or a packet with the given code (0c: Status-Server, RFC 5997
+# §3), whose last attribute is a Message-Authenticator (RFC 3579 §3.2)
+# computed under $SECRET.
 access_request() {
     local attrs
     attrs="$3$(attr 80 00000000000000000000000000000000)"
     local pkt
-    pkt=$(printf '01%02x%04x%s%s' "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
+    pkt=$(printf '%s%02x%04x%s%s' "${4:-01}" "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
     local mac
     mac=$(unhex "$pkt" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
     printf '%s%s' "${pkt:0:$((${#pkt} - 32))}" "$mac"
