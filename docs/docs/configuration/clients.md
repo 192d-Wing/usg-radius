@@ -82,7 +82,7 @@ A descriptive name for the client.
 
 ### require_message_authenticator
 
-*(unreleased)* Discards every Access-Request from this client that has no
+*(v0.15.0)* Discards every Access-Request from this client that has no
 Message-Authenticator attribute.
 
 - **Type**: Boolean
