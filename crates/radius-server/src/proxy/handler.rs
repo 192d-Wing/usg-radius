@@ -422,7 +422,7 @@ impl ProxyHandler {
         // it does with Status-Server. The reply is authenticated here. Before
         // the claim, because a reply that comes too late to be relayed counts
         // too.
-        entry.home_server.health_stats().record_reply();
+        origin.record_reply(&entry.home_server);
 
         let response_data = response.encode()?;
 
@@ -524,6 +524,18 @@ impl ResponseOrigin {
                     && canonical(*addr) == canonical(expected.address)
             }
             Self::Link { home_server, .. } => Arc::ptr_eq(home_server, expected),
+        }
+    }
+
+    /// A verified reply is a sign of life of `home_server` and, over a link, of
+    /// the connection it was read on: it restarts that one's watchdog
+    /// (RFC 3539 §3.4.1 [2]).
+    fn record_reply(&self, home_server: &HomeServer) {
+        let stats = home_server.health_stats();
+        stats.record_reply();
+        #[cfg(feature = "tls")]
+        if let Self::Link { generation, .. } = self {
+            stats.record_link_frame(*generation);
         }
     }
 
@@ -3706,6 +3718,53 @@ mod tests {
                 "none of these may consume the live entry"
             );
             assert_eq!(cache.len(), 1);
+        }
+
+        /// RFC 3539 §3.4.1 [2]: a verified reply restarts the watchdog of the
+        /// connection it was read on, and only that one. A reply that fails a
+        /// check does not.
+        #[tokio::test(start_paused = true)]
+        async fn a_verified_reply_restarts_the_watchdog_of_its_connection() {
+            use crate::proxy::health::{HealthCheckConfig, HealthChecker};
+            use crate::proxy::radsec_client::ManualLink;
+
+            /// How long after the first probe the watchdog resets connection 1,
+            /// when `reply` was read on connection `generation` 40 s after it.
+            async fn closed_after(reply: Packet, generation: u64) -> u64 {
+                let hs = radsec_home_server("127.0.0.1:12083");
+                let (link, mut peer) = ManualLink::connected();
+                hs.attach_link(link);
+                let handler = test_handler().await;
+                let mut entry = create_test_entry("127.0.0.1:9".parse().unwrap());
+                entry.home_server = Arc::clone(&hs);
+                handler.cache().insert(entry).unwrap();
+
+                let checker = HealthChecker::new(
+                    HealthCheckConfig::default(),
+                    "127.0.0.1:0".parse().unwrap(),
+                );
+                let started = tokio::time::Instant::now();
+                let task = checker.start(vec![Arc::clone(&hs)]);
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                let _ = handler.handle_link_response(reply, hs, generation).await;
+                // The failed check resets the link too, but at once.
+                let (_, reason) = loop {
+                    let reset = peer.reset.recv().await.unwrap();
+                    if reset.1.contains("watchdog") {
+                        break reset;
+                    }
+                };
+                assert!(reason.contains("RFC 3539"), "{reason}");
+                task.abort();
+                started.elapsed().as_secs()
+            }
+
+            let good = sign_as_is(unsigned_reply(Code::AccessAccept, false), RADSEC_SECRET);
+            let forged = sign_as_is(good.clone(), CLIENT_SECRET);
+            // Two intervals from the third probe, instead of from the first.
+            assert!(closed_after(good.clone(), 1).await >= 112);
+            assert!(closed_after(good, 2).await <= 64, "another connection");
+            assert!(closed_after(forged, 1).await <= 64, "not verified");
         }
 
         /// A RadSec home server at a fake TLS peer that never answers by

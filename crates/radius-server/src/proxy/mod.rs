@@ -70,6 +70,7 @@ pub mod stats;
 pub use cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey};
 pub use error::ProxyError;
 pub use handler::ProxyHandler;
+use health::MIN_WATCHDOG_INTERVAL_SECS;
 pub use health::{HealthCheckConfig, HealthChecker};
 pub use home_server::{
     HomeServer, HomeServerConfig, HomeServerState, HomeServerStats, HomeServerTlsConfig,
@@ -196,42 +197,13 @@ impl ProxyConfig {
             return Ok(());
         }
 
-        // The period of the health check task, which would panic on zero and
-        // leave the proxy running without it. The other timers are corrected
-        // where they are used.
-        if self.health_check.enabled && self.health_check.interval == 0 {
-            return Err(ProxyError::Configuration(
-                "health_check.interval must be at least 1".to_string(),
-            ));
-        }
+        self.validate_health_check()?;
 
         // Validate pools
         if self.pools.is_empty() {
             return Err(ProxyError::Configuration(
                 "Proxy enabled but no pools configured".to_string(),
             ));
-        }
-
-        // RFC 6613 §2.6 (via RFC 6614 §2.3 item 1): a RADIUS/TCP connection
-        // MUST be watched by the RFC 3539 §3.4 application-layer watchdog,
-        // with Status-Server as the watchdog message. The Status-Server
-        // probe *is* that watchdog for a RadSec link, so a RadSec home server
-        // without probes is a configuration error, not a quiet degradation.
-        if !self.health_check.enabled {
-            let radsec_server = self
-                .pools
-                .iter()
-                .flat_map(|p| p.servers.iter().map(move |s| (p, s)))
-                .find(|(_, s)| s.transport == HomeServerTransport::Radsec);
-            if let Some((pool, server)) = radsec_server {
-                return Err(ProxyError::Configuration(format!(
-                    "pool '{}' home server '{}': RadSec home servers require \
-                     health_check.enabled: the Status-Server probe is the RFC 6613 §2.6 \
-                     watchdog (RFC 3539 §3.4) of the connection",
-                    pool.name,
-                    server.name.as_deref().unwrap_or(&server.address)
-                )));
-            }
         }
 
         for pool in &self.pools {
@@ -283,6 +255,53 @@ impl ProxyConfig {
                 "Default realm '{}' names a pool, but the realm entry of the same name uses \
                  pool '{}'; set default_realm to the pool that is meant and rename the entry",
                 default_realm, realm.pool
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Validate `health_check` against the home servers.
+    fn validate_health_check(&self) -> Result<(), ProxyError> {
+        // Zero is no period for the health check task. The other timers are
+        // corrected where they are used.
+        if self.health_check.enabled && self.health_check.interval == 0 {
+            return Err(ProxyError::Configuration(
+                "health_check.interval must be at least 1".to_string(),
+            ));
+        }
+
+        let radsec_server = self
+            .pools
+            .iter()
+            .flat_map(|p| p.servers.iter().map(move |s| (p, s)))
+            .find(|(_, s)| s.transport == HomeServerTransport::Radsec);
+        let Some((pool, server)) = radsec_server else {
+            return Ok(());
+        };
+        let name = server.name.as_deref().unwrap_or(&server.address);
+
+        // RFC 6613 §2.6 (via RFC 6614 §2.3 item 1): a RADIUS/TCP connection
+        // MUST be watched by the RFC 3539 §3.4 application-layer watchdog,
+        // with Status-Server as the watchdog message. The Status-Server
+        // probe *is* that watchdog for a RadSec link, so a RadSec home server
+        // without probes is a configuration error, not a quiet degradation.
+        if !self.health_check.enabled {
+            return Err(ProxyError::Configuration(format!(
+                "pool '{}' home server '{name}': RadSec home servers require \
+                 health_check.enabled: the Status-Server probe is the RFC 6613 §2.6 \
+                 watchdog (RFC 3539 §3.4) of the connection",
+                pool.name,
+            )));
+        }
+
+        // RFC 3539 §3.4.1 [1]: the watchdog interval MUST NOT be lower.
+        if self.health_check.interval < MIN_WATCHDOG_INTERVAL_SECS {
+            return Err(ProxyError::Configuration(format!(
+                "pool '{}' home server '{name}': health_check.interval is {}, but RadSec home \
+                 servers require at least {MIN_WATCHDOG_INTERVAL_SECS}: it is the watchdog \
+                 interval of the connection (RFC 6613 §2.6, RFC 3539 §3.4.1)",
+                pool.name, self.health_check.interval,
             )));
         }
 
@@ -556,6 +575,46 @@ mod tests {
         // The interval of a health checker that never runs does not matter.
         config.health_check.enabled = false;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_radsec_home_server_needs_an_interval_of_at_least_6() {
+        let config = |pool: HomeServerPoolConfig, interval| ProxyConfig {
+            enabled: true,
+            pools: vec![pool],
+            health_check: HealthCheckConfig {
+                interval,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // RFC 3539 §3.4.1 [1]: MUST NOT be lower than 6 seconds.
+        for interval in [1, 5] {
+            let err = config(mixed_pool(), interval)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            for part in [
+                &format!("health_check.interval is {interval}"),
+                "at least 6",
+                "home-radsec",
+                "watchdog",
+                "RFC 3539 §3.4.1",
+            ] {
+                assert!(err.contains(part), "{part}: {err}");
+            }
+        }
+        assert_eq!(
+            config(mixed_pool(), 6).validate().is_ok(),
+            cfg!(feature = "tls")
+        );
+
+        // UDP home servers only: as before.
+        for interval in [1, 5] {
+            let mut udp_only = mixed_pool();
+            udp_only.servers.truncate(1);
+            assert!(config(udp_only, interval).validate().is_ok());
+        }
     }
 
     fn realm(name: &str, match_type: &str, pattern: &str) -> RealmConfig {

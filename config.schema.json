@@ -761,7 +761,7 @@
             },
             "interval": {
               "type": "integer",
-              "description": "Seconds between probes. Keep it below a RadSec home server's TLS idle timeout",
+              "description": "Seconds between probes. Below 6 is refused when a home server uses transport 'radsec': it is the connection's watchdog interval (RFC 3539 section 3.4.1), and each one is then up to 2 seconds shorter or longer. Keep it more than 2 seconds below a RadSec home server's TLS idle timeout",
               "default": 30,
               "minimum": 1
             },
