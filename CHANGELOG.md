@@ -214,6 +214,13 @@ Users of the Rust crates: see *Library API* under *Changed*.
 
 ### Fixed
 
+- **`examples/configs/docker.json` loads.** It is `/etc/radius/config.example.json` in the
+  container image. It used `${VAR:-default}` in client addresses, client names and a user
+  name, where the server expands no variables, so it was always refused. These are now
+  literal examples to edit; `CLIENT_1_NETWORK`, `CLIENT_1_NAME`, `CLIENT_2_NETWORK`,
+  `CLIENT_2_NAME` and `ADMIN_USERNAME` are gone. The second network is `10.0.0.0/24`, not
+  `10.0.0.0/8`. The secrets still come only from `RADIUS_SECRET`, `CLIENT_1_SECRET`,
+  `CLIENT_2_SECRET` and `ADMIN_PASSWORD`.
 - **The proxy accepts replies from IPv4 UDP home servers when `listen_address` is `::`.**
   It compared the addresses in different forms and dropped every such reply, so all logins
   through these home servers were rejected.

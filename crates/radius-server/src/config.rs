@@ -2581,11 +2581,8 @@ mod tests {
             let config: Config = serde_json::from_str(&contents)
                 .unwrap_or_else(|e| panic!("{name}: does not parse: {e}"));
             // `${VAR}` placeholders in secrets are non-empty strings, so
-            // validation does not need the expansion `from_file` performs.
-            // `docker.json` is a shell template (`${VAR:-default}` in client
-            // addresses and more) expanded before the server reads it; its
-            // raw form cannot validate, so only its shape is checked here.
-            let shell_template = contents.contains(":-");
+            // validation does not need the expansion `from_file` performs
+            // (`tests/shipped_configs.rs` loads the files with it).
             // `validate()` refuses an `eap.tls.revocation` block unless this
             // binary has the `revocation` feature (CI runs the test suite both
             // with and without it), so that example is only validated when
@@ -2612,8 +2609,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|l| !l.allow_cleartext_bind)
                 && !cfg!(feature = "tls");
-            if !shell_template
-                && !needs_revocation_feature
+            if !needs_revocation_feature
                 && !needs_tls_feature
                 && !needs_pg_tls_bridge
                 && !needs_ldap_tls
