@@ -9,14 +9,19 @@ This document outlines the development roadmap for the USG RADIUS project, organ
 
 ### Known Limitations
 
-See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis. Headline gaps at v0.14.0:
+See [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) for detailed gap analysis. Headline gaps at v0.14.0, with later changes marked:
 
+- ❌ No OCSP stapling for the EAP server certificate, a MUST of RFC 9190 §5.4 (accepted by the project owner on 2026-12-28, for now)
+- ❌ The authorization policy can deny a login after the supplicant got the success indication, over EAP-TLS with TLS 1.3 and EAP-TEAP (RFC 9190 §2.5, RFC 9930 §3.1; accepted by the project owner until a later release)
+- ❌ EAP-TEAP uses the TLS 1.2 key schedule over TLS 1.3 too, against RFC 9930 §1, which requires RFC 9427 (accepted by the project owner; wpa_supplicant 2.12 does the same)
+- ⚠️ A server with an `eap` block refuses PAP *(unreleased; before, PAP got an EAP challenge there and never worked)*
+- ⚠️ No Windows or Apple supplicant has been tested
 - ❌ No DTLS transport; RadSec is TLS 1.3 only
 - ❌ CoA/Disconnect only over RadSec (no UDP/3799 path)
 - ❌ No certificate hot-rotation for RadSec (listener or proxy client certificate) or EAP-TLS
 - ⚠️ Revocation: no delta or Issuing Distribution Point CRLs, static CRLs not hot-reloaded (CRL and OCSP signatures are verified since the v0.14.0 revocation-signature change, for the inbound listeners and the proxy's outbound RadSec link alike)
 - ⚠️ EAP-TEAP has only the Basic-Password-Auth inner method (zero IMSK); no EAP-MSCHAPv2 or inner EAP-TLS
-- ⚠️ EAP-TEAP (v0.14.0 identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with the Failure (deliberate); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
+- ⚠️ EAP-TEAP (v0.14.0 identity binding): no certificate-only TEAP; a machine certificate with a user password is rejected; no Error TLV with a credential failure (deliberate; protocol errors have one, unreleased); an anonymous outer identity with a client certificate gives no privacy over TLS 1.2
 - ⚠️ EAP-TLS binds the certificate to the User-Name only with `eap.tls.require_client_cert = true` (default `false`); the anonymous NAI mode (v0.14.0) is opt-in, TLS 1.3 only, and has no Chargeable-User-Identity
 - ⚠️ LDAP and PostgreSQL authentication (v0.14.0 in the binary) serve PAP only: CHAP gets Access-Reject, and any `eap` block is refused with either
 - ⚠️ Accounting (v0.14.0 persistence, part 2 below): the file store is per pod; a session whose source address changes stays active in PostgreSQL; exports remain library API
@@ -1585,7 +1590,7 @@ let config = RevocationConfig::disabled();
 **Known Limitations** (Deferred to future releases):
 
 - [x] OCSP signature verification (RFC 6960 §3.2 / §4.2.2.2; done after v0.13.0, together with CRL signature verification)
-- [ ] OCSP stapling (RFC 6066) - deferred to v0.8+
+- [ ] OCSP stapling (RFC 6066) - still open. RFC 9190 §5.4 requires it of an EAP-TLS server that supports TLS 1.3 (MUST); accepted gap since 2026-12-28
 - [ ] Request signing (optional feature)
 - [ ] Batch requests (multiple certificates)
 
@@ -1651,11 +1656,11 @@ let config = RevocationConfig::disabled();
 
 ### CoA Support (RFC 5176) ✅ COMPLETED (RadSec transport)
 
-- [x] CoA-Request origination (Code 43) with RFC 5176 §3.4 Request Authenticator
-- [x] CoA-ACK/NAK (44/45) correlation by Identifier and Response Authenticator verification, `Error-Cause` (101) decoding
+- [x] CoA-Request origination (Code 43) with RFC 5176 §2.3 Request Authenticator
+- [x] CoA-ACK/NAK (44/45) correlation by Identifier and Response Authenticator verification, Message-Authenticator, kind of reply and Event-Timestamp checked (unreleased), `Error-Cause` (101) decoding
 - [x] Disconnect-Request origination (Code 40)
 - [x] Disconnect-ACK/NAK (41/42) handling
-- [x] Session identification by `Acct-Session-Id`, `Calling-Station-Id`, `NAS-Port-Id` (RFC 5176 §2.3), addressed to the NAS by its RadSec client-cert CN
+- [x] Session identification by `Acct-Session-Id`, `Calling-Station-Id`, `NAS-Port-Id` and, unreleased, `User-Name` (RFC 5176 §3); NAS identification by `NAS-IP-Address`, `NAS-IPv6-Address`, `NAS-Identifier` (unreleased); addressed to the NAS by its RadSec client-cert CN
 - [ ] CoA/Disconnect over UDP (port 3799) - **not shipped**; a NAS must be connected via RadSec
 - [ ] Inbound CoA/Disconnect handling (acting as a Dynamic Authorization Server) - **not shipped**
 

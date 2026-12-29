@@ -105,6 +105,10 @@ cargo run --release -- examples/configs/small-business.json
 - Designed for immutable infrastructure
 - Works with Kubernetes Secrets
 
+**Edit it before use.** The file does not load as it is: the server replaces only `${NAME}`, and only in
+secrets. It has no defaults (`${NAME:-value}`), and `address` must be a literal network. Write the
+addresses, names and user names into the file.
+
 **Usage:** Mount as the RADIUS config Secret in your overlay. See
 [`deploy/README.md`](../deploy/README.md).
 
@@ -210,7 +214,7 @@ cargo run --example eap_server --features tls
 
 - EAP-TLS with mutual TLS authentication
 - Optional OCSP/CRL certificate revocation checking
-- Fallback to PAP/CHAP authentication
+- CHAP with the users in the configuration; PAP is refused, because the server has EAP *(unreleased)*
 - Configurable TLS certificates
 
 See [eap_server.rs](eap_server.rs) for complete documentation including certificate generation.
@@ -298,6 +302,8 @@ cargo run --example proxy_server -- examples/proxy_config.json
 ## Testing
 
 ### Using radtest
+
+A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
 
 Install FreeRADIUS utils:
 

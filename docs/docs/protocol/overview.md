@@ -4,14 +4,14 @@ The Remote Authentication Dial-In User Service (RADIUS) protocol is a network pr
 
 ## RFC Compliance
 
-USG RADIUS implements the following RFCs:
+USG RADIUS implements the following RFCs. [RFC-COMPLIANCE.md](RFC-COMPLIANCE.md) has the complete list and the departures from them:
 
 | RFC | Title | Status |
 |-----|-------|--------|
-| [RFC 2865](https://tools.ietf.org/html/rfc2865) | Remote Authentication Dial In User Service (RADIUS) | ✅ Implemented |
-| [RFC 2866](https://tools.ietf.org/html/rfc2866) | RADIUS Accounting | ✅ Implemented (dedicated 1813/udp socket) |
+| [RFC 2865](https://tools.ietf.org/html/rfc2865) | Remote Authentication Dial In User Service (RADIUS) | ✅ Implemented, with known limitations |
+| [RFC 2866](https://tools.ietf.org/html/rfc2866) | RADIUS Accounting | ✅ Implemented (dedicated 1813/udp socket); not every attribute is stored |
 | [RFC 2869](https://tools.ietf.org/html/rfc2869) | RADIUS Extensions | ✅ Message-Authenticator |
-| [RFC 5997](https://tools.ietf.org/html/rfc5997) | Use of Status-Server Messages | ✅ Implemented |
+| [RFC 5997](https://tools.ietf.org/html/rfc5997) | Use of Status-Server Messages | ✅ Implemented; cannot be turned off (§4.2 SHOULD) |
 
 ## Protocol Basics
 

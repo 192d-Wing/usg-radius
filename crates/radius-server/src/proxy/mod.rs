@@ -71,6 +71,7 @@ pub use cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey};
 pub use error::ProxyError;
 pub use handler::ProxyHandler;
 pub use health::{HealthCheckConfig, HealthChecker};
+use health::{MAX_TIMEOUT_SECS, MIN_WATCHDOG_INTERVAL_SECS};
 pub use home_server::{
     HomeServer, HomeServerConfig, HomeServerState, HomeServerStats, HomeServerTlsConfig,
     HomeServerTransport,
@@ -196,42 +197,13 @@ impl ProxyConfig {
             return Ok(());
         }
 
-        // The period of the health check task, which would panic on zero and
-        // leave the proxy running without it. The other timers are corrected
-        // where they are used.
-        if self.health_check.enabled && self.health_check.interval == 0 {
-            return Err(ProxyError::Configuration(
-                "health_check.interval must be at least 1".to_string(),
-            ));
-        }
+        self.validate_health_check()?;
 
         // Validate pools
         if self.pools.is_empty() {
             return Err(ProxyError::Configuration(
                 "Proxy enabled but no pools configured".to_string(),
             ));
-        }
-
-        // RFC 6613 §2.6 (via RFC 6614 §2.3 item 1): a RADIUS/TCP connection
-        // MUST be watched by the RFC 3539 §3.4 application-layer watchdog,
-        // with Status-Server as the watchdog message. The Status-Server
-        // probe *is* that watchdog for a RadSec link, so a RadSec home server
-        // without probes is a configuration error, not a quiet degradation.
-        if !self.health_check.enabled {
-            let radsec_server = self
-                .pools
-                .iter()
-                .flat_map(|p| p.servers.iter().map(move |s| (p, s)))
-                .find(|(_, s)| s.transport == HomeServerTransport::Radsec);
-            if let Some((pool, server)) = radsec_server {
-                return Err(ProxyError::Configuration(format!(
-                    "pool '{}' home server '{}': RadSec home servers require \
-                     health_check.enabled: the Status-Server probe is the RFC 6613 §2.6 \
-                     watchdog (RFC 3539 §3.4) of the connection",
-                    pool.name,
-                    server.name.as_deref().unwrap_or(&server.address)
-                )));
-            }
         }
 
         for pool in &self.pools {
@@ -287,6 +259,84 @@ impl ProxyConfig {
         }
 
         Ok(())
+    }
+
+    /// Validate `health_check` against the home servers.
+    fn validate_health_check(&self) -> Result<(), ProxyError> {
+        if self.health_check.enabled {
+            self.validate_health_check_values()?;
+        }
+
+        let radsec_server = self
+            .pools
+            .iter()
+            .flat_map(|p| p.servers.iter().map(move |s| (p, s)))
+            .find(|(_, s)| s.transport == HomeServerTransport::Radsec);
+        let Some((pool, server)) = radsec_server else {
+            return Ok(());
+        };
+        let name = server.name.as_deref().unwrap_or(&server.address);
+
+        // RFC 6613 §2.6 (via RFC 6614 §2.3 item 1): a RADIUS/TCP connection
+        // MUST be watched by the RFC 3539 §3.4 application-layer watchdog,
+        // with Status-Server as the watchdog message. The Status-Server
+        // probe *is* that watchdog for a RadSec link, so a RadSec home server
+        // without probes is a configuration error, not a quiet degradation.
+        if !self.health_check.enabled {
+            return Err(ProxyError::Configuration(format!(
+                "pool '{}' home server '{name}': RadSec home servers require \
+                 health_check.enabled: the Status-Server probe is the RFC 6613 §2.6 \
+                 watchdog (RFC 3539 §3.4) of the connection",
+                pool.name,
+            )));
+        }
+
+        // RFC 3539 §3.4.1 [1]: the watchdog interval MUST NOT be lower.
+        if self.health_check.interval < MIN_WATCHDOG_INTERVAL_SECS {
+            return Err(ProxyError::Configuration(format!(
+                "pool '{}' home server '{name}': health_check.interval is {}, but RadSec home \
+                 servers require at least {MIN_WATCHDOG_INTERVAL_SECS}: it is the watchdog \
+                 interval of the connection (RFC 6613 §2.6, RFC 3539 §3.4.1)",
+                pool.name, self.health_check.interval,
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Refuse the values of `health_check` that would make every probe or every
+    /// decision wrong, whatever the home servers do.
+    fn validate_health_check_values(&self) -> Result<(), ProxyError> {
+        let HealthCheckConfig {
+            interval,
+            timeout,
+            failures_before_down,
+            successes_before_up,
+            ..
+        } = self.health_check;
+        let reason = if interval == 0 {
+            "interval must be at least 1: it is the time between two probes".to_string()
+        } else if timeout == 0 {
+            "timeout must be at least 1: with 0 no probe can be answered in time and every home \
+             server is marked down"
+                .to_string()
+        } else if timeout > MAX_TIMEOUT_SECS {
+            format!(
+                "timeout is {timeout}, but at most {MAX_TIMEOUT_SECS} is allowed: the next probes \
+                 of all home servers wait until a silent one has timed out"
+            )
+        } else if failures_before_down == 0 {
+            "failures_before_down must be at least 1: a home server cannot be marked down \
+             without a failed probe"
+                .to_string()
+        } else if successes_before_up == 0 {
+            "successes_before_up must be at least 1: a home server cannot be marked up without \
+             an answered probe"
+                .to_string()
+        } else {
+            return Ok(());
+        };
+        Err(ProxyError::Configuration(format!("health_check.{reason}")))
     }
 }
 
@@ -556,6 +606,103 @@ mod tests {
         // The interval of a health checker that never runs does not matter.
         config.health_check.enabled = false;
         assert!(config.validate().is_ok());
+    }
+
+    /// 0 and the maximum of the other health check values. A `timeout` above
+    /// `interval` is allowed.
+    #[test]
+    fn health_check_values_that_cannot_work_are_refused() {
+        let validate = |change: fn(&mut HealthCheckConfig)| {
+            let mut config = with_realms(vec![]);
+            change(&mut config.health_check);
+            config.validate().map_err(|e| e.to_string())
+        };
+        for (change, parts) in [
+            (
+                (|h| h.timeout = 0) as fn(&mut HealthCheckConfig),
+                ["health_check.timeout must be at least 1", "marked down"],
+            ),
+            (
+                |h| h.timeout = 61,
+                [
+                    "health_check.timeout is 61, but at most 60",
+                    "all home servers",
+                ],
+            ),
+            (
+                |h| h.timeout = u64::MAX,
+                ["health_check.timeout is", "at most 60"],
+            ),
+            (
+                |h| h.failures_before_down = 0,
+                [
+                    "health_check.failures_before_down must be at least 1",
+                    "failed probe",
+                ],
+            ),
+            (
+                |h| h.successes_before_up = 0,
+                [
+                    "health_check.successes_before_up must be at least 1",
+                    "answered probe",
+                ],
+            ),
+        ] {
+            let error = validate(change).expect_err(parts[0]);
+            assert!(parts.iter().all(|part| error.contains(part)), "{error}");
+        }
+
+        let accepted: [fn(&mut HealthCheckConfig); 4] = [
+            |h| (h.timeout, h.failures_before_down, h.successes_before_up) = (1, 1, 1),
+            |h| (h.timeout, h.failures_before_down, h.successes_before_up) = (60, 255, 255),
+            // The default timeout with the shortest interval over RadSec.
+            |h| h.interval = 6,
+            // Nothing uses the values.
+            |h| (h.enabled, h.timeout, h.failures_before_down) = (false, 0, 0),
+        ];
+        for change in accepted {
+            assert_eq!(validate(change), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_radsec_home_server_needs_an_interval_of_at_least_6() {
+        let config = |pool: HomeServerPoolConfig, interval| ProxyConfig {
+            enabled: true,
+            pools: vec![pool],
+            health_check: HealthCheckConfig {
+                interval,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // RFC 3539 §3.4.1 [1]: MUST NOT be lower than 6 seconds.
+        for interval in [1, 5] {
+            let err = config(mixed_pool(), interval)
+                .validate()
+                .unwrap_err()
+                .to_string();
+            for part in [
+                &format!("health_check.interval is {interval}"),
+                "at least 6",
+                "home-radsec",
+                "watchdog",
+                "RFC 3539 §3.4.1",
+            ] {
+                assert!(err.contains(part), "{part}: {err}");
+            }
+        }
+        assert_eq!(
+            config(mixed_pool(), 6).validate().is_ok(),
+            cfg!(feature = "tls")
+        );
+
+        // UDP home servers only: as before.
+        for interval in [1, 5] {
+            let mut udp_only = mixed_pool();
+            udp_only.servers.truncate(1);
+            assert!(config(udp_only, interval).validate().is_ok());
+        }
     }
 
     fn realm(name: &str, match_type: &str, pattern: &str) -> RealmConfig {

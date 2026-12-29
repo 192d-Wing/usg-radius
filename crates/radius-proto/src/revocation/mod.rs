@@ -4,7 +4,7 @@
 //! mutual authentication. It supports:
 //!
 //! - **CRL (Certificate Revocation Lists)**: RFC 5280
-//! - **OCSP (Online Certificate Status Protocol)**: RFC 6960 (planned for v0.7.0)
+//! - **OCSP (Online Certificate Status Protocol)**: RFC 6960
 //!
 //! # Features
 //!
@@ -273,28 +273,15 @@
 //! - **`PathBudgetExceeded`**: linking the peer's chain needed more
 //!   signature checks or paths than budgeted (always rejected)
 //!
-//! # Phase 1: CRL Support (v0.6.0) ✅ Complete
+//! # Implementation Status
 //!
-//! Current implementation focuses on CRL checking only. OCSP support will be
-//! added in Phase 2 (v0.7.0).
+//! CRL and OCSP checks are implemented, alone or combined
+//! ([`RevocationCheckMode`]). Not implemented:
 //!
-//! ## Implementation Status
-//!
-//! - ✅ Phase 1.1: Core types and configuration
-//! - ✅ Phase 1.2: CRL parsing and validation
-//! - ✅ Phase 1.3: CRL caching with TTL
-//! - ✅ Phase 1.4: CRL HTTP fetching
-//! - ✅ Phase 1.5: EAP-TLS integration (custom verifier)
-//! - ✅ Phase 1.6: Integration tests
-//! - ✅ Phase 1.7: Documentation
-//!
-//! ## Future Roadmap (Phase 2)
-//!
-//! - OCSP support (RFC 6960)
-//! - OCSP stapling
-//! - Hybrid CRL + OCSP modes
-//! - Delta CRL support
-//! - Indirect / Issuing Distribution Point CRLs
+//! - OCSP stapling: a status that the peer staples is not used, and the EAP
+//!   server staples none for its own certificate
+//! - Delta CRLs
+//! - Indirect CRLs and CRLs with an Issuing Distribution Point
 
 pub mod config;
 pub mod error;

@@ -17,13 +17,13 @@ use crate::access_rules::{ContextSources, ROUTES, SOURCE_IP};
 #[cfg(feature = "observability")]
 use crate::accounting::AccountingHandler;
 #[cfg(feature = "observability")]
-use crate::audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource};
+use crate::audit::{AuditEntry, AuditEventType, AuditLogger, IdentitySource, bounded_identity};
 #[cfg(all(feature = "observability", feature = "tls"))]
 use crate::audit::{EventSampler, Sample};
 #[cfg(feature = "observability")]
 use crate::config::Config;
 #[cfg(feature = "observability")]
-use crate::log_escape::{LogEscaped, TRUNCATION_MARKER};
+use crate::log_escape::LogEscaped;
 #[cfg(feature = "observability")]
 use crate::policy::{Decision, Dictionary, PolicyConfig, RequestContext, dictionary};
 #[cfg(feature = "observability")]
@@ -32,8 +32,8 @@ use crate::state::SharedSessionManager;
 use axum::body::Body;
 #[cfg(feature = "observability")]
 use axum::{
-    Json, Router,
-    extract::{ConnectInfo, Request, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -411,21 +411,6 @@ fn single_header(headers: &HeaderMap, name: &str) -> Option<String> {
     value.to_str().ok().map(str::to_string)
 }
 
-/// Upper bound, in bytes, on one identity value in the audit record,
-/// truncation marker included.
-#[cfg(feature = "observability")]
-const AUDIT_IDENTITY_MAX_BYTES: usize = 512;
-
-/// `value`, cut at a char boundary to [`AUDIT_IDENTITY_MAX_BYTES`].
-#[cfg(feature = "observability")]
-fn bounded_identity(value: &str) -> String {
-    if value.len() <= AUDIT_IDENTITY_MAX_BYTES {
-        return value.to_string();
-    }
-    let end = value.floor_char_boundary(AUDIT_IDENTITY_MAX_BYTES - TRUNCATION_MARKER.len());
-    format!("{}{TRUNCATION_MARKER}", &value[..end])
-}
-
 /// Who sent a request. Policy evaluation and the denial records both read the
 /// caller through this type, so they apply the same trust rule to the
 /// forwarded identity headers.
@@ -529,8 +514,9 @@ impl<'a> Caller<'a> {
     }
 }
 
-/// Who a denied request is attributed to. `source` is set by the server alone,
-/// so it says what `principal` is worth whatever its text looks like.
+/// Who a denied request or a CoA/Disconnect is attributed to. `source` is set
+/// by the server alone, so it says what `principal` is worth whatever its text
+/// looks like.
 #[cfg(feature = "observability")]
 struct Attribution {
     principal: String,
@@ -540,13 +526,6 @@ struct Attribution {
     /// User claimed in a header that policy evaluation ignored: an untrusted
     /// one, or several, of which it cannot tell the right one.
     unverified_user: Option<String>,
-}
-
-/// `user` as an escaped, quoted log value; `None` writes no field at all.
-#[cfg(feature = "observability")]
-fn quoted_user(user: &Option<String>) -> Option<tracing::field::DebugValue<LogEscaped<'_>>> {
-    user.as_deref()
-        .map(|u| tracing::field::debug(LogEscaped(u)))
 }
 
 #[cfg(feature = "observability")]
@@ -639,8 +618,8 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
         resource,
         principal = ?LogEscaped(&who.principal),
         identity_source = who.source.as_str(),
-        forwarded_user = quoted_user(&who.forwarded_user),
-        unverified_user = quoted_user(&who.unverified_user),
+        forwarded_user = LogEscaped::optional(who.forwarded_user.as_deref()),
+        unverified_user = LogEscaped::optional(who.unverified_user.as_deref()),
         reason = ?LogEscaped(&decision.reason),
         "mgmt access DENIED"
     );
@@ -714,24 +693,72 @@ enum CoaAction {
     Coa,
 }
 
-/// `POST /api/v1/coa` body: which NAS, which session, and what to do.
+#[cfg(feature = "observability")]
+impl CoaAction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            CoaAction::Disconnect => "disconnect",
+            CoaAction::Coa => "coa",
+        }
+    }
+}
+
+/// `POST /api/v1/coa` body: which NAS, which session, and what to do. Unknown
+/// keys are refused: a misspelled identifier would otherwise be left out, and
+/// the NAS would apply the request to more sessions (RFC 5176 §3).
 #[cfg(feature = "observability")]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CoaBody {
     /// NAS identity — its RadSec client-cert Common Name.
     nas: String,
     action: CoaAction,
-    /// Session-identifying attributes (RFC 5176 §2.3); at least one should be set.
-    #[serde(default)]
+    /// Session-identifying attributes (RFC 5176 §3); at least one is needed,
+    /// up to `user_name`. The NAS compares `user_name` with the name it holds
+    /// for each session. An anonymous identity (such as `@example.com`) can
+    /// match the sessions of many users; set `acct_session_id` too to mean one.
+    #[serde(default, deserialize_with = "not_null")]
     acct_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "not_null")]
     calling_station_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "not_null")]
     nas_port_id: Option<String>,
-    /// For `action = "coa"`: authorization changes to apply, named like policy
-    /// reply attributes (e.g. `Filter-Id`, `Tunnel-Private-Group-ID`).
+    #[serde(default, deserialize_with = "not_null")]
+    user_name: Option<String>,
+    /// NAS-identifying attributes (RFC 5176 §3), for a RadSec peer that serves
+    /// several NASes. They do not identify a session.
+    #[serde(default, deserialize_with = "not_null")]
+    nas_ip_address: Option<std::net::Ipv4Addr>,
+    #[serde(default, deserialize_with = "not_null")]
+    nas_ipv6_address: Option<std::net::Ipv6Addr>,
+    #[serde(default, deserialize_with = "not_null")]
+    nas_identifier: Option<String>,
+    /// For `action = "coa"` only, which needs at least one: authorization
+    /// changes to apply, named like policy reply attributes (e.g. `Filter-Id`,
+    /// `Tunnel-Private-Group-ID`).
     #[serde(default)]
-    changes: Vec<crate::policy::ReplyAttribute>,
+    changes: Vec<CoaChange>,
+}
+
+/// An identifier that is present must have a value. A `null`, from a caller whose
+/// lookup found nothing, would otherwise count as left out and widen the match
+/// to more sessions, like a misspelled key.
+#[cfg(feature = "observability")]
+fn not_null<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
+/// One entry of [`CoaBody::changes`].
+#[cfg(feature = "observability")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoaChange {
+    name: String,
+    value: String,
 }
 
 /// `POST /api/v1/coa` result.
@@ -742,85 +769,196 @@ struct CoaResult {
     result: &'static str,
     /// The RADIUS response code (41/44 = ACK, 42/45 = NAK).
     code: u8,
+    /// The first of `error_causes`, and its name if RFC 5176 §3.5 has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     error_cause: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_cause_name: Option<String>,
+    /// Every Error-Cause of the reply: a NAK may have several (RFC 5176 §3.6).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    error_causes: Vec<u32>,
+}
+
+#[cfg(feature = "observability")]
+impl CoaResult {
+    fn new(reply: &radius_proto::Packet) -> Self {
+        use radius_proto::{Code, ErrorCause};
+
+        let error_causes = crate::coa::error_causes(reply);
+        let error_cause = error_causes.first().copied();
+        let is_ack = matches!(reply.code, Code::CoaAck | Code::DisconnectAck);
+        CoaResult {
+            result: if is_ack { "ack" } else { "nak" },
+            code: reply.code.as_u8(),
+            error_cause,
+            error_cause_name: error_cause
+                .and_then(ErrorCause::from_u32)
+                .map(|c| format!("{c:?}")),
+            error_causes,
+        }
+    }
+}
+
+/// The request that `body` asks for, or the text of a 400 answer that says why
+/// there is none. A request is refused as a whole, never sent in part.
+#[cfg(feature = "observability")]
+fn coa_request_of(body: &CoaBody) -> Result<crate::coa::DynAuthRequest, String> {
+    let session = crate::coa::SessionKey {
+        acct_session_id: body.acct_session_id.clone(),
+        calling_station_id: body.calling_station_id.clone(),
+        nas_port_id: body.nas_port_id.clone(),
+        user_name: body.user_name.clone(),
+        nas_ip_address: body.nas_ip_address,
+        nas_ipv6_address: body.nas_ipv6_address,
+        nas_identifier: body.nas_identifier.clone(),
+    };
+    let request = match body.action {
+        CoaAction::Disconnect if !body.changes.is_empty() => {
+            return Err("changes are for the action 'coa', not for 'disconnect'".to_string());
+        }
+        CoaAction::Disconnect => crate::coa::disconnect_request(&session),
+        // Legal, but it asks for nothing (RFC 5176 §3.6 Note 3: an attribute
+        // that is left out stays as it is), and the ACK of a NAS would look
+        // like a change.
+        CoaAction::Coa if body.changes.is_empty() => {
+            return Err("the action 'coa' needs at least one change".to_string());
+        }
+        CoaAction::Coa => crate::coa::coa_request(&session, coa_changes(&body.changes)?),
+    };
+    request.map_err(|e| e.to_string())
+}
+
+/// Encode every requested change, or name those that cannot be encoded.
+#[cfg(feature = "observability")]
+fn coa_changes(changes: &[CoaChange]) -> Result<Vec<radius_proto::Attribute>, String> {
+    let mut attributes = Vec::with_capacity(changes.len());
+    let mut refused = Vec::new();
+    for c in changes {
+        let change = crate::policy::ReplyAttribute {
+            name: c.name.clone(),
+            value: c.value.clone(),
+        };
+        match crate::policy_enforce::reply_attribute(&change) {
+            Ok(attr) => attributes.push(attr),
+            Err(expected) => refused.push(format!("{} (expected {expected})", c.name)),
+        }
+    }
+    if refused.is_empty() {
+        Ok(attributes)
+    } else {
+        Err(format!(
+            "unsupported or invalid CoA change attribute(s): {}",
+            refused.join(", ")
+        ))
+    }
 }
 
 /// Originate an RFC 5176 CoA/Disconnect to a connected NAS over its RadSec link
-/// and report the NAS's ACK/NAK. 404 if the NAS isn't connected, 504 on timeout.
+/// and report the NAS's ACK (200) or NAK (409). 400 if the body is refused, 404
+/// if the NAS isn't connected, 503 if the connection has no free Identifier,
+/// 504 if no valid answer came in time, 502 if the connection closed before.
+///
+/// If the HTTP client closes its connection, this handler is dropped at the
+/// `.await`. The request is therefore logged before it, and the answer of the
+/// NAS by the connection task ([`crate::coa`]).
 #[cfg(feature = "observability")]
-async fn coa(State(st): State<MgmtState>, Json(body): Json<CoaBody>) -> Response {
-    use radius_proto::{AttributeType, Code, ErrorCause};
-
-    let session = crate::coa::SessionKey {
-        acct_session_id: body.acct_session_id,
-        calling_station_id: body.calling_station_id,
-        nas_port_id: body.nas_port_id,
-    };
-    let request = match body.action {
-        CoaAction::Disconnect => crate::coa::disconnect_request(&session),
-        CoaAction::Coa => {
-            // Encode every requested change; reject the whole request if any
-            // cannot be encoded rather than silently applying a partial change.
-            let mut changes = Vec::with_capacity(body.changes.len());
-            let mut refused = Vec::new();
-            for c in &body.changes {
-                match crate::policy_enforce::reply_attribute(c) {
-                    Ok(attr) => changes.push(attr),
-                    Err(expected) => refused.push(format!("{} (expected {expected})", c.name)),
-                }
-            }
-            if !refused.is_empty() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "unsupported or invalid CoA change attribute(s): {}\n",
-                        refused.join(", ")
-                    ),
-                )
-                    .into_response();
-            }
-            crate::coa::coa_request(&session, changes)
+async fn coa(
+    State(st): State<MgmtState>,
+    conn: Option<Extension<ConnContext>>,
+    headers: HeaderMap,
+    body: Result<Json<CoaBody>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(e) => {
+            // axum answers 422 to JSON that does not fit the type; every other
+            // refused body of this route gets 400.
+            let status = match e {
+                JsonRejection::JsonDataError(_) => StatusCode::BAD_REQUEST,
+                _ => e.status(),
+            };
+            return (status, format!("{}\n", e.body_text())).into_response();
         }
     };
-
-    match st
+    let request = match coa_request_of(&body) {
+        Ok(request) => request,
+        Err(reason) => return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response(),
+    };
+    let who = Caller::new(
+        conn.as_deref(),
+        &headers,
+        st.security.trust_forwarded_identity,
+    )
+    .attribution();
+    let request = request.requested_by(&who.principal, who.source, who.forwarded_user.as_deref());
+    let origin = request.origin().clone();
+    tracing::info!(
+        request_id = origin.request_id,
+        nas = ?LogEscaped(&body.nas),
+        action = body.action.as_str(),
+        principal = ?LogEscaped(&who.principal),
+        identity_source = who.source.as_str(),
+        forwarded_user = LogEscaped::optional(who.forwarded_user.as_deref()),
+        unverified_user = LogEscaped::optional(who.unverified_user.as_deref()),
+        session = ?origin.session,
+        "CoA/Disconnect requested"
+    );
+    let outcome = st
         .coa_registry
         .send(&body.nas, request, std::time::Duration::from_secs(5))
-        .await
-    {
+        .await;
+    coa_answer(&body, &origin, outcome)
+}
+
+/// The HTTP answer for the outcome of a CoA/Disconnect. An answer of the NAS
+/// is in the log already, from the connection task; anything else is logged
+/// here.
+#[cfg(feature = "observability")]
+fn coa_answer(
+    body: &CoaBody,
+    origin: &crate::coa::Origin,
+    outcome: Result<radius_proto::Packet, crate::coa::CoaError>,
+) -> Response {
+    use crate::coa::CoaError;
+
+    match outcome {
         Ok(reply) => {
-            let is_ack = matches!(reply.code, Code::CoaAck | Code::DisconnectAck);
-            let error_cause = reply
-                .find_attribute(AttributeType::ErrorCause as u8)
-                .and_then(|a| a.value.get(..4))
-                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-            let dto = CoaResult {
-                result: if is_ack { "ack" } else { "nak" },
-                code: reply.code.as_u8(),
-                error_cause,
-                error_cause_name: error_cause
-                    .and_then(ErrorCause::from_u32)
-                    .map(|c| format!("{c:?}")),
-            };
-            let status = if is_ack {
+            let dto = CoaResult::new(&reply);
+            let status = if dto.result == "ack" {
                 StatusCode::OK
             } else {
                 StatusCode::CONFLICT
             };
             (status, Json(dto)).into_response()
         }
-        Err(crate::coa::CoaError::NasNotConnected(n)) => (
-            StatusCode::NOT_FOUND,
-            format!("NAS '{n}' is not connected\n"),
-        )
-            .into_response(),
-        Err(crate::coa::CoaError::Timeout) => {
-            (StatusCode::GATEWAY_TIMEOUT, "NAS did not answer in time\n").into_response()
+        Err(e) => {
+            let text = e.to_string();
+            tracing::warn!(
+                request_id = origin.request_id,
+                nas = ?LogEscaped(&body.nas),
+                action = body.action.as_str(),
+                principal = LogEscaped::optional(origin.principal.as_deref()),
+                identity_source = origin.identity_source.map(IdentitySource::as_str),
+                forwarded_user = LogEscaped::optional(origin.forwarded_user.as_deref()),
+                session = ?origin.session,
+                error = ?LogEscaped(&text),
+                "CoA/Disconnect without an answer"
+            );
+            let status = match e {
+                CoaError::NasNotConnected(_) => StatusCode::NOT_FOUND,
+                CoaError::NoFreeIdentifier => StatusCode::SERVICE_UNAVAILABLE,
+                CoaError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                CoaError::ConnectionClosed => StatusCode::BAD_GATEWAY,
+                CoaError::NoSessionIdentifier
+                | CoaError::InvalidIdentifier(_)
+                | CoaError::InvalidNasAddress(_)
+                | CoaError::RepeatedChange(_)
+                | CoaError::IdentifierAsChange(_)
+                | CoaError::AuthorizeOnly
+                | CoaError::Encode(_) => StatusCode::BAD_REQUEST,
+            };
+            (status, format!("{text}\n")).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, format!("{e}\n")).into_response(),
     }
 }
 
@@ -1129,6 +1267,7 @@ fn log_connection_end(peer: SocketAddr, error: &dyn std::fmt::Display) {
 /// Build a rustls `ServerConfig` for the management listener. When
 /// `client_ca_path` is set, client certificates are required and verified against
 /// that CA bundle (mTLS); otherwise the listener is server-authenticated only.
+/// No session is resumed, so a client certificate is verified on every connection.
 #[cfg(all(feature = "observability", feature = "tls"))]
 fn build_mgmt_server_config(
     tls: &crate::config::MgmtTlsConfig,
@@ -1144,7 +1283,9 @@ fn build_mgmt_server_config(
     } else {
         builder.with_no_client_auth()
     };
-    Ok(config.with_single_cert(certs, key.clone_key())?)
+    let mut config = config.with_single_cert(certs, key.clone_key())?;
+    crate::tls_certs::disable_resumption(&mut config);
+    Ok(config)
 }
 
 /// Parse the leaf client certificate into a [`CertIdentity`] (CN, OU, SANs, and a
@@ -1234,6 +1375,8 @@ fn ip_text(b: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::access::{ConditionEntry, ConditionOp, Effect as AEffect, Statement};
+    use crate::audit::AUDIT_IDENTITY_MAX_BYTES;
+    use crate::log_escape::TRUNCATION_MARKER;
 
     const NOBODY: ContextSources = ContextSources {
         client_certificate: false,
@@ -1792,7 +1935,9 @@ mod tests {
     async fn coa_refuses_changes_that_cannot_be_encoded() {
         let app = open_app(&Arc::default(), None);
         let change = |changes: &str| {
-            let body = format!(r#"{{"nas":"n","action":"coa","changes":[{changes}]}}"#);
+            let body = format!(
+                r#"{{"nas":"n","action":"coa","acct_session_id":"s","changes":[{changes}]}}"#
+            );
             call(&app, Method::POST, "/api/v1/coa", body)
         };
         let (status, text) = change(
@@ -1809,6 +1954,332 @@ mod tests {
         // Encodable: refused only because the NAS is not connected.
         let (status, _) = change(r#"{"name":"Tunnel-Type","value":"13"}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// An open API over a registry with one NAS, "nas", and the end of its
+    /// connection that receives the jobs.
+    fn app_with_nas() -> (
+        Router,
+        tokio::sync::mpsc::Receiver<crate::coa::CoaJob>,
+        crate::coa::ConnGuard,
+    ) {
+        let state = mgmt_state_with_accounting(None);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let guard = state.coa_registry.register("nas".to_string(), tx);
+        let app = create_mgmt_server(
+            state.config,
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+        );
+        (app, rx, guard)
+    }
+
+    /// RFC 5176 §3: without a usable session identifier the NAS may apply the
+    /// request to every session. Such a body is refused with 400 and a reason,
+    /// and nothing reaches the connection.
+    #[tokio::test]
+    async fn coa_refuses_bodies_it_cannot_carry_out() {
+        let (app, mut jobs, _guard) = app_with_nas();
+        let long = "x".repeat(254);
+        let too_large = vec![r#"{"name":"Class","value":"V"}"#.replace('V', &long[1..]); 17];
+        let timeout = r#"{"name":"Session-Timeout","value":"60"}"#;
+        let id = r#""acct_session_id":"s""#;
+        let no_identifier = "no session identifier: set at least one of acct_session_id";
+        for (rest, reason) in [
+            (r#""action":"disconnect""#.into(), no_identifier),
+            (
+                r#""action":"disconnect","acct_session_id":null"#.into(),
+                "acct_session_id: invalid type: null, expected a string",
+            ),
+            // Beside a good identifier too: left out, it would widen the match.
+            (
+                r#""action":"disconnect","acct_session_id":null,"calling_station_id":"AA""#.into(),
+                "acct_session_id: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"calling_station_id":null"#),
+                "calling_station_id: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_port_id":null"#),
+                "nas_port_id: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"coa",{id}"#),
+                "the action 'coa' needs at least one change",
+            ),
+            (
+                format!(r#""action":"coa",{id},"changes":[]"#),
+                "the action 'coa' needs at least one change",
+            ),
+            (
+                format!(r#""action":"coa","changes":[{timeout}]"#),
+                no_identifier,
+            ),
+            (
+                r#""action":"disconnect","session_id":"8A01""#.into(),
+                "unknown field `session_id`",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_port":"1""#),
+                "unknown field `nas_port`",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},{id}"#),
+                "duplicate field `acct_session_id`",
+            ),
+            (
+                r#""action":"disconnect","acct_session_id":"""#.into(),
+                "invalid acct_session_id: expected text of 1 to 253 octets",
+            ),
+            (
+                format!(
+                    r#""action":"disconnect","acct_session_id":"{long}","calling_station_id":"AA""#
+                ),
+                "invalid acct_session_id",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"calling_station_id":"""#),
+                "invalid calling_station_id",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_port_id":"{long}""#),
+                "invalid nas_port_id",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"changes":[{timeout}]"#),
+                "changes are for the action 'coa', not for 'disconnect'",
+            ),
+            (
+                format!(r#""action":"coa",{id},"changes":[{timeout},{timeout}]"#),
+                "Session-Timeout may appear only once",
+            ),
+            (
+                format!(
+                    r#""action":"coa",{id},"changes":[{{"name":"Class","value":"c","tag":1}}]"#
+                ),
+                "unknown field `tag`",
+            ),
+            (
+                format!(r#""action":"coa",{id},"changes":[{}]"#, too_large.join(",")),
+                "failed to encode it",
+            ),
+            (format!(r#""action":"reboot",{id}"#), "unknown variant"),
+            // NAS identification alone matches every session of the NAS.
+            (
+                r#""action":"disconnect","nas_ip_address":"192.0.2.7","nas_ipv6_address":"2001:db8::7","nas_identifier":"sw""#.into(),
+                no_identifier,
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":null"#),
+                "user_name: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":"""#),
+                "invalid user_name: expected text of 1 to 253 octets",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":"{long}""#),
+                "invalid user_name",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":null"#),
+                "nas_identifier: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":"""#),
+                "invalid nas_identifier",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":"{long}""#),
+                "invalid nas_identifier",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":null"#),
+                "nas_ip_address: invalid type: null",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"""#),
+                "nas_ip_address: invalid IPv4 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"2001:db8::7""#),
+                "nas_ip_address: invalid IPv4 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"0.0.0.0""#),
+                "invalid nas_ip_address: expected the unicast address of the NAS",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":null"#),
+                "nas_ipv6_address: invalid type: null",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":"192.0.2.7""#),
+                "nas_ipv6_address: invalid IPv6 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":"ff02::1""#),
+                "invalid nas_ipv6_address: expected the unicast address of the NAS",
+            ),
+        ] {
+            let body = format!(r#"{{"nas":"nas",{rest}}}"#);
+            let (status, text) = call(&app, Method::POST, "/api/v1/coa", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rest}: {text}");
+            assert!(text.contains(reason), "{rest}: {text}");
+            assert!(jobs.try_recv().is_err(), "{rest}: sent to the NAS");
+        }
+    }
+
+    /// The log names the caller, the NAS and the session before the NAS can
+    /// act, so that it does so even if the HTTP client leaves. Text from the
+    /// request is escaped, and the values of the changes are not logged.
+    #[tokio::test]
+    async fn coa_is_logged_with_its_caller_before_it_is_answered() {
+        use crate::log_escape::test_support::{
+            LogCapture, assert_field_escaped_on, forged_value, lines_with,
+        };
+        use tower::ServiceExt;
+
+        let (app, mut jobs, _guard) = app_with_nas();
+        let body = serde_json::json!({
+            "nas": "nas",
+            "action": "coa",
+            "acct_session_id": forged_value("8A01"),
+            "nas_port_id": "e0",
+            "user_name": forged_value("bob"),
+            "nas_ip_address": "192.0.2.7",
+            "nas_ipv6_address": "2001:db8::7",
+            "nas_identifier": "sw",
+            "changes": [{"name": "Filter-Id", "value": "quarantine-acl"}],
+        });
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/coa")
+            .header("content-type", "application/json")
+            .header(FORWARDED_USER, "alice")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(conn_with_cert(&forged_value("ui-bff"), "192.0.2.7"));
+
+        let capture = LogCapture::start();
+        let handler = tokio::spawn(app.oneshot(request));
+        let job = jobs.recv().await.unwrap();
+        // hyper drops the handler when the client closes its connection.
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(job.reply.is_closed());
+        // Every field reaches the request, in its own attribute.
+        let packet = job.request.into_packet();
+        let types: Vec<u8> = packet.attributes.iter().map(|a| a.attr_type).collect();
+        assert_eq!(types, [44, 87, 1, 4, 95, 32, 11]);
+        assert_eq!(packet.attributes[3].value, [192, 0, 2, 7]);
+        assert_eq!(packet.attributes[5].value, b"sw");
+
+        let log = capture.text();
+        let requested = "CoA/Disconnect requested";
+        assert_eq!(lines_with(&log, requested).len(), 1, "{log}");
+        assert_field_escaped_on(&log, requested, "principal");
+        for field in [
+            r#"nas="nas" action="coa""#,
+            r#"principal="ui-bff\n"#,
+            r#"identity_source="client_certificate_cn""#,
+            r#"forwarded_user="alice""#,
+            r#"acct_session_id: "8A01\n{\"event\""#,
+            r#"nas_port_id: "e0""#,
+            r#"user_name: "bob\n{\"event\""#,
+            r#"nas_identifier: "sw", nas_ip_address: 192.0.2.7, nas_ipv6_address: 2001:db8::7 }"#,
+        ] {
+            assert!(lines_with(&log, requested)[0].contains(field), "{log}");
+        }
+        assert!(!log.contains("quarantine-acl"), "{log}");
+    }
+
+    /// What the caller gets for each outcome, `None` for a connection that
+    /// closes without an answer. That and a request that was not sent are
+    /// logged here, an answer of the NAS only by the connection task.
+    #[tokio::test]
+    async fn coa_reports_and_logs_the_outcome() {
+        use crate::coa::CoaError;
+        use crate::log_escape::test_support::{LogCapture, lines_with};
+        use radius_proto::{Attribute, Code, Packet};
+
+        let reply = |code, causes: &[&[u8]]| {
+            let mut packet = Packet::new(code, 0, [0; 16]);
+            for cause in causes {
+                packet.add_attribute(Attribute::new(101, cause.to_vec()).unwrap());
+            }
+            Some(Ok(packet))
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (outcome, status, answer, logged) in [
+            (
+                reply(Code::DisconnectAck, &[]),
+                200,
+                r#"{"result":"ack","code":41}"#,
+                None,
+            ),
+            // One value of 5 octets, which is no Error-Cause, and two that are.
+            (
+                reply(
+                    Code::DisconnectNak,
+                    &[&[0, 0, 1, 0xf6, 0], &[0, 0, 1, 0xf7], &[0, 0, 0x27, 0x0f]],
+                ),
+                409,
+                r#"{"result":"nak","code":42,"error_cause":503,"error_cause_name":"SessionContextNotFound","error_causes":[503,9999]}"#,
+                None,
+            ),
+            (
+                Some(Err(CoaError::NoFreeIdentifier)),
+                503,
+                "request not sent: no free RADIUS Identifier",
+                Some("request not sent: no free RADIUS Identifier"),
+            ),
+            (
+                None,
+                502,
+                "closed before the NAS answered",
+                Some("closed before the NAS answered"),
+            ),
+        ] {
+            let (app, mut jobs, _guard) = app_with_nas();
+            let connection = tokio::spawn(async move {
+                let job = jobs.recv().await.unwrap();
+                if let Some(outcome) = outcome {
+                    job.reply.send(outcome).unwrap();
+                }
+            });
+            let capture = LogCapture::start();
+            let body = r#"{"nas":"nas","action":"disconnect","acct_session_id":"s"}"#;
+            let (got, text) = call(&app, Method::POST, "/api/v1/coa", body.to_string()).await;
+            connection.await.unwrap();
+            assert_eq!(got.as_u16(), status, "{text}");
+            assert!(text.contains(answer), "{text}");
+            let log = capture.text();
+            let lines = lines_with(&log, "CoA/Disconnect without an answer");
+            assert_eq!(lines.len(), usize::from(logged.is_some()), "{log}");
+            for expected in logged.into_iter().chain([
+                r#"nas="nas" action="disconnect" principal="unknown" identity_source="none""#,
+                r#"acct_session_id: "s""#,
+            ]) {
+                assert!(lines.iter().all(|l| l.contains(expected)), "{log}");
+            }
+            // One number links the lines of a request.
+            let ids: Vec<&str> = lines_with(&log, "CoA/Disconnect ")
+                .into_iter()
+                .map(|l| l.split_once("request_id=").unwrap().1)
+                .map(|l| l.split_once(' ').unwrap().0)
+                .collect();
+            assert_eq!(ids.len(), 1 + lines.len(), "{log}");
+            assert!(ids.iter().all(|id| *id == ids[0]), "{log}");
+            assert!(seen.insert(ids[0].to_string()), "not a new number: {log}");
+        }
     }
 
     /// The error of a server started with `policy` and `mgmt`. A listener that
@@ -3023,7 +3494,6 @@ mod tests {
     #[cfg(feature = "tls")]
     #[test]
     fn connection_error_logs_are_escaped_and_bounded() {
-        use crate::log_escape::TRUNCATION_MARKER;
         use crate::log_escape::test_support::{assert_escaped_on, capture_logs, forged_value};
 
         let peer = SocketAddr::from(([192, 0, 2, 7], 5555));
@@ -3289,6 +3759,92 @@ mod tests {
             for caller in ["127.0.0.1", "::1"] {
                 let server = listen("[::]:0", Some((config.clone(), MgmtLimits::default()))).await;
                 assert_ip_rules(&server, caller, &via).await;
+            }
+        }
+    }
+
+    /// Connect, and send a request. The kind of handshake, or `None` if the
+    /// server refuses the connection. Connections through one `connector`
+    /// share its session cache.
+    #[cfg(feature = "tls")]
+    async fn served(
+        connector: &tokio_rustls::TlsConnector,
+        server: &Listening,
+    ) -> Option<rustls::HandshakeKind> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exchange = async {
+            let stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            // TLS 1.3: the client may finish before the server refuses it.
+            let mut tls = connector.connect(name, stream).await.ok()?;
+            tls.write_all(b"GET /api/v1/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .ok()?;
+            tls.flush().await.ok()?;
+            let mut answer = [0u8; 8];
+            tls.read_exact(&mut answer).await.ok()?;
+            assert_eq!(&answer, b"HTTP/1.1");
+            tls.get_ref().1.handshake_kind()
+        };
+        tokio::time::timeout(crate::test_pki::PROMPT, exchange)
+            .await
+            .expect("answered or refused")
+    }
+
+    /// Every connection is a full handshake, with TLS 1.2 session IDs and
+    /// TLS 1.3 tickets alike, and a client certificate that has expired since
+    /// the first one is refused.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_reconnect_verifies_the_client_certificate_again() {
+        use crate::test_pki::{ChainSpec, TestClock, assert_no_resumption, gen_chain_from};
+        use rustls::version::{TLS12, TLS13};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let chain = gen_chain_from(&ChainSpec {
+            client_expires: Some(2100),
+            ..ChainSpec::default()
+        });
+        let paths = chain.write_to_tempdir();
+        let full = Some(rustls::HandshakeKind::Full);
+        for version in [&TLS12, &TLS13] {
+            let client = || -> tokio_rustls::TlsConnector {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(chain.ca_der.clone()).unwrap();
+                let config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        vec![chain.client_cert_der.clone()],
+                        chain.client_key_der.clone_key(),
+                    );
+                Arc::new(config.unwrap()).into()
+            };
+            for client_ca_path in [None, Some(paths.ca.clone())] {
+                let mtls = client_ca_path.is_some();
+                let mut config = build_mgmt_server_config(&crate::config::MgmtTlsConfig {
+                    cert_path: paths.server_cert.clone(),
+                    key_path: paths.server_key.clone(),
+                    client_ca_path,
+                })
+                .unwrap();
+                assert_no_resumption(&config);
+                let clock = Arc::new(TestClock::default());
+                config.time_provider = clock.clone();
+                let server = listen("127.0.0.1:0", Some((config, MgmtLimits::default()))).await;
+
+                let known = client();
+                for connection in 1..=3 {
+                    let kind = served(&known, &server).await;
+                    assert_eq!(kind, full, "{version:?} mTLS {mtls} {connection}");
+                }
+
+                clock.advance_years(100);
+                let expected = if mtls { None } else { full };
+                for (name, client) in [("new", client()), ("known", known)] {
+                    let kind = served(&client, &server).await;
+                    assert_eq!(kind, expected, "{version:?} mTLS {mtls} {name} client");
+                }
             }
         }
     }

@@ -647,6 +647,11 @@
                       "description": "Drop every Access-Accept, Access-Reject and Access-Challenge of this home server that has no Message-Authenticator (Blast-RADIUS, CVE-2024-3596). Only with transport 'udp', where omitted means true; refused with 'radsec'. Set false only for a home server that cannot send the attribute: its replies to logins without EAP can then be forged",
                       "default": null
                     },
+                    "status_server": {
+                      "type": "boolean",
+                      "description": "Send this home server Status-Server health checks (RFC 5997). Set false only for a home server with transport 'udp' that does not support Status-Server: it then always counts as up, and an outage shows only as requests that time out. false is refused with 'radsec', where the check is the connection's watchdog",
+                      "default": true
+                    },
                     "tls": {
                       "type": ["object", "null"],
                       "description": "TLS client settings of a home server with transport 'radsec'. Required for 'radsec' and refused with 'udp'",
@@ -756,15 +761,16 @@
             },
             "interval": {
               "type": "integer",
-              "description": "Seconds between probes. Keep it below a RadSec home server's TLS idle timeout",
+              "description": "Seconds between probes. Below 6 is refused when a home server uses transport 'radsec': it is the connection's watchdog interval (RFC 3539 section 3.4.1), and each one is then up to 2 seconds shorter or longer. Keep it more than 2 seconds below a RadSec home server's TLS idle timeout",
               "default": 30,
               "minimum": 1
             },
             "timeout": {
               "type": "integer",
-              "description": "Seconds to wait for the answer to a probe",
+              "description": "Seconds until an unanswered probe counts as failed. The next round of probes waits for it, so with a value above 'interval' a silent home server makes the rounds that long",
               "default": 10,
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 60
             },
             "failures_before_down": {
               "type": "integer",

@@ -298,7 +298,12 @@ warning at startup and after a `PUT`, and `--validate` prints it.
   replies.
 - If a profile lists `Session-Timeout`, `Idle-Timeout`, `Termination-Action` or a
   tunnel attribute twice, only the last one is sent.
-- A reply longer than 4096 octets is not sent, so the user gets no access.
+- If the reply would be longer than 4096 octets, the user gets an Access-Reject
+  *(unreleased; before, no reply)*.
+- If the policy denies an EAP-TLS login over TLS 1.3 or an EAP-TEAP login, the device has
+  already been told that the login worked, and can wait until it times out. The NAS
+  gets the Access-Reject and keeps the port closed. Known gap, see
+  [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 ## Server Settings
 
@@ -814,6 +819,7 @@ fails over by its own rules.
 | Request rate (per peer IP, then global) | The frame waits for a token while the connection is not read (TCP backpressure), up to 5 s per frame. If it still cannot be admitted, or the source map is full, the frame is discarded and the connection closed; the NAS resends on a new connection (RFC 6613 §2.6.1, §2.6.4). CoA/Disconnect-ACK/NAK replies are exempt |
 | `radsec_idle_timeout_secs` | Connection closed |
 | A write to the peer taking more than 30 s (fixed) | Connection closed |
+| A protocol fault: a wrong `Length`, attribute length, Message-Authenticator or Request/Response Authenticator *(unreleased)* | Connection closed (RFC 6613 §2.6.4), counted as `protocol_fault`. The log has at most one line per NAS in 10 s |
 
 **Logging and metrics.** Every drop is counted in Prometheus
 (`radius_requests_dropped_total{reason}`,
@@ -846,7 +852,7 @@ reported the same way, as `missing_message_authenticator` *(v0.15.0)*; see
 
 | Value | Needs | Serves |
 |-------|-------|--------|
-| `"users"` | `users` list (may be empty: every request is then rejected) | PAP, CHAP, EAP-TLS, EAP-TEAP |
+| `"users"` | `users` list (may be empty: every request is then rejected) | Without an `eap` block: PAP and CHAP. With one: EAP-TLS, EAP-TEAP and CHAP, but **no PAP** *(unreleased; before, PAP got an EAP challenge there and never worked)*. For PAP and EAP run two servers |
 | `"ldap"` | `ldap` block ([LDAP Integration](../backends/LDAP_INTEGRATION.md)) | PAP only; no `eap` block |
 | `"postgres"` | `postgres` block ([PostgreSQL Integration](../backends/POSTGRES_INTEGRATION.md)) | PAP only; no `eap` block |
 
@@ -860,7 +866,7 @@ There is no chaining: a backend error is an Access-Reject, never a fallback to a
 | An `ldap` or `postgres` block not selected (including a `postgres` block with the default `users`) | The operator would believe the block is used |
 | A non-empty `users` list with `ldap` or `postgres` | Only one store authenticates |
 | Both `ldap` and `postgres` blocks | Only one store authenticates |
-| Any `eap` block with `ldap` | With an `eap` block the server answers every Access-Request with an EAP conversation and never consults LDAP (EAP-TLS does not query the directory), so LDAP authorization would be silently absent |
+| Any `eap` block with `ldap` | With an `eap` block the server refuses PAP, the only login that LDAP can check, and EAP-TLS does not query the directory, so LDAP authorization would be silently absent |
 | Any `eap` block with `postgres` | EAP-TLS access is decided by the client certificate, so a user disabled or deleted in PostgreSQL would still be accepted (EAP-TEAP Basic-Password-Auth would also need a stored cleartext password) |
 | `postgres.password_hash` other than `"pbkdf2"` | Only PBKDF2-HMAC-SHA-512 verifiers are accepted |
 
@@ -1356,6 +1362,20 @@ server stops the server before it binds a socket.
   login can go to UDP, also with `failover_on_timeout` `false`. See
   [RadSec and UDP Home Servers in One Pool](../proxy/README.md#radsec-and-udp-home-servers-in-one-pool).
 
+### proxy.health_check
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `enabled` | Boolean | `true` | Probe the home servers with Status-Server (RFC 5997). Must be `true` with a `radsec` home server |
+| `interval` | Integer | `30` | Seconds between two rounds of probes. At least 1; at least 6 with a `radsec` home server *(unreleased)*. For FreeRADIUS over RadSec use 20, because it closes a connection after 30 idle seconds |
+| `timeout` | Integer | `10` | Seconds to wait for the reply to a probe, 1 to 60 *(limits unreleased)* |
+| `failures_before_down` | Integer | `3` | Failed probes in a row that mark a server Down. At least 1 *(unreleased)*; use at least 2. With 1, a server that always answers later than `timeout` changes between Up and Down with every round. With 2 that happens if its answers take more than about 40 s |
+| `successes_before_up` | Integer | `2` | Answered probes in a row that mark a server Up. At least 1 *(unreleased)* |
+
+A value outside these limits is refused at load *(unreleased; before, it was accepted and the
+checks could not work)*. How a server gets Up and Down is described under
+[Health Checks](../proxy/README.md#health-checks).
+
 ### proxy.pools[].servers[]
 
 | Key | Type | Default | Meaning |
@@ -1372,6 +1392,7 @@ server stops the server before it binds a socket.
 | `timeout` | Integer | `30` | Request timeout in seconds; for `radsec` also the TCP connect and TLS handshake deadline, which cannot interrupt a running CRL or OCSP request. Must be > 0 |
 | `max_outstanding` | Integer | `100` | Requests in flight to this server; ≤ 255 for `radsec` (RFC 6613 §2.6, §2.6.5) |
 | `require_message_authenticator` | Boolean | `true` for `udp` | *(v0.14.0)* Drop an Access-Accept, Access-Reject or Access-Challenge without a Message-Authenticator (CVE-2024-3596). Set `false` only for a home server that cannot send it. Must be absent for `radsec`. See [Message-Authenticator of Home Server Replies](../proxy/README.md#message-authenticator-of-home-server-replies) |
+| `status_server` | Boolean | `true` | *(unreleased)* Set `false` for a UDP home server that does not support Status-Server: it gets no probe and always counts as Up. Not allowed for `radsec`, where the probe is the watchdog of the connection |
 | `name` | String | none | Label used in logs and statistics |
 
 ### Validation rules
@@ -1381,11 +1402,11 @@ server stops the server before it binds a socket.
 - `secret` is required for `udp` and rejected for `radsec`.
 - `require_message_authenticator` *(v0.14.0)* is rejected for `radsec`, with either value: TLS protects that hop.
 - `max_outstanding > 255` is rejected for `radsec`: one RadSec connection carries at most 256 outstanding requests, with one Identifier reserved for the Status-Server watchdog.
-- `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two unanswered probes close and reopen it).
+- `proxy.health_check.enabled` must be `true` when any home server uses `radsec`; the Status-Server probe is the RFC 6613 §2.6 / RFC 3539 §3.4 watchdog of the connection (two intervals without any verified reply close and reopen it). `health_check.interval` must then be at least 6 *(unreleased)* (RFC 3539 §3.4.1).
 - `tls.revocation` is validated as the other `revocation` blocks are; a binary without the `revocation` feature refuses it.
 - `proxy.default_realm` *(v0.14.0)*: `"local"`, or the exact name of a pool to proxy unmatched requests to. Any other value is refused, and so is a pool name that is also the `name` of a realm entry with a different pool; see [Default Realm](../proxy/README.md#default-realm).
 - `proxy.realms[]` *(v0.14.0)*: a `match.pattern` that is empty or contains non-ASCII or control bytes is refused, and so is `@` (or a space) in an `exact` or `suffix` pattern; so are two rules of the same `match.type` whose patterns are equal ignoring ASCII case (`exact`, `suffix`) or byte-identical (`regex`), and two entries whose `name`s differ only in case. A `suffix` pattern needs at least two labels (`edu` is refused, RFC 7542 §3), and a `regex` pattern must not name a code point above U+007F through an escape; a regex not anchored with `^...$` loads with a warning. Realms are matched ASCII case-insensitively, `suffix` on label boundaries; see [Realm Matching](../proxy/README.md#realm-matching).
-- Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default); the probe is what keeps the connection open, and an idle close costs the next request `proxy_timeout` plus up to one `retry.retry_interval` of latency (5 to 6 s by default).
+- Keep `health_check.interval` below the home server's TLS idle timeout (FreeRADIUS `idle_timeout`, 30 s by default: use 20, because the interval varies by up to 2 s); the probe is what keeps the connection open, and an idle close costs the next request `proxy_timeout` plus up to one `retry.retry_interval` of latency (5 to 6 s by default).
 
 Typical errors:
 
@@ -1394,6 +1415,8 @@ Error: proxy: Home server 'home-radsec': secret must not be set with transport =
 Error: proxy: Home server 'home-radsec': transport = "radsec" requires a tls block (ca_path, cert_path, key_path, server_name)
 Error: proxy: Home server 'home-radsec': max_outstanding 1000 exceeds 255; one RadSec connection carries at most 256 outstanding requests with one Identifier reserved for the Status-Server watchdog (RFC 6613 §2.6, §2.6.5)
 Error: proxy: pool 'home' home server 'home-radsec': RadSec home servers require health_check.enabled: the Status-Server probe is the RFC 6613 §2.6 watchdog (RFC 3539 §3.4) of the connection
+Error: proxy: pool 'home' home server 'home-radsec': health_check.interval is 5, but RadSec home servers require at least 6: it is the watchdog interval of the connection (RFC 6613 §2.6, RFC 3539 §3.4.1)
+Error: proxy: Home server 'home-radsec': status_server = false is only allowed with transport = "udp"; over RadSec the Status-Server probe is the watchdog of the connection (RFC 6613 §2.6)
 ```
 
 ## Complete Configuration Example

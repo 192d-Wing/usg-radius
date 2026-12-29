@@ -7,6 +7,230 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release corrects many deviations from the RADIUS and EAP RFCs. The server now
+answers requests that it used to ignore, refuses PAP beside an `eap` block, checks
+the end of EAP-TLS and EAP-TEAP logins more strictly, and marks proxy home servers up
+and down by their real replies. Read *Upgrading*: some logins, API calls and
+configurations that 0.15.0 accepted are refused.
+
+### Upgrading from 0.15.0
+
+This is the short list; *Security*, *Changed* and *Fixed* have the details.
+
+**Check the configuration with the new binary first:** `usg-radius --validate
+<config>`, with the same environment variables as the server. It refuses
+`proxy.health_check` values that cannot work, see point 4.
+
+**Search the log of 0.15.0 for these texts.** Each one is a device that the upgrade
+affects:
+
+| Text in the log | Now |
+|---|---|
+| `Rejected malformed packet`, `NAS-Identifier mismatch`, `Missing required NAS-Identifier` | Access-Reject, if it was an Access-Request (point 1) |
+| `Invalid Message-Authenticator`, `Invalid Request Authenticator in Accounting-Request`, `failed the Response Authenticator` | over RadSec, the connection closes (point 6) |
+
+**`--validate` does not find these. Check them by hand:**
+
+1. **NASes with a second RADIUS server.** The server used to ignore the requests
+   below, so the NAS timed out and tried its next server. It now gets an
+   Access-Reject, which is final. Correct the NAS or the setting first:
+
+   | Request | What to do |
+   |---|---|
+   | Only NAS-IPv6-Address, without NAS-IP-Address and NAS-Identifier (IPv6-only NAS) | Make the NAS send a NAS-Identifier |
+   | NAS-Identifier that is not UTF-8 | Give the NAS a UTF-8 name |
+   | NAS-Identifier missing or different from `clients[].nas_identifier` | Correct the NAS or the key, or remove the key |
+   | Service-Type above 13, with `strict_rfc_compliance: true` | Change the NAS, or set the key to `false`, which also allows unknown values of the other checked attributes |
+   | No User-Password, CHAP-Password or EAP-Message, for example MS-CHAP | Use another method; this server never accepted these logins |
+
+2. **PAP on a server with an `eap` block.** It is rejected at once. It never worked
+   there, but the server answered with an EAP challenge. Send PAP to a server without
+   an `eap` block. CHAP does not change. Monitoring that logs in with PAP and
+   counts any answer as healthy now gets a reject.
+3. **Supplicants.** An EAP-TLS login now fails if the client sends TLS data or an alert
+   after its Finished message, and an EAP-TEAP login if the client closes the tunnel
+   (`close_notify`) before the login has ended. There is no setting for this.
+   wpa_supplicant 2.12 logs in with both. **Windows and Apple clients were not tested:**
+   try one EAP-TLS login of each and one EAP-TEAP login of Windows before you upgrade
+   production. If one fails, look in the log for `TLS processing error`, `TEAP processing
+   error` or `did not acknowledge the commitment message`.
+4. **`proxy.health_check`.** With health checks on, the server does not start unless
+   `timeout` is 1 to 60, `failures_before_down` and `successes_before_up` are at
+   least 1, and `interval` is at least 6 if any home server uses RadSec. Keep `interval`
+   more than 2 seconds below the idle timeout of a RadSec home server: 20 for
+   FreeRADIUS, which closes idle connections after 30 seconds by default.
+5. **Clients of `POST /api/v1/coa`.** Unknown keys, `null` identifiers, requests
+   without a session identifier and `coa` without `changes` now get 400. Before, a
+   misspelled identifier was left out, and the NAS could apply the request to more
+   sessions. The other status codes are under *Changed*.
+6. **RadSec NASes.** A NAS that sends a malformed packet or a wrong authenticator
+   loses its connection. After the upgrade, alert on
+   `radius_radsec_connections_closed_total{reason="protocol_fault"}`. The clock of a NAS
+   that puts an Event-Timestamp in its CoA replies must be right to 5 minutes.
+7. **Audit filters.** The `details` text `Invalid credentials` no longer exists, so a
+   filter on it finds nothing and reports no error. Use `event_type = auth_failure`.
+   A login that the authorization policy denies no longer has an `auth_success`
+   record beside its `auth_failure`.
+8. **Accounting names.** Access-Accepts for EAP logins now have a User-Name, and a NAS
+   uses it in its accounting records. It is the name that the NAS sent, unless
+   another identity was authorized.
+
+**Before a downgrade to 0.15.0,** remove `status_server` from the home servers,
+because 0.15.0 refuses the key.
+
+Users of the Rust crates: see *Library API* under *Changed*.
+
+### Security
+
+- **A login ends if the peer sends a TLS alert or other data in place of its last
+  EAP-TLS acknowledgement (RFC 9190 §2.1.1, §2.5; breaking).** After its last
+  message the server took any EAP-TLS response as the acknowledgement, so a client that
+  refused the login with an alert still got an Access-Accept with keys. Only an empty
+  response counts now. Data while the server still has fragments to send, and anything
+  behind the client's Finished message, end the login too.
+- **EAP-TEAP rejects a peer that closes the tunnel (breaking).** A `close_notify` in
+  Phase 2 was ignored. Sent with an otherwise valid last message, it led to an
+  Access-Accept with keys.
+- **RadSec and the management API over TLS verify the client certificate on every
+  connection (RFC 6614 §2.3).** Both listeners resumed TLS sessions without checking the
+  certificate again, so a client could reconnect after its certificate had expired or, over
+  RadSec, had been revoked. They no longer resume sessions. A reconnect costs a full
+  handshake, and an open connection is still not cut when its certificate expires.
+- **A forged EAP response no longer ends another user's login (RFC 3748 §4.1,
+  RFC 3579 §2.2).** One response of the wrong type, such as a late Nak, used to
+  reject the login. The server now sends its last request again, with Error-Cause 202. The
+  sixth in one conversation still ends it.
+- **The proxy re-encrypts MS-CHAP-MPPE-Keys (RFC 2548 §2.4.1).** The attribute was
+  relayed as it came, so the NAS got wrong keys. From a RadSec home server it was protected
+  only by the public secret `radsec` when it left on UDP. It is removed from the
+  answer to a PAP login. A malformed Microsoft attribute from a home server is
+  removed with a warning.
+- **CoA and Disconnect replies are checked completely (RFC 5176 §3.4, §6.3).** A reply is
+  no longer accepted if its Message-Authenticator is wrong, if it answers the
+  other kind of request, or if its Event-Timestamp is more than 300 seconds
+  off. A reply without these attributes is still accepted.
+
+### Added
+
+- **`status_server` for each home server of the proxy, default `true` (RFC 5997).** Set
+  `false` for a UDP home server that does not support Status-Server. It gets no health
+  checks and always counts as up, so an outage shows only as logins that time out.
+  `false` is refused with `radsec`.
+- **`POST /api/v1/coa` can name the user and the NAS (RFC 5176 §3).** New are `user_name`,
+  `nas_identifier`, `nas_ip_address` and `nas_ipv6_address`. `user_name` is enough alone
+  and then means every session with that name; with an anonymous outer identity this can be
+  many users. Add `acct_session_id` to mean one session. The three NAS fields do not
+  identify a session and are refused alone.
+- **`error_causes` in the answer of `POST /api/v1/coa`** has every Error-Cause of the
+  NAS. `error_cause` and `error_cause_name` still have the first one.
+- **`radius_radsec_connections_closed_total` has the new reason `protocol_fault`.** The
+  counter itself is not new. It counts every such close; the log has at most one line
+  for each NAS in 10 seconds.
+- **CoA and Disconnect requests are logged with their caller and outcome,** linked by
+  `request_id`, also when the NAS answers after the API call has ended. The lines contain
+  user names and session identifiers, which can be MAC addresses.
+
+### Changed
+
+- **Access-Requests that the server cannot accept get an Access-Reject instead of no
+  answer (RFC 2865 §4.1, §4.3; breaking).** This holds for the requests in the table under
+  *Upgrading*, for requests without User-Name or with two User-Name, User-Password,
+  CHAP-Password, CHAP-Challenge or State attributes, for a CHAP-Password that is not 17
+  octets, and for a User-Password that the proxy cannot decrypt. Each one is audited as
+  `auth_failure` with `access-request refused:` and the reason. Still ignored: packets that
+  cannot be read, a wrong or missing required Message-Authenticator, and requests without
+  credentials that also have no Message-Authenticator. Accounting does not change.
+- **PAP is rejected when an `eap` block is configured (breaking).** The log says
+  `Access-Request without EAP-Message on an EAP server; rejecting` with the reason.
+- **`POST /api/v1/coa` refuses what it cannot carry out as a whole (breaking).** An API
+  client may see these answers:
+
+  | Status | When |
+  |---|---|
+  | 400 | An unknown key, also inside `changes`; a `null`, empty or too long identifier, or none; an invalid NAS address; `coa` without `changes`, or `disconnect` with them; Session-Timeout, Idle-Timeout or Termination-Action twice; a request over 4096 octets; any JSON that does not fit (was 422) |
+  | 404 | The NAS is not connected; nothing was sent |
+  | 502, 504 | The connection closed, or no valid answer came in 5 seconds. The NAS may have acted |
+  | 503 | 256 requests are waiting on the connection; nothing was sent (was 502) |
+
+  A request whose caller has gone before it was sent is not sent any more.
+- **RadSec connections close on malformed packets and wrong authenticators (RFC 6613
+  §2.6.4; breaking).** Before, the packet was ignored. The log line is `RadSec
+  connection closed: protocol fault`, with the NAS and the failed check. The listener also
+  sends a `close_notify` whenever it ends a connection.
+- **`proxy.health_check` values that cannot work are refused at startup (breaking).** See
+  point 4 under *Upgrading*. A `timeout` of 0 marked every home server down. The watchdog
+  of a RadSec connection must not run faster than every 6 seconds (RFC 3539 §3.4.1).
+- **A silent RadSec home server loses its connection after about 60 seconds instead of
+  40** with the default settings: after two whole intervals, not at the timeout of the
+  second probe. With a RadSec home server, each interval is up to 2 seconds shorter or
+  longer, for its UDP home servers too. A lower `interval` makes this faster. Marking the
+  server down still follows `timeout` and `failures_before_down`.
+- **The audit records of a login state what was sent (breaking for log filters).**
+  `auth_success` is written only when an Access-Accept was built. `details` of a rejected
+  login is `access-reject sent: authentication failed or was not completed` instead of
+  `Invalid credentials`.
+- **EAP packets keep to the NAS's Framed-MTU (RFC 3579 §2.4)** and are at most 1020
+  octets, header included (was 1025). The TLS length field is only on fragmented
+  messages, as RFC 9190 §2.1.9 requires for EAP-TLS.
+- **EAP-TEAP reports failures inside the tunnel (RFC 9930 §3.6.6).** The client gets a
+  Result TLV with Failure, and an Error TLV for protocol errors, and normally shows a
+  failed login at once instead of timing out. This takes one more round trip. An
+  unknown mandatory TLV gets a NAK instead of ending the login. A new warning, `Phase 2
+  failed; sending Result=Failure with an Error TLV`, has the error code; 2001 (Tunnel
+  Compromise) can mean a man in the middle.
+- **Library API, `radius-server`** (breaking)**.**
+  - `coa`: `disconnect_request` and `coa_request` return `Result<DynAuthRequest,
+    CoaError>` and refuse requests that identify no session. `NasRegistry::send` takes a
+    `DynAuthRequest`. `CoaJob` has the new field `nas`, and its `request` and `reply`
+    changed type. `SessionKey` has four new fields, and `CoaError` new variants. New are
+    `Origin`, `SessionKey::to_attributes` and `error_causes`.
+  - `proxy`: `HomeServerConfig` has the new field `status_server` and `ProxyCacheEntry` the new
+    field `nas_user_name`. `ProxyCacheEntry::moved_from` is an `Option<FirstAttempt>`.
+  - `ServerError` has the new variants `Undecodable` and `AuthenticatorFailed`, which
+    replace `Packet` and `Validation` for these requests, and `RadSecError` has
+    `ProtocolFault`.
+  - `eap_auth::DEFAULT_MAX_FRAGMENT_SIZE` is 1015 (was 1020), because it does not count the
+    EAP header. `EapAuthHandler::authenticate_with_challenge` always rejects; before, it opened
+    an EAP conversation.
+- **Library API, `radius-proto`** (breaking)**.**
+  - `EapSessionManager::claim_response` takes a fourth argument, which says whether the type
+    of the response is allowed. `ResponseClaim` has the new variants `UnexpectedType` and
+    `TooManyInvalid`.
+  - `EapSession` has private fields now, so it cannot be built as a struct literal. Use
+    `EapSession::new`, or `EapSessionManager::create_session_with_limit` for another packet size.
+  - The default of `LengthFlagPolicy` is `FragmentedOnly` (was `Always`), also in
+    `fragment_tls_message` and `EapTlsContext`.
+  - `EapTlsServer::process_client_message` fails on data after the handshake.
+  - `validate_packet` refuses repeated credential attributes and accepts every Status-Server.
+    `tunnel_password::decrypt` accepts any Tag.
+  - New are `TeapErrorCode`, `TeapTlv::to_nak_tlv`, `EapTeapServer::sent_error`,
+    `mppe::rekey_ms_chap_mppe_keys` and `tunnel_password::rekey`.
+
+### Fixed
+
+- **The proxy accepts replies from IPv4 UDP home servers when `listen_address` is `::`.**
+  It compared the addresses in different forms and dropped every such reply, so all logins
+  through these home servers were rejected.
+- **A home server that answers logins stays up (RFC 5997 §4.5).** Only health checks
+  counted, so a server without Status-Server support was marked down for good. Now
+  every verified reply counts, late ones too. A UDP server that has never answered a
+  health check is not marked down while it answers logins; a down one gets
+  regular trials. Set `status_server` to `false` for it. `consecutive_failures` in the
+  statistics is reset by such a reply.
+- **Working RadSec connections to home servers are no longer closed** when only the
+  health check is slow. Any verified reply shows that the connection works.
+- **EAP logins get a User-Name in the Access-Accept (RFC 3579 §3).** It was missing when no
+  other identity had been authorized.
+- **With `strip_realm`, the NAS gets back the User-Name that it sent,** if the home server
+  returns the stripped one unchanged.
+- **An answer that cannot be built becomes an Access-Reject.** An Access-Accept or
+  Access-Challenge over 4096 octets, or with keys or an identity that cannot be
+  encoded, was not sent, and the NAS timed out.
+- **The proxy relays more of a home server's reply unchanged.** Vendor attributes keep
+  their order, a single MS-MPPE key is relayed, and a Tunnel-Password with a Tag above
+  0x1F is accepted.
+- **Status-Server is answered whatever other attributes it has (RFC 5997 §3).**
+
 ## [0.15.0] - 2026-12-28
 
 This release is mostly about the proxy. A login that a home server does not

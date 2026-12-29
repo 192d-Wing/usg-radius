@@ -195,7 +195,7 @@ done
 [[ -n "$started" ]] || { echo "run.sh: no free 10.77.N.0/24 for the compose network (set INTEROP_NET)" >&2; exit 1; }
 echo "run.sh: network $INTEROP_NET.0/24"
 
-# Scenarios 1-17, 19-24 and 31-43 (body left unindented to keep it diffable against history).
+# Scenarios 1-17, 19-24 and 31-46 (body left unindented to keep it diffable against history).
 radius_checks() {
 echo "== running checks in the nas container"
 compose run --rm --no-deps nas
@@ -218,7 +218,7 @@ fi
 # The proxy's own RFC 5997 probes against real home servers: proxy.json enables
 # health checks, so usg-proxy sends a signed Status-Server to FreeRADIUS, to
 # usg-home, to usg-home-policy-pap (usg-home-pap in proxy.json) and to
-# usg-home's accounting port (silent in proxy.json, scenario 40) every 5 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
+# usg-home's accounting port (silent in proxy.json, scenario 40) every 4 to 8 s, and to FreeRADIUS again inside the RadSec connection (the RFC 5997 probe
 # is the application-layer watchdog of that TCP/TLS link), and the same for the
 # six entries of scenario 43's pools: the silent one must count as up, or its
 # logins would go to FreeRADIUS at once. The only observable
@@ -318,6 +318,15 @@ host_check "usg-proxy logged the RadSec link to freeradius-radsec as established
     link_established "$proxy_log"
 host_check "usg-proxy negotiated ML-KEM-1024 on that link (group=Some(MLKEM1024), FIPS 203)" \
     link_negotiated_mlkem1024 "$proxy_log"
+# The watchdog (RFC 3539 3.4.1) must not close a connection that works.
+link_lines() { # <message>: number of the proxy's log lines with it about freeradius-radsec
+    local message=$1 lines
+    lines=$(grep -F "$message" <<<"$proxy_log") || true
+    grep -cE 'server=freeradius-radsec( |$)' <<<"$lines" || true
+}
+established=$(link_lines 'RadSec link established') lost=$(link_lines 'RadSec link lost')
+host_check "that link stayed up through the run (established: $established, lost: $lost)" \
+    test "$established,$lost" = 1,0
 
 # The Identifiers on the upstream hop (scenarios 32 and 33), which the NAS
 # cannot see. proxy-tests.sh names its two NASes twin-<transport>-a and -b;
@@ -364,6 +373,22 @@ for nas_id in replay-accept replay-reject; do
     count=$(requests_from "$nas_id")
     host_check "FreeRADIUS got the request of $nas_id once (${count})" test "$count" -eq 1
 done
+
+# A request the proxy refuses never reaches the home server (scenario 44a). The
+# control differs from it only in the Service-Type.
+echo "== checking that the refused requests of scenario 44 were not forwarded"
+count=$(requests_from refused-nas)
+host_check "FreeRADIUS got no request of refused-nas (${count})" test "$count" -eq 0
+count=$(requests_from refused-control)
+host_check "control: FreeRADIUS got the request of refused-control once (${count})" test "$count" -eq 1
+count=$(requests_from refused-challenges)
+host_check "FreeRADIUS got no request of refused-challenges (44h: ${count})" test "$count" -eq 0
+count=$(requests_from one-challenge)
+host_check "control: FreeRADIUS got the request of one-challenge once (44h: ${count})" test "$count" -eq 1
+# Every UDP home server is IPv4, so the answered probes and logins above show
+# RFC-PROXY-001 only if the proxy's socket is dual-stack.
+host_check "control: usg-proxy listens on [::]:1812" \
+    grep -qF 'RADIUS server listening on [::]:1812' <<<"$proxy_log"
 
 # Failover (scenarios 43a to 43c) and the round-robin pool (43d), from the
 # servers' side. The NAS sees only that the logins succeed.
@@ -427,6 +452,12 @@ for cert_only in 'someone-else@usg.test' 'usg san test device' 'usg upn test dev
     host_check "usg-home log does not contain the certificate identity '$cert_only'" \
         not_in_log "$cert_only" "$home_log"
 done
+
+# PAP to a server with an eap block (scenario 44g): one warning per request, none
+# for a retransmission, which gets the cached reply.
+pap_refused=$(grep -F 'Access-Request without EAP-Message on an EAP server; rejecting' <<<"$home_log") || true
+count=$(grep -cF 'PAP (User-Password) is not accepted' <<<"$pap_refused") || true
+host_check "usg-home logged why it refused each PAP request (44g: $count)" test "$count" -eq 3
 
 # Anonymous NAI (RFC 9190 2.1.8, scenarios 22-23), from usg-home's side. The
 # rejected conversations must log only a static reason and the (anonymous)

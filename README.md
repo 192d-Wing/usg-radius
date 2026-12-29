@@ -1,17 +1,17 @@
 # USG RADIUS Server
 
-A RADIUS (Remote Authentication Dial-In User Service) server implementation in Rust, compliant with RFC 2865 and related standards.
+A RADIUS (Remote Authentication Dial-In User Service) server implementation in Rust, based on RFC 2865 and related standards. [RFC Compliance](docs/docs/protocol/RFC-COMPLIANCE.md) lists where it departs from them.
 
 ## Features
 
 ### Core Protocol
 
-- **RFC 2865 Compliant**: Full implementation of the RADIUS authentication protocol
-- **RFC 2866 Accounting**: Complete accounting protocol support with session tracking
+- **RFC 2865**: RADIUS authentication with PAP, CHAP and EAP
+- **RFC 2866 Accounting**: Accounting-Request and Accounting-Response with session tracking
 - **Authentication**: Support for Access-Request, Access-Accept, Access-Reject, and Access-Challenge
 - **Accounting**: Accounting-Request and Accounting-Response on a dedicated 1813/udp socket (`accounting_port`, RFC 2866 §2) with full session lifecycle; `accounting_backend` records it in memory, in a JSON Lines file or in PostgreSQL, and the Accounting-Response is sent only after the durable write *(v0.14.0)*
-- **EAP Support**: EAP-TLS (RFC 5216) and EAP-TEAP (RFC 7170) over EAP-Message (Type 79) for 802.1X, with fragmentation, MSK/EMSK derivation and Access-Challenge multi-round flows
-- **CHAP and PAP**: CHAP-Password (RFC 2865 §5.3) and User-Password authentication
+- **EAP Support**: EAP-TLS (RFC 5216) and EAP-TEAP (RFC 9930, which obsoletes RFC 7170) over EAP-Message (Type 79) for 802.1X, with fragmentation, MSK/EMSK derivation and Access-Challenge multi-round flows
+- **CHAP and PAP**: CHAP-Password (RFC 2865 §5.3) and User-Password authentication. A server with an `eap` block refuses PAP *(unreleased)*; CHAP still works there
 - **Authentication Backends**: `auth_backend` selects one credential store: the in-memory `users` list, an LDAP directory (RFC 4511 / 4513 / 4515, `ldaps://` or StartTLS on TLS 1.3 with ML-KEM-1024) or PostgreSQL 18+ (PBKDF2-HMAC-SHA-512 verifiers, TLS 1.3 with ML-KEM-1024). LDAP and PostgreSQL serve PAP only; CHAP gets Access-Reject and EAP is refused with either (EAP needs `users`). No chaining, fail closed, connect-or-fail at startup
 - **RadSec Transport**: RADIUS over mutually authenticated TLS 1.3 (RFC 6614) with ML-KEM-1024 key exchange; the default transport for config files, with `udp-insecure` as an explicit fallback. The proxy also reaches home servers over RadSec (`transport: "radsec"` per home server: one persistent connection, fixed `"radsec"` hop secret, Status-Server watchdog per RFC 6613, no UDP fallback of the link; in a pool that also has UDP home servers a login can go to one of those)
 - **CoA / Disconnect**: Server-originated Change-of-Authorization and Disconnect (RFC 5176) over RadSec, triggered from the management API
@@ -26,7 +26,7 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 - **Store selection**: `accounting_backend` = `memory` (default, not durable), `file` (JSON Lines, mode 0600, safe open and escaped fields, per pod) or `postgres`; unused accounting keys are refused at load
 - **Durable before acknowledged**: Accounting-Response only after `sync_data` (file) or a committed transaction with `synchronous_commit = on` (PostgreSQL); no response on a failure, so the NAS retransmits (RFC 2866 §2); retransmissions answered from the request cache
 - **PostgreSQL Backend**: Async accounting store with connection pooling, one transaction per event, versioned SQL migrations, retention inside the database, and an append-only role: the server refuses to start with a role that could change or erase accounting records (NIST SP 800-53 AU-9). Connects over TLS 1.3 with ML-KEM-1024 to PostgreSQL 18 or later, verified against a configured CA
-- **Comprehensive Attributes**: All RFC 2866 accounting attributes including gigaword counters
+- **Attributes**: session, user, addresses, times, terminate cause and the octet and packet counters with gigawords; other accounting attributes (Class, NAS-Port, Called-Station-Id and more) are not stored
 - **Data Export** (library API, not reachable from the binary): CSV and JSON export functionality with automatic unit conversion
   - User usage aggregation (bandwidth and session statistics)
   - Detailed session export (active and completed)
@@ -55,22 +55,22 @@ A RADIUS (Remote Authentication Dial-In User Service) server implementation in R
 ## Supported RFCs
 
 - **RFC 2865**: Remote Authentication Dial In User Service (RADIUS) - PAP, CHAP, Access-Challenge, strict attribute validation
-- **RFC 2866**: RADIUS Accounting - Accounting-Request/Response on a dedicated socket; file or PostgreSQL persistence with the Accounting-Response only after the durable write *(v0.14.0)*; limitations (Acct-Delay-Time ignored, NAS identified by source address) in [RFC-COMPLIANCE.md](docs/docs/protocol/RFC-COMPLIANCE.md)
-- **RFC 2548**: Microsoft Vendor-Specific Attributes - MS-MPPE-Send-Key / MS-MPPE-Recv-Key on EAP Access-Accepts (WPA-Enterprise key delivery)
+- **RFC 2866**: RADIUS Accounting - Accounting-Request/Response on a dedicated socket; file or PostgreSQL persistence with the Accounting-Response only after the durable write *(v0.14.0)*; limitations (not every attribute is stored, NAS identity within one source address is not authenticated) in [RFC-COMPLIANCE.md](docs/docs/protocol/RFC-COMPLIANCE.md)
+- **RFC 2548**: Microsoft Vendor-Specific Attributes - MS-MPPE-Send-Key / MS-MPPE-Recv-Key on EAP Access-Accepts (WPA-Enterprise key delivery); the proxy re-encrypts them, and MS-CHAP-MPPE-Keys *(unreleased)*
 - **RFC 2868**: Tunnel Attributes - Tunnel-Password codec and proxy re-encryption
 - **RFC 2869**: RADIUS Extensions - Message-Authenticator, Gigaword counters
 - **RFC 3579**: RADIUS Support for EAP - EAP-Message, Message-Authenticator required on EAP requests
-- **RFC 3748**: Extensible Authentication Protocol (EAP) - Core framework and state machine
+- **RFC 3748**: Extensible Authentication Protocol (EAP) - Core framework and state machine; EAP-MD5 is not offered
 - **RFC 4511 / RFC 4513 / RFC 4515**: LDAP authentication backend - search, then simple Bind as the user over `ldaps://` or StartTLS (TLS 1.3, ML-KEM-1024, directory certificate checked against `ca_path`), User-Name escaped in the search filter; PAP only
-- **RFC 5176**: Dynamic Authorization Extensions - Server-originated CoA/Disconnect over RadSec
+- **RFC 5176**: Dynamic Authorization Extensions - Server-originated CoA/Disconnect over RadSec; no NAS of another vendor was tested
 - **RFC 5216**: EAP-TLS - Certificate-based authentication with RFC 5705 key export; the client certificate's SubjectAltName (rfc822Name, UPN, dNSName), or its Subject CN when it has none, must identify the User-Name (§5.2)
 - **RFC 5997**: RADIUS Status-Server - Message-Authenticator required and verified, reply code by port, never forwarded by the proxy
 - **RFC 6613**: RADIUS over TCP - connection rules applied to RadSec links from the proxy to its home servers (no retransmission over a connection, close on protocol violation, Status-Server watchdog on Identifier 0, the proxy's own Identifiers per connection) and, on the inbound listener, configurable connection limits and idle timeout with over-limit requests delayed, then discarded with the connection closed
 - **RFC 6614**: RADIUS over TLS (RadSec) - TLS 1.3 mutual authentication, default transport; outbound from the proxy to `transport: "radsec"` home servers with the fixed `"radsec"` hop secret and home-server certificate revocation checking
-- **RFC 7170**: EAP-TEAP - TLS tunnel and TLV protocol with Crypto-Binding and MSK derivation (inner methods with real keying material pending); the inner (Phase 2) identity is the authorized identity, a Phase 1 client certificate must name it, and anonymous outer identities (RFC 9930 §2) are opt-in through `eap.teap_tls.allow_anonymous_identity`
-- **RFC 9190**: EAP-TLS 1.3 - Version-correct exporter labels, EAP-Key-Name and the §2.5 commitment message; anonymous NAIs (§2.1.8, `@realm` / `anonymous@realm` per RFC 7542 §2.4) opt-in through `eap.tls.allow_anonymous_identity` (default off, so such peers are rejected unless enabled), authorized as the certificate's mailbox SAN
+- **RFC 9930** (obsoletes RFC 7170): EAP-TEAP - TLS tunnel and TLV protocol with Crypto-Binding and MSK derivation (inner methods with real keying material pending); the inner (Phase 2) identity is the authorized identity, a Phase 1 client certificate must name it, and anonymous outer identities (§2) are opt-in through `eap.teap_tls.allow_anonymous_identity`. Not conforming over TLS 1.3, where the key schedule of RFC 9427 is required (§1)
+- **RFC 9190** (partial): EAP-TLS 1.3 - no OCSP stapling (§5.4 MUST), and the authorization policy can deny a login after the success indication (§2.5). Version-correct exporter labels, EAP-Key-Name and the §2.5 commitment message; anonymous NAIs (§2.1.8, `@realm` / `anonymous@realm` per RFC 7542 §2.4) opt-in through `eap.tls.allow_anonymous_identity` (default off, so such peers are rejected unless enabled), authorized as the certificate's mailbox SAN
 
-See [RFC Compliance](docs/docs/protocol/RFC-COMPLIANCE.md) for the gap analysis, including what is not yet implemented (DTLS, CoA over UDP, delta CRLs, certificate hot-rotation).
+See [RFC Compliance](docs/docs/protocol/RFC-COMPLIANCE.md) for the gap analysis, including what is not yet implemented (OCSP stapling, DTLS, CoA over UDP, delta CRLs, certificate hot-rotation).
 
 ## Installation
 
@@ -212,7 +212,7 @@ For complete documentation, see:
 
 ## Testing with radtest
 
-You can test the server using the `radtest` tool from FreeRADIUS:
+You can test the server using the `radtest` tool from FreeRADIUS. A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
 
 ```bash
 # Install radtest (on Ubuntu/Debian)

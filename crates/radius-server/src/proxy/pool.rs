@@ -87,7 +87,7 @@ pub struct HomeServerPool {
 }
 
 /// `address` with an IPv4-mapped IPv6 address as the IPv4 one.
-fn canonical(address: SocketAddr) -> SocketAddr {
+pub(super) fn canonical(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 

@@ -52,7 +52,7 @@ This guide helps you migrate from FreeRADIUS 3.x to USG RADIUS with minimal down
 | EAP-TLS | ✅ | ✅ (TLS 1.2/1.3) |
 | EAP-TTLS | ✅ | ❌ (planned v0.9.0) |
 | PEAP | ✅ | ❌ (use EAP-TEAP) |
-| EAP-TEAP | ❌ | ✅ (RFC 7170) |
+| EAP-TEAP | ❌ | ✅ (RFC 9930) |
 | **Accounting** |
 | Start/Stop/Interim | ✅ | ✅ |
 | File logging | ✅ | ✅ |
@@ -499,6 +499,8 @@ insert it into `users.password_hash`.
 ## Testing & Validation
 
 ### 1. Unit Testing with radtest
+
+`radtest` uses PAP. FreeRADIUS serves PAP and EAP on one server; usg-radius with an `eap` block refuses PAP *(unreleased)*. If your NASes need both, run two usg-radius servers.
 
 ```bash
 # Test against both servers

@@ -176,13 +176,14 @@ image build (default 2).
 
 ## What is checked
 
-450 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–43
-(114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
+597 assertions inside the `nas` container across scenarios 1–17, 19–24 and 31–46:
+the 450 of v0.15.0 (114 in scenarios 1–17, including 9 in scenarios 3a–3b; 58 in scenarios
 19–23; 41 in scenario 24; 49 in scenario 31; 10 in scenarios 32–34; 45 in
 scenario 35; 51 in scenario 36; 24 in scenario 37; 4 in scenario 38; 6 in
-scenario 39; 10 in scenario 40; 3 in scenario 41; 12 in scenario 42; 23 in scenario 43), plus 78
+scenario 39; 10 in scenario 40; 3 in scenario 41; 12 in scenario 42; 23 in scenario 43) and 147 *(unreleased)* in scenarios 4, 6, 10,
+11, 13, 15, 24 and 44–46, plus 85
 host-side checks in `run.sh` (the proxy's probes to its eleven home server entries,
-§14, §40 and §43; the Identifiers FreeRADIUS saw from the proxy, §32–33; the number of requests it got, §42; which home server got which request, §43; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
+§14, §40 and §43; that the RadSec link was established once and never lost, §17; that refused requests were not forwarded, and why PAP was refused, §44; the Identifiers FreeRADIUS saw from the proxy, §32–33; the number of requests it got, §42; which home server got which request, §43; usg-home-badcrl's CRL signature failure, §16; the RadSec hop, §17;
 usg-home's peer identity decisions, §19–21; its anonymous-NAI decisions and
 the count of TLS alerts it sent, §5, §7, §20–23, §31 and §37; its two resumed
 EAP-TLS logins, §35; its Extended Master Secret refusals, §37; the decisions of the three authorization policy servers, §36; the discard and the startup warning of usg-home-policy-pap, §40; and the EAP-TEAP
@@ -197,7 +198,7 @@ assertions (`backend-tests.sh outage`). The accounting scenarios 28c, 29
 and 30 add 82: 33 in the `nas` container (`backend-tests.sh up`,
 `acct-refused`, `acct-recovered`, `acct-nas` and `outage`) and 49 host-side checks of the
 PostgreSQL rows and privileges, the accounting file, the servers' logs, the
-startup of over-privileged roles and the not-stored metric: 703 in all.
+startup of over-privileged roles and the not-stored metric: 857 in all.
 `tests/interop/run.sh` passed 195/0 on 2026-12-21 with scenarios 19–23 in
 place, 242/0 the same day with scenarios 24a–24e and the UID/GID checks,
 295/0 the same day with scenarios 25–28, then, on separate branches, 304/0
@@ -221,6 +222,25 @@ before the merge with scenarios 37 and 38, and
 With scenario 41: 652/0 the same day. With scenario 42: 666/0 the same day.
 With the default timers in scenario 40: 667/0 the same day.
 With scenario 43: 703/0 on 2026-12-27.
+With scenarios 44 (without 44g and 44h) and 45: 771/0 on 2026-12-28. With 44g, 44h, 46, the third and
+fourth part of 15 and the User-Name checks in 4, 6, 10 and 11: 857/0 on 2026-12-28, and
+again on 2026-12-29 on the tree with all fixes.
+
+**Not covered by any scenario** (unit tests only, *unreleased* changes included):
+
+- **Windows and Apple supplicants. None was tested.** The only supplicant here is
+  eapol_test of wpa_supplicant 2.12
+- a TLS alert or other data in place of the EAP-TLS acknowledgement, data behind the
+  peer's Finished message, and `close_notify` in EAP-TEAP: eapol_test cannot send them
+- a home server that does not answer Status-Server, answers late or goes silent on
+  RadSec. The check that the RadSec link was never lost guards against regressions; it
+  passes with the old watchdog too, because FreeRADIUS answers every probe
+- the inbound RadSec listener at all: no container connects to it as a NAS. RadSec is tested
+  only from the proxy to FreeRADIUS. This includes closing on protocol faults, and a NAS
+  whose certificate was revoked between two connections
+- CoA and Disconnect at all: there is no peer that receives them
+- MS-CHAP-MPPE-Keys and a single MS-MPPE key through the proxy
+- EAP-TLS with `strip_realm`, and `strip_realm` with FreeRADIUS as the home server
 
 ### 1 & 2 — EAP-TLS through the proxy to FreeRADIUS
 
@@ -280,7 +300,8 @@ entry that answers `label-boundary misroute`:
   FreeRADIUS).
 
 The UDP hop with `strip_realm: false` is the only path tested here; mixed-case
-realms over the RadSec hop, stripping and U-label realms are unit-tested only.
+realms over the RadSec hop and U-label realms are unit-tested only. For
+`strip_realm` see scenario 46.
 
 ### 4 — EAP-TLS directly against usg-radius as the home server
 
@@ -295,7 +316,7 @@ certificate passes the CRL check:
   MSK, validating both the RFC 9190 §2.3 exporter (label
   `EXPORTER_EAP_TLS_Key_Material`, context `0x0D`) and the MS-MPPE encoding.
 - The EAP-Key-Name usg-radius sends equals the peer's locally derived
-  Session-Id, validating the RFC 9190 §2.5 Method-Id exporter
+  Session-Id, validating the RFC 9190 §2.3 Method-Id exporter
   (`EXPORTER_EAP_TLS_Method-Id`).
 - Controls for the TLS-alert checks of scenarios 20 and 23a–23c: the peer
   logs `EAP-TLS: ACKing protected success indication` (it received the
@@ -389,13 +410,18 @@ eapol_test's EAP-TLS configurations answer the TEAP/Start with a Nak for Type
   one message and answered in kind (§3.6.6); EAP-Success followed.
 - `MPPE keys OK: 1  mismatch: 0`: the MS-MPPE keys equal the MSK eapol_test
   derived itself as TLS-PRF(S-IMCK[1], "Session Key Generating Function") with
-  the zero IMSK of Basic-Password-Auth (§6.2.1, §6.4).
+  the zero IMSK of Basic-Password-Auth (§6.2.1, §6.4). RFC 9930 is ambiguous
+  about S-IMCK[0] or S-IMCK[1] here; the choice rests on this interoperability.
+- **This does not show conformance over TLS 1.3.** RFC 9930 §1 requires the key
+  derivations of RFC 9427 there. Both this server and wpa_supplicant 2.12 use the
+  TLS 1.2 schedule instead. Accepted gap, see
+  [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md).
 
 wpa_supplicant 2.11 cannot pass this scenario: it derived the
 Basic-Password-Auth MSK from S-IMCK[0] (`eap_teap_derive_cmk_basic_pw_auth`,
 removed upstream by "EAP-TEAP: Fix S-IMCK derivation based on RFC 7170bis",
-2024-12-31) and would report `MPPE keys OK: 0  mismatch: 1` against an
-RFC 9930 server even though the Crypto-Binding exchange succeeds. The harness
+2024-12-31) and would report `MPPE keys OK: 0  mismatch: 1` against this
+server even though the Crypto-Binding exchange succeeds. The harness
 therefore builds eapol_test from 2.12.
 
 ### 11 — EAP-TEAP through the proxy
@@ -462,7 +488,8 @@ attribute dump of the reply (`Message-Authenticator = 0x...` after the
   single-socket behaviour.
 
 The proxy's own probes are covered from the host side: `proxy.json` runs with
-`health_check` enabled (every 5 s), and after the eapol_test/radclient suite
+`health_check` enabled (every 6 s, with a jitter of 2 s; 6 is the smallest interval
+with a RadSec home server), and after the eapol_test/radclient suite
 `run.sh` asserts that the proxy's Status-Server probes against every home
 server entry — FreeRADIUS over UDP, FreeRADIUS over RadSec (inside the TLS
 connection, with the fixed `"radsec"` secret), usg-home, usg-home-policy-pap usg-home's accounting port (scenario 40) and the six entries of scenario 43's pools — succeeded (the
@@ -509,7 +536,7 @@ Message-Authenticator is its first attribute.
 - The home server sent it: the proxy drops a UDP reply without it (the
   default). For `pap.test` this shows that a usg-radius home server signs its
   PAP replies. That server (usg-home-policy-pap) has no `eap` block: one that
-  has would start an EAP conversation instead.
+  has rejects PAP (44g).
 
 No scenario forges a reply; the unit tests in `proxy/handler.rs` do.
 
@@ -619,6 +646,35 @@ servers are silent, no late answer from the first server and no server that dies
 the middle of a conversation; the unit tests in `proxy/retry.rs` and `server.rs`
 cover the first two, and the third as a request with a State that does not move.
 
+### 44 — Requests that are refused (RFC 2865 §2.2, §4.3, §5.44; RFC 3579 §3.3)
+
+*(unreleased)* `eapol_test/refusal-tests.sh` builds requests that must not be accepted.
+Each expected Access-Reject must have valid authenticators and no reason.
+
+- **44a**: Service-Type 17 for a FreeRADIUS realm: the proxy refuses it. `run.sh` checks
+  that FreeRADIUS never got it.
+- **44b**: a CHAP-Password of 16 octets: Access-Reject.
+- **44c**: a State without credentials: Access-Reject with a Message-Authenticator, no
+  reply without one.
+- **44d**: EAP with Service-Type 17: the Access-Reject has an EAP-Failure.
+- **44e, 44f**: a Status-Server with invalid attributes is answered; the refusals again
+  with radclient.
+- **44g**: a server with an `eap` block rejects PAP, also with the right password, and
+  verifies CHAP. `run.sh` finds the reason in the log for each refused PAP request.
+- **44h**: two CHAP-Challenges are refused by the proxy; one is forwarded and accepted.
+
+### 45 — Framed-MTU (RFC 3579 §2.4)
+
+*(unreleased)* With Framed-MTU 500 no EAP packet of the server has more than 496 octets:
+EAP-TLS (45a), EAP-TEAP (45b), and EAP-TLS through the proxy, which relays the attribute (45c).
+**45d**: EAP-TEAP with a wrong password and Framed-MTU 200; the protected failure still
+arrives.
+
+### 46 — EAP-TEAP through a realm with `strip_realm` (RFC 3579 §3)
+
+*(unreleased)* `stripuser@strip.test` goes through the proxy to usg-home as `stripuser`. The
+login succeeds, and the Access-Accept has exactly one User-Name, `stripuser@strip.test`.
+
 ### 15 — Retransmitted Access-Requests get the cached reply (RFC 5080 §2.2.2)
 
 radclient and eapol_test never resend an Access-Request that was answered,
@@ -646,6 +702,16 @@ The final Access-Accept of a full EAP-TLS conversation, and the binding of
 the State to the NAS and User-Name, are covered by unit tests in
 `crates/radius-server/src/eap_auth.rs` (`retransmitted_requests_get_the_cached_reply_byte_for_byte`,
 `state_from_another_nas_or_user_is_rejected_without_touching_the_conversation`).
+
+Two more parts send EAP-Responses of the wrong Type *(unreleased)* (RFC 3579 §2.2):
+
+- **Third part** (34 assertions): after EAP-TEAP began, five Responses that the
+  outstanding Request does not allow, one of them an Identity, each get an
+  Access-Challenge with Error-Cause 202, the same EAP-Request and the same State. The sixth gets
+  an Access-Reject with an EAP-Failure.
+- **Fourth part** (18 assertions): `nak-relay.pl` stands between eapol_test and usg-home
+  and sends three forged Naks with the State and Identifier of the running login. The
+  EAP-TLS login still succeeds.
 
 ### 16 — CRL signed by the wrong key (fail-closed)
 
@@ -726,7 +792,7 @@ Together these show, against an independent implementation, RFC 6614 §2.1
 secret), §2.5 (Access-Request and Status-Server on one connection) and §3.4
 (`Length`-delimited packets on the stream), plus the proxy's per-hop re-keying
 with `"radsec"` as the home secret. Not exercised here: a FreeRADIUS-initiated
-idle close and the reconnect that follows (the 5 s probes keep the connection
+idle close and the reconnect that follows (the probes, 4 to 8 s apart, keep the connection
 inside FreeRADIUS's 30 s `idle_timeout`; reconnect is covered by the unit tests
 against an in-tree TLS home server), and `tls.revocation` on the RadSec hop
 (proven with rcgen-generated CRLs in the unit tests only).

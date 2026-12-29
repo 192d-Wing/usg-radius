@@ -1,3 +1,4 @@
+use crate::access_request::{self, Refusal};
 use crate::accounting::AccountingHandler;
 use crate::audit::{AuditEntry, AuditEventType, AuditLogger, EventSampler, Sample};
 use crate::buffer_pool::BufferPool;
@@ -43,10 +44,10 @@ use zeroize::Zeroizing;
 /// Copy every Proxy-State attribute from `request` into `response`,
 /// preserving their relative order (RFC 2865 §5.33).
 ///
-/// "If a Proxy-State attribute was added to the access-request, it MUST be
-/// copied unmodified to the response packet." Order is preserved by
-/// iterating `request.attributes` in sequence and pushing each match onto
-/// `response`, which appends in order.
+/// The attribute "MUST be returned unmodified in the Access-Accept,
+/// Access-Reject or Access-Challenge". Order is preserved by iterating
+/// `request.attributes` in sequence and pushing each match onto `response`,
+/// which appends in order.
 fn copy_proxy_state(request: &Packet, response: &mut Packet) {
     for attr in request.attributes.iter() {
         if attr.attr_type == AttributeType::ProxyState as u8 {
@@ -225,15 +226,14 @@ pub(crate) fn add_message_authenticator(
 /// without EAP (CVE-2024-3596), and covers the attributes as they are sent. The
 /// Response Authenticator comes last: it covers the Message-Authenticator (RFC
 /// 3579 §3.2).
-fn sign_access_reply(
+pub(crate) fn sign_access_reply(
     request: &Packet,
     response: &mut Packet,
     secret: &[u8],
 ) -> Result<(), ServerError> {
     copy_proxy_state(request, response);
     remove_reply_message(response, has_eap_message(request));
-    add_message_authenticator(response, &request.authenticator, secret)
-        .map_err(|_| ServerError::AuthFailed)?;
+    add_message_authenticator(response, &request.authenticator, secret)?;
     response.authenticator =
         calculate_response_authenticator(response, &request.authenticator, secret);
     Ok(())
@@ -254,6 +254,35 @@ const SINGLE_VALUED_REPLY_ATTRS: &[u8] = &[
     81, // Tunnel-Private-Group-ID
 ];
 
+/// The audit text for [`AuthResult::Reject`]. The handler does not say why it
+/// rejects: wrong credentials, a login that the peer or somebody on its link
+/// broke off, or a backend that failed. The log has the cause where it is known.
+const HANDLER_REJECT_DETAIL: &str =
+    "access-reject sent: authentication failed or was not completed";
+
+/// The User-Name of an Access-Accept. Call it after policy and before signing.
+///
+/// RFC 2865 §5.1: the NAS SHOULD use it in its Accounting-Requests. If the
+/// handler authorized another identity than the outer User-Name, the reply has
+/// exactly one User-Name, that identity (`authorized`): an attribute of the
+/// backend, handler or policy cannot inject or override it.
+///
+/// RFC 3579 §3: an Access-Accept that answers an EAP request MUST have a
+/// User-Name if the request had one. Without an authorized identity it is the
+/// request's, octet for octet, unless the reply already has one.
+fn set_accept_user_name(request: &Packet, response: &mut Packet, authorized: Option<Attribute>) {
+    const USER_NAME: u8 = AttributeType::UserName as u8;
+    if let Some(attr) = authorized {
+        response.attributes.retain(|a| a.attr_type != USER_NAME);
+        response.add_attribute(attr);
+    } else if has_eap_message(request)
+        && response.find_attribute(USER_NAME).is_none()
+        && let Some(outer) = request.find_attribute(USER_NAME)
+    {
+        response.add_attribute(outer.clone());
+    }
+}
+
 /// Add a policy-derived reply attribute, replacing any prior value for the
 /// single-valued types so the policy result wins over auth-handler defaults.
 fn add_policy_reply_attribute(response: &mut Packet, attr: Attribute) {
@@ -271,6 +300,14 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("Packet error: {0}")]
     Packet(#[from] PacketError),
+    /// The request is not a readable RADIUS packet, so nothing in it can be
+    /// answered (RFC 2865 §3).
+    #[error("Undecodable request: {0}")]
+    Undecodable(#[source] PacketError),
+    /// The authenticator named here is present and does not verify: the
+    /// request is not from a holder of the shared secret, or was changed.
+    #[error("Invalid {0}")]
+    AuthenticatorFailed(&'static str),
     #[error("Validation error: {0}")]
     Validation(String),
     #[error("Authentication failed")]
@@ -299,6 +336,16 @@ pub enum ServerError {
     /// retransmission is tried again.
     #[error("proxy at capacity; request not forwarded")]
     ProxyAtCapacity,
+}
+
+impl ServerError {
+    /// Whether the peer broke the protocol itself: a packet that cannot be
+    /// read or an authenticator that is wrong. RFC 6613 §2.6.4 has a TCP
+    /// connection closed for these. A missing Message-Authenticator is not
+    /// one.
+    pub fn is_protocol_fault(&self) -> bool {
+        matches!(self, Self::Undecodable(_) | Self::AuthenticatorFailed(_))
+    }
 }
 
 /// The authorization attributes of an accepted user could not be read (a
@@ -822,6 +869,14 @@ impl ServerConfig {
         }
     }
 
+    /// How strictly packets are validated (`strict_rfc_compliance`).
+    pub(crate) fn validation_mode(&self) -> ValidationMode {
+        match &self.config {
+            Some(config) if config.strict_rfc_compliance => ValidationMode::Strict,
+            _ => ValidationMode::Lenient,
+        }
+    }
+
     /// Check if a client is authorized
     fn is_client_authorized(&self, source_ip: std::net::IpAddr) -> bool {
         // If no config is provided, allow all clients (backward compatibility)
@@ -853,8 +908,8 @@ static PROXY_RECEIVE_ERROR_LOG: EventSampler = EventSampler::new();
 pub static UNAUTHORIZED_CLIENT_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// Access-Requests silently discarded because they had no
-/// Message-Authenticator and needed one: they carried EAP-Message, or the
-/// client sets `require_message_authenticator`.
+/// Message-Authenticator and needed one: they carried EAP-Message, or no
+/// credentials at all, or the client sets `require_message_authenticator`.
 pub static MISSING_MESSAGE_AUTHENTICATOR_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// Accounting-Requests left unanswered because their record could not be
@@ -874,15 +929,23 @@ fn caches_reply(code: Code) -> bool {
     matches!(code, Code::AccessRequest | Code::AccountingRequest)
 }
 
-/// Log a UDP request that failed in the pipeline. The error text can carry
-/// peer data (a `ServerError::Validation` embeds the NAS-Identifier the peer
-/// sent), so it is escaped (CWE-117).
+/// Log a UDP request that failed in the pipeline. The error text can come from
+/// peer data, so it is escaped (CWE-117).
 fn log_request_error(addr: SocketAddr, e: &ServerError) {
     debug!(
         "Error handling request from {}: {}",
         addr,
         LogEscaped(&e.to_string())
     );
+}
+
+/// A request that passed the authenticator check of its code: the only codes
+/// that get past it are the ones this server serves.
+enum Authenticated {
+    AccessRequest,
+    AccountingRequest,
+    /// With the reply, which is sent unless the request is a duplicate.
+    StatusServer(Packet),
 }
 
 /// The session an Accounting Start / Stop / Interim-Update is about.
@@ -964,8 +1027,8 @@ pub(crate) async fn record_drop(
             &MISSING_MESSAGE_AUTHENTICATOR_DROPS,
             AuditEventType::MissingMessageAuthenticator,
             "missing_message_authenticator",
-            "Discarded Access-Request without a Message-Authenticator (required with \
-             EAP-Message, or by the client's require_message_authenticator)",
+            "Discarded Access-Request without a Message-Authenticator (required with EAP, \
+             without credentials, or by the client's require_message_authenticator)",
         ),
         #[cfg(feature = "tls")]
         DropReason::RadSecConnectionLimit => (
@@ -1671,9 +1734,16 @@ impl RadiusServer {
         Ok(())
     }
 
-    /// Transport-agnostic RADIUS request pipeline: decode, validate, replay-check,
-    /// dispatch by packet type, and encode the response. Returns the response
-    /// bytes to send (or `None` for request types that warrant no reply).
+    /// Transport-agnostic RADIUS request pipeline: decode, authenticate the
+    /// packet, replay-check, dispatch by packet type, and encode the response.
+    /// Returns the response bytes to send (or `None` for request types that
+    /// warrant no reply).
+    ///
+    /// The order decides what a peer learns. Until the packet is
+    /// authenticated every failure is silent and leaves nothing in the
+    /// duplicate cache. After that an Access-Request that cannot be accepted
+    /// gets an Access-Reject (RFC 2865 §4.1, §4.3; [`crate::access_request`]),
+    /// which the cache repeats like any other reply.
     ///
     /// `secret` is the shared secret to use for Response/Message-Authenticator
     /// computation — the per-client secret for UDP, or the fixed `"radsec"` for
@@ -1691,30 +1761,10 @@ impl RadiusServer {
         config: &Arc<ServerConfig>,
     ) -> Result<Option<Vec<u8>>, ServerError> {
         let source_ip = source.ip();
-        // Decode the packet
-        let request = Packet::decode(data)?;
-
-        // Validate the packet
-        let validation_mode = if config
-            .config
-            .as_ref()
-            .map(|c| c.strict_rfc_compliance)
-            .unwrap_or(false)
-        {
-            ValidationMode::Strict
-        } else {
-            ValidationMode::Lenient
-        };
-
-        if let Err(e) = validate_packet(&request, validation_mode) {
-            warn!(
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                error = %e,
-                "Rejected malformed packet"
-            );
-            return Err(ServerError::Validation(e.to_string()));
-        }
+        // An Access-Reject SHOULD answer an invalid attribute Length (RFC 2865
+        // §5). It is discarded instead: nothing after the bad Length can be
+        // trusted, the Message-Authenticator included.
+        let request = Packet::decode(data).map_err(ServerError::Undecodable)?;
 
         // Accounting has its own port (RFC 2866 §2); a code this listener does
         // not serve is silently discarded (RFC 2865 §3). `admits` is an
@@ -1734,45 +1784,12 @@ impl RadiusServer {
             return Ok(None);
         }
 
-        // Authenticate before anything else uses or remembers the packet: an
-        // Access-Request or Status-Server failing its Message-Authenticator
-        // check must not affect the duplicate cache (RFC 5080 §2.2.2) and is
-        // never routed, and neither is an Accounting-Request failing its
-        // Request Authenticator (RFC 2866 §3). Status-Server is answered here
-        // (RFC 5997 §4.1 silent discard on failure); its reply is sent below
-        // unless it is a duplicate.
-        let mut status_server_reply = None;
-        match request.code {
-            Code::AccessRequest => {
-                Self::verify_access_request_message_authenticator(
-                    &request, source_ip, secret, role, config,
-                )
-                .await?
-            }
-            Code::StatusServer => {
-                match Self::handle_status_server(&request, source_ip, secret, role)? {
-                    Some(reply) => status_server_reply = Some(reply),
-                    // RFC 5997 §4.1: silent discard, nothing on the wire.
-                    None => return Ok(None),
-                }
-            }
-            // RFC 2866 §3: MD5(Code + ID + Length + 16 zero octets +
-            // Attributes + Secret), compared in constant time before any
-            // attribute is used.
-            Code::AccountingRequest
-                if !verify_accounting_request_authenticator(&request, secret) =>
-            {
-                warn!(
-                    client_ip = %source_ip,
-                    request_id = request.identifier,
-                    "Invalid Request Authenticator in Accounting-Request"
-                );
-                return Err(ServerError::Validation(
-                    "Invalid Request Authenticator".to_string(),
-                ));
-            }
-            _ => {}
-        }
+        // Authenticate before anything else uses or remembers the packet.
+        let Some(authenticated) =
+            Self::authenticate_packet(&request, source_ip, secret, role, config).await?
+        else {
+            return Ok(None);
+        };
 
         // Duplicate detection (RFC 2865 §3, RFC 5080 §2.2.2). A byte-identical
         // retransmission of an Access-Request that was already answered gets
@@ -1795,36 +1812,8 @@ impl RadiusServer {
             config
                 .request_cache
                 .admit_with(fingerprint.clone(), source, digest, &reply_slot);
-        if let Admission::Replay(reply) = &admission
-            && caches_reply(request.code)
-        {
-            debug!(
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                packet_type = ?request.code,
-                "Retransmitted request: resending the cached reply (RFC 5080 §2.2.2)"
-            );
-            RETRANSMISSIONS_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(Some(reply.to_vec()));
-        }
         if admission != Admission::New {
-            warn!(
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                "Rejected duplicate request"
-            );
-
-            // Audit log duplicate request event
-            config
-                .audit_logger
-                .log(
-                    AuditEntry::new(AuditEventType::DuplicateRequest)
-                        .with_client_ip(source_ip)
-                        .with_request_id(request.identifier),
-                )
-                .await;
-
-            return Err(ServerError::DuplicateRequest);
+            return Self::answer_duplicate(&request, source_ip, admission, config).await;
         }
 
         debug!(
@@ -1835,8 +1824,8 @@ impl RadiusServer {
         );
 
         // Handle based on packet type
-        let response = match request.code {
-            Code::AccessRequest => {
+        let response = match authenticated {
+            Authenticated::AccessRequest => {
                 match Self::handle_access_request(&request, config, source, secret, &reply_slot)
                     .await
                 {
@@ -1854,7 +1843,7 @@ impl RadiusServer {
                     }
                 }
             }
-            Code::AccountingRequest => {
+            Authenticated::AccountingRequest => {
                 // RFC 2866 §2 / RFC 5080 §2.2.2: no reply was sent, so the
                 // NAS will retransmit; release the cache entry so that the
                 // retransmission is processed again rather than dropped as
@@ -1863,14 +1852,7 @@ impl RadiusServer {
                     .await
                     .inspect_err(|_| config.request_cache.release(&fingerprint, &digest))?
             }
-            Code::StatusServer => match status_server_reply {
-                Some(response) => response,
-                None => return Ok(None),
-            },
-            _ => {
-                warn!(packet_type = ?request.code, "Unsupported packet type");
-                return Ok(None);
-            }
+            Authenticated::StatusServer(response) => response,
         };
 
         // Encode the response
@@ -1907,11 +1889,104 @@ impl RadiusServer {
         Ok(Some(response_data))
     }
 
+    /// Check the authenticator that the request's code calls for.
+    ///
+    /// An Access-Request or Status-Server failing its Message-Authenticator
+    /// check must not affect the duplicate cache (RFC 5080 §2.2.2) and is
+    /// never routed or answered, and neither is an Accounting-Request failing
+    /// its Request Authenticator (RFC 2866 §3). `None`, a silent discard, for a
+    /// Status-Server without a Message-Authenticator and for a code this
+    /// server does not serve, which only RadSec lets this far.
+    async fn authenticate_packet(
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+        secret: &[u8],
+        role: PortRole,
+        config: &ServerConfig,
+    ) -> Result<Option<Authenticated>, ServerError> {
+        match request.code {
+            Code::AccessRequest => {
+                Self::verify_access_request_message_authenticator(
+                    request, source_ip, secret, role, config,
+                )
+                .await?;
+                Ok(Some(Authenticated::AccessRequest))
+            }
+            Code::StatusServer => {
+                let reply = Self::handle_status_server(request, source_ip, secret, role)?;
+                Ok(reply.map(Authenticated::StatusServer))
+            }
+            // RFC 2866 §3: MD5(Code + ID + Length + 16 zero octets +
+            // Attributes + Secret), compared in constant time before any
+            // attribute is used.
+            Code::AccountingRequest => {
+                if verify_accounting_request_authenticator(request, secret) {
+                    return Ok(Some(Authenticated::AccountingRequest));
+                }
+                warn!(
+                    client_ip = %source_ip,
+                    request_id = request.identifier,
+                    "Invalid Request Authenticator in Accounting-Request"
+                );
+                Err(ServerError::AuthenticatorFailed("Request Authenticator"))
+            }
+            _ => {
+                warn!(
+                    client_ip = %source_ip,
+                    request_id = request.identifier,
+                    packet_type = ?request.code,
+                    "Unsupported packet type"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// A request the duplicate cache already knows: the cached reply again, or
+    /// nothing.
+    async fn answer_duplicate(
+        request: &Packet,
+        source_ip: std::net::IpAddr,
+        admission: Admission,
+        config: &ServerConfig,
+    ) -> Result<Option<Vec<u8>>, ServerError> {
+        if let Admission::Replay(reply) = &admission
+            && caches_reply(request.code)
+        {
+            debug!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                packet_type = ?request.code,
+                "Retransmitted request: resending the cached reply (RFC 5080 §2.2.2)"
+            );
+            RETRANSMISSIONS_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(reply.to_vec()));
+        }
+        warn!(
+            client_ip = %source_ip,
+            request_id = request.identifier,
+            "Rejected duplicate request"
+        );
+
+        // Audit log duplicate request event
+        config
+            .audit_logger
+            .log(
+                AuditEntry::new(AuditEventType::DuplicateRequest)
+                    .with_client_ip(source_ip)
+                    .with_request_id(request.identifier),
+            )
+            .await;
+
+        Err(ServerError::DuplicateRequest)
+    }
+
     /// RFC 3579 §3.1, §3.2 / RFC 5080 / "Blast-RADIUS" (CVE-2024-3596): verify an
     /// Access-Request's Message-Authenticator whenever present, and discard a
-    /// request without one if it carries EAP-Message or if its UDP client
-    /// sets `require_message_authenticator` (RFC 5080 §2.2.2); otherwise an
-    /// attacker could strip the attribute to defeat the integrity check. The
+    /// request without one if it carries EAP-Message, if its UDP client
+    /// sets `require_message_authenticator` (RFC 5080 §2.2.2), or if it has no
+    /// credentials either (RFC 3579 §3.3 Note 1); otherwise an attacker could
+    /// strip the attribute to defeat the integrity check. The
     /// client is the entry that gave `secret`. Runs first in
     /// `process_request`: a packet failing it must not affect the duplicate
     /// cache (RFC 5080 §2.2.2) nor be forwarded, re-signed, to a home server.
@@ -1936,9 +2011,7 @@ impl RadiusServer {
                     request_id = request.identifier,
                     "Invalid Message-Authenticator"
                 );
-                return Err(ServerError::Validation(
-                    "Invalid Message-Authenticator".to_string(),
-                ));
+                return Err(ServerError::AuthenticatorFailed("Message-Authenticator"));
             }
             MessageAuthenticatorCheck::Absent => {
                 let eap = request
@@ -1951,7 +2024,7 @@ impl RadiusServer {
                         .as_ref()
                         .and_then(|c| c.find_client(source_ip))
                         .is_some_and(|c| c.require_message_authenticator == Some(true));
-                if eap || required {
+                if eap || required || !access_request::has_credentials(request) {
                     record_drop(
                         config,
                         DropReason::MissingMessageAuthenticator,
@@ -1968,7 +2041,92 @@ impl RadiusServer {
         Ok(())
     }
 
-    /// Handle Access-Request packet
+    /// Forward the request if a realm rule or the default route says so.
+    ///
+    /// `Ok(None)`: authenticate it here. `Ok(Some(_))`: refuse it. A forwarded
+    /// request is an error too, because its reply comes later, from the proxy
+    /// handler.
+    async fn route_access_request(
+        request: &Packet,
+        config: &ServerConfig,
+        source: SocketAddr,
+        secret: &[u8],
+        reply_slot: &ReplySlot,
+    ) -> Result<Option<Refusal>, ServerError> {
+        let (Some(router), Some(proxy_handler)) = (&config.router, &config.proxy_handler) else {
+            return Ok(None);
+        };
+        let remembered = proxy_handler.conversation_server(request, source.ip());
+        let (home_server, stripped_username) =
+            match router.route_request_to(request, remembered.as_ref()) {
+                RoutingDecision::Proxy {
+                    home_server,
+                    stripped_username,
+                } => (home_server, stripped_username),
+                RoutingDecision::NoServer => return Err(ServerError::ProxyAtCapacity),
+                RoutingDecision::Reject => return Ok(Some(Refusal::Unroutable)),
+                RoutingDecision::Local => {
+                    debug!("Routing decision: Local authentication");
+                    return Ok(None);
+                }
+            };
+        debug!(home_server = %home_server.name, "Proxying request to home server");
+
+        let mut forwarded_request = request.clone();
+        let mut nas_user_name = None;
+        if let Some(stripped) = stripped_username {
+            // Replace User-Name attribute with stripped version
+            nas_user_name = request
+                .find_attribute(AttributeType::UserName as u8)
+                .cloned();
+            forwarded_request
+                .attributes
+                .retain(|attr| attr.attr_type != AttributeType::UserName as u8);
+            forwarded_request.add_attribute(
+                Attribute::string(AttributeType::UserName as u8, &stripped)
+                    .map_err(|_| ServerError::AuthFailed)?,
+            );
+        }
+
+        // The secret is the resolved one (per-client for UDP, "radsec" for
+        // RadSec). The NAS's full address (IP *and* port) is what the relayed
+        // response is sent back to.
+        let secret = Zeroizing::new(secret.to_vec());
+        let forwarded = proxy_handler
+            .forward_renamed_request(
+                forwarded_request,
+                source,
+                home_server,
+                secret,
+                reply_slot.clone(),
+                nas_user_name,
+            )
+            .await;
+        match forwarded {
+            Ok(_) => Err(ServerError::Io(std::io::Error::other(
+                "Request forwarded to proxy - response will be sent asynchronously",
+            ))),
+            Err(e) => Self::not_forwarded(e),
+        }
+    }
+
+    /// What a failure to forward means for the NAS.
+    fn not_forwarded(e: ProxyError) -> Result<Option<Refusal>, ServerError> {
+        warn!("Proxy forwarding failed: {}", e);
+        match e {
+            // The same bytes would fail at every server: a verdict on the
+            // request, not on the proxy.
+            ProxyError::InvalidUserPassword(_) => Ok(Some(Refusal::UserPassword)),
+            ProxyError::CacheFull(_) | ProxyError::IdentifiersExhausted(_) => {
+                Err(ServerError::ProxyAtCapacity)
+            }
+            e => Err(ServerError::Io(std::io::Error::other(format!(
+                "Proxy forwarding failed: {e}"
+            )))),
+        }
+    }
+
+    /// Handle an Access-Request that passed the Message-Authenticator rules.
     async fn handle_access_request(
         request: &Packet,
         config: &ServerConfig,
@@ -1977,96 +2135,26 @@ impl RadiusServer {
         reply_slot: &ReplySlot,
     ) -> Result<Packet, ServerError> {
         let source_ip = source.ip();
-        // Check if proxy routing is enabled
-        if let (Some(router), Some(proxy_handler)) = (&config.router, &config.proxy_handler) {
-            // Route the request
-            let remembered = proxy_handler.conversation_server(request, source_ip);
-            let routing_decision = router.route_request_to(request, remembered.as_ref());
-
-            match routing_decision {
-                RoutingDecision::Proxy {
-                    home_server,
-                    stripped_username,
-                } => {
-                    // Proxy the request
-                    debug!(
-                        home_server = %home_server.name,
-                        "Proxying request to home server"
-                    );
-
-                    // Modify request if realm should be stripped
-                    let mut forwarded_request = request.clone();
-                    if let Some(stripped) = stripped_username {
-                        // Replace User-Name attribute with stripped version
-                        forwarded_request
-                            .attributes
-                            .retain(|attr| attr.attr_type != AttributeType::UserName as u8);
-                        forwarded_request.add_attribute(
-                            Attribute::string(AttributeType::UserName as u8, &stripped)
-                                .map_err(|_| ServerError::AuthFailed)?,
-                        );
-                    }
-
-                    // Forward to the home server using the resolved shared secret
-                    // (per-client for UDP, "radsec" for RadSec).
-                    let secret = Zeroizing::new(secret.to_vec());
-
-                    // Forward the request. The NAS's full address (IP *and*
-                    // port) is what the relayed response is sent back to.
-                    proxy_handler
-                        .forward_request(
-                            forwarded_request,
-                            source,
-                            home_server,
-                            secret,
-                            reply_slot.clone(),
-                        )
-                        .await
-                        .map_err(|e| {
-                            warn!("Proxy forwarding failed: {}", e);
-                            match e {
-                                ProxyError::CacheFull(_) | ProxyError::IdentifiersExhausted(_) => {
-                                    ServerError::ProxyAtCapacity
-                                }
-                                e => ServerError::Io(std::io::Error::other(format!(
-                                    "Proxy forwarding failed: {}",
-                                    e
-                                ))),
-                            }
-                        })?;
-
-                    // Return empty response - actual response will come from proxy handler
-                    // We'll handle this differently - for now, return a reject as placeholder
-                    // In a real implementation, we'd need a different approach
-                    // For now, we'll just continue to local auth which will handle the response
-                    // This needs architectural refinement - the proxy response is async
-                    return Err(ServerError::Io(std::io::Error::other(
-                        "Request forwarded to proxy - response will be sent asynchronously",
-                    )));
-                }
-                RoutingDecision::NoServer => {
-                    return Err(ServerError::ProxyAtCapacity);
-                }
-                RoutingDecision::Reject => {
-                    // Reject immediately
-                    warn!("Routing decision: Reject");
-                    return Err(ServerError::AuthFailed);
-                }
-                RoutingDecision::Local => {
-                    // Continue with local authentication
-                    debug!("Routing decision: Local authentication");
-                }
-            }
+        if let Err(refusal) = access_request::check(request, config, source_ip) {
+            return access_request::refuse(request, config, source_ip, secret, refusal).await;
+        }
+        if let Some(refusal) =
+            Self::route_access_request(request, config, source, secret, reply_slot).await?
+        {
+            return access_request::refuse(request, config, source_ip, secret, refusal).await;
         }
 
         // `secret` is provided by the caller (per-client for UDP, "radsec" for
         // RadSec) and used for the Response/Message-Authenticator below.
 
         // Extract username
-        let username = request
+        let Some(username) = request
             .find_attribute(AttributeType::UserName as u8)
             .and_then(|attr| attr.as_string().ok())
-            .ok_or(ServerError::AuthFailed)?;
+        else {
+            let refusal = Refusal::Unroutable;
+            return access_request::refuse(request, config, source_ip, secret, refusal).await;
+        };
 
         info!(
             username = ?LogEscaped(&username),
@@ -2074,64 +2162,6 @@ impl RadiusServer {
             request_id = request.identifier,
             "Authentication request received"
         );
-
-        // RFC 2865 Section 5.32: Validate NAS-Identifier or NAS-IP-Address presence
-        let has_nas_ip = request
-            .find_attribute(AttributeType::NasIpAddress as u8)
-            .is_some();
-        let nas_identifier = request
-            .find_attribute(AttributeType::NasIdentifier as u8)
-            .and_then(|attr| attr.as_string().ok());
-
-        if !has_nas_ip && nas_identifier.is_none() {
-            warn!(
-                client_ip = %source_ip,
-                request_id = request.identifier,
-                "Access-Request missing both NAS-IP-Address and NAS-Identifier"
-            );
-            return Err(ServerError::Validation(
-                "Access-Request MUST contain either NAS-IP-Address or NAS-Identifier (RFC 2865)"
-                    .to_string(),
-            ));
-        }
-
-        // Validate NAS-Identifier if client has one configured
-        if let Some(client_config) = config
-            .config
-            .as_ref()
-            .and_then(|c| c.find_client(source_ip))
-            && let Some(expected_nas_id) = &client_config.nas_identifier
-        {
-            match &nas_identifier {
-                Some(actual_nas_id) => {
-                    if actual_nas_id != expected_nas_id {
-                        warn!(
-                            client_ip = %source_ip,
-                            request_id = request.identifier,
-                            expected = %expected_nas_id,
-                            actual = ?LogEscaped(actual_nas_id),
-                            "NAS-Identifier mismatch"
-                        );
-                        return Err(ServerError::Validation(format!(
-                            "NAS-Identifier mismatch: expected '{}', got '{}'",
-                            expected_nas_id, actual_nas_id
-                        )));
-                    }
-                }
-                None => {
-                    warn!(
-                        client_ip = %source_ip,
-                        request_id = request.identifier,
-                        expected = %expected_nas_id,
-                        "Missing required NAS-Identifier"
-                    );
-                    return Err(ServerError::Validation(format!(
-                        "Missing required NAS-Identifier: expected '{}'",
-                        expected_nas_id
-                    )));
-                }
-            }
-        }
 
         // The Message-Authenticator was verified in `process_request`, before
         // the duplicate cache and proxy routing.
@@ -2165,11 +2195,10 @@ impl RadiusServer {
             );
 
             // Parse CHAP-Password attribute (17 bytes: 1 byte ident + 16 bytes response)
-            let chap_response =
-                ChapResponse::from_bytes(&chap_password_attr.value).map_err(|e| {
-                    warn!(username = ?LogEscaped(&username), error = %e, "Invalid CHAP-Password attribute");
-                    ServerError::AuthFailed
-                })?;
+            let Ok(chap_response) = ChapResponse::from_bytes(&chap_password_attr.value) else {
+                let refusal = Refusal::ChapPassword;
+                return access_request::refuse(request, config, source_ip, secret, refusal).await;
+            };
 
             // Get CHAP challenge (from CHAP-Challenge attribute or Request Authenticator)
             let challenge = if let Some(chap_challenge_attr) =
@@ -2226,21 +2255,14 @@ impl RadiusServer {
                     .as_ref()
                     .and_then(|c| c.find_client(source_ip))
                     .and_then(|client| client.name.clone());
-                let failure_entry = |detail: &'static str| {
-                    AuditEntry::new(AuditEventType::AuthFailure)
-                        .with_username(auth_user)
-                        .with_client_ip(source_ip)
-                        .with_request_id(request.identifier)
-                        .with_client_name(
-                            client_name.clone().unwrap_or_else(|| "unknown".to_string()),
-                        )
-                        .with_details(detail)
+                let failure_entry = |detail: &str| {
+                    Self::auth_failure_entry(request, config, source_ip, auth_user, detail)
                 };
 
-                // Encode the Accept attributes that can fail closed before
-                // anything records a success (NIST SP 800-53 AU-3): a request
-                // that ends here sends no Accept, so its audit trail must show
-                // a failure, not an AuthSuccess.
+                // Everything that can still withhold the Accept comes before
+                // the AuthSuccess record (NIST SP 800-53 AU-3). RFC 2865 §4.1:
+                // a login whose Accept cannot be built gets an Access-Reject,
+                // not silence.
                 //
                 // RFC 2548 §2.4: hand the EAP MSK to the NAS as MS-MPPE-Recv-Key /
                 // MS-MPPE-Send-Key. The keys are encrypted under this request's
@@ -2260,13 +2282,12 @@ impl RadiusServer {
                                 error = %e,
                                 "Failed to encode MS-MPPE keys for Access-Accept"
                             );
-                            config
-                                .audit_logger
-                                .log(failure_entry(
-                                    "access-accept not sent: MS-MPPE keys not encodable",
-                                ))
-                                .await;
-                            return Err(ServerError::AuthFailed);
+                            let failure =
+                                failure_entry("access-reject sent: MS-MPPE keys not encodable");
+                            return Self::reject_and_audit(
+                                request, config, &username, secret, failure,
+                            )
+                            .await;
                         }
                     },
                     None => Vec::new(),
@@ -2284,13 +2305,13 @@ impl RadiusServer {
                                     username = ?LogEscaped(&username),
                                     "Failed to encode the authorized identity as User-Name for Access-Accept"
                                 );
-                                config
-                                    .audit_logger
-                                    .log(failure_entry(
-                                        "access-accept not sent: authorized identity not encodable",
-                                    ))
-                                    .await;
-                                return Err(ServerError::AuthFailed);
+                                let failure = failure_entry(
+                                    "access-reject sent: authorized identity not encodable",
+                                );
+                                return Self::reject_and_audit(
+                                    request, config, &username, secret, failure,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -2312,13 +2333,11 @@ impl RadiusServer {
                             error = %e,
                             "Access-Reject sent: authorization attributes unavailable"
                         );
-                        config
-                            .audit_logger
-                            .log(failure_entry(
-                                "access-reject sent: authorization attributes unavailable",
-                            ))
+                        let failure = failure_entry(
+                            "access-reject sent: authorization attributes unavailable",
+                        );
+                        return Self::reject_and_audit(request, config, &username, secret, failure)
                             .await;
-                        return Self::build_access_reject(request, config, &username, secret);
                     }
                 };
 
@@ -2338,21 +2357,6 @@ impl RadiusServer {
                         "Authentication successful"
                     );
                 }
-
-                // Audit log authentication success
-                let mut success = AuditEntry::new(AuditEventType::AuthSuccess)
-                    .with_username(auth_user)
-                    .with_client_ip(source_ip)
-                    .with_request_id(request.identifier)
-                    .with_client_name(client_name.clone().unwrap_or_else(|| "unknown".to_string()));
-                if authorized_identity.is_some() {
-                    // The earlier AuthAttempt record carries the outer
-                    // User-Name; they correlate on request_id / client_ip.
-                    success = success.with_details(
-                        "anonymous outer identity; authorized as the authenticated Peer-Id",
-                    );
-                }
-                config.audit_logger.log(success).await;
 
                 // Create Access-Accept response
                 let mut response = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
@@ -2398,28 +2402,12 @@ impl RadiusServer {
                                 "Authorization policy denied access"
                             );
 
-                            // Audit the authorization denial. Authentication
-                            // itself succeeded (logged above), so this is a
-                            // distinct AuthFailure carrying the policy reason —
-                            // without it, the audit trail shows only the success
-                            // and the access reject is invisible.
-                            config
-                                .audit_logger
-                                .log(
-                                    AuditEntry::new(AuditEventType::AuthFailure)
-                                        .with_username(auth_user)
-                                        .with_client_ip(source_ip)
-                                        .with_request_id(request.identifier)
-                                        .with_client_name(
-                                            client_name
-                                                .clone()
-                                                .unwrap_or_else(|| "unknown".to_string()),
-                                        )
-                                        .with_details(format!(
-                                            "authorization policy denied: {reason}"
-                                        )),
-                                )
-                                .await;
+                            // The only audit record of this decision: the
+                            // credentials were right (logged above), but no
+                            // Accept is sent, so there is no AuthSuccess.
+                            let denial =
+                                failure_entry(&format!("authorization policy denied: {reason}"));
+                            config.audit_logger.log(denial).await;
 
                             // RFC 3579 §2.6.3: a reject of an EAP login
                             // carries an EAP-Failure.
@@ -2440,27 +2428,45 @@ impl RadiusServer {
                     }
                 }
 
-                // RFC 2865 §5.1: an Access-Accept MAY carry User-Name, and the
-                // NAS SHOULD use it in its Accounting-Requests. When the
-                // authorized identity differs from the outer one, send exactly
-                // one User-Name, equal to it: a backend or handler attribute
-                // cannot inject or override it. Done after policy; a policy
-                // reject replaced the response and carries no Peer-Id.
-                if let Some(attr) = peer_id_attr
-                    && response.code == Code::AccessAccept
-                {
-                    response
-                        .attributes
-                        .retain(|a| a.attr_type != AttributeType::UserName as u8);
-                    response.add_attribute(attr);
+                // A policy reject replaced the response and carries no identity.
+                let accepted = response.code == Code::AccessAccept;
+                if accepted {
+                    set_accept_user_name(request, &mut response, peer_id_attr);
                 }
 
-                sign_access_reply(request, &mut response, secret)?;
+                if let Err(e) = sign_access_reply(request, &mut response, secret) {
+                    error!(
+                        username = ?LogEscaped(auth_user),
+                        code = ?response.code,
+                        attributes = response.attributes.len(),
+                        error = %e,
+                        "Reply cannot be encoded; a plain Access-Reject is sent instead"
+                    );
+                    if !accepted {
+                        // The policy denial is audited above.
+                        return Self::build_access_reject(request, config, &username, secret);
+                    }
+                    let failure = failure_entry("access-reject sent: access-accept not encodable");
+                    return Self::reject_and_audit(request, config, &username, secret, failure)
+                        .await;
+                }
 
-                // RFC 9427 §3: only now is it certain that this ends in
-                // EAP-Success. A reply too long to encode has failed above,
-                // where it was encoded for its Message-Authenticator.
-                if response.code == Code::AccessAccept {
+                // Only now is it certain that this ends in an Access-Accept:
+                // for the audit trail, and for the handler (RFC 9427 §3).
+                if accepted {
+                    let mut success = AuditEntry::new(AuditEventType::AuthSuccess)
+                        .with_username(auth_user)
+                        .with_client_ip(source_ip)
+                        .with_request_id(request.identifier)
+                        .with_client_name(client_name.unwrap_or_else(|| "unknown".to_string()));
+                    if authorized_identity.is_some() {
+                        // The earlier AuthAttempt record carries the outer
+                        // User-Name; they correlate on request_id / client_ip.
+                        success = success.with_details(
+                            "anonymous outer identity; authorized as the authenticated Peer-Id",
+                        );
+                    }
+                    config.audit_logger.log(success).await;
                     accept_decision.accept();
                 }
 
@@ -2471,44 +2477,39 @@ impl RadiusServer {
                 state,
                 attributes,
             } => {
-                info!(
-                    username = ?LogEscaped(&username),
-                    client_ip = %source_ip,
-                    request_id = request.identifier,
-                    "Sending Access-Challenge"
-                );
-
-                // Create Access-Challenge response
-                let mut response =
-                    Packet::new(Code::AccessChallenge, request.identifier, [0u8; 16]);
-
-                // Add State attribute (required for Access-Challenge)
-                response.add_attribute(
-                    Attribute::new(AttributeType::State as u8, state)
-                        .map_err(|_| ServerError::AuthFailed)?,
-                );
-
-                // Add Reply-Message if provided (removed again under EAP)
-                if let Some(msg) = message {
-                    response.add_attribute(
-                        Attribute::string(AttributeType::ReplyMessage as u8, &msg)
-                            .map_err(|_| ServerError::AuthFailed)?,
-                    );
+                let mut attributes = attributes;
+                attributes.extend(config.auth_handler.get_challenge_attributes(&username));
+                match Self::build_access_challenge(request, message, state, attributes, secret) {
+                    Ok(response) => {
+                        info!(
+                            username = ?LogEscaped(&username),
+                            client_ip = %source_ip,
+                            request_id = request.identifier,
+                            "Sending Access-Challenge"
+                        );
+                        Ok(response)
+                    }
+                    // RFC 2865 §4.1: an appropriate reply MUST be sent. The
+                    // handler has no call to end its conversation, so that one
+                    // stays until it expires.
+                    Err(e) => {
+                        warn!(
+                            username = ?LogEscaped(&username),
+                            client_ip = %source_ip,
+                            request_id = request.identifier,
+                            error = %e,
+                            "Access-Challenge cannot be encoded; an Access-Reject is sent instead"
+                        );
+                        let failure = Self::auth_failure_entry(
+                            request,
+                            config,
+                            source_ip,
+                            &username,
+                            "access-reject sent: access-challenge not encodable",
+                        );
+                        Self::reject_and_audit(request, config, &username, secret, failure).await
+                    }
                 }
-
-                // Add additional attributes
-                for attr in attributes {
-                    response.add_attribute(attr);
-                }
-
-                // Add attributes from auth handler
-                for attr in config.auth_handler.get_challenge_attributes(&username) {
-                    response.add_attribute(attr);
-                }
-
-                sign_access_reply(request, &mut response, secret)?;
-
-                Ok(response)
             }
             AuthResult::Discard => {
                 debug!(
@@ -2527,31 +2528,82 @@ impl RadiusServer {
                     "Authentication failed"
                 );
 
-                // Audit log authentication failure
-                let client_name = config
-                    .config
-                    .as_ref()
-                    .and_then(|c| c.find_client(source_ip))
-                    .and_then(|client| client.name.clone());
-
-                config
-                    .audit_logger
-                    .log(
-                        AuditEntry::new(AuditEventType::AuthFailure)
-                            .with_username(&username)
-                            .with_client_ip(source_ip)
-                            .with_request_id(request.identifier)
-                            .with_client_name(client_name.unwrap_or_else(|| "unknown".to_string()))
-                            .with_details("Invalid credentials"),
-                    )
-                    .await;
-
-                Self::build_access_reject(request, config, &username, secret)
+                let failure = Self::auth_failure_entry(
+                    request,
+                    config,
+                    source_ip,
+                    &username,
+                    HANDLER_REJECT_DETAIL,
+                );
+                Self::reject_and_audit(request, config, &username, secret, failure).await
             }
         }
     }
 
+    /// The audit record of an Access-Reject for `request`.
+    fn auth_failure_entry(
+        request: &Packet,
+        config: &ServerConfig,
+        source_ip: IpAddr,
+        username: &str,
+        detail: &str,
+    ) -> AuditEntry {
+        let client_name = config
+            .config
+            .as_ref()
+            .and_then(|c| c.find_client(source_ip))
+            .and_then(|client| client.name.clone());
+        AuditEntry::new(AuditEventType::AuthFailure)
+            .with_username(username)
+            .with_client_ip(source_ip)
+            .with_request_id(request.identifier)
+            .with_client_name(client_name.unwrap_or_else(|| "unknown".to_string()))
+            .with_details(detail)
+    }
+
+    /// The Access-Challenge for `request` with the handler's `attributes`,
+    /// signed with `secret` (RFC 2865 §4.4). An error if an attribute or the
+    /// whole packet is too long.
+    fn build_access_challenge(
+        request: &Packet,
+        message: Option<String>,
+        state: Vec<u8>,
+        attributes: Vec<Attribute>,
+        secret: &[u8],
+    ) -> Result<Packet, ServerError> {
+        let mut response = Packet::new(Code::AccessChallenge, request.identifier, [0u8; 16]);
+        // Required for an Access-Challenge that is to be answered.
+        response.add_attribute(Attribute::new(AttributeType::State as u8, state)?);
+        // Removed again under EAP.
+        if let Some(text) = message {
+            response.add_attribute(Attribute::string(AttributeType::ReplyMessage as u8, &text)?);
+        }
+        for attr in attributes {
+            response.add_attribute(attr);
+        }
+        sign_access_reply(request, &mut response, secret)?;
+        Ok(response)
+    }
+
+    /// Audit `failure` and answer with an Access-Reject (RFC 2865 §4.3): the
+    /// handler rejected the login, or the Access-Accept or Access-Challenge
+    /// cannot be sent.
+    async fn reject_and_audit(
+        request: &Packet,
+        config: &ServerConfig,
+        username: &str,
+        secret: &[u8],
+        failure: AuditEntry,
+    ) -> Result<Packet, ServerError> {
+        config.audit_logger.log(failure).await;
+        Self::build_access_reject(request, config, username, secret)
+    }
+
     /// The Access-Reject for `request`, signed with `secret` (RFC 2865 §4.3).
+    ///
+    /// If the handler's attributes do not fit beside the request's Proxy-State,
+    /// it is sent without them. That one always fits: what it has besides the
+    /// Proxy-State is no longer than the request's User-Name and credentials.
     ///
     /// A method may fail deep inside the TLS handshake (bad chain, revoked
     /// certificate), where the handler only returns `Reject`, so the
@@ -2574,7 +2626,14 @@ impl RadiusServer {
             response.add_attribute(attr);
         }
 
-        sign_access_reply(request, &mut response, secret)?;
+        if let Err(e) = sign_access_reply(request, &mut response, secret) {
+            warn!(
+                request_id = request.identifier,
+                error = %e,
+                "Access-Reject sent without the handler's attributes: it cannot be encoded with them"
+            );
+            return access_request::bare_access_reject(request, secret);
+        }
 
         Ok(response)
     }
@@ -2592,6 +2651,7 @@ impl RadiusServer {
         source_ip: std::net::IpAddr,
         secret: &[u8],
     ) -> Result<Packet, ServerError> {
+        Self::validate_accounting_request(request, config, source_ip)?;
         let accounting_handler = config
             .accounting_handler
             .as_ref()
@@ -2644,6 +2704,24 @@ impl RadiusServer {
                 &e.to_string(),
             )),
         }
+    }
+
+    /// RFC 2866 §5: an Accounting-Request with an invalid attribute is
+    /// silently discarded; accounting has no reject.
+    fn validate_accounting_request(
+        request: &Packet,
+        config: &ServerConfig,
+        source_ip: std::net::IpAddr,
+    ) -> Result<(), ServerError> {
+        validate_packet(request, config.validation_mode()).map_err(|e| {
+            warn!(
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                error = %e,
+                "Rejected malformed packet"
+            );
+            ServerError::Validation(e.to_string())
+        })
     }
 
     /// Acct-Status-Type (RFC 2866 §5.1): required, exactly 4 octets, and one
@@ -2793,10 +2871,10 @@ impl RadiusServer {
     /// Handle Status-Server packet (RFC 5997).
     ///
     /// Returns `Ok(None)` when the request must be silently discarded
-    /// (RFC 5997 §4.1: Message-Authenticator absent or invalid), otherwise the
-    /// reply the role calls for (§4.2): Access-Accept on the authentication
+    /// (RFC 5997 §4.2: Message-Authenticator absent or invalid), otherwise the
+    /// reply the role calls for (also §4.2): Access-Accept on the authentication
     /// port and over RadSec, Accounting-Response on the accounting port. The
-    /// proxy answers for itself and never forwards (§4.3) because this runs
+    /// proxy answers for itself and never forwards (§4.4) because this runs
     /// before any routing.
     fn handle_status_server(
         request: &Packet,
@@ -2811,9 +2889,9 @@ impl RadiusServer {
             "Status-Server request received"
         );
 
-        // RFC 5997 §4.1: the request MUST contain a Message-Authenticator, the
+        // The request MUST contain a Message-Authenticator (RFC 5997 §2), the
         // server MUST validate it, and a packet failing the check MUST be
-        // silently discarded. `secret` is the hop's secret (per-client for
+        // silently discarded (§4.2). `secret` is the hop's secret (per-client for
         // UDP, "radsec" for RadSec).
         match check_message_authenticator(request, &request.authenticator, secret)? {
             MessageAuthenticatorCheck::Valid => {}
@@ -2821,7 +2899,7 @@ impl RadiusServer {
                 warn!(
                     client_ip = %source_ip,
                     request_id = request.identifier,
-                    "Discarded Status-Server without Message-Authenticator (RFC 5997 §4.1)"
+                    "Discarded Status-Server without Message-Authenticator (RFC 5997 §4.2)"
                 );
                 return Ok(None);
             }
@@ -2829,9 +2907,9 @@ impl RadiusServer {
                 warn!(
                     client_ip = %source_ip,
                     request_id = request.identifier,
-                    "Discarded Status-Server with invalid Message-Authenticator (RFC 5997 §4.1)"
+                    "Discarded Status-Server with invalid Message-Authenticator (RFC 5997 §4.2)"
                 );
-                return Ok(None);
+                return Err(ServerError::AuthenticatorFailed("Message-Authenticator"));
             }
         }
 
@@ -2842,7 +2920,8 @@ impl RadiusServer {
             [0u8; 16],
         );
 
-        // RFC 5997 §4.1 / RFC 2865 §5.33: Proxy-State is echoed unmodified.
+        // Proxy-State is echoed unmodified, as in the replies of RFC 2865
+        // §5.33. RFC 5997 does not mention the attribute.
         copy_proxy_state(request, &mut response);
 
         // A Message-Authenticator is included on every reply (permitted by
@@ -3354,6 +3433,174 @@ mod tests {
 
     // --- Proxy: a retransmission after the answer (RFC 5080 §2.2.2) ---
 
+    /// RFC 3579 §4.3.7, RFC 2865 §4.3: what the server would refuse itself is
+    /// not forwarded either. The proxy answers with an Access-Reject and repeats
+    /// it for a retransmission.
+    #[tokio::test]
+    async fn the_proxy_refuses_what_it_must_not_forward() {
+        let t = ProxiedNas::with_config(|config| {
+            config.clients[0].nas_identifier = Some("branch-ap".to_string());
+        })
+        .await;
+        let nas_id =
+            |value: &str| Attribute::string(AttributeType::NasIdentifier as u8, value).unwrap();
+        let raw = |kind: AttributeType, value: Vec<u8>| Attribute::new(kind as u8, value).unwrap();
+        let chap = || raw(AttributeType::ChapPassword, vec![0xc4; 17]);
+        let cases = [
+            ("another NAS-Identifier", vec![nas_id("core-vpn"), chap()]),
+            (
+                "no NAS-Identifier",
+                vec![raw(AttributeType::NasIpAddress, vec![127, 0, 0, 1]), chap()],
+            ),
+            (
+                "a second NAS-Identifier",
+                vec![nas_id("branch-ap"), nas_id("core-vpn"), chap()],
+            ),
+            (
+                "User-Password of 15 octets",
+                vec![
+                    nas_id("branch-ap"),
+                    raw(AttributeType::UserPassword, vec![0xab; 15]),
+                ],
+            ),
+            (
+                "a second CHAP-Challenge",
+                vec![
+                    nas_id("branch-ap"),
+                    chap(),
+                    raw(AttributeType::ChapChallenge, vec![0x11; 16]),
+                    raw(AttributeType::ChapChallenge, vec![0x22; 16]),
+                ],
+            ),
+            (
+                "Service-Type 17",
+                vec![
+                    nas_id("branch-ap"),
+                    chap(),
+                    raw(AttributeType::ServiceType, vec![0, 0, 0, 17]),
+                ],
+            ),
+        ];
+        let request = |id: u8, attributes: Vec<Attribute>| {
+            let mut p = Packet::new(Code::AccessRequest, id, generate_request_authenticator());
+            p.add_attribute(
+                Attribute::string(AttributeType::UserName as u8, "alice@home.test").unwrap(),
+            );
+            p.attributes.extend(attributes);
+            p
+        };
+        for (id, (case, attributes)) in (1u8..).zip(cases) {
+            let sent = request(id, attributes);
+            let bytes = sent.encode().unwrap();
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                t.nas.send_to(&bytes, t.proxy).await.unwrap();
+                replies.push(ProxiedNas::receive(&t.nas).await.0);
+            }
+            assert!(replies[0] == replies[1], "{case}: another reply");
+            let reply = Packet::decode(&replies[0]).unwrap();
+            assert_eq!(
+                (reply.code, reply.identifier),
+                (Code::AccessReject, id),
+                "{case}"
+            );
+            assert!(
+                verify_response_authenticator(&reply, &sent.authenticator, t.nas_secret.as_bytes()),
+                "{case}"
+            );
+            assert_eq!(t.config.request_cache.len(), usize::from(id), "{case}");
+        }
+        // The first thing the home server gets is the acceptable request.
+        let good = request(9, vec![nas_id("branch-ap"), chap()]);
+        t.nas
+            .send_to(&good.encode().unwrap(), t.proxy)
+            .await
+            .unwrap();
+        t.home_receives(&good).await;
+    }
+
+    /// The refusals that a proxied EAP or MS-CHAP client meets: signed by the
+    /// proxy for the NAS, with EAP-Failure for EAP and the NAS's Proxy-States
+    /// in order, and only if the request's own Message-Authenticator is right.
+    /// Nothing of them stays pending in the proxy.
+    #[tokio::test]
+    async fn the_proxy_answers_a_refused_request_itself_if_it_is_authentic() {
+        let t = ProxiedNas::with_config(|config| {
+            config.clients[0].nas_identifier = Some("branch-ap".to_string());
+        })
+        .await;
+        let raw =
+            |kind: AttributeType, value: &[u8]| Attribute::new(kind as u8, value.to_vec()).unwrap();
+        let nas_id = |value: &str| raw(AttributeType::NasIdentifier, value.as_bytes());
+        // EAP-Response/Identity "a", EAP Identifier 7.
+        let eap = || raw(AttributeType::EapMessage, &[2, 7, 0, 6, 1, b'a']);
+        // MS-CHAP-Challenge (RFC 2548 §2.1.2): not a credential here.
+        let ms_chap = || {
+            let value = [&[0, 0, 1, 0x37, 11, 18][..], &[0x5a; 16]].concat();
+            raw(AttributeType::VendorSpecific, &value)
+        };
+        let request = |id: u8, attributes: Vec<Attribute>, secret: Option<&str>| {
+            let mut p = Packet::new(Code::AccessRequest, id, generate_request_authenticator());
+            p.add_attribute(raw(AttributeType::UserName, b"alice@home.test"));
+            p.attributes.extend(attributes);
+            p.add_attribute(raw(AttributeType::ProxyState, b"hop-1"));
+            p.add_attribute(raw(AttributeType::ProxyState, b"hop-2"));
+            if let Some(secret) = secret {
+                let authenticator = p.authenticator;
+                add_message_authenticator(&mut p, &authenticator, secret.as_bytes()).unwrap();
+            }
+            p
+        };
+        let wrong_secret = random_secret_hex();
+        let cases = [
+            (
+                "EAP, another NAS-Identifier",
+                vec![nas_id("core-vpn"), eap()],
+            ),
+            ("MS-CHAP only", vec![nas_id("branch-ap"), ms_chap()]),
+            (
+                "State only",
+                vec![nas_id("branch-ap"), raw(AttributeType::State, &[1])],
+            ),
+        ];
+        for (id, (case, attributes)) in (1u8..).zip(cases) {
+            // Neither gets an answer: the first reply is for the signed one.
+            let forged = request(id + 100, attributes.clone(), Some(&wrong_secret));
+            let unsigned = request(id + 200, attributes.clone(), None);
+            let sent = request(id, attributes, Some(&t.nas_secret));
+            for p in [&forged, &unsigned, &sent] {
+                t.nas.send_to(&p.encode().unwrap(), t.proxy).await.unwrap();
+            }
+            let reply = Packet::decode(&ProxiedNas::receive(&t.nas).await.0).unwrap();
+            assert_eq!(
+                (reply.code, reply.identifier),
+                (Code::AccessReject, id),
+                "{case}"
+            );
+            let secret = t.nas_secret.as_bytes();
+            assert!(
+                verify_response_authenticator(&reply, &sent.authenticator, secret),
+                "{case}"
+            );
+            let mut attributes = reply.attributes.iter().map(|a| (a.attr_type, &a.value[..]));
+            assert_eq!(attributes.next().map(|(kind, _)| kind), Some(80), "{case}");
+            if case.starts_with("EAP") {
+                assert_eq!(attributes.next(), Some((79, &[4, 7, 0, 4][..])), "{case}");
+            }
+            let rest: Vec<_> = attributes.collect();
+            assert_eq!(rest, [(33, &b"hop-1"[..]), (33, &b"hop-2"[..])], "{case}");
+        }
+        assert!(t.config.proxy_handler.as_ref().unwrap().cache().is_empty());
+
+        // The first thing the home server gets is the acceptable request.
+        let good = request(9, vec![nas_id("branch-ap"), eap()], Some(&t.nas_secret));
+        t.nas
+            .send_to(&good.encode().unwrap(), t.proxy)
+            .await
+            .unwrap();
+        t.home_receives(&good).await;
+    }
+
     /// A running proxy, its NAS and its home server.
     struct ProxiedNas {
         nas: UdpSocket,
@@ -3366,10 +3613,14 @@ mod tests {
 
     impl ProxiedNas {
         async fn new(change: impl FnOnce(&mut ProxyConfig)) -> Self {
+            Self::with_config(|config| change(config.proxy.as_mut().unwrap())).await
+        }
+
+        async fn with_config(change: impl FnOnce(&mut Config)) -> Self {
             let home = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let (nas_secret, home_secret) = (random_secret_hex(), random_secret_hex());
             let mut config = proxy_config(home.local_addr().unwrap(), 0, &nas_secret, &home_secret);
-            change(config.proxy.as_mut().unwrap());
+            change(&mut config);
             let server = proxy_server(config).await.unwrap();
             let proxy = server.local_addr().unwrap();
             let config = Arc::clone(&server.config);
@@ -3475,6 +3726,55 @@ mod tests {
                 .await;
             let (reply, _) = Self::receive(nas).await;
             assert_eq!(reply[1], id, "an answer nobody should have got");
+        }
+    }
+
+    /// Two realms that are both stripped, with the same user part: the home
+    /// server sees the same name twice, and the NAS gets each login's own name
+    /// back for its accounting (RFC 2865 §5.1). Another name is the home
+    /// server's choice.
+    #[tokio::test]
+    async fn an_accept_after_strip_realm_has_the_user_name_of_the_nas() {
+        let p = ProxiedNas::new(|proxy| {
+            proxy.realms = ["a.example", "b.example"]
+                .map(|realm| {
+                    let mut config = proxy.realms[0].clone();
+                    config.name = realm.to_string();
+                    config.match_config.pattern = realm.to_string();
+                    config.strip_realm = true;
+                    config
+                })
+                .to_vec();
+        })
+        .await;
+        for (id, sent, returned, expected) in [
+            (1, "alice@a.example", "alice", "alice@a.example"),
+            (2, "alice@b.example", "alice", "alice@b.example"),
+            (3, "alice@b.example", "bob", "bob"),
+        ] {
+            let mut request = ProxiedNas::request(id);
+            request.attributes[0] = user_name_attr(sent);
+            p.nas
+                .send_to(&request.encode().unwrap(), p.proxy)
+                .await
+                .unwrap();
+            let forwarded = p.home_receives(&request).await;
+            assert_eq!(user_names(&forwarded.0), ["alice"]);
+            p.home_sends(
+                &forwarded,
+                Code::AccessAccept,
+                vec![user_name_attr(returned)],
+            )
+            .await;
+            let (reply, _) = ProxiedNas::receive(&p.nas).await;
+            let reply = Packet::decode(&reply).unwrap();
+            assert_eq!((reply.code, reply.identifier), (Code::AccessAccept, id));
+            assert_eq!(user_names(&reply), [expected]);
+            assert!(radius_proto::auth::verify_response_authenticator(
+                &reply,
+                &request.authenticator,
+                p.nas_secret.as_bytes()
+            ));
         }
     }
 
@@ -4679,13 +4979,8 @@ mod tests {
             Attribute::new(AttributeType::MessageAuthenticator as u8, vec![0u8; 16]).unwrap(),
         ]);
         match process(&data).await {
-            Err(ServerError::Validation(m)) => {
-                assert!(
-                    m.contains("Invalid Message-Authenticator"),
-                    "unexpected error: {m}"
-                );
-            }
-            other => panic!("expected Validation rejection, got {other:?}"),
+            Err(ServerError::AuthenticatorFailed("Message-Authenticator")) => {}
+            other => panic!("expected a silent discard, got {other:?}"),
         }
     }
 
@@ -4926,7 +5221,7 @@ mod tests {
                     {
                         Outcome::Missing
                     }
-                    Err(ServerError::Validation(m)) if m == "Invalid Message-Authenticator" => {
+                    Err(ServerError::AuthenticatorFailed("Message-Authenticator")) => {
                         Outcome::Invalid
                     }
                     _ => Outcome::Other,
@@ -5378,9 +5673,9 @@ mod tests {
         calculate_message_authenticator(&zeroed.encode().unwrap(), secret).to_vec() == received
     }
 
-    /// Decode a Status-Server reply and check everything RFC 5997 §4.1/§4.2
-    /// require of it: code, Identifier, Response Authenticator,
-    /// Message-Authenticator, and no State / EAP-Message.
+    /// Decode a Status-Server reply and check it: code (RFC 5997 §4.2),
+    /// Identifier, Response Authenticator (§3), the Message-Authenticator that
+    /// this server always adds (§5 permits it), and no State / EAP-Message.
     fn assert_status_reply(
         bytes: &[u8],
         expected_code: Code,
@@ -5397,7 +5692,7 @@ mod tests {
         );
         assert!(
             reply_message_authenticator_valid(&reply, request_auth, secret),
-            "reply MUST carry a valid Message-Authenticator (RFC 5997 §4.1)"
+            "every reply of this server carries a valid Message-Authenticator (RFC 5997 §5)"
         );
         assert!(reply.find_attribute(AttributeType::State as u8).is_none());
         assert!(
@@ -5445,7 +5740,7 @@ mod tests {
         let out = process_as(&p.encode().unwrap(), &secret, PortRole::Auth, &cfg)
             .await
             .unwrap();
-        assert!(out.is_none(), "RFC 5997 §4.1: silent discard");
+        assert!(out.is_none(), "RFC 5997 §4.2: silent discard");
     }
 
     #[tokio::test]
@@ -5458,18 +5753,14 @@ mod tests {
         p.add_attribute(
             Attribute::new(AttributeType::MessageAuthenticator as u8, vec![0u8; 16]).unwrap(),
         );
-        let out = process_as(&p.encode().unwrap(), &secret, PortRole::Auth, &cfg)
-            .await
-            .unwrap();
-        assert!(out.is_none());
+        let out = process_as(&p.encode().unwrap(), &secret, PortRole::Auth, &cfg).await;
+        assert!(matches!(out, Err(ServerError::AuthenticatorFailed(_))));
 
         // Correctly signed, but under a different secret.
         let other = random_secret();
         let (bytes, _) = signed_status_server_bytes(9, &other, vec![]);
-        let out = process_as(&bytes, &secret, PortRole::Auth, &cfg)
-            .await
-            .unwrap();
-        assert!(out.is_none());
+        let out = process_as(&bytes, &secret, PortRole::Auth, &cfg).await;
+        assert!(matches!(out, Err(ServerError::AuthenticatorFailed(_))));
     }
 
     #[tokio::test]
@@ -5840,7 +6131,10 @@ mod tests {
         // Two zeroed Message-Authenticators.
         let bytes = status_server_with_raw_ma(60, vec![0u8; 16], vec![zeroed_ma()]);
         let out = process_as(&bytes, &secret, PortRole::Auth, &cfg).await;
-        assert!(matches!(out, Ok(None)), "{out:?}");
+        assert!(
+            matches!(out, Err(ServerError::AuthenticatorFailed(_))),
+            "{out:?}"
+        );
 
         // First zeroed, second carrying the HMAC over the packet with both
         // values zeroed. The server verifies the first attribute (RFC 2869
@@ -5853,7 +6147,10 @@ mod tests {
         for role in [PortRole::Auth, PortRole::Accounting, PortRole::Any] {
             bytes[1] = bytes[1].wrapping_add(1); // fresh Identifier, same bytes otherwise
             let out = process_as(&bytes, &secret, role, &cfg).await;
-            assert!(matches!(out, Ok(None)), "{role:?}: {out:?}");
+            assert!(
+                matches!(out, Err(ServerError::AuthenticatorFailed(_))),
+                "{role:?}: {out:?}"
+            );
         }
     }
 
@@ -5880,7 +6177,7 @@ mod tests {
 
         // Length field patched to 20 (a header-only Status-Server with the
         // Message-Authenticator bytes left as trailing padding, RFC 2865 §3):
-        // decodes with no attributes → RFC 5997 §4.1 discard, not a reply.
+        // decodes with no attributes → RFC 5997 §4.2 discard, not a reply.
         let mut header_only = full.clone();
         header_only[1] = 71;
         header_only[2..4].copy_from_slice(&20u16.to_be_bytes());
@@ -6747,6 +7044,18 @@ mod tests {
         policy: Option<crate::policy::PolicyConfig>,
         attributes: Vec<Attribute>,
     ) -> (Packet, Vec<serde_json::Value>, Vec<u8>) {
+        let mut attrs = vec![Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap()];
+        attrs.extend(attributes);
+        run_login(handler, policy, attrs).await
+    }
+
+    /// One signed Access-Request with exactly `attrs`, for any handler. It is
+    /// sent twice: the retransmission must get the same octets.
+    async fn run_login(
+        handler: Arc<dyn AuthHandler>,
+        policy: Option<crate::policy::PolicyConfig>,
+        attrs: Vec<Attribute>,
+    ) -> (Packet, Vec<serde_json::Value>, Vec<u8>) {
         let audit = tempfile::NamedTempFile::new().unwrap();
         let audit_path = audit.path().to_str().unwrap().to_string();
         let config = Config {
@@ -6759,20 +7068,24 @@ mod tests {
             cfg = cfg.with_policy(Arc::new(std::sync::RwLock::new(policy)));
         }
         let secret = random_secret();
-        let mut attrs = vec![Attribute::string(AttributeType::UserName as u8, ANON_OUTER).unwrap()];
-        attrs.extend(attributes);
         let data = signed_access_request_bytes(attrs, &secret);
-        let reply = RadiusServer::process_request(
-            &data,
-            "10.0.0.1:1812".parse().unwrap(),
-            &secret,
-            PortRole::Auth,
-            &Arc::new(cfg),
-        )
-        .await
-        .expect("a normal reply")
-        .expect("a reply is sent");
-        let reply = Packet::decode(&reply).unwrap();
+        let cfg = Arc::new(cfg);
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let reply = RadiusServer::process_request(
+                &data,
+                "10.0.0.1:1812".parse().unwrap(),
+                &secret,
+                PortRole::Auth,
+                &cfg,
+            )
+            .await
+            .expect("a normal reply")
+            .expect("a reply is sent");
+            replies.push(reply);
+        }
+        assert_eq!(replies[0], replies[1], "the retransmission is replayed");
+        let reply = Packet::decode(&replies[0]).unwrap();
         let records = std::fs::read_to_string(&audit_path)
             .unwrap()
             .lines()
@@ -6896,6 +7209,7 @@ mod tests {
         assert_eq!(reply.code, Code::AccessReject);
         assert!(user_names(&reply).is_empty());
         assert_eq!(audit_usernames(&records, "auth_failure"), vec![peer_id]);
+        assert!(audit_usernames(&records, "auth_success").is_empty());
     }
 
     /// An EAP login whose request lacks the attribute of a reject rule: the
@@ -7053,6 +7367,267 @@ mod tests {
         assert!(success.get("details").is_none());
     }
 
+    /// Accepts or rejects every request, with these reply attributes.
+    struct ReplyHandler {
+        accept: bool,
+        msk: Option<Zeroizing<Vec<u8>>>,
+        attributes: Vec<Attribute>,
+    }
+
+    impl ReplyHandler {
+        fn accepting(attributes: Vec<Attribute>) -> Self {
+            ReplyHandler {
+                accept: true,
+                msk: None,
+                attributes,
+            }
+        }
+    }
+
+    impl AuthHandler for ReplyHandler {
+        fn authenticate(&self, _username: &str, _password: &str) -> bool {
+            false
+        }
+
+        fn authenticate_request_from(
+            &self,
+            _request: &Packet,
+            _secret: &[u8],
+            _client: IpAddr,
+        ) -> AuthResult {
+            if !self.accept {
+                return AuthResult::Reject;
+            }
+            AuthResult::Accept {
+                attributes: Vec::new(),
+                msk: self.msk.clone(),
+                authorized_identity: None,
+            }
+        }
+
+        fn get_accept_attributes(&self, _username: &str) -> Vec<Attribute> {
+            self.attributes.clone()
+        }
+
+        fn get_reject_attributes(&self, _username: &str) -> Vec<Attribute> {
+            // The default if this handler never means to reject.
+            if self.accept {
+                return SimpleAuthHandler::new().get_reject_attributes("");
+            }
+            self.attributes.clone()
+        }
+    }
+
+    fn user_name_attr(value: &str) -> Attribute {
+        Attribute::string(AttributeType::UserName as u8, value).unwrap()
+    }
+
+    /// A User-Password that [`ReplyHandler`] never reads.
+    fn unread_password() -> Attribute {
+        Attribute::new(AttributeType::UserPassword as u8, vec![0u8; 16]).unwrap()
+    }
+
+    /// Filter-Id attributes that take `octets` of a packet.
+    fn filter_id_octets(octets: usize) -> Vec<Attribute> {
+        let mut left = octets;
+        let mut attributes = Vec::new();
+        while left > 0 {
+            // Never leave a rest too short for an attribute of its own.
+            let take = if left > 255 {
+                left.min(255 + 3) - 3
+            } else {
+                left
+            };
+            attributes
+                .push(Attribute::new(AttributeType::FilterId as u8, vec![b'f'; take - 2]).unwrap());
+            left -= take;
+        }
+        attributes
+    }
+
+    /// RFC 3579 §3: the Access-Accept of an EAP login has the User-Name of the
+    /// request, once and octet for octet. A PAP login gets none.
+    #[tokio::test]
+    async fn eap_accept_returns_the_request_user_name() {
+        for name in ["Alice@Corp.example", "z\u{fc}rich@usg.test", "a"] {
+            let handler = Arc::new(ReplyHandler::accepting(filter_id_octets(10)));
+            let attrs = vec![user_name_attr(name), eap_identity_attr()];
+            let (reply, records, secret) = run_login(handler, None, attrs).await;
+            assert_eq!(reply.code, Code::AccessAccept);
+            assert_eq!(user_names(&reply), [name]);
+            assert!(verify_response_authenticator(&reply, &[0u8; 16], &secret));
+            assert!(reply_message_authenticator_valid(
+                &reply, &[0u8; 16], &secret
+            ));
+            assert_eq!(audit_usernames(&records, "auth_success"), [name]);
+        }
+
+        let handler = Arc::new(ReplyHandler::accepting(Vec::new()));
+        let attrs = vec![user_name_attr("alice"), unread_password()];
+        let (reply, _, _) = run_login(handler, None, attrs).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert!(user_names(&reply).is_empty());
+    }
+
+    /// RFC 2865 §3, §4.1: an Access-Accept of 4096 octets is sent; one octet
+    /// more gives an Access-Reject and no success in the audit trail.
+    #[tokio::test]
+    async fn an_accept_that_does_not_fit_becomes_a_reject() {
+        // Header 20, Message-Authenticator 18.
+        const ROOM: usize = 4096 - 20 - 18;
+        let pap = || vec![user_name_attr("alice"), unread_password()];
+
+        let handler = Arc::new(ReplyHandler::accepting(filter_id_octets(ROOM)));
+        let (reply, records, _) = run_login(handler, None, pap()).await;
+        assert_eq!(reply.code, Code::AccessAccept);
+        assert_eq!(reply.encode().unwrap().len(), 4096);
+        assert_eq!(audit_usernames(&records, "auth_success"), ["alice"]);
+        assert!(audit_usernames(&records, "auth_failure").is_empty());
+
+        const DETAIL: &str = "access-reject sent: access-accept not encodable";
+        let handler = Arc::new(ReplyHandler::accepting(filter_id_octets(ROOM + 1)));
+        let (reply, records, secret) = run_login(handler, None, pap()).await;
+        assert_eq!(reply.code, Code::AccessReject);
+        assert!(verify_response_authenticator(&reply, &[0u8; 16], &secret));
+        assert!(filter_ids(&reply).is_empty());
+        assert_no_success_audited(&records, DETAIL);
+
+        // Under EAP the returned User-Name counts too, and no key is sent.
+        let mut handler = ReplyHandler::accepting(filter_id_octets(ROOM));
+        handler.msk = Some(Zeroizing::new(vec![0x5A; 64]));
+        let attrs = vec![user_name_attr("alice"), eap_identity_attr()];
+        let (reply, records, secret) = run_login(Arc::new(handler), None, attrs).await;
+        assert_plain_eap_reject(&reply, &secret);
+        assert_no_success_audited(&records, DETAIL);
+    }
+
+    /// Asks for another round with these attributes and this State.
+    struct ChallengeHandler {
+        state: Vec<u8>,
+        attributes: Vec<Attribute>,
+    }
+
+    impl AuthHandler for ChallengeHandler {
+        fn authenticate(&self, _username: &str, _password: &str) -> bool {
+            false
+        }
+
+        fn authenticate_request_from(
+            &self,
+            _request: &Packet,
+            _secret: &[u8],
+            _client: IpAddr,
+        ) -> AuthResult {
+            AuthResult::Challenge {
+                message: None,
+                state: self.state.clone(),
+                attributes: self.attributes.clone(),
+            }
+        }
+    }
+
+    /// RFC 2865 §4.1: an Access-Challenge of 4096 octets is sent; one octet
+    /// more, or a State that is too long, gives an Access-Reject, which is
+    /// audited.
+    #[tokio::test]
+    async fn a_challenge_that_does_not_fit_becomes_a_reject() {
+        // Header 20, Message-Authenticator 18, State 18.
+        const ROOM: usize = 4096 - 20 - 18 - 18;
+        let login = |state: usize, octets: usize| {
+            let handler = Arc::new(ChallengeHandler {
+                state: vec![0x53; state],
+                attributes: filter_id_octets(octets),
+            });
+            let attrs = vec![user_name_attr("alice"), eap_identity_attr()];
+            run_login(handler, None, attrs)
+        };
+
+        let (reply, records, _) = login(16, ROOM).await;
+        assert_eq!(reply.code, Code::AccessChallenge);
+        assert_eq!(reply.encode().unwrap().len(), 4096);
+        assert!(audit_usernames(&records, "auth_failure").is_empty());
+
+        for (state, octets) in [(16, ROOM + 1), (254, 0)] {
+            let (reply, records, secret) = login(state, octets).await;
+            assert_eq!(reply.code, Code::AccessReject);
+            assert!(verify_response_authenticator(&reply, &[0u8; 16], &secret));
+            let eap = reply.find_attribute(AttributeType::EapMessage as u8);
+            assert_eq!(eap.unwrap().value, [4, 1, 0, 4], "EAP-Failure");
+            assert!(reply.find_attribute(AttributeType::State as u8).is_none());
+            assert!(filter_ids(&reply).is_empty());
+            assert_no_success_audited(
+                &records,
+                "access-reject sent: access-challenge not encodable",
+            );
+        }
+    }
+
+    /// Proxy-State that brings a request with `attrs`, a NAS-Identifier
+    /// "test-nas" and a Message-Authenticator to 4096 octets.
+    fn filling_proxy_state(attrs: &[Attribute]) -> Vec<Attribute> {
+        let used: usize = attrs.iter().map(|a| 2 + a.value.len()).sum();
+        filter_id_octets(4096 - 20 - 18 - 10 - used)
+            .into_iter()
+            .map(|a| Attribute::new(AttributeType::ProxyState as u8, a.value).unwrap())
+            .collect()
+    }
+
+    /// `reply` is a signed Access-Reject with the Proxy-State `sent` and
+    /// without what did not fit beside it.
+    fn assert_reject_beside(reply: &Packet, sent: &[Attribute], secret: &[u8]) {
+        assert_eq!(reply.code, Code::AccessReject);
+        assert!(verify_response_authenticator(reply, &[0u8; 16], secret));
+        let values = |ty| values(reply, ty);
+        let sent: Vec<_> = sent.iter().map(|a| a.value.clone()).collect();
+        assert_eq!(values(AttributeType::ProxyState), sent);
+        assert!(values(AttributeType::FilterId).is_empty());
+        let long = |text: &Vec<u8>| text.len() == 253;
+        assert!(!values(AttributeType::ReplyMessage).iter().any(long));
+    }
+
+    /// A policy denial whose Reply-Message does not fit beside the Proxy-State
+    /// is sent without it, and audited once.
+    #[tokio::test]
+    async fn a_policy_reject_that_does_not_fit_is_sent_without_its_message() {
+        let mut policy =
+            crate::policy::user_name_equals_policy("alice", crate::policy::Effect::Reject);
+        policy.authz_profiles[0].reply_message = Some("m".repeat(253));
+        let mut attrs = vec![user_name_attr("alice"), unread_password()];
+        let proxy_state = filling_proxy_state(&attrs);
+        attrs.extend(proxy_state.clone());
+        let handler = Arc::new(ReplyHandler::accepting(Vec::new()));
+        let (reply, records, secret) = run_login(handler, Some(policy), attrs).await;
+        assert_reject_beside(&reply, &proxy_state, &secret);
+        assert!(audit_usernames(&records, "auth_success").is_empty());
+        let failures: Vec<_> = records
+            .iter()
+            .filter(|r| r["event_type"] == "auth_failure")
+            .collect();
+        assert_eq!(failures.len(), 1);
+        let details = failures[0]["details"].as_str().unwrap();
+        assert!(details.starts_with("authorization policy denied: "));
+    }
+
+    /// The handler's reject attributes give way if they do not fit beside the
+    /// Proxy-State of a request that itself has 4096 octets.
+    #[tokio::test]
+    async fn a_reject_always_fits_beside_the_proxy_state() {
+        let short_eap = Attribute::new(AttributeType::EapMessage as u8, vec![2, 1]).unwrap();
+        for credentials in [unread_password(), short_eap] {
+            let mut attrs = vec![user_name_attr("a"), credentials];
+            let proxy_state = filling_proxy_state(&attrs);
+            attrs.extend(proxy_state.clone());
+            let handler = Arc::new(ReplyHandler {
+                accept: false,
+                msk: None,
+                attributes: filter_id_octets(100),
+            });
+            let (reply, records, secret) = run_login(handler, None, attrs).await;
+            assert_reject_beside(&reply, &proxy_state, &secret);
+            assert_no_success_audited(&records, HANDLER_REJECT_DETAIL);
+        }
+    }
+
     /// Like `run_authorized_identity`, but with extra request attributes and
     /// the raw `process_request` outcome (so a fail-closed `Err` is visible).
     async fn process_authorized_identity(
@@ -7135,46 +7710,43 @@ mod tests {
         ));
     }
 
+    /// The Access-Reject for an EAP login (identifier 1) whose Accept could
+    /// not be built: signed, with EAP-Failure, without keys or an identity.
+    fn assert_plain_eap_reject(reply: &Packet, secret: &[u8]) {
+        assert_eq!(reply.code, Code::AccessReject);
+        assert!(verify_response_authenticator(reply, &[0u8; 16], secret));
+        assert!(reply_message_authenticator_valid(reply, &[0u8; 16], secret));
+        let types: Vec<u8> = reply.attributes.iter().map(|a| a.attr_type).collect();
+        assert_eq!(types, [80, 79], "Message-Authenticator, EAP-Message");
+        assert_eq!(reply.attributes[1].value, [4, 1, 0, 4], "EAP-Failure");
+    }
+
     /// QA, fail-secure: an authorized identity that cannot be encoded as a
     /// User-Name (more than 253 octets, RFC 2865 §5.1) never yields an
-    /// Access-Accept: `process_request` errors, so nothing is sent.
+    /// Access-Accept. RFC 2865 §4.1: the NAS gets an Access-Reject.
     #[tokio::test]
     async fn unencodable_authorized_identity_never_accepts() {
         let oversized = format!("{}@{}", "a".repeat(245), "usg.test");
         assert!(oversized.len() > 253);
         let handler = Arc::new(PeerIdHandler::new(Some(oversized)));
-        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
-        match outcome {
-            Err(ServerError::AuthFailed) => {}
-            Err(_) => panic!("expected AuthFailed"),
-            Ok(Some(bytes)) => {
-                let reply = Packet::decode(&bytes).unwrap();
-                assert_ne!(reply.code, Code::AccessAccept, "must not accept");
-            }
-            Ok(None) => {}
-        }
+        let (reply, records, secret) = run_authorized_identity(handler, None).await;
+        assert_plain_eap_reject(&reply, &secret);
         assert_no_success_audited(
             &records,
-            "access-accept not sent: authorized identity not encodable",
+            "access-reject sent: authorized identity not encodable",
         );
     }
 
     /// QA-002 / SEC-006 (NIST SP 800-53 AU-3): an MSK that cannot be encoded
-    /// as MS-MPPE keys fails the request closed, and the audit trail records
+    /// as MS-MPPE keys gives an Access-Reject, and the audit trail records
     /// a failure, never an AuthSuccess.
     #[tokio::test]
     async fn unencodable_mppe_keys_audit_failure_not_success() {
         // Shorter than the 64-octet minimum (RFC 2548 §2.4 keys from the MSK).
         let handler = Arc::new(PeerIdHandler::new(Some(anon_peer_id())).with_msk(vec![0x5A; 16]));
-        let (outcome, records, _) = process_authorized_identity(handler, Vec::new()).await;
-        assert!(
-            matches!(outcome, Err(ServerError::AuthFailed)),
-            "expected AuthFailed"
-        );
-        assert_no_success_audited(
-            &records,
-            "access-accept not sent: MS-MPPE keys not encodable",
-        );
+        let (reply, records, secret) = run_authorized_identity(handler, None).await;
+        assert_plain_eap_reject(&reply, &secret);
+        assert_no_success_audited(&records, "access-reject sent: MS-MPPE keys not encodable");
 
         // Control: a full-length MSK on the same path is accepted and audited
         // as a success (the assertions above have power).
@@ -7626,7 +8198,7 @@ mod tests {
         bytes[4] ^= 0x01;
         for _ in 0..2 {
             let out = process_as(&bytes, &secret, PortRole::Any, &cfg).await;
-            assert!(matches!(out, Err(ServerError::Validation(_))));
+            assert!(matches!(out, Err(ServerError::AuthenticatorFailed(_))));
         }
         assert_eq!(store.calls(), 0);
         assert!(cfg.request_cache.is_empty(), "nothing cached");
@@ -7764,7 +8336,7 @@ mod tests {
         let last = forged.len() - 1;
         forged[last] ^= 0x01;
         let out = process_as(&forged, &secret, PortRole::Any, &cfg).await;
-        assert!(matches!(out, Err(ServerError::Validation(_))));
+        assert!(matches!(out, Err(ServerError::AuthenticatorFailed(_))));
         let again = process_as(&bytes, &secret, PortRole::Any, &cfg)
             .await
             .unwrap()
@@ -7934,9 +8506,8 @@ mod tests {
             assert_field_escaped_on(&log, "Invalid CHAP-Password attribute", USERNAME);
         }
 
-        /// server.rs `NAS-Identifier mismatch` and the UDP listener's
-        /// `Error handling request` line (`log_request_error`), whose
-        /// `ServerError::Validation` text embeds the peer's NAS-Identifier.
+        /// access_request.rs `NAS-Identifier mismatch`, and the UDP listener's
+        /// `Error handling request` line (`log_request_error`).
         #[tokio::test]
         async fn nas_identifier_mismatch_logs_escape_actual() {
             let secret_hex = random_secret_hex();
@@ -7960,17 +8531,14 @@ mod tests {
                 ],
             );
             let result = process_as(&data, secret_hex.as_bytes(), PortRole::Auth, &cfg).await;
-            let Err(err) = result else {
-                panic!("a NAS-Identifier mismatch is an error");
-            };
-            assert!(
-                matches!(err, ServerError::Validation(_)),
-                "a validation error"
+            let reply = result.unwrap().expect("a refused request is answered");
+            assert_eq!(Packet::decode(&reply).unwrap().code, Code::AccessReject);
+            log_request_error(
+                NAS.parse().unwrap(),
+                &ServerError::Validation(forged_value("e")),
             );
-            log_request_error(NAS.parse().unwrap(), &err);
             let log = capture.text();
-            // The warn line (field `actual`), not the prose error line below.
-            assert_field_escaped_on(&log, "NAS-Identifier mismatch client_ip=", "actual");
+            assert_field_escaped_on(&log, "NAS-Identifier mismatch", "actual");
             assert_escaped_on(&log, "Error handling request from");
         }
 
@@ -8052,6 +8620,19 @@ mod tests {
         async fn unencodable_identity_log_escapes_username() {
             let log = log_for_result(accept(None, Some("i".repeat(254)))).await;
             assert_field_escaped_on(&log, "Failed to encode the authorized identity", USERNAME);
+        }
+
+        /// server.rs `Reply cannot be encoded`: more attributes than fit.
+        #[tokio::test]
+        async fn oversize_accept_log_escapes_username() {
+            let log = log_for_result(AuthResult::Accept {
+                attributes: vec![string_attr(AttributeType::FilterId, &"f".repeat(253)); 17],
+                msk: None,
+                authorized_identity: None,
+            })
+            .await;
+            assert_field_escaped_on(&log, "Reply cannot be encoded", USERNAME);
+            assert!(log.contains("Packet too large"), "the log names the cause");
         }
 
         /// server.rs `Authentication successful` with an authorized identity
@@ -8209,6 +8790,20 @@ mod tests {
                 (
                     "bad identity",
                     accept(None, long_identity),
+                    false,
+                    None,
+                    &[false],
+                ),
+                (
+                    "accept too long",
+                    AuthResult::Accept {
+                        attributes: vec![
+                            string_attr(AttributeType::FilterId, &"f".repeat(253));
+                            17
+                        ],
+                        msk: None,
+                        authorized_identity: None,
+                    },
                     false,
                     None,
                     &[false],

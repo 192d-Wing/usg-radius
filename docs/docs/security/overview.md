@@ -415,13 +415,29 @@ For compliance and forensic analysis, enable JSON audit logging:
 **Audit Events Logged:**
 
 - `auth_attempt` - Every authentication request
-- `auth_success` - Successful authentication
-- `auth_failure` - Failed authentication
+- `auth_success` - Successful authentication. Written only when the Access-Accept has been built and signed *(unreleased; before, a login that policy or encoding then stopped could have one)*
+- `auth_failure` - Failed authentication, and *(unreleased)* a request that was refused before the login
 - `rate_limit_exceeded` - Requests dropped by a request rate limit (UDP), or RadSec connections closed because a request could not be admitted
 - `unauthorized_client` - Requests from unauthorized IPs, and management-API authorization denials
 - `connection_limit_exceeded` - UDP requests dropped by the in-flight cap, and RadSec connections refused by the per-peer-IP or global connection cap
 - `missing_message_authenticator` *(v0.15.0)* - Access-Requests dropped because they had no Message-Authenticator and needed one (they had EAP-Message, or the client sets `require_message_authenticator`)
 - `duplicate_request` - Replay attack attempts
+
+**`details` of `auth_failure`** *(texts changed, unreleased)*. Search for `"event_type":"auth_failure"`, not for a text: the texts can change with a release, and `Invalid credentials` is no longer used.
+
+| `details` | Meaning |
+|-----------|---------|
+| `access-reject sent: authentication failed or was not completed` | The login itself failed. **One text for every cause**: a wrong password, a refused EAP method, a revoked certificate, a failed LDAP or PostgreSQL server, or PAP on a server with an `eap` block. The cause is only in the log |
+| `authorization policy denied: …` | The authorization policy denied the login |
+| `access-reject sent: …` with another text | The login was good, but the server could not build the reply (keys, identity, attributes, or more than 4096 octets) |
+| `access-request refused: …` | The request was malformed or incomplete, its NAS-Identifier was missing or different, its password could not be decrypted, or it had no usable User-Name |
+
+- **Order of the log lines.** `Authentication successful` in the log comes before the authorization policy and before the reply is built, so a login can have that line and still be rejected. The audit record is the one to count.
+- **Attempts without a record.** An EAP-TEAP peer that goes silent after a wrong password gets no Access-Reject, because the server waits for its next message, and leaves no `auth_failure`. Alerts that count failed logins do not see it. Watch the warning `Phase 2 failed` as well. With `error_code=2001` the tunnel binding was wrong, which can mean a man in the middle; `2002` means unexpected or malformed TLVs.
+
+**CoA and Disconnect** *(unreleased)* are written to the log, not to the audit trail; see [CoA and Disconnect](mgmt-api-auth.md#coa-and-disconnect).
+
+**Personal data.** At `info` level the log has user names, and for CoA also session ids and MAC addresses. Set access rights and retention for the log as for the audit trail.
 
 **Sampling of drop events.** `rate_limit_exceeded`, `connection_limit_exceeded`, `unauthorized_client` and `missing_message_authenticator` *(v0.15.0)* records for dropped requests and refused connections are sampled so that a flood cannot fill the audit sink: at most one record (and one `warn!` line) per event type per 10 s, each with `details` reporting how many similar events were suppressed since the previous record. Every event is still counted in Prometheus (see [Denial-of-Service Protection](#denial-of-service-protection)). The sampler is per event type, not per source: while one source keeps a sampler busy, another source's events of the same type are counted but not named in the audit trail. Records carry the source IP, the RADIUS Identifier and a reason label, never packet contents or secrets.
 
@@ -491,9 +507,10 @@ Monitor for security events:
 4. **Limits being hit** (Prometheus, no IP labels):
    - `radius_requests_dropped_total{reason}` (`per_source_rate`, `global_rate`, `tracker_full`, `inflight`, `unauthorized_client`, `missing_message_authenticator` *(v0.15.0)*)
    - `radius_radsec_connections_refused_total{reason}` (`connection_limit`, `global_connection_limit`)
-   - `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`)
+   - `radius_radsec_connections_closed_total{reason}` (`rate_limit_timeout`, `tracker_full`, `idle_timeout`, `write_timeout`, `accounting_not_stored`, and *(unreleased)* `protocol_fault`)
    - `radius_radsec_handshake_failures_total{reason}` (`timeout`, `tls_error`, `fips_params`, `no_client_cert`)
    - `radius_radsec_frames_delayed_total`, `radius_rate_limit_inline_sweeps_total`, and the gauge `radius_rate_limit_tracked_sources`
+   - Alert on `radius_radsec_connections_closed_total{reason="protocol_fault"}`: a NAS sent packets with a wrong authenticator or a wrong length, and it reconnects as often as it likes. The counter has every close. The log line `RadSec connection closed: protocol fault` appears at most once in 10 s for each NAS name, for up to 1024 names
 
 ### Incident Response
 
@@ -554,12 +571,15 @@ Different industries have different requirements:
 RadSec (RADIUS over TLS, RFC 6614) shipped in v0.10.0 and is the **default transport for configuration files**. It replaces the shared-secret + source-IP trust model with mutually authenticated TLS:
 
 - ✅ **TLS 1.3 only**, ML-KEM-1024-only key exchange (FIPS 203) via the shared `usg-fips-tls` provider; the negotiated parameters are re-checked after the handshake and the connection is dropped if anything falls outside the allow-list.
-- ✅ **Mutual TLS**: every NAS presents a client certificate verified against `radsec.client_ca_path`. The certificate Common Name is the server's authenticated notion of "which switch" and is the identity used to address CoA/Disconnect requests.
+- ✅ **Mutual TLS**: every NAS presents a client certificate verified against `radsec.client_ca_path`. The certificate Common Name is the server's authenticated notion of "which switch" and is the identity used to address CoA/Disconnect requests. Give each NAS its own Common Name: two connections with the same one share one CoA entry.
+- ✅ **No TLS session resumption** *(unreleased)*, on this listener and on the management API: the client certificate and its revocation status are checked on every connection. Before, a NAS or API client whose certificate had been revoked or had expired could still connect with a session ticket. Connections that are already open are not cut; restart the pod to end them.
+- ✅ **Closed on protocol faults** *(unreleased)*: a wrong length or a wrong authenticator closes the connection (RFC 6613 §2.6.4).
 - ✅ **Forward secrecy** from the ephemeral ML-KEM key exchange.
 - ✅ Inside the tunnel the payload is standard RADIUS using the fixed secret `"radsec"` (RFC 6614 §2.3); the real protection is the TLS layer.
-- ✅ Authentication, accounting, Status-Server and server-originated CoA/Disconnect (RFC 5176) share one long-lived connection per NAS on 2083/tcp. A Status-Server inside the tunnel must carry a Message-Authenticator under the fixed `"radsec"` secret or it is silently discarded (RFC 5997 §4.1); over UDP the same rule applies with the client's secret, on both the authentication and the accounting socket.
-- ✅ **Outbound hop (proxy → home server)**: a home server configured with `transport: "radsec"` is reached over one persistent TLS 1.3 connection built with the same `usg-fips-tls` provider (ML-KEM-1024 only, `TLS_AES_256_GCM_SHA384`, parameters re-checked after every handshake, resumption disabled). The proxy presents its own client certificate (`tls.cert_path`/`tls.key_path`); the home server's chain is validated against `tls.ca_path` and must be valid for `tls.server_name`, with optional CRL/OCSP checking through the same `revocation` block used elsewhere. The hop secret is the fixed `"radsec"` (a configured `secret` is rejected), so the TLS certificates are the only authentication on that hop; the link therefore never falls back to UDP (a login can still go to a UDP home server of the same pool, see the next item), and a response is attributed to the home server by the connection it arrived on, never by source address. The connection is closed and re-established with backoff on any protocol violation (RFC 6613 §2.6.4) and after two unanswered Status-Server probes (RFC 3539 §3.4 watchdog, mandatory: `health_check.enabled` is required for RadSec home servers). See [Proxy: RadSec to home servers](../proxy/README.md#radsec-to-home-servers-rfc-6614).
+- ✅ Authentication, accounting, Status-Server and server-originated CoA/Disconnect (RFC 5176) share one long-lived connection per NAS on 2083/tcp. A Status-Server inside the tunnel must carry a Message-Authenticator under the fixed `"radsec"` secret or it is discarded without a reply (RFC 5997 §4.2); over UDP the same rule applies with the client's secret, on both the authentication and the accounting socket.
+- ✅ **Outbound hop (proxy → home server)**: a home server configured with `transport: "radsec"` is reached over one persistent TLS 1.3 connection built with the same `usg-fips-tls` provider (ML-KEM-1024 only, `TLS_AES_256_GCM_SHA384`, parameters re-checked after every handshake, resumption disabled). The proxy presents its own client certificate (`tls.cert_path`/`tls.key_path`); the home server's chain is validated against `tls.ca_path` and must be valid for `tls.server_name`, with optional CRL/OCSP checking through the same `revocation` block used elsewhere. The hop secret is the fixed `"radsec"` (a configured `secret` is rejected), so the TLS certificates are the only authentication on that hop; the link therefore never falls back to UDP (a login can still go to a UDP home server of the same pool, see the next item), and a response is attributed to the home server by the connection it arrived on, never by source address. The connection is closed and re-established with backoff on any protocol violation (RFC 6613 §2.6.4) and after two watchdog intervals without a verified reply (RFC 3539 §3.4, mandatory: `health_check.enabled` is required for RadSec home servers). See [Proxy: RadSec to home servers](../proxy/README.md#radsec-to-home-servers-rfc-6614).
 - ⚠️ **Do not mix RadSec and UDP home servers in one pool.** The link does not fall back to UDP, but the pool can: the proxy may send a login to the UDP server, where only MD5 and the shared secret protect the User-Password and the MS-MPPE keys. An attacker who blocks the TLS connection can cause this on purpose; RFC 6614 §6 describes it as a bidding-down attack. With failover *(v0.15.0)* a new login moves after 5 to 6 s when the link is down (calculated). Before, with the `failover` strategy, the attacker had to wait until the server was marked down, about 70 to 100 s. **`failover_on_timeout: false` does not prevent the downgrade**, because the normal selection uses the UDP server too. The server logs a warning at startup for each such pool, and a warning for each login that moves from RadSec to UDP *(v0.15.0)*. See [RadSec and UDP Home Servers in One Pool](../proxy/README.md#radsec-and-udp-home-servers-in-one-pool).
+- ⚠️ **Secret-dependent attributes of other vendors are relayed unchanged.** The proxy re-encrypts User-Password, the MS-MPPE keys, MS-CHAP-MPPE-Keys *(the last unreleased)* and Tunnel-Password. It does not know which attributes of other vendors are encrypted with the shared secret. The NAS cannot decrypt those. If the home server is on RadSec and the NAS on UDP, they are also disclosed: they are encrypted only under the public secret `"radsec"`, and the UDP hop has no TLS. Do not let such a home server send them. Known limitation.
 - ⚠️ **A login can be processed by two home servers** *(v0.15.0)*. The proxy sends a login that gets no answer to a second server of the pool, once. It cannot tell a dead server from a slow one or from one that discards the request on purpose, so a password guess that the first server throttles is checked by the second one. Lockout, throttle and discard rules must be the same on all servers of a pool, or shared by them; otherwise set `failover_on_timeout` to `false`. The User-Password is encrypted again with the second server's secret. An answer from the first server after the move is dropped. See [Failover to Another Home Server](../proxy/README.md#failover-to-another-home-server).
 
 **Configuration** (`transport` selects the listener; `radsec` is required when `transport` is `"radsec"`):
@@ -590,12 +610,14 @@ Limitations: no DTLS (RFC 7360); no certificate hot-rotation for the listener or
 
 One rate limiter serves both transports (Rate Limiting under RFC 2865 in [RFC-COMPLIANCE.md](../protocol/RFC-COMPLIANCE.md) has the full statement and [Server Configuration](../configuration/server.md#rate-limits-and-connection-caps) the keys):
 
-- **UDP**: the client is authorized first, so an unknown source creates no limiter state; then the per-source and global request rate, then an in-flight cap per source IP (`max_concurrent_connections`). Every drop is silent (no reply), so nothing is reflected at a spoofed source.
+- **UDP**: the client is authorized first, so an unknown source creates no limiter state; then the per-source and global request rate, then an in-flight cap per source IP (`max_concurrent_connections`). Every drop at these limits is silent (no reply), so nothing is reflected at a spoofed source.
 - **RadSec**: a global connection cap (`radsec_max_connections`) and a per-peer-IP cap, both taken at TCP accept before the TLS handshake; handshake, idle and write timeouts; a per-peer-IP and global request rate limit. An over-limit request waits for a token under TCP backpressure (up to 5 s) and is otherwise discarded with the connection closed, so the NAS can resend on a new connection.
 - **Bounded state**: at most `rate_limit_max_tracked_sources` source IPs are tracked; when the map is full a new source is refused (fail closed) rather than admitted untracked.
 - **Log and audit flood**: drop records are sampled per event type (see [JSON Audit Trail](#json-audit-trail)).
 - **Slow CRL server or OCSP responder** *(v0.14.0)*: only the EAP conversations, RadSec handshakes and home-server links that need the answer wait; other logins go on. Checks that need the same CRL or OCSP answer at the same time share one request, but each decides about its own certificate. Each `revocation` block has 32 places for checks that send a request and 64 for checks that wait for one, and one certificate has at most 8 of them. `fetch_timeout_secs` limits each whole request, and a wait for another check's request ends at most 5 s after that, so a dead responder cannot use up the server's threads. (A hung DNS lookup cannot be cancelled: its thread can stay after the timeout, when the place is already free.) A check that finds no place, or waited for a request that did not end, is rejected, also with `on_error: fail_open`, because peers could otherwise cause overload to skip the check. See [Slow CRL servers and OCSP responders](../configuration/server.md#slow-crl-servers-and-ocsp-responders).
 - `max_bandwidth_bps` is deprecated and ignored.
+- **Refused requests** *(unreleased)*: an Access-Request that is authentic but malformed gets an Access-Reject. A request without any credentials and without a Message-Authenticator is not shown to be authentic and still gets no reply. A copy of a refused request gets the cached reject at most 8 times.
+- **Forged EAP-Responses** *(unreleased)*: five EAP-Responses of the wrong Type are ignored for each conversation, so one forged packet does not end the login of another user (RFC 3579 §2.2).
 
 **Residual risks**:
 
@@ -611,6 +633,8 @@ One rate limiter serves both transports (Rate Limiting under RFC 2865 in [RFC-CO
 - ⚠️ **Several requests of one check add up**, each with its own timeout; there is no limit on the total.
 - ⚠️ **One RadSec connection.** Requests of one connection run one after another. A login that waits for a slow responder delays every later request of that connection, CoA and Status-Server watchdog probes included; a NAS that gets no answer to its probes can close the connection, which fails all its logins in progress. Other connections are not affected.
 - ⚠️ **`max_concurrent_connections` at 96 or less** (192 or less when `eap.teap_tls` has its own `revocation` block, so the default of 100 is then too low): waiting checks can use up a UDP NAS's whole in-flight allowance.
+- ⚠️ **EAP-TLS over TLS 1.3 and EAP-TEAP: denied after success.** The authorization policy runs after the EAP method. If it denies the login, the supplicant already has the protected success message and can believe that it is connected until it times out. The NAS gets an Access-Reject and keeps the port closed. Accepted gap (RFC 9190 §2.5, RFC 9930 §3.1).
+- ⚠️ **No OCSP stapling.** A supplicant cannot learn from the server that the certificate of the server was revoked. Accepted gap (RFC 9190 §5.4). Keep the validity of EAP server certificates short.
 - ⚠️ Not implemented: TCP keepalive on accepted RadSec sockets, a rate limit on new RadSec connections, and a connection-lifetime limit (RFC 6613 §2.6, §2.6.7).
 
 ## Management API Authentication
@@ -772,7 +796,7 @@ The evidence is compile-time type assertions and code review. No test in the sui
 Remaining security work:
 
 1. **RadSec**: DTLS transport, certificate hot-rotation and pinning, proxying under the inbound RadSec listener, concurrent requests on one connection
-2. **EAP**: EAP-TEAP inner methods with real IMSK; certificate-only EAP-TEAP and machine-certificate + user-password chaining (Identity-Type Machine, several Peer-Ids); Chargeable-User-Identity (RFC 4372) for anonymous NAIs
+2. **EAP**: EAP-TEAP inner methods with real IMSK; the RFC 9427 key schedule for EAP-TEAP over TLS 1.3; OCSP stapling; authorization before the success indication; certificate-only EAP-TEAP and machine-certificate + user-password chaining (Identity-Type Machine, several Peer-Ids); Chargeable-User-Identity (RFC 4372) for anonymous NAIs
 3. **Revocation**: delta and Issuing Distribution Point CRLs, hot reload of static CRL files, CRL and OCSP material fetched ahead of the handshake (inbound and outbound)
 4. **Modern Crypto for UDP**: the UDP transport is bound to MD5 by RFC 2865; prefer RadSec rather than waiting for stronger UDP primitives
 5. **LDAP**: authorization (group or entry lookup) for EAP-TLS identities, check the directory certificate for revocation, restrict `allow_cleartext_bind` to loopback, bound user Binds and return group attributes with the Accept instead of through the User-Name-keyed cache, canonicalize the authenticated name, and run the integration tests against a real directory
@@ -786,7 +810,7 @@ Remaining security work:
 Before deploying to production:
 
 - [ ] RadSec transport enabled (`transport: "radsec"`) with a NAS client CA; `udp-insecure` only where unavoidable
-- [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` below the home server's TLS idle timeout
+- [ ] Proxy home servers reached over RadSec (`"transport": "radsec"` with a `tls` block and, where a CRL or OCSP responder exists, `tls.revocation`); `health_check.interval` at least 6 and below the home server's TLS idle timeout (20 for FreeRADIUS, whose default is 30); `failures_before_down` at least 2
 - [ ] LDAP backend (if used) reached over `ldaps://` or StartTLS with `ca_path` set to the directory's issuing CA only, `allow_cleartext_bind` off, and a `search_filter` that matches exactly one entry per user
 - [ ] `auth_backend` set explicitly; `usg-radius --validate` shows the intended backend and no unexpected warning; no `CHANGE_ME` value left
 - [ ] `accounting_backend` set explicitly: `postgres` with more than one replica, or `file` shipped off the pod and rotated externally; no `memory` where accounting records are required
@@ -794,6 +818,8 @@ Before deploying to production:
 - [ ] PostgreSQL users provisioned as `$pbkdf2-sha512$i=210000,l=64$…` verifiers with 16-octet random salts
 - [ ] PostgreSQL backend (if used) on PostgreSQL ≥ 18 with OpenSSL ≥ 3.5 (`ssl_groups = 'MLKEM1024'`, `ssl_min_protocol_version = 'TLSv1.3'`, `scram-sha-256`, `hostnossl … reject`), `ca_path` set to the database's issuing CA only, `allow_cleartext` off, passwords supplied as `${VAR}`, and `socket_dir` on a volume mounted only into the radius container
 - [ ] EAP-TLS with `eap.tls.require_client_cert: true`, `ca_path` holding only CAs trusted for every user, and client certificates whose SAN (or, without a SAN, CN) equals the User-Name the NAS sends
+- [ ] `eap.tls.revocation` configured: without it a revoked certificate still logs in, and RFC 9190 §5.4 requires the check for TLS 1.3
+- [ ] No NAS or script that needs PAP on a server with an `eap` block: PAP is refused there *(unreleased)*
 - [ ] Backends keyed by User-Name compare it case-insensitively
 - [ ] Management API protected (`mgmt.tls.client_ca_path` and `mgmt.access_policy_file` set, `mgmt.trust_forwarded_identity` not set to `true`)
 - [ ] Strong shared secrets (16+ characters) for any `udp-insecure` clients
@@ -828,7 +854,8 @@ Before deploying to production:
 - [RFC 5216 - EAP-TLS](https://tools.ietf.org/html/rfc5216)
 - [RFC 6613 - RADIUS over TCP](https://tools.ietf.org/html/rfc6613)
 - [RFC 6614 - RADIUS over TLS (RadSec)](https://tools.ietf.org/html/rfc6614)
-- [RFC 7170 - EAP-TEAP](https://tools.ietf.org/html/rfc7170)
+- [RFC 9190 - EAP-TLS 1.3](https://tools.ietf.org/html/rfc9190)
+- [RFC 9930 - EAP-TEAP (obsoletes RFC 7170)](https://www.rfc-editor.org/rfc/rfc9930)
 - [NIST SP 800-63B - Digital Identity Guidelines](https://pages.nist.gov/800-63-3/sp800-63b.html)
 
 ## Next Steps

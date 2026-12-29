@@ -507,27 +507,23 @@ If migrating from custom CRL checking:
 
 ## Future Roadmap
 
-### v0.7.0 - OCSP Support (Phase 2)
+Not implemented:
 
-- OCSP responder support (RFC 6960)
-- OCSP stapling
-- Hybrid CRL + OCSP modes
-- OCSP response caching
-
-### v0.8.0 - Advanced Features (Phase 3)
-
+- OCSP stapling. RFC 9190 §5.4 requires it of EAP-TLS servers that support
+  TLS 1.3; accepted gap
 - Delta CRL support
 - Indirect / Issuing Distribution Point CRL support
-
-CRL and OCSP signature verification against the issuing CA, crlNumber
-tracking and checking of intermediates are implemented; see
-`docs/docs/protocol/RFC-COMPLIANCE.md` (Certificate Revocation).
 - Certificate status monitoring API
+
+OCSP checking of peer certificates (RFC 6960), the combined CRL and OCSP modes,
+OCSP response caching, CRL and OCSP signature verification against the issuing
+CA, crlNumber tracking and checking of intermediates are implemented; see
+`docs/docs/protocol/RFC-COMPLIANCE.md` (Certificate Revocation).
 
 ## References
 
 - [RFC 5280 - Internet X.509 Public Key Infrastructure Certificate and CRL Profile](https://tools.ietf.org/html/rfc5280)
-- [RFC 6960 - X.509 Internet Public Key Infrastructure OCSP](https://tools.ietf.org/html/rfc6960) (planned)
+- [RFC 6960 - X.509 Internet Public Key Infrastructure OCSP](https://tools.ietf.org/html/rfc6960)
 - [RADIUS Protocol - RFC 2865](https://tools.ietf.org/html/rfc2865)
 - [EAP-TLS - RFC 5216](https://tools.ietf.org/html/rfc5216)
 

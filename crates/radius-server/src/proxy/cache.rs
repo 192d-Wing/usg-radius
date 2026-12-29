@@ -9,6 +9,7 @@ use crate::proxy::home_server::HomeServer;
 use crate::proxy::identifiers::IdentifierLease;
 use dashmap::DashMap;
 use radius_proto::Packet;
+use radius_proto::attributes::Attribute;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +34,15 @@ pub fn generate_proxy_state_key() -> ProxyStateKey {
     key[0..8].copy_from_slice(&now.to_be_bytes());
     key[8..16].copy_from_slice(&counter.to_be_bytes());
     key
+}
+
+/// The home server that a failover left. Its late reply is verified with this.
+#[derive(Clone)]
+pub struct FirstAttempt {
+    pub home_server: Arc<HomeServer>,
+    /// The Identifier it got the request under. Only the number, so the lease
+    /// ends with the attempt.
+    pub identifier: u8,
 }
 
 /// Proxy cache entry
@@ -61,9 +71,12 @@ pub struct ProxyCacheEntry {
     pub sent_at: Instant,
     /// Number of retry attempts, at any home server
     pub retry_count: u8,
-    /// The first home server, if the request has moved to another one after a
-    /// timeout. It does so once at most.
-    pub moved_from: Option<Arc<HomeServer>>,
+    /// Where the request was first, if it has moved to another home server after
+    /// a timeout. It does so once at most.
+    pub moved_from: Option<FirstAttempt>,
+    /// The User-Name the NAS sent, if `original_request` has another one because
+    /// the realm was stripped.
+    pub nas_user_name: Option<Attribute>,
     /// Attempts to send the NAS its Access-Reject that failed
     pub reject_failures: u8,
     /// Proxy-State key for correlation
@@ -271,6 +284,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             moved_from: None,
+            nas_user_name: None,
             reject_failures: 0,
             proxy_state: generate_proxy_state_key(),
             client_secret: b"test_secret".to_vec().into(),

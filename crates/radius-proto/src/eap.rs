@@ -302,8 +302,7 @@ pub enum EapError {
     InvalidResponseFormat,
 
     /// A per-conversation bound on EAP-TEAP Phase 2 state was exceeded
-    /// (number of Phase 2 messages, or a repeated Identity-Type TLV). The
-    /// conversation fails closed.
+    /// (number of Phase 2 messages). The conversation fails closed.
     #[error("EAP-TEAP Phase 2 limit exceeded: {0}")]
     Phase2LimitExceeded(&'static str),
 
@@ -494,7 +493,7 @@ pub mod eap_md5 {
         response_hash: &[u8; 16],
     ) -> bool {
         let expected = compute_response_hash(identifier, password, challenge);
-        expected == *response_hash
+        crate::auth::constant_time_eq(&expected, response_hash)
     }
 }
 
@@ -690,6 +689,17 @@ pub mod eap_tls {
             })
         }
 
+        /// Whether this is an acknowledgement: no TLS data, none announced,
+        /// and neither M nor S. RFC 5216 §2.1.5 (fragments) and RFC 9190
+        /// §2.1.1 (the last Response before EAP-Success) call it an
+        /// EAP-Response of the method's Type "with no data".
+        pub fn is_acknowledgement(&self) -> bool {
+            self.tls_data.is_empty()
+                && self.tls_message_length.unwrap_or(0) == 0
+                && !self.flags.more_fragments()
+                && !self.flags.start()
+        }
+
         /// Convert to EAP packet data
         pub fn to_eap_data(&self) -> Vec<u8> {
             let mut data = Vec::new();
@@ -777,6 +787,7 @@ pub mod eap_tls {
         /// (RFC 5216 §2.1.5 / §3.1, fail closed):
         /// - the first fragment of a fragmented message must carry L and a
         ///   non-zero TLS Message Length no larger than [`Self::MAX_MESSAGE_LENGTH`];
+        ///   an empty, unfragmented packet (an ACK) may carry L with length 0;
         /// - a fragment may not carry the message past the announced length;
         /// - a fragment with M set must carry data (otherwise the peer could
         ///   hold the session open with ACK round trips that never progress).
@@ -829,7 +840,10 @@ pub mod eap_tls {
             }
             if packet.flags.length_included() {
                 let announced = packet.tls_message_length.unwrap_or(0) as usize;
-                if announced == 0 || announced > Self::MAX_MESSAGE_LENGTH {
+                // RFC 9190 §2.1.9: unfragmented messages MUST be accepted with
+                // and without L, so an empty one may announce length 0.
+                let empty_message = !packet.flags.more_fragments() && packet.tls_data.is_empty();
+                if (announced == 0 && !empty_message) || announced > Self::MAX_MESSAGE_LENGTH {
                     return Err(EapError::InvalidLength(announced));
                 }
             }
@@ -845,6 +859,11 @@ pub mod eap_tls {
                 return Err(EapError::InvalidLength(total));
             }
             Ok(())
+        }
+
+        /// Whether some, but not all, fragments of a message have arrived.
+        pub fn is_partial(&self) -> bool {
+            self.expected_length.is_some() || !self.fragments.is_empty()
         }
 
         /// Reset the assembler
@@ -864,32 +883,33 @@ pub mod eap_tls {
     /// first packet of an outbound TLS message.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub enum LengthFlagPolicy {
-        /// L on the first packet of every message, fragmented or not. This
-        /// is what EAP-TLS sends: RFC 5216 §2.1.5 requires L on the first
-        /// fragment of a fragmented message and does not forbid it elsewhere,
-        /// and it is the behaviour the interop suite was validated against.
-        #[default]
+        /// L on the first packet of every message, fragmented or not. RFC
+        /// 9190 §2.1.9 forbids this for EAP-TLS and RFC 7170 §3.7 for
+        /// EAP-TEAP; the server never uses it. It is kept for library users
+        /// with a peer that needs L on every message.
         Always,
         /// L only on the first fragment of a message that is actually split.
-        /// RFC 7170 §3.7 (EAP-TEAP): L "MUST be set for the first fragment of
-        /// a fragmented TLS message or set of messages. It MUST NOT be present
-        /// for any other message."
+        /// RFC 9190 §2.1.9 (EAP-TLS): "Implementations MUST NOT set the L bit
+        /// in unfragmented messages". RFC 7170 §3.7 (EAP-TEAP): L "MUST be
+        /// set for the first fragment of a fragmented TLS message or set of
+        /// messages. It MUST NOT be present for any other message."
+        #[default]
         FragmentedOnly,
     }
 
     /// Fragment a large TLS message into EAP-TLS packets, with the L flag on
-    /// the first packet of every message ([`LengthFlagPolicy::Always`], the
-    /// EAP-TLS behaviour). EAP-TEAP uses
-    /// [`fragment_tls_message_with`] and [`LengthFlagPolicy::FragmentedOnly`].
+    /// the first fragment of a fragmented message only
+    /// ([`LengthFlagPolicy::FragmentedOnly`], RFC 9190 §2.1.9).
     ///
     /// # Arguments
     /// * `tls_data` - Complete TLS message to fragment
-    /// * `max_fragment_size` - Maximum size of each fragment (typically 1020 bytes for Ethernet)
+    /// * `max_fragment_size` - Maximum EAP-TLS Type-Data of each packet: the
+    ///   EAP MTU less the 5-octet EAP header (1015 for an EAP MTU of 1020)
     ///
     /// # Returns
     /// Vector of EAP-TLS packets
     pub fn fragment_tls_message(tls_data: &[u8], max_fragment_size: usize) -> Vec<EapTlsPacket> {
-        fragment_tls_message_with(tls_data, max_fragment_size, LengthFlagPolicy::Always)
+        fragment_tls_message_with(tls_data, max_fragment_size, LengthFlagPolicy::default())
     }
 
     /// [`fragment_tls_message`] with an explicit [`LengthFlagPolicy`].
@@ -1067,7 +1087,7 @@ pub mod eap_tls {
         /// Current fragment index being sent
         pub current_fragment_index: usize,
         /// Where the L flag goes on outbound messages (see
-        /// [`LengthFlagPolicy`]); EAP-TLS keeps the default, EAP-TEAP sets
+        /// [`LengthFlagPolicy`]). EAP-TLS and EAP-TEAP both use the default,
         /// [`LengthFlagPolicy::FragmentedOnly`].
         pub length_flag_policy: LengthFlagPolicy,
         /// Client random from TLS handshake (for key derivation)
@@ -1112,7 +1132,7 @@ pub mod eap_tls {
                 assembler: TlsFragmentAssembler::new(),
                 outgoing_fragments: Vec::new(),
                 current_fragment_index: 0,
-                length_flag_policy: LengthFlagPolicy::Always,
+                length_flag_policy: LengthFlagPolicy::default(),
                 client_random: None,
                 server_random: None,
                 master_secret: None,
@@ -1549,7 +1569,13 @@ pub mod eap_tls {
             None => config.with_no_client_auth(),
         };
 
-        // Set server certificate and key
+        // Set server certificate and key.
+        // TODO(gap): no OCSP stapling. RFC 9190 §5.4: "EAP-TLS servers
+        // supporting TLS 1.3 MUST implement Certificate Status Requests (OCSP
+        // stapling)". `with_single_cert` carries no OCSP response, so the
+        // `status_request` of a peer stays unanswered, and a peer that insists
+        // on a status aborts the handshake. Accepted by the project owner
+        // (RFC-EAP-004, CRYPTO-003).
         let mut server_config = config
             .with_single_cert(certs, private_key)
             .map_err(|e| EapError::TlsError(format!("Failed to configure server: {}", e)))?;
@@ -1888,6 +1914,18 @@ pub mod eap_tls {
         Some(out)
     }
 
+    /// Split `data` behind its first TLS record (RFC 8446 §5.1: a header of 5
+    /// octets that ends with the length). An incomplete record is returned
+    /// whole. The first part is empty only if `data` is.
+    #[cfg(feature = "tls")]
+    fn split_first_record(data: &[u8]) -> (&[u8], &[u8]) {
+        let end = match data.first_chunk::<5>() {
+            Some(&[_, _, _, hi, lo]) => 5 + usize::from(u16::from_be_bytes([hi, lo])),
+            None => data.len(),
+        };
+        data.split_at(end.min(data.len()))
+    }
+
     /// The [`EapError`] for a failed handshake. A peer without Extended Master
     /// Secret gets its own variant, so that the server can log what to fix.
     #[cfg(feature = "tls")]
@@ -1969,7 +2007,7 @@ pub mod eap_tls {
     }
 
     /// EAP Type-Code of EAP-TLS (RFC 5216): the exporter context octet
-    /// RFC 9190 §2.3 / §2.5 prescribe for TLS 1.3 key and Session-Id derivation.
+    /// RFC 9190 §2.3 prescribes for TLS 1.3 key and Session-Id derivation.
     pub const EAP_TLS_TYPE_CODE: u8 = 13;
     const EAP_TLS_TYPE_CODE_CONTEXT: &[u8] = &[EAP_TLS_TYPE_CODE];
 
@@ -2153,9 +2191,27 @@ pub mod eap_tls {
         /// # Returns
         /// * `Some(response_data)` - TLS response to send back
         /// * `None` - No response needed (waiting for more fragments)
+        ///
+        /// Once the handshake is complete the peer has nothing more to send:
+        /// a TLS alert, `close_notify` included, or any other data is an
+        /// error, and the conversation is aborted. That includes data behind
+        /// the peer's Finished in the same message.
         pub fn process_client_message(
             &mut self,
             eap_tls_packet: &EapTlsPacket,
+        ) -> Result<Option<Vec<u8>>, EapError> {
+            self.process_handshake_message(eap_tls_packet, false)
+        }
+
+        /// [`Self::process_client_message`] for the TLS handshake of EAP-TLS
+        /// and of EAP-TEAP Phase 1. An EAP-TEAP peer may use the tunnel as
+        /// soon as its Finished is sent, so `data_behind_finished` allows more
+        /// records in that message; Phase 2 reads them. A `close_notify` or an
+        /// error alert among them is an error for both.
+        pub(super) fn process_handshake_message(
+            &mut self,
+            eap_tls_packet: &EapTlsPacket,
+            data_behind_finished: bool,
         ) -> Result<Option<Vec<u8>>, EapError> {
             // RFC 9190 §2.5: after a fatal alert nothing restarts or resumes
             // the conversation.
@@ -2175,47 +2231,26 @@ pub mod eap_tls {
                 None => return Ok(None), // Need more fragments
             };
 
-            // Get or create connection
-            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+            let after_handshake = self.is_handshake_complete();
 
-            // Feed the whole message to rustls, which takes at most 4096
-            // octets per `read_tls` call: a longer client flight (a
-            // certificate chain) needs several.
-            let mut unread = tls_data.as_slice();
-            loop {
-                let read = match conn.read_tls(&mut unread) {
-                    Ok(read) => read,
-                    Err(e) => {
-                        self.abort(None);
-                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
-                    }
-                };
+            let behind_finished = self.read_tls_message(&tls_data)?;
 
-                // The identity verifier needs the negotiated version (RFC
-                // 9190 §2.1.8); the client's Certificate always arrives at
-                // least one round after the ServerHello, so it is known by
-                // then.
-                if let Some(verifier) = &self.binding_verifier {
-                    verifier.note_version(conn.protocol_version());
-                }
-
-                // Process TLS messages
-                if let Err(e) = conn.process_new_packets() {
-                    let alert = drain_tls(conn);
-                    self.abort(alert);
-                    return Err(tls_processing_error(&e));
-                }
-                if unread.is_empty() {
-                    break;
-                }
-                if read == 0 {
-                    // rustls reads nothing after a close_notify.
-                    self.abort(None);
-                    return Err(EapError::TlsError(
-                        "TLS data after the end of the connection".to_string(),
-                    ));
-                }
+            // RFC 9190 §2.1.1, RFC 5216 §2.1.1: after its Finished the peer
+            // only acknowledges. rustls accepts some records here without an
+            // error, for example a warning alert or a KeyUpdate.
+            let refused = if after_handshake && !tls_data.is_empty() {
+                Some("TLS data after the end of the handshake")
+            } else if behind_finished && !data_behind_finished {
+                Some("TLS data behind the Finished of the peer")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                self.abort(None);
+                return Err(EapError::TlsError(reason.to_string()));
             }
+
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
 
             // Update handshake state
             if conn.is_handshaking() {
@@ -2238,9 +2273,94 @@ pub mod eap_tls {
             }
         }
 
+        /// Give a reassembled TLS message to rustls. An error of rustls or a
+        /// `close_notify` of the peer aborts the conversation. Returns whether
+        /// anything followed the record that completed the handshake.
+        fn read_tls_message(&mut self, tls_data: &[u8]) -> Result<bool, EapError> {
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+
+            // Feed the whole message to rustls, record by record, to see where
+            // the handshake ends. rustls takes at most 4096 octets per
+            // `read_tls` call, so a long record needs several.
+            let mut behind_finished = false;
+            let (mut record, mut rest) = split_first_record(tls_data);
+            loop {
+                let read = match conn.read_tls(&mut record) {
+                    Ok(read) => read,
+                    Err(e) => {
+                        self.abort(None);
+                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
+                    }
+                };
+
+                // The identity verifier needs the negotiated version (RFC
+                // 9190 §2.1.8); the client's Certificate always arrives at
+                // least one round after the ServerHello, so it is known by
+                // then.
+                if let Some(verifier) = &self.binding_verifier {
+                    verifier.note_version(conn.protocol_version());
+                }
+
+                // Process TLS messages
+                let peer_has_closed = match conn.process_new_packets() {
+                    Ok(state) => state.peer_has_closed(),
+                    Err(e) => {
+                        // RFC 9190 §2.5: "After sending or receiving a TLS
+                        // Error alert, the EAP-TLS server may only send an
+                        // EAP-Failure." rustls queues an alert of its own if
+                        // the peer's has the wrong level (RFC 8446 §6).
+                        let received_alert = matches!(e, rustls::Error::AlertReceived(_));
+                        let queued = if received_alert {
+                            None
+                        } else {
+                            drain_tls(conn)
+                        };
+                        self.abort(queued);
+                        return Err(tls_processing_error(&e));
+                    }
+                };
+                // The same rule for `close_notify`, which rustls reports as a
+                // state, not as an error, once the handshake is complete.
+                //
+                // Not reported at all: during the handshake, `user_canceled`
+                // at warning level, and in TLS 1.2 (or before the version is
+                // known) every warning alert, `close_notify` included. The
+                // first is not a TLS Error alert. In TLS 1.2 a warning can be
+                // one (RFC 9190 §2.1.4), `unknown_ca` for example, but the
+                // rule above is for TLS 1.3 only, and RFC 5246 §7.2.2 lets the
+                // connection continue. Alone in its message such an alert ends
+                // the login, because the server has nothing to answer. In
+                // front of handshake records it has no effect: the peer must
+                // still complete the handshake. The fifth is an error. In
+                // EAP-TEAP they are hidden in the tunnel as well. The tests
+                // `rustls_hides_only_these_alerts` and
+                // `a_hidden_alert_alone_ends_the_login` pin this.
+                if peer_has_closed {
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "the peer closed the TLS connection (close_notify)".to_string(),
+                    ));
+                }
+                if record.is_empty() {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    behind_finished |= !conn.is_handshaking();
+                    (record, rest) = split_first_record(rest);
+                } else if read == 0 {
+                    // rustls reads nothing after a close_notify.
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "TLS data after the end of the connection".to_string(),
+                    ));
+                }
+            }
+            Ok(behind_finished)
+        }
+
         /// End the conversation after a TLS error: drop the connection, and
         /// keep what rustls queued if it ends in a fatal alert.
-        fn abort(&mut self, queued: Option<Vec<u8>>) {
+        pub(super) fn abort(&mut self, queued: Option<Vec<u8>>) {
             self.connection = None;
             self.aborted = true;
             self.commitment_sent = false;
@@ -2321,6 +2441,18 @@ pub mod eap_tls {
             self.aborted
         }
 
+        /// Whether the server has processed a Response of the peer, be it one
+        /// fragment of the ClientHello. From then on the peer may not decline
+        /// the method any more (RFC 3748 §2.1).
+        pub fn has_peer_answered(&self) -> bool {
+            self.aborted
+                || self.context.assembler.is_partial()
+                || !matches!(
+                    self.context.handshake_state,
+                    TlsHandshakeState::Initial | TlsHandshakeState::Started
+                )
+        }
+
         /// The TLS record carrying the fatal alert rustls produced when the
         /// handshake failed (RFC 5216 §2.1.3, RFC 9190 §2.1.4, RFC 9930
         /// §3.9.2), at most once: `access_denied` when the in-handshake
@@ -2334,7 +2466,7 @@ pub mod eap_tls {
         /// record (outer type application_data), before that and in a full TLS
         /// 1.2 handshake a plaintext alert record. Server handshake records queued in the
         /// same round precede it. `None` when rustls sent no alert: the
-        /// failure was the peer's own fatal alert, or not a TLS error.
+        /// failure was an alert of the peer, or not a TLS error.
         ///
         /// The conversation is already aborted ([`Self::is_aborted`]); the
         /// caller sends this and then rejects, whatever the peer answers.
@@ -2435,9 +2567,9 @@ pub mod eap_tls {
             self.context.queue_tls_data(tls_data, max_fragment_size);
         }
 
-        /// Choose where the L flag goes on outbound messages. EAP-TLS keeps
-        /// the default ([`LengthFlagPolicy::Always`]); EAP-TEAP must use
-        /// [`LengthFlagPolicy::FragmentedOnly`] (RFC 7170 §3.7).
+        /// Choose where the L flag goes on outbound messages. The default,
+        /// [`LengthFlagPolicy::FragmentedOnly`], is the only one RFC 9190
+        /// §2.1.9 (EAP-TLS) and RFC 7170 §3.7 (EAP-TEAP) allow.
         pub fn set_length_flag_policy(&mut self, policy: LengthFlagPolicy) {
             self.context.length_flag_policy = policy;
         }
@@ -2920,7 +3052,9 @@ pub struct EapSession {
     pub eap_method: Option<EapType>,
     /// User identity (from Identity response)
     pub identity: Option<String>,
-    /// Last sent packet (for retransmission)
+    /// The EAP-Request sent last, set by [`next_request`](Self::next_request).
+    /// It is sent again after an invalid Response
+    /// ([`ResponseClaim::UnexpectedType`]).
     pub last_request: Option<EapPacket>,
     /// Challenge data (method-specific)
     pub challenge: Option<Vec<u8>>,
@@ -2947,9 +3081,58 @@ pub struct EapSession {
     /// [`EapSessionManager::claim_response`] without touching the session.
     #[cfg_attr(feature = "serde", serde(default))]
     pub peer_binding: Vec<u8>,
+    /// Largest EAP packet, header included, that may be sent to the peer in
+    /// this conversation. Private, so that it can only shrink: it is set by
+    /// [`EapSessionManager::create_session_with_limit`] and lowered by
+    /// [`limit_eap_packet`](Self::limit_eap_packet).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "EapSession::default_max_eap_packet")
+    )]
+    max_eap_packet: usize,
+    /// Responses of a Type the outstanding Request does not allow, counted by
+    /// [`EapSessionManager::claim_response`] over the whole conversation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    invalid_responses: u8,
 }
 
 impl EapSession {
+    /// Largest EAP packet sent when the link's MTU is not known. RFC 3748
+    /// §3.1 \[4\]: a method can assume an EAP MTU of at least 1020 octets
+    /// "in the absence of other information".
+    pub const DEFAULT_MAX_EAP_PACKET: usize = 1020;
+
+    /// Octets of an EAP Request before its Type-Data: Code, Identifier,
+    /// Length (2) and Type (RFC 3748 §4.1).
+    pub const REQUEST_HEADER_LEN: usize = 5;
+
+    /// Invalid Responses that a conversation survives. RFC 3579 §2.2: "By
+    /// default a value of 5 invalid EAP packets is recommended."
+    pub const MAX_INVALID_RESPONSES: u8 = 5;
+
+    #[cfg(feature = "serde")]
+    fn default_max_eap_packet() -> usize {
+        Self::DEFAULT_MAX_EAP_PACKET
+    }
+
+    /// Send no EAP packet above `max_eap_packet` octets from now on. The
+    /// limit only shrinks: RFC 3579 §2.4 applies a Framed-MTU to "any
+    /// subsequent packet in this EAP conversation".
+    pub fn limit_eap_packet(&mut self, max_eap_packet: usize) {
+        self.max_eap_packet = self.max_eap_packet.min(max_eap_packet);
+    }
+
+    /// Largest EAP packet, header included, that may be sent to the peer.
+    pub fn max_eap_packet(&self) -> usize {
+        self.max_eap_packet
+    }
+
+    /// Largest Type-Data that fits in an EAP Request of
+    /// [`max_eap_packet`](Self::max_eap_packet) octets.
+    pub fn max_type_data(&self) -> usize {
+        self.max_eap_packet.saturating_sub(Self::REQUEST_HEADER_LEN)
+    }
+
     /// Create a new EAP session
     pub fn new(session_id: String) -> Self {
         let now = unix_now_secs();
@@ -2968,6 +3151,8 @@ impl EapSession {
             lru_seq: 0,
             outstanding_identifier: None,
             peer_binding: Vec::new(),
+            max_eap_packet: Self::DEFAULT_MAX_EAP_PACKET,
+            invalid_responses: 0,
         }
     }
 
@@ -3003,6 +3188,16 @@ impl EapSession {
         self.outstanding_identifier = Some(id);
         self.update_activity();
         id
+    }
+
+    /// The next EAP-Request, of Type `eap_type` with `data`, under a new
+    /// Identifier ([`next_identifier`](Self::next_identifier)). The session
+    /// keeps a copy in [`last_request`](Self::last_request).
+    pub fn next_request(&mut self, eap_type: EapType, data: Vec<u8>) -> EapPacket {
+        let identifier = self.next_identifier();
+        let request = EapPacket::new(EapCode::Request, identifier, Some(eap_type), data);
+        self.last_request = Some(request.clone());
+        request
     }
 
     /// Update last activity timestamp
@@ -3063,6 +3258,14 @@ pub enum ResponseClaim {
     /// duplicated or out of order, or another Response is being processed).
     /// The session is left untouched.
     IdentifierMismatch,
+    /// The Response answers the outstanding Request, but with a Type that it
+    /// does not allow (RFC 3748 §4.1). It is only counted: the Request stays
+    /// outstanding, so the peer's valid Response is still accepted.
+    UnexpectedType,
+    /// As [`Self::UnexpectedType`], after
+    /// [`EapSession::MAX_INVALID_RESPONSES`] others. The outstanding
+    /// Identifier has been consumed; the caller ends the conversation.
+    TooManyInvalid,
 }
 
 /// Why [`EapSessionManager`] evicted a session.
@@ -3175,10 +3378,22 @@ impl EapSessionManager {
     /// Does not evict anything; call [`Self::evict`] first to keep the store
     /// within its bounds.
     pub fn create_session(&mut self, session_id: String) -> &mut EapSession {
+        self.create_session_with_limit(session_id, EapSession::DEFAULT_MAX_EAP_PACKET)
+    }
+
+    /// [`Self::create_session`] for a conversation whose EAP packets, header
+    /// included, are at most `max_eap_packet` octets. From then on the limit
+    /// can only be lowered ([`EapSession::limit_eap_packet`]).
+    pub fn create_session_with_limit(
+        &mut self,
+        session_id: String,
+        max_eap_packet: usize,
+    ) -> &mut EapSession {
         if let Some(old) = self.sessions.remove(&session_id) {
             self.lru.remove(&old.lru_seq);
         }
-        let session = EapSession::new(session_id.clone());
+        let mut session = EapSession::new(session_id.clone());
+        session.max_eap_packet = max_eap_packet;
         self.sessions.insert(session_id.clone(), session);
         self.touch(&session_id);
         self.sessions.get_mut(&session_id).unwrap()
@@ -3206,12 +3421,20 @@ impl EapSessionManager {
     /// silently discarded, which also catches stale duplicates). On success the
     /// outstanding Identifier is consumed, so a second copy of the Response
     /// (a duplicate, or one racing it) is refused until the server has sent
-    /// its next Request. Any refusal leaves the session exactly as it was.
+    /// its next Request. Any refusal so far leaves the session exactly as it
+    /// was.
+    ///
+    /// Last, `type_allowed` says whether the Type of the Response may answer
+    /// the outstanding Request. It sees the session before the Identifier is
+    /// consumed. A Response it refuses changes only the count of invalid
+    /// ones, up to [`EapSession::MAX_INVALID_RESPONSES`]. Nobody who does not
+    /// pass the checks before it can raise that count.
     pub fn claim_response(
         &mut self,
         session_id: &str,
         binding: &[u8],
         identifier: u8,
+        type_allowed: impl FnOnce(&EapSession) -> bool,
     ) -> ResponseClaim {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return ResponseClaim::UnknownSession;
@@ -3221,6 +3444,14 @@ impl EapSessionManager {
         }
         if session.outstanding_identifier != Some(identifier) {
             return ResponseClaim::IdentifierMismatch;
+        }
+        if !type_allowed(session) {
+            if session.invalid_responses < EapSession::MAX_INVALID_RESPONSES {
+                session.invalid_responses += 1;
+                return ResponseClaim::UnexpectedType;
+            }
+            session.outstanding_identifier = None;
+            return ResponseClaim::TooManyInvalid;
         }
         session.outstanding_identifier = None;
         ResponseClaim::Claimed
@@ -3872,6 +4103,61 @@ mod tests {
         assert_eq!(session.outstanding_identifier, Some(11));
     }
 
+    /// RFC 3748 §4.1, RFC 3579 §2.2: a Response of the wrong Type is counted
+    /// and leaves the Request outstanding, five times. Only a Response that
+    /// passed the other checks gets that far.
+    #[test]
+    fn claim_response_counts_only_the_wrong_type() {
+        let mut manager = EapSessionManager::new();
+        let session = manager.create_session("s".to_string());
+        session.peer_binding = b"nas-a/alice".to_vec();
+        let request = session.next_request(EapType::Tls, vec![0x20]);
+        assert_eq!(request.to_bytes(), [1, 0, 0, 6, 13, 0x20]);
+        assert_eq!(session.last_request, Some(request));
+        let id = session.outstanding_identifier.unwrap();
+        let (lru_seq, last_activity) = (session.lru_seq, session.last_activity);
+
+        let not_asked = |_: &EapSession| -> bool { panic!("the Type must be checked last") };
+        for (session, binding, id) in [
+            ("nobody", "nas-a/alice", id),
+            ("s", "nas-b/alice", id),
+            ("s", "nas-a/alice", id + 1),
+        ] {
+            let claim = manager.claim_response(session, binding.as_bytes(), id, not_asked);
+            assert_ne!(claim, ResponseClaim::Claimed);
+        }
+
+        for _ in 0..5 {
+            assert_eq!(
+                manager.claim_response("s", b"nas-a/alice", id, |_| false),
+                ResponseClaim::UnexpectedType
+            );
+        }
+        let session = manager.get_session("s").unwrap();
+        assert_eq!(session.outstanding_identifier, Some(id));
+        assert_eq!(
+            (session.lru_seq, session.last_activity),
+            (lru_seq, last_activity)
+        );
+
+        // A valid Response is still accepted, and does not reset the count.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::Claimed
+        );
+        let next = manager.get_session_mut("s").unwrap();
+        let id = next.next_request(EapType::Tls, vec![0]).identifier;
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| false),
+            ResponseClaim::TooManyInvalid
+        );
+        // Nothing can slip in before the caller ends the conversation.
+        assert_eq!(
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
+            ResponseClaim::IdentifierMismatch
+        );
+    }
+
     /// RFC 3748 §4.1: only a Response carrying the outstanding
     /// Request's Identifier, from the binding that started the session, is
     /// admitted, once; every refusal leaves the session untouched.
@@ -3884,15 +4170,15 @@ mod tests {
         let (seq, activity) = (session.lru_seq, session.last_activity);
 
         assert_eq!(
-            manager.claim_response("nobody", b"nas-a/alice", id),
+            manager.claim_response("nobody", b"nas-a/alice", id, |_| true),
             ResponseClaim::UnknownSession
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-b/alice", id),
+            manager.claim_response("s", b"nas-b/alice", id, |_| true),
             ResponseClaim::BindingMismatch
         );
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1)),
+            manager.claim_response("s", b"nas-a/alice", id.wrapping_add(1), |_| true),
             ResponseClaim::IdentifierMismatch
         );
         let s = manager.get_session("s").unwrap();
@@ -3904,12 +4190,12 @@ mod tests {
         assert_eq!((s.lru_seq, s.last_activity), (seq, activity));
 
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::Claimed
         );
         // A duplicate of the claimed Response is refused.
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", id),
+            manager.claim_response("s", b"nas-a/alice", id, |_| true),
             ResponseClaim::IdentifierMismatch
         );
         assert_eq!(manager.get_session("s").unwrap().lru_seq, seq);
@@ -3917,7 +4203,7 @@ mod tests {
         // The next Request re-arms it.
         let next = manager.get_session_mut("s").unwrap().next_identifier();
         assert_eq!(
-            manager.claim_response("s", b"nas-a/alice", next),
+            manager.claim_response("s", b"nas-a/alice", next, |_| true),
             ResponseClaim::Claimed
         );
     }
@@ -4896,9 +5182,10 @@ mod tests {
             let fragments = fragment_tls_message(&data, 1000);
 
             assert_eq!(fragments.len(), 1);
-            assert!(fragments[0].flags.length_included());
+            // RFC 9190 §2.1.9: no L bit on an unfragmented message.
+            assert!(!fragments[0].flags.length_included());
             assert!(!fragments[0].flags.more_fragments());
-            assert_eq!(fragments[0].tls_message_length, Some(5));
+            assert_eq!(fragments[0].tls_message_length, None);
             assert_eq!(fragments[0].tls_data, data);
         }
 
@@ -4961,25 +5248,78 @@ mod tests {
             assert_eq!(out, Some(data));
         }
 
-        /// EAP-TLS behaviour is unchanged: the default policy keeps L on the
-        /// first packet of every message, and a server context created with
-        /// `new()` uses it.
+        /// RFC 9190 §2.1.9: "Implementations MUST NOT set the L bit in
+        /// unfragmented messages". The default policy, and with it a context
+        /// created with `new()`, omits L there and keeps it on the first
+        /// fragment of a split message (RFC 5216 §2.1.5). `Always` is opt-in.
         #[test]
-        fn default_policy_is_always_and_matches_eap_tls_context() {
-            assert_eq!(LengthFlagPolicy::default(), LengthFlagPolicy::Always);
+        fn default_policy_omits_length_on_unfragmented_eap_tls_message() {
+            assert_eq!(
+                LengthFlagPolicy::default(),
+                LengthFlagPolicy::FragmentedOnly
+            );
             let mut context = EapTlsContext::new();
-            assert_eq!(context.length_flag_policy, LengthFlagPolicy::Always);
+            assert_eq!(context.length_flag_policy, LengthFlagPolicy::FragmentedOnly);
             context.queue_tls_data(vec![9, 9, 9], 1000);
+            // Flags 0x00, then the TLS data at once.
             let first = context.get_next_fragment().unwrap();
-            assert!(first.flags.length_included());
-            assert_eq!(first.tls_message_length, Some(3));
+            assert_eq!(first.to_eap_data(), [0x00, 9, 9, 9]);
+            assert!(!context.has_pending_fragments());
+
+            // Flags L|M and the four-octet length on the first of several.
+            context.queue_tls_data(vec![9; 12], 10);
+            let first = context.get_next_fragment().unwrap();
+            assert_eq!(first.to_eap_data(), [0xC0, 0, 0, 0, 12, 9, 9, 9, 9, 9]);
+            let last = context.get_next_fragment().unwrap();
+            assert_eq!(last.to_eap_data(), [0x00, 9, 9, 9, 9, 9, 9, 9]);
 
             let mut context = EapTlsContext::new();
-            context.length_flag_policy = LengthFlagPolicy::FragmentedOnly;
+            context.length_flag_policy = LengthFlagPolicy::Always;
             context.queue_tls_data(vec![9, 9, 9], 1000);
             let first = context.get_next_fragment().unwrap();
-            assert!(!first.flags.length_included());
-            assert_eq!(first.tls_message_length, None);
+            assert_eq!(first.to_eap_data(), [0x80, 0, 0, 0, 3, 9, 9, 9]);
+        }
+
+        /// RFC 9190 §2.1.9: unfragmented messages are accepted with and
+        /// without L, the empty one (an ACK) included. Length 0 stays an
+        /// error on anything else.
+        #[test]
+        fn fragment_assembler_accepts_empty_message_with_zero_length() {
+            let packet = |raw: &[u8]| EapTlsPacket::from_eap_data(raw).unwrap();
+            let mut assembler = TlsFragmentAssembler::new();
+            for ack in [&[0x00][..], &[0x80, 0, 0, 0, 0]] {
+                assert_eq!(
+                    assembler.add_fragment(&packet(ack)).unwrap(),
+                    Some(Vec::new())
+                );
+            }
+            // Nothing is left over from it: the next message is whole.
+            assert_eq!(
+                assembler.add_fragment(&packet(&[0x00, 7])).unwrap(),
+                Some(vec![7])
+            );
+            for bad in [
+                &[0x80, 0, 0, 0, 0, 1][..], // data
+                &[0xC0, 0, 0, 0, 0],        // M
+                &[0xC0, 0, 0, 0, 0, 1],     // M and data
+                &[0x80, 0, 0, 0, 1],        // announces data it does not have
+            ] {
+                assert!(
+                    matches!(
+                        assembler.add_fragment(&packet(bad)),
+                        Err(EapError::InvalidLength(_))
+                    ),
+                    "{bad:?}"
+                );
+            }
+            // It does not end a fragmented message early either.
+            let first = packet(&[0xC0, 0, 0, 0, 5, 1, 2]);
+            assert_eq!(assembler.add_fragment(&first).unwrap(), None);
+            assert!(
+                assembler
+                    .add_fragment(&packet(&[0x80, 0, 0, 0, 0]))
+                    .is_err()
+            );
         }
 
         /// The master secret, MSK and EMSK never appear in `Debug` output.
@@ -5435,6 +5775,27 @@ mod tests {
             // Should fail before handshake complete
             let result = server.extract_keys();
             assert!(matches!(result, Err(EapError::InvalidState)));
+        }
+
+        /// RFC 5216 §2.1.5: an acknowledgement has no data. L may be set if
+        /// the length is 0 (RFC 9190 §2.1.9); reserved flag bits are ignored.
+        #[test]
+        fn only_an_empty_packet_is_an_acknowledgement() {
+            let cases: [(&[u8], bool); 9] = [
+                (&[0x00], true),
+                (&[0x80, 0, 0, 0, 0], true),
+                (&[0x1F], true),
+                (&[0x00, 0x15], false),
+                (&[0x80, 0, 0, 0, 1, 0x15], false),
+                (&[0x80, 0, 0, 0, 1], false),
+                (&[0x40], false),
+                (&[0x20], false),
+                (&[0x80, 0, 0, 0, 0, 0x15], false),
+            ];
+            for (data, expected) in cases {
+                let packet = EapTlsPacket::from_eap_data(data).unwrap();
+                assert_eq!(packet.is_acknowledgement(), expected, "{data:02x?}");
+            }
         }
 
         /// A TLS 1.2 ClientHello record (RFC 5246 §7.4.1.2), with or without

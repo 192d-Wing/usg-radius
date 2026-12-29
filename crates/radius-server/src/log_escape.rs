@@ -60,6 +60,13 @@ impl<'a> LogEscaped<'a> {
     pub fn lossy(bytes: &'a [u8]) -> LogEscapedBytes<'a> {
         LogEscapedBytes(bytes)
     }
+
+    /// An optional value for a structured tracing field, in the quoted form.
+    /// `None` writes no field at all.
+    #[must_use]
+    pub fn optional(value: Option<&'a str>) -> Option<tracing::field::DebugValue<Self>> {
+        value.map(|v| tracing::field::debug(LogEscaped(v)))
+    }
 }
 
 /// Display and Debug adapter returned by [`LogEscaped::lossy`]; the forms

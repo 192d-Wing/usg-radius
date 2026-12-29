@@ -92,7 +92,7 @@ let mut ctx = EapTlsContext::new();
 
 // Queue large TLS data for transmission (e.g., ServerHello + Certificate)
 let tls_handshake_data = vec![/* ... large TLS records ... */];
-ctx.queue_tls_data(tls_handshake_data, 1020); // Max 1020 bytes per fragment
+ctx.queue_tls_data(tls_handshake_data, 1015); // At most 1015 bytes of Type-Data
 
 // Send fragments one at a time
 while ctx.has_pending_fragments() {
@@ -102,6 +102,10 @@ while ctx.has_pending_fragments() {
     }
 }
 ```
+
+The server sends EAP packets of at most 1020 octets, header included. If the NAS sends
+a Framed-MTU, they are at most that value less 4 octets (RFC 3579 §2.4) *(unreleased)*.
+There is no configuration key for the size.
 
 ### Receiving Fragmented Messages
 
@@ -306,8 +310,25 @@ The first byte of EAP-TLS Type-Data contains flags:
 | `0x00` | Unfragmented final packet                 |
 | `0x20` | TLS Start (initiates handshake)            |
 | `0x40` | Fragmented, more to come (not first)       |
-| `0x80` | Unfragmented with length (large message)   |
+| `0x80` | Unfragmented with length. Accepted from the peer; the server does not send it *(unreleased)* (RFC 9190 §2.1.9) |
 | `0xC0` | First fragment of fragmented message       |
+
+### Known Gaps
+
+- **No OCSP stapling**, a MUST of RFC 9190 §5.4 for servers that support TLS 1.3
+  (accepted gap).
+- **Revocation is checked only with an `eap.tls.revocation` block.** RFC 9190 §5.4
+  requires the check with TLS 1.3. Without the block a revoked certificate still logs in,
+  and the server does not warn.
+- **Over TLS 1.3 a login can be denied after its success indication**: the authorization
+  policy runs after the handshake (accepted gap). The NAS keeps the port closed, but the
+  supplicant may wait until it times out.
+- **An alert or other data in place of the acknowledgement ends the login**
+  *(unreleased)*, and so does data behind the Finished message. Tested with eapol_test and
+  unit tests only; **no Windows or Apple supplicant was tested**. If such a device fails
+  after an upgrade, look for `peer did not acknowledge the commitment message` in the log.
+
+See [RFC-COMPLIANCE.md](RFC-COMPLIANCE.md) for details.
 
 ## Peer Identity Binding
 
@@ -709,7 +730,7 @@ with `allow_anonymous_identity` off (`anonymous_identity_disabled`).
 
 If large certificates fail to transmit:
 
-- Reduce maximum fragment size (default 1020 bytes)
+- Set Framed-MTU on the NAS; the server then sends smaller EAP packets *(unreleased)*
 - Check MTU settings on network
 - Verify authenticator supports fragmentation
 
@@ -727,7 +748,7 @@ Typical performance metrics (on modern hardware):
 
 1. **Reuse TLS sessions** - Reduce handshake overhead
 2. **Pre-load certificates** - Load once at startup
-3. **Tune fragment size** - Match network MTU
+3. **Tune fragment size** - Set Framed-MTU on the NAS to match the network MTU
 4. **Use ECDSA** - Faster than RSA for same security level
 
 ## References

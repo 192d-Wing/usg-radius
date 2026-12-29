@@ -253,6 +253,8 @@ Received response (20 bytes)
 
 ### Test with radtest
 
+A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
+
 ```bash
 radtest alice password123 localhost 1812 testing123
 ```

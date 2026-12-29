@@ -1,7 +1,7 @@
 #!/bin/bash
 # Helpers for a hand-built RADIUS NAS, sourced by retransmit-tests.sh
-# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 43) and backend-tests.sh
-# (scenarios 29 and 30). radclient and
+# (scenario 15), proxy-tests.sh (scenarios 32 to 34 and 39 to 43), refusal-tests.sh
+# (scenario 44) and backend-tests.sh (scenarios 29 and 30). radclient and
 # eapol_test never resend a request that was answered and cannot put
 # arbitrary octets in a string attribute, so these build, sign and send the
 # packets themselves (openssl for MD5 / HMAC-MD5) over a bash /dev/udp
@@ -54,6 +54,17 @@ find_attr() {
     return 1
 }
 
+# eap_packet <reply hex>: its EAP packet, the values of all EAP-Message attributes
+# joined (RFC 3579 §3.1).
+eap_packet() {
+    local r=$1 i=40 l
+    while [ "$i" -lt "${#r}" ]; do
+        l=$((16#${r:$((i + 2)):2}))
+        if [ "${r:$i:2}" = 4f ]; then printf '%s' "${r:$((i + 4)):$((l * 2 - 4))}"; fi
+        i=$((i + l * 2))
+    done
+}
+
 # response_auth_ok <reply hex> <request authenticator hex>: RFC 2865 §3 /
 # RFC 2866 §3 Response Authenticator =
 # MD5(Code+ID+Length+RequestAuth+Attributes+Secret).
@@ -64,14 +75,15 @@ response_auth_ok() {
     [ "${r:8:32}" = "$want" ]
 }
 
-# access_request <id> <request authenticator hex> <attributes hex>: an
-# Access-Request whose last attribute is a Message-Authenticator (RFC 3579
-# §3.2) computed under $SECRET.
+# access_request <id> <request authenticator hex> <attributes hex> [code hex]: an
+# Access-Request, or a packet with the given code (0c: Status-Server, RFC 5997
+# §3), whose last attribute is a Message-Authenticator (RFC 3579 §3.2)
+# computed under $SECRET.
 access_request() {
     local attrs
     attrs="$3$(attr 80 00000000000000000000000000000000)"
     local pkt
-    pkt=$(printf '01%02x%04x%s%s' "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
+    pkt=$(printf '%s%02x%04x%s%s' "${4:-01}" "$1" $((20 + ${#attrs} / 2)) "$2" "$attrs")
     local mac
     mac=$(unhex "$pkt" | openssl dgst -md5 -mac HMAC -macopt "key:$SECRET" | awk '{print $NF}')
     printf '%s%s' "${pkt:0:$((${#pkt} - 32))}" "$mac"
@@ -114,6 +126,12 @@ user_password() {
         out+=$previous
     done
     attr 2 "$out"
+}
+
+# chap_password <CHAP Identifier hex> <password hex> <CHAP-Challenge hex>: the
+# CHAP-Password attribute (RFC 2865 §5.3; RFC 1994 §4.1: MD5(Identifier + secret + challenge)).
+chap_password() {
+    attr 3 "$1$(unhex "$1$2$3" | openssl dgst -md5 | awk '{print $NF}')"  # NOSONAR(S4790): RFC 1994 §4.1 mandates MD5 for CHAP; interop test only
 }
 
 # accounting_request <id> <attributes hex>: an Accounting-Request (code 4)

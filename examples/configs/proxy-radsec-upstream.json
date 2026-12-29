@@ -8,7 +8,7 @@
     "`tls.revocation` is the same block as `eap.tls.revocation` / `radsec.revocation` and checks the home server's certificate for revocation (needs a binary built with the `revocation` feature); see examples/proxy_config.json for a static-CRL example.",
     "While the link is down, forwarded requests wait in the proxy cache and the retry manager resends them; after `retry.max_retries` the NAS receives a signed Access-Reject.",
     "`retry.failover_on_timeout`: a new login that a home server does not answer goes to the other server of the pool, at the first timeout if the link is down and at the second one otherwise. A login that is already in an EAP or one-time-code conversation (a request with a State) never moves. Do not mix `radsec` and `udp` servers in one pool: whatever this setting is, a login can then go to a UDP server, where only the shared secret protects the password. RFC 6614 §6 describes this as a bidding-down attack.",
-    "`health_check.enabled` must be true when any home server uses `radsec`: the RFC 5997 Status-Server probe is the RFC 6613 §2.6 watchdog of the connection (two unanswered probes reset it), and `health_check.interval` should stay below the home server's TLS idle timeout so the connection stays warm.",
+    "`health_check.enabled` must be true when any home server uses `radsec`: the RFC 5997 Status-Server probe is the RFC 6613 §2.6 watchdog of the connection (it is closed after two intervals without a verified reply). `health_check.interval` must be at least 6, and each interval is up to 2 seconds shorter or longer: keep it more than 2 seconds below the home server's TLS idle timeout, so that the connection stays open. 20 suits FreeRADIUS, which closes idle connections after 30 seconds by default.",
     "`max_outstanding` is at most 255 per RadSec home server (RFC 6613 §2.6.5: one Identifier space per connection, one Identifier kept free for the watchdog)."
   ],
 
@@ -91,7 +91,7 @@
 
     "health_check": {
       "enabled": true,
-      "interval": 30,
+      "interval": 20,
       "timeout": 5,
       "failures_before_down": 3,
       "successes_before_up": 2

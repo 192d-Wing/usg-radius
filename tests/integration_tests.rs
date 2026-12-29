@@ -13,7 +13,7 @@
 use radius_proto::accounting::AcctStatusType;
 use radius_proto::auth::{
     calculate_accounting_request_authenticator, encrypt_user_password,
-    generate_request_authenticator,
+    generate_request_authenticator, verify_response_authenticator,
 };
 use radius_proto::chap::{ChapChallenge, ChapResponse, compute_chap_response};
 use radius_proto::{Attribute, AttributeType, Code, Packet, calculate_message_authenticator};
@@ -695,13 +695,17 @@ async fn test_nas_identifier_validation() {
         .expect("Failed to create NAS-Identifier attribute"),
     );
 
-    let result2 = send_radius_request(&packet2, server_addr).await;
-
-    // Should timeout because server rejects packets with wrong NAS-Identifier
-    assert!(
-        result2.is_err(),
-        "Expected timeout for wrong NAS-Identifier"
-    );
+    // RFC 2865 §4.1, §4.3: the client is known, so it gets a reply, and the
+    // correct password does not help.
+    let response2 = send_radius_request(&packet2, server_addr)
+        .await
+        .expect("a reply to a wrong NAS-Identifier");
+    assert_eq!(response2.code, Code::AccessReject);
+    assert!(verify_response_authenticator(
+        &response2,
+        &req_auth2,
+        b"testing123"
+    ));
 
     // Test 3: Request without NAS-Identifier (when required)
     let req_auth3 = generate_request_authenticator();
@@ -721,13 +725,16 @@ async fn test_nas_identifier_validation() {
             .expect("Failed to create NAS-IP-Address attribute"),
     );
 
-    let result3 = send_radius_request(&packet3, server_addr).await;
-
-    // Should timeout because NAS-Identifier is required but not provided
-    assert!(
-        result3.is_err(),
-        "Expected timeout for missing NAS-Identifier"
-    );
+    // NAS-Identifier is required but not provided: also an Access-Reject.
+    let response3 = send_radius_request(&packet3, server_addr)
+        .await
+        .expect("a reply to a missing NAS-Identifier");
+    assert_eq!(response3.code, Code::AccessReject);
+    assert!(verify_response_authenticator(
+        &response3,
+        &req_auth3,
+        b"testing123"
+    ));
 }
 
 #[tokio::test]

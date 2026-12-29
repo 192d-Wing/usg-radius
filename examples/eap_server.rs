@@ -124,7 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "tls")]
     {
-        // Create inner authentication handler (for fallback PAP/CHAP)
+        // Create inner authentication handler. Its users can log in with CHAP;
+        // PAP is rejected on a server with EAP.
         let mut inner_handler = SimpleAuthHandler::new();
         inner_handler.add_user("testuser", "testpass");
 
@@ -197,7 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         println!("Server Configuration:");
         println!("  Authentication: EAP-TLS with mutual TLS");
-        println!("  Fallback:      PAP/CHAP (user: testuser/testpass)");
+        println!("  Also accepted: CHAP (user: testuser/testpass); PAP is rejected");
         println!();
 
         // Create and run server

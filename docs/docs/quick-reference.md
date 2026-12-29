@@ -62,6 +62,8 @@ cargo run --example simple_client USERNAME PASSWORD SECRET [SERVER]
 
 ### Using radtest
 
+A server with an `eap` block refuses PAP with an Access-Reject *(unreleased)*, so `radtest` works only without that block.
+
 ```bash
 radtest USERNAME PASSWORD SERVER PORT SECRET
 ```
