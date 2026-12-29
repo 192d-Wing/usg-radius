@@ -1,11 +1,13 @@
 //! Every configuration and policy the repository ships, and the JSON in its
-//! user documentation, has only keys the server knows. The access and
-//! authorization policies among them also load as the server loads them, and the
-//! management API accepts the CoA request bodies.
+//! user documentation, has only keys the server knows. The shipped server
+//! configurations pass `usg-radius --validate`, the access and authorization
+//! policies load as the server loads them, and the management API accepts the CoA
+//! request bodies.
 //!
-//! Of a configuration only the keys are checked: a document may lack required
-//! fields, use `${VAR}` or hold placeholders. Assert messages about
-//! configurations name the file and the keys, never a value.
+//! Of a configuration in the documentation or in the Kubernetes Secret only the
+//! keys are checked: it may lack required fields, use `${VAR}` or hold
+//! placeholders. Assert messages about configurations name the file and the keys,
+//! never a value.
 
 use radius_server::strict_json::{self, StrictJsonError};
 use radius_server::{AccessPolicy, Config, ContextSources, PolicyConfig};
@@ -110,13 +112,126 @@ fn assert_none(problems: &[String]) {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
-/// These files are complete, so each one must also parse.
-#[test]
-fn shipped_files_have_only_known_keys() {
+/// The configurations and policies that the repository ships as files.
+fn shipped_files() -> Vec<PathBuf> {
     let mut paths = vec![root().join("config.example.json")];
     for dir in ["examples", "examples/configs", "tests/interop/usg-radius"] {
         paths.extend(files(dir, "json"));
     }
+    paths
+}
+
+/// The names of the `${NAME}` references in `value`, comments (`_` keys) left out.
+#[cfg(all(feature = "tls", unix))]
+fn env_references(value: &Value, names: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .filter(|(key, _)| !key.starts_with('_'))
+            .for_each(|(_, v)| env_references(v, names)),
+        Value::Array(values) => values.iter().for_each(|v| env_references(v, names)),
+        Value::String(text) => names.extend(
+            text.split("${")
+                .skip(1)
+                .filter_map(|rest| rest.split_once('}'))
+                .map(|(name, _)| name.to_owned()),
+        ),
+        _ => {}
+    }
+}
+
+/// Run `usg-radius --validate` with only `names` in the environment, each with
+/// some value. `Err` is what the server wrote to stderr.
+#[cfg(all(feature = "tls", unix))]
+fn validate<'a>(path: &Path, names: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+        .arg("--validate")
+        .arg(path)
+        .env_clear()
+        .envs(names.map(|name| (name, format!("value-of-{name}"))))
+        .output()
+        .unwrap();
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Every shipped server configuration loads when the variables that it names are
+/// set, and without any one of them the error names that variable. A process for
+/// each load, because tests share one environment.
+///
+/// Only the builds that support every other block: without `revocation`, a file
+/// with that block must be refused for that reason.
+#[cfg(all(feature = "tls", unix))]
+#[test]
+fn shipped_configurations_load() {
+    let mut loaded = 0;
+    let mut problems = Vec::new();
+    for path in shipped_files() {
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.starts_with("access-policy") || name.starts_with("policy") {
+            continue;
+        }
+        let config: Value = serde_json::from_str(&read(&path)).unwrap();
+        let mut names = BTreeSet::new();
+        env_references(&config, &mut names);
+
+        let result = validate(&path, names.iter());
+        if !cfg!(feature = "revocation") && !config["eap"]["tls"]["revocation"].is_null() {
+            let refused = result.expect_err(&name);
+            assert!(
+                refused.contains("`revocation` feature"),
+                "{name}: {refused}"
+            );
+            continue;
+        }
+        loaded += 1;
+        if let Err(e) = result {
+            problems.push(format!("{}: {e}", path.display()));
+            continue;
+        }
+        for missing in &names {
+            match validate(&path, names.iter().filter(|n| *n != missing)) {
+                Err(e) if e.contains(missing.as_str()) => {}
+                Err(e) => problems.push(format!("{name} without {missing}: {e}")),
+                Ok(()) => problems.push(format!("{name} loads without {missing}")),
+            }
+        }
+    }
+    assert_none(&problems);
+    assert!(loaded >= 15, "only {loaded} configurations loaded");
+}
+
+/// The container image ships this file: it has no secret of its own, and no
+/// client network that holds every address.
+#[test]
+fn the_container_example_has_no_default_secret_or_open_client() {
+    let config: Value =
+        serde_json::from_str(&read(&root().join("examples/configs/docker.json"))).unwrap();
+    let is_reference = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.strip_prefix("${")?.strip_suffix('}'))
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    assert!(is_reference(&config["secret"]), "secret");
+    let clients = config["clients"].as_array().unwrap();
+    let users = config["users"].as_array().unwrap();
+    assert!(!clients.is_empty() && !users.is_empty());
+    for client in clients {
+        let address = client["address"].as_str().unwrap();
+        assert!(is_reference(&client["secret"]), "secret of {address}");
+        assert!(!address.ends_with("/0"), "{address} is open to everyone");
+    }
+    for user in users {
+        assert!(is_reference(&user["password"]), "password of a user");
+    }
+}
+
+/// These files are complete, so each one must also parse.
+#[test]
+fn shipped_files_have_only_known_keys() {
+    let paths = shipped_files();
     assert!(paths.len() >= 20, "only {} files found", paths.len());
 
     let mut access_policies = 0;

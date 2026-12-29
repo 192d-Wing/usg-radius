@@ -2,7 +2,8 @@
   "_comment": "USG RADIUS - Docker/Container Configuration",
   "_description": "Configuration optimized for containerized deployment",
   "_docker_notes": [
-    "All secrets must be provided via environment variables",
+    "Set RADIUS_SECRET, CLIENT_1_SECRET, CLIENT_2_SECRET and ADMIN_PASSWORD; without them the file does not load",
+    "Only secrets and passwords can be ${NAME}, without a default value: write your own client networks, names and user names into this file",
     "Mount this config as read-only volume",
     "Mount /var/log/radius as volume for audit logs",
     "Use Docker secrets or Kubernetes secrets for production",
@@ -16,22 +17,22 @@
 
   "clients": [
     {
-      "address": "${CLIENT_1_NETWORK:-192.168.1.0/24}",
+      "address": "192.168.1.0/24",
       "secret": "${CLIENT_1_SECRET}",
-      "name": "${CLIENT_1_NAME:-Client Network 1}",
+      "name": "Client Network 1",
       "enabled": true
     },
     {
-      "address": "${CLIENT_2_NETWORK:-10.0.0.0/8}",
+      "address": "10.0.0.0/24",
       "secret": "${CLIENT_2_SECRET}",
-      "name": "${CLIENT_2_NAME:-Client Network 2}",
+      "name": "Client Network 2",
       "enabled": true
     }
   ],
 
   "users": [
     {
-      "username": "${ADMIN_USERNAME:-admin}",
+      "username": "admin",
       "password": "${ADMIN_PASSWORD}",
       "attributes": {}
     }

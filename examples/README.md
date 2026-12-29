@@ -105,9 +105,23 @@ cargo run --release -- examples/configs/small-business.json
 - Designed for immutable infrastructure
 - Works with Kubernetes Secrets
 
-**Edit it before use.** The file does not load as it is: the server replaces only `${NAME}`, and only in
-secrets. It has no defaults (`${NAME:-value}`), and `address` must be a literal network. Write the
-addresses, names and user names into the file.
+**Edit it before use.** The server replaces `${NAME}` only in secrets and passwords, and there are no
+default values (`${NAME:-value}`). Write your own client networks, client names and user names into the
+file; `192.168.1.0/24`, `10.0.0.0/24` and `admin` are examples. The file also has no `transport`, so the
+server expects RadSec and does not start until you add a `radsec` block; `--validate` does not report
+this. `"transport": "udp-insecure"` selects plain UDP, which is not for production.
+
+**Validate:** set all four variables. Without one of them the file does not load, and the error names
+the variable.
+
+```bash
+export RADIUS_SECRET=$(openssl rand -base64 32)
+export CLIENT_1_SECRET=$(openssl rand -base64 32)
+export CLIENT_2_SECRET=$(openssl rand -base64 32)
+export ADMIN_PASSWORD=$(openssl rand -base64 32)
+
+usg-radius --validate examples/configs/docker.json
+```
 
 **Usage:** Mount as the RADIUS config Secret in your overlay. See
 [`deploy/README.md`](../deploy/README.md).
