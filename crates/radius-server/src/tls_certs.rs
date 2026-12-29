@@ -53,6 +53,23 @@ pub enum RootStoreError {
     Cert(#[from] rustls::Error),
 }
 
+/// Turn off TLS session resumption on a listener: no session store (TLS 1.2
+/// session IDs, TLS 1.3 stateful tickets) and no NewSessionTicket, neither by
+/// default nor when the client asks for some (RFC 9149). `config` must come
+/// from the rustls builder, whose ticketer issues no stateless tickets.
+///
+/// rustls calls no client certificate verifier on a resumed session, so a
+/// certificate that expired or was revoked since the full handshake would
+/// still be accepted.
+// RFC 6614 §2.3 item 3: certificate validation MUST include the verification
+// rules of RFC 5280. RFC 8446 §4.6.1: it is RECOMMENDED that resumption is
+// limited by the lifetime and the likely revocation of the peer certificate.
+pub(crate) fn disable_resumption(config: &mut rustls::ServerConfig) {
+    config.session_storage = std::sync::Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.max_tls13_tickets = 0;
+}
+
 /// Build the CNSA 2.0 TLS client configuration shared by the outbound backend
 /// connections (LDAP, PostgreSQL): the usg-fips-tls aws-lc-rs provider
 /// (`TLS13_AES_256_GCM_SHA384` and ML-KEM-1024 only), TLS 1.3 only, webpki

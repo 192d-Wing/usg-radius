@@ -59,6 +59,8 @@ pub(crate) struct ChainSpec<'a> {
     pub client_cn: &'a str,
     /// CRL Distribution Point URI of the client certificate, as is.
     pub client_crl_uri: Option<&'a str>,
+    /// The client certificate expires at the start of this year.
+    pub client_expires: Option<i32>,
     /// Further extensions of the server certificate.
     pub server_extensions: Vec<rcgen::CustomExtension>,
 }
@@ -70,6 +72,7 @@ impl Default for ChainSpec<'_> {
             revoke_server: false,
             client_cn: "switch-eth0",
             client_crl_uri: None,
+            client_expires: None,
             server_extensions: Vec::new(),
         }
     }
@@ -133,6 +136,9 @@ pub(crate) fn gen_chain_from(spec: &ChainSpec<'_>) -> TestChain {
             uris: vec![uri.to_string()],
         })
         .collect();
+    if let Some(year) = spec.client_expires {
+        client_params.not_after = date_time_ymd(year, 1, 1);
+    }
     let client_serial = SerialNumber::from(vec![0x4e, 0x41, 0x53, 0x01]);
     client_params.serial_number = Some(client_serial.clone());
     let client = client_params.signed_by(&client_key, &issuer).unwrap();
@@ -591,6 +597,39 @@ pub(crate) async fn spawn_fake_tls_home(
 ) -> SocketAddr {
     spawn_fake_tls_home_with_provider(chain, usg_fips_tls::provider::fips_provider(), on_frame)
         .await
+}
+
+/// The clock of a TLS listener under test: the system's, until the test moves
+/// it forward.
+#[derive(Debug, Default)]
+pub(crate) struct TestClock {
+    ahead_secs: AtomicU64,
+}
+
+impl TestClock {
+    /// Put the clock `years` (of 365 days) ahead of the system's.
+    pub(crate) fn advance_years(&self, years: u64) {
+        self.ahead_secs
+            .store(years * 365 * 86_400, Ordering::SeqCst);
+    }
+}
+
+impl rustls::time_provider::TimeProvider for TestClock {
+    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+        let now = rustls::pki_types::UnixTime::now().as_secs();
+        let now = now + self.ahead_secs.load(Ordering::SeqCst);
+        Some(rustls::pki_types::UnixTime::since_unix_epoch(
+            Duration::from_secs(now),
+        ))
+    }
+}
+
+/// Assert that `config` neither keeps sessions nor issues tickets.
+pub(crate) fn assert_no_resumption(config: &rustls::ServerConfig) {
+    assert!(!config.session_storage.can_cache());
+    assert!(!config.ticketer.enabled());
+    assert_eq!(config.send_tls13_tickets, 0);
+    assert_eq!(config.max_tls13_tickets, 0);
 }
 
 /// Longest wait for something that should happen at once. Generous: it is
