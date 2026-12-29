@@ -186,7 +186,7 @@ pub(crate) async fn refuse(
 /// of the authentication handler, so it is little larger than the smallest
 /// request that gets one. EAP-Failure ends the supplicant's method (RFC 3579
 /// §2.6.3).
-fn bare_access_reject(request: &Packet, secret: &[u8]) -> Result<Packet, ServerError> {
+pub(crate) fn bare_access_reject(request: &Packet, secret: &[u8]) -> Result<Packet, ServerError> {
     let mut response = Packet::new(Code::AccessReject, request.identifier, [0u8; 16]);
     if let Some(eap) = reject_eap_message(request)? {
         response.add_attribute(eap);
