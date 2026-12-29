@@ -541,9 +541,10 @@ These values load, and the server logs a warning at startup when a timer is 0
 or is shortened.
 
 **No answer at all**: a request that the proxy refuses to forward (five or more
-Proxy-States, a User-Password of invalid length, or a packet that gets larger
+Proxy-States, or a packet that gets larger
 than 4096 octets) is dropped, and so are its retransmissions until
-`request_cache_ttl` has passed. For a full proxy see
+`request_cache_ttl` has passed. A User-Password that the proxy cannot decrypt gets an
+Access-Reject *(unreleased; before, it was dropped too)*. For a full proxy see
 [Identifiers on the Upstream Hop](#identifiers-on-the-upstream-hop).
 
 #### Time to the Access-Reject

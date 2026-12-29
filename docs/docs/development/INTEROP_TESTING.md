@@ -223,7 +223,8 @@ With scenario 41: 652/0 the same day. With scenario 42: 666/0 the same day.
 With the default timers in scenario 40: 667/0 the same day.
 With scenario 43: 703/0 on 2026-12-27.
 With scenarios 44 (without 44g and 44h) and 45: 771/0 on 2026-12-28. With 44g, 44h, 46, the third and
-fourth part of 15 and the User-Name checks in 4, 6, 10 and 11: 857/0 on 2026-12-28.
+fourth part of 15 and the User-Name checks in 4, 6, 10 and 11: 857/0 on 2026-12-28, and
+again on 2026-12-29 on the tree with all fixes.
 
 **Not covered by any scenario** (unit tests only, *unreleased* changes included):
 
@@ -234,9 +235,10 @@ fourth part of 15 and the User-Name checks in 4, 6, 10 and 11: 857/0 on 2026-12-
 - a home server that does not answer Status-Server, answers late or goes silent on
   RadSec. The check that the RadSec link was never lost guards against regressions; it
   passes with the old watchdog too, because FreeRADIUS answers every probe
-- the inbound RadSec listener: closing on protocol faults, and a NAS whose certificate
-  was revoked between two connections
-- CoA and Disconnect: there is no NAS that receives them
+- the inbound RadSec listener at all: no container connects to it as a NAS. RadSec is tested
+  only from the proxy to FreeRADIUS. This includes closing on protocol faults, and a NAS
+  whose certificate was revoked between two connections
+- CoA and Disconnect at all: there is no peer that receives them
 - MS-CHAP-MPPE-Keys and a single MS-MPPE key through the proxy
 - EAP-TLS with `strip_realm`, and `strip_realm` with FreeRADIUS as the home server
 
@@ -314,7 +316,7 @@ certificate passes the CRL check:
   MSK, validating both the RFC 9190 §2.3 exporter (label
   `EXPORTER_EAP_TLS_Key_Material`, context `0x0D`) and the MS-MPPE encoding.
 - The EAP-Key-Name usg-radius sends equals the peer's locally derived
-  Session-Id, validating the RFC 9190 §2.5 Method-Id exporter
+  Session-Id, validating the RFC 9190 §2.3 Method-Id exporter
   (`EXPORTER_EAP_TLS_Method-Id`).
 - Controls for the TLS-alert checks of scenarios 20 and 23a–23c: the peer
   logs `EAP-TLS: ACKing protected success indication` (it received the
