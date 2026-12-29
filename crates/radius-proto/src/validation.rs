@@ -67,8 +67,9 @@ impl std::error::Error for ValidationError {}
 
 /// Validate a RADIUS packet
 pub fn validate_packet(packet: &Packet, mode: ValidationMode) -> Result<(), ValidationError> {
-    // RFC 5997 §3: attributes other than Message-Authenticator and Proxy-State
-    // MUST be ignored in a Status-Server, malformed ones included.
+    // RFC 5997 §3: attributes that do not belong in a Status-Server MUST be
+    // ignored, malformed ones included. The server checks Message-Authenticator
+    // itself. It also echoes Proxy-State, which the RFC does not provide for.
     if packet.code == Code::StatusServer {
         return Ok(());
     }

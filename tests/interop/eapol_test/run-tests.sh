@@ -584,7 +584,7 @@ printf 'Acct-Status-Type = Stop\nAcct-Session-Id = "interop-acct-never-started"\
     radclient -x -t 3 -r 1 "$USG_HOME:1813" acct "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
 check "Accounting-Request Stop for a session never started (memory backend): Accounting-Response (RFC 2866 2)" grep -q "$PAT_ACCT_RESPONSE" "$LOG"
 LOG=$LOGDIR/status-server-wrong-secret.log; ss "$USG_HOME:1812" "not-the-secret" >"$LOG" 2>&1
-check "Status-Server with the wrong secret: silently discarded (RFC 5997 4.1)" grep -q 'No reply' "$LOG"
+check "Status-Server with the wrong secret: silently discarded (RFC 5997 4.2)" grep -q 'No reply' "$LOG"
 LOG=$LOGDIR/access-request-on-1813.log
 printf 'User-Name = "teapuser@usg.test"\nUser-Password = "teap-password-456"\nNAS-Identifier = "interop-nas"\nMessage-Authenticator = 0x00\n' |
     radclient -x -t 2 -r 1 "$USG_HOME:1813" auth "$NAS_USGHOME_SECRET" >"$LOG" 2>&1
