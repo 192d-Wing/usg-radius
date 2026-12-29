@@ -1,6 +1,7 @@
 //! Every configuration and policy the repository ships, and the JSON in its
 //! user documentation, has only keys the server knows. The access and
-//! authorization policies among them also load as the server loads them.
+//! authorization policies among them also load as the server loads them, and the
+//! management API accepts the CoA request bodies.
 //!
 //! Of a configuration only the keys are checked: a document may lack required
 //! fields, use `${VAR}` or hold placeholders. Assert messages about
@@ -52,6 +53,57 @@ fn load_access_policy(json: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `object` is a body for `POST /api/v1/coa`. Both keys are required there
+/// and neither is a configuration key, so a body with one of them misspelled is
+/// still taken for one.
+fn is_coa_body(object: &serde_json::Map<String, Value>) -> bool {
+    ["nas", "action"].iter().any(|k| object.contains_key(*k))
+}
+
+/// `Some(reason)` if `POST /api/v1/coa` refuses `json`: an unknown or missing key,
+/// or a value that it does not accept. The management API itself judges the body.
+/// No NAS is connected, so the answer to a good one is that the NAS is not.
+#[cfg(feature = "observability")]
+fn refused_coa_body(json: &str) -> Option<String> {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use radius_server::coa::NasRegistry;
+    use radius_server::state::{MemoryStateBackend, SharedSessionManager};
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    let app = radius_server::create_mgmt_server(
+        Arc::new(Config::default()),
+        Arc::new(SharedSessionManager::new(Arc::new(
+            MemoryStateBackend::new(),
+        ))),
+        Arc::new(RwLock::new(PolicyConfig::default())),
+        None,
+        radius_server::MgmtSecurity::default(),
+        None,
+        Arc::new(NasRegistry::default()),
+    );
+    let request = Request::post("/api/v1/coa")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json.to_owned()))
+        .unwrap();
+    let (status, answer) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    });
+    // The text too: an unknown route is also a 404.
+    let accepted = status == StatusCode::NOT_FOUND && answer.contains("is not connected");
+    (!accepted).then(|| format!("{status}: {}", answer.trim_end()))
+}
+
+/// A build without `observability` has no management API to judge the body.
+#[cfg(not(feature = "observability"))]
+fn refused_coa_body(_json: &str) -> Option<String> {
+    None
 }
 
 fn assert_none(problems: &[String]) {
@@ -181,6 +233,7 @@ fn documented_json_has_only_known_keys() {
 
     let mut checked = 0;
     let mut policies = 0;
+    let mut coa_bodies = 0;
     let mut problems = Vec::new();
     for page in pages {
         for (line, json) in json_blocks(&read(&page)) {
@@ -195,6 +248,9 @@ fn documented_json_has_only_known_keys() {
             } else if has("policy_sets") {
                 policies += 1;
                 PolicyConfig::from_json(&json).err()
+            } else if is_coa_body(&object) {
+                coa_bodies += 1;
+                refused_coa_body(&json)
             } else if object.keys().any(|k| config_keys.contains_key(k)) {
                 unknown_keys::<Config>(&json)
             } else if has("event_type") {
@@ -217,4 +273,33 @@ fn documented_json_has_only_known_keys() {
     assert_none(&problems);
     assert!(checked >= 90, "only {checked} blocks checked");
     assert!(policies >= 1, "no policy found");
+    assert!(coa_bodies >= 1, "no CoA request body found");
+}
+
+/// The check of the documented CoA bodies notices each kind of mistake.
+#[cfg(feature = "observability")]
+#[test]
+fn a_wrong_coa_body_is_noticed() {
+    let good = r#"{"nas": "n", "action": "coa", "user_name": "u",
+        "changes": [{"name": "Session-Timeout", "value": "600"}]}"#;
+    assert_eq!(refused_coa_body(good), None);
+    for (right, wrong, reason) in [
+        (r#""nas""#, r#""nass""#, "unknown field `nass`"),
+        (r#""action""#, r#""acton""#, "unknown field `acton`"),
+        (
+            r#""user_name""#,
+            r#""username""#,
+            "unknown field `username`",
+        ),
+        (r#""changes""#, r#""change""#, "unknown field `change`"),
+        (r#""value""#, r#""val""#, "unknown field `val`"),
+        ("Session-Timeout", "Session-Timeot", "Session-Timeot"),
+        ("600", "ten", "Session-Timeout"),
+    ] {
+        let json = good.replace(right, wrong);
+        let object: Value = serde_json::from_str(&json).unwrap();
+        assert!(is_coa_body(object.as_object().unwrap()), "{wrong}");
+        let refused = refused_coa_body(&json).expect(wrong);
+        assert!(refused.contains(reason), "{wrong}: {refused}");
+    }
 }
