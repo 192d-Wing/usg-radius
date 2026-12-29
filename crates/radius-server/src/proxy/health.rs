@@ -34,15 +34,25 @@
 //!   however late, starts the count again. The next probe is not put off, and a
 //!   probe is also sent while an earlier one is unanswered: Up/Down needs them.
 //! - \[4\] The connection is closed when the timer has expired twice since the
-//!   first unanswered probe. `timeout` plays no part in it; that one only decides
-//!   when a probe counts as failed for Up/Down, and so for failover (\[3\]).
+//!   first unanswered probe. `timeout` decides when a probe counts as failed for
+//!   Up/Down, and so for failover (\[3\]).
 //!
-//! Probes are not the only evidence. A verified reply to a proxied request
-//! shows that the server works (RFC 5997 §4.5: it MUST then be marked
-//! "responsive"), and a server without Status-Server support discards every
-//! probe silently (§4.2). So, see [`HealthChecker::update_server_state`]:
+//! A round does not end before each of its probes is answered or has failed. So
+//! if any server is silent, over UDP too, and `timeout` is longer than the
+//! round, the round and with it Tw last for `timeout`. That is why `timeout` has
+//! an upper limit ([`MAX_TIMEOUT_SECS`]).
+//!
+//! Probes answered in time are not the only evidence. A verified reply to a
+//! proxied request shows that the server works (RFC 5997 §4.5: it MUST then be
+//! marked "responsive"), and a server without Status-Server support discards
+//! every probe silently (§4.2). So, see [`HealthChecker::update_server_state`]:
 //!
 //! - a reply ends a row of failed probes and brings a Down server back;
+//! - over RadSec so does a verified probe reply that comes after `timeout`:
+//!   RFC 6613 §2.4 forbids to give the server up while its connection works. The
+//!   probe still counts as failed when it times out, so a silent server goes Down
+//!   as fast as before. With `failures_before_down` 1 that one failure is enough,
+//!   so a server that always answers late is Down and Up in turn;
 //! - a UDP server that answers requests, but has never answered a probe, is
 //!   not marked Down;
 //! - a Down UDP server that has never answered a probe is Up again for a trial
@@ -86,6 +96,10 @@ const WATCHDOG_JITTER: Duration = Duration::from_secs(2);
 #[cfg(feature = "tls")]
 const WATCHDOG_EXPIRIES_BEFORE_CLOSE: u64 = 2;
 
+/// The highest `timeout`. A silent server holds up the round, and with it the
+/// probes and states of all servers and every RadSec watchdog, for that long.
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 60;
+
 /// Health check configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthCheckConfig {
@@ -103,13 +117,15 @@ pub struct HealthCheckConfig {
     /// `retry_interval` of latency.
     #[serde(default = "default_interval")]
     pub interval: u64,
-    /// Health check timeout in seconds
+    /// Seconds until an unanswered probe counts as failed, 1 to 60. It may be
+    /// longer than `interval`; a silent server then makes the rounds that long.
     #[serde(default = "default_timeout")]
     pub timeout: u64,
-    /// Number of consecutive failures before marking server down
+    /// Number of consecutive failures before marking server down, at least 1
     #[serde(default = "default_failures_before_down")]
     pub failures_before_down: u8,
-    /// Number of consecutive successes before marking server up (when down)
+    /// Number of consecutive successes before marking server up (when down), at
+    /// least 1
     #[serde(default = "default_successes_before_up")]
     pub successes_before_up: u8,
 }
@@ -159,21 +175,88 @@ pub struct HealthCheckStats {
     consecutive_failures: AtomicU64,
     /// Consecutive successes
     consecutive_successes: AtomicU64,
-    /// Failed probes in a row since the state last changed or the server last
-    /// showed a sign of life. Up/Down is decided on this one:
-    /// `consecutive_failures` goes on across a change of state.
-    failures_in_state: AtomicU64,
-    /// Whether a verified probe reply has ever arrived.
-    probe_answered: AtomicBool,
-    /// Whether a verified reply to a proxied request has ever arrived.
-    reply_seen: AtomicBool,
-    /// Whether one has arrived since the server was last marked Down.
-    reply_since_down: AtomicBool,
+    /// What Up/Down is decided on.
+    evidence: std::sync::Mutex<Evidence>,
     /// Whether the warning about missing Status-Server support was logged.
     no_status_server_logged: AtomicBool,
     /// The watchdog of the RadSec link's current connection.
     #[cfg(feature = "tls")]
     watchdog: std::sync::Mutex<Watchdog>,
+}
+
+/// What Up/Down is decided on. One lock holds all of it: replies arrive in other
+/// tasks than the one that decides, and a reply must either prevent the change to
+/// Down or be remembered after it (RFC 5997 §4.5).
+#[derive(Debug, Default)]
+struct Evidence {
+    /// Failed probes in a row since the state last changed or the server last
+    /// showed a sign of life. `consecutive_failures` of the statistics goes on
+    /// across a change of state.
+    failures: u64,
+    /// Whether a verified probe reply has ever arrived.
+    probe_answered: bool,
+    /// Whether a verified reply to a proxied request has ever arrived.
+    reply_seen: bool,
+    /// Whether a verified reply to a proxied request, or one to a probe that had
+    /// timed out, has arrived since the server was last marked Down.
+    reply_since_down: bool,
+}
+
+/// What a round of probes means for a server that is Up.
+enum UpVerdict {
+    Stays,
+    /// It stays although the probes failed: it answers requests.
+    StaysWithoutStatusServer,
+    Down {
+        ever_answered_status_server: bool,
+    },
+}
+
+/// What a round of probes means for a server that is Down.
+enum DownVerdict {
+    Stays,
+    UpAfterReply,
+    UpForTrial,
+}
+
+impl Evidence {
+    fn sign_of_life(&mut self) {
+        self.failures = 0;
+        self.reply_since_down = true;
+    }
+
+    /// Decide for a server that is Up, and start the count for Down if so.
+    fn judge_up(&mut self, udp: bool, failures_before_down: u64) -> UpVerdict {
+        if self.failures < failures_before_down {
+            return UpVerdict::Stays;
+        }
+        // RFC 5997 §4.2: a server without Status-Server support is silent. Not
+        // over RadSec, where the probe is the connection's watchdog.
+        if udp && !self.probe_answered && self.reply_seen {
+            return UpVerdict::StaysWithoutStatusServer;
+        }
+        self.failures = 0;
+        self.reply_since_down = false;
+        UpVerdict::Down {
+            ever_answered_status_server: self.probe_answered,
+        }
+    }
+
+    /// Decide for a server that is Down and has not answered enough probes, and
+    /// start the count for Up if it comes back.
+    fn judge_down(&mut self, udp: bool, failures_before_down: u64) -> DownVerdict {
+        let verdict = if self.reply_since_down {
+            // RFC 5997 §4.5: a server that has responded recently MUST be
+            // marked "responsive".
+            DownVerdict::UpAfterReply
+        } else if udp && !self.probe_answered && self.failures >= failures_before_down {
+            DownVerdict::UpForTrial
+        } else {
+            return DownVerdict::Stays;
+        };
+        self.failures = 0;
+        verdict
+    }
 }
 
 /// The RFC 3539 §3.4.1 watchdog of one RadSec connection. A connection is closed
@@ -197,24 +280,28 @@ impl HealthCheckStats {
             total_failures: AtomicU64::new(0),
             consecutive_failures: AtomicU64::new(0),
             consecutive_successes: AtomicU64::new(0),
-            failures_in_state: AtomicU64::new(0),
-            probe_answered: AtomicBool::new(false),
-            reply_seen: AtomicBool::new(false),
-            reply_since_down: AtomicBool::new(false),
+            evidence: std::sync::Mutex::default(),
             no_status_server_logged: AtomicBool::new(false),
             #[cfg(feature = "tls")]
             watchdog: std::sync::Mutex::default(),
         }
     }
 
+    fn evidence(&self) -> std::sync::MutexGuard<'_, Evidence> {
+        self.evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Record a successful health check
     fn record_success(&self) {
+        let mut evidence = self.evidence();
+        evidence.failures = 0;
+        evidence.probe_answered = true;
         self.total_checks.fetch_add(1, Ordering::Relaxed);
         self.total_successes.fetch_add(1, Ordering::Relaxed);
         self.consecutive_successes.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.failures_in_state.store(0, Ordering::Relaxed);
-        self.probe_answered.store(true, Ordering::Relaxed);
     }
 
     /// Record a reply to a proxied request (RFC 5997 §4.5). Only for a reply
@@ -222,10 +309,22 @@ impl HealthCheckStats {
     /// forged datagram keep a dead server Up. It is not a health check, so the
     /// totals and `consecutive_successes` stay as they are.
     pub(super) fn record_reply(&self) {
+        let mut evidence = self.evidence();
+        evidence.sign_of_life();
+        evidence.reply_seen = true;
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.failures_in_state.store(0, Ordering::Relaxed);
-        self.reply_seen.store(true, Ordering::Relaxed);
-        self.reply_since_down.store(true, Ordering::Relaxed);
+    }
+
+    /// Record a verified reply over RadSec to a probe that had timed out. The
+    /// connection works, so the server must not be given up (RFC 6613 §2.4,
+    /// RFC 5997 §4.1). The check itself is counted as failed already and stays
+    /// so. As [`Self::record_reply`], only after every authenticator check.
+    #[cfg(feature = "tls")]
+    fn record_late_probe_reply(&self) {
+        let mut evidence = self.evidence();
+        evidence.sign_of_life();
+        evidence.probe_answered = true;
+        self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
     #[cfg(feature = "tls")]
@@ -275,10 +374,11 @@ impl HealthCheckStats {
 
     /// Record a failed health check
     pub(super) fn record_failure(&self) {
+        let mut evidence = self.evidence();
+        evidence.failures = evidence.failures.saturating_add(1);
         self.total_checks.fetch_add(1, Ordering::Relaxed);
         self.total_failures.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
-        self.failures_in_state.fetch_add(1, Ordering::Relaxed);
         self.consecutive_successes.store(0, Ordering::Relaxed);
     }
 
@@ -413,11 +513,8 @@ impl HealthChecker {
             .collect();
 
         let mut unanswered = Vec::new();
-        for check in checks {
-            match check.await {
-                Ok(probe) => unanswered.extend(probe),
-                Err(e) => warn!(panicked = e.is_panic(), "A health check did not finish"),
-            }
+        for (server, check) in servers.iter().zip(checks) {
+            unanswered.extend(Self::finished_check(server, check.await));
         }
 
         // Update server states based on consecutive failures/successes
@@ -431,9 +528,26 @@ impl HealthChecker {
         unanswered
     }
 
+    /// The result of the check of `server`. One that did not finish has not shown
+    /// that the server works, so it counts as failed.
+    fn finished_check(
+        server: &HomeServer,
+        ended: Result<Option<LinkProbe>, tokio::task::JoinError>,
+    ) -> Option<LinkProbe> {
+        ended.unwrap_or_else(|e| {
+            warn!(
+                server = %server.name,
+                panicked = e.is_panic(),
+                "A health check did not finish; it counts as failed"
+            );
+            server.health_stats().record_failure();
+            None
+        })
+    }
+
     /// Keep listening for the replies to the probes that timed out, until the
-    /// next ones are due at `until`. Such a reply comes too late for Up/Down but
-    /// shows that the connection works. All receivers are gone on return:
+    /// next ones are due at `until`. Such a reply shows that the connection and
+    /// the server work, see [`HealthCheckStats::record_late_probe_reply`]. All receivers are gone on return:
     /// the next probe registers for the same Identifier.
     async fn await_late_replies(unanswered: Vec<LinkProbe>, until: time::Instant) {
         let mut waiting = JoinSet::new();
@@ -728,16 +842,19 @@ impl HealthChecker {
     /// | Up | `failures_before_down` failures, UDP, answers requests but never a probe | Up |
     /// | Up | `failures_before_down` failures, any other server | Down |
     /// | Down, Dead | `successes_before_up` answered probes | Up |
-    /// | Down | a verified reply since it went Down | Up |
+    /// | Down | a verified reply since it went Down, over RadSec also a late one to a probe | Up |
     /// | Down | `failures_before_down` more failures, UDP, never answered a probe | Up (trial) |
     ///
     /// Failures count from the last change of state or sign of life, so the
-    /// state changes at most once in `failures_before_down` failed probes.
+    /// state goes to Down at most once in `failures_before_down` failed probes.
+    /// A threshold of 0, which `ProxyConfig::validate` refuses, counts as 1.
     fn update_server_state(
         server: &Arc<HomeServer>,
         failures_before_down: u8,
         successes_before_up: u8,
     ) {
+        let failures_before_down = failures_before_down.max(1);
+        let successes_before_up = successes_before_up.max(1);
         match server.state() {
             HomeServerState::Up => Self::update_up_server(server, failures_before_down),
             HomeServerState::Down => {
@@ -761,73 +878,72 @@ impl HealthChecker {
     /// [`Self::update_server_state`] for a server that is Up.
     fn update_up_server(server: &HomeServer, failures_before_down: u8) {
         let stats = server.health_stats();
-        if stats.failures_in_state.load(Ordering::Relaxed) < u64::from(failures_before_down) {
-            return;
-        }
-
-        let never_answered = !stats.probe_answered.load(Ordering::Relaxed);
-        // RFC 5997 §4.2: a server without Status-Server support is silent. Not
-        // over RadSec, where the probe is the connection's watchdog.
-        if server.transport() == HomeServerTransport::Udp
-            && never_answered
-            && stats.reply_seen.load(Ordering::Relaxed)
-        {
-            if !stats.no_status_server_logged.swap(true, Ordering::Relaxed) {
+        let udp = server.transport() == HomeServerTransport::Udp;
+        let consecutive_failures = stats.consecutive_failures();
+        // A reply after this line finds the count for Down started, so it is
+        // remembered even before `mark_down`.
+        let verdict = stats
+            .evidence()
+            .judge_up(udp, u64::from(failures_before_down));
+        match verdict {
+            UpVerdict::Stays => {}
+            UpVerdict::StaysWithoutStatusServer => {
+                if !stats.no_status_server_logged.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        server = %server.name,
+                        "Home server answers requests but has never answered Status-Server; it \
+                         stays Up, and an outage will not be detected. If it does not support \
+                         Status-Server (RFC 5997), set \"status_server\": false on it"
+                    );
+                }
+            }
+            UpVerdict::Down {
+                ever_answered_status_server,
+            } => {
                 warn!(
                     server = %server.name,
-                    "Home server answers requests but has never answered Status-Server; it \
-                     stays Up, and an outage will not be detected. If it does not support \
-                     Status-Server (RFC 5997), set \"status_server\": false on it"
+                    consecutive_failures,
+                    ever_answered_status_server,
+                    "Marking server as DOWN due to health check failures"
                 );
+                server.mark_down();
             }
-            return;
         }
-
-        warn!(
-            server = %server.name,
-            consecutive_failures = stats.consecutive_failures(),
-            ever_answered_status_server = !never_answered,
-            "Marking server as DOWN due to health check failures"
-        );
-        stats.failures_in_state.store(0, Ordering::Relaxed);
-        stats.reply_since_down.store(false, Ordering::Relaxed);
-        server.mark_down();
     }
 
     /// [`Self::update_server_state`] for a server that is Down.
     fn update_down_server(server: &HomeServer, failures_before_down: u8, successes_before_up: u8) {
         let stats = server.health_stats();
         let consecutive_successes = stats.consecutive_successes();
-        let trial_due = server.transport() == HomeServerTransport::Udp
-            && !stats.probe_answered.load(Ordering::Relaxed)
-            && stats.failures_in_state.load(Ordering::Relaxed)
-                >= u64::from(failures_before_down.max(1));
-
         if consecutive_successes >= u64::from(successes_before_up) {
             info!(
                 server = %server.name,
                 consecutive_successes = consecutive_successes,
                 "Marking server as UP - health checks successful"
             );
-        } else if stats.reply_since_down.load(Ordering::Relaxed) {
-            // RFC 5997 §4.5: a server that has responded recently MUST be
-            // marked "responsive". The reply is to a request sent before.
-            info!(
+            server.mark_up();
+            return;
+        }
+
+        let udp = server.transport() == HomeServerTransport::Udp;
+        let consecutive_failures = stats.consecutive_failures();
+        let verdict = stats
+            .evidence()
+            .judge_down(udp, u64::from(failures_before_down));
+        match verdict {
+            DownVerdict::Stays => return,
+            DownVerdict::UpAfterReply => info!(
                 server = %server.name,
-                "Marking server as UP - it answered a proxied request"
-            );
-        } else if trial_due {
-            warn!(
+                "Marking server as UP - a verified reply arrived since it went Down"
+            ),
+            DownVerdict::UpForTrial => warn!(
                 server = %server.name,
-                consecutive_failures = stats.consecutive_failures(),
+                consecutive_failures,
                 "Marking server as UP for a trial: it has never answered Status-Server, so \
                  only a request can show whether it works. If it does not support \
                  Status-Server (RFC 5997), set \"status_server\": false on it"
-            );
-        } else {
-            return;
+            ),
         }
-        stats.failures_in_state.store(0, Ordering::Relaxed);
         server.mark_up();
     }
 }
@@ -955,7 +1071,7 @@ impl LinkProbe {
     /// Wait for the verified reply, without a limit of its own: every caller
     /// has a deadline. Cancel-safe. Each probe has a new Request Authenticator,
     /// so a late reply to an earlier probe is recognised: it is not the reply
-    /// this one waits for, but it feeds the watchdog.
+    /// this one waits for, but it shows that the connection and the server work.
     async fn await_reply(&mut self) -> LinkOutcome {
         while let Some(reply) = self.replies.recv().await {
             match self.verify(&reply, &self.request_auth) {
@@ -974,9 +1090,9 @@ impl LinkProbe {
                         server = %self.server.name,
                         "Skipping a late reply to an earlier Status-Server probe"
                     );
-                    self.server
-                        .health_stats()
-                        .record_link_frame(self.generation);
+                    let stats = self.server.health_stats();
+                    stats.record_link_frame(self.generation);
+                    stats.record_late_probe_reply();
                 }
                 Err(_) => {} // wrong Identifier / code: not ours, keep waiting
             }
@@ -987,13 +1103,16 @@ impl LinkProbe {
     /// After the timeout: wait for the reply until the next probe is due.
     async fn await_late_reply(mut self, until: time::Instant) {
         match time::timeout_at(until, self.await_reply()).await {
-            Ok(LinkOutcome::Verified(code)) => info!(
-                server = %self.server.name,
-                code = ?code,
-                connection = self.generation,
-                "Status-Server reply after the health check timeout: the RadSec connection \
-                 works, the check still counts as failed"
-            ),
+            Ok(LinkOutcome::Verified(code)) => {
+                self.server.health_stats().record_late_probe_reply();
+                info!(
+                    server = %self.server.name,
+                    code = ?code,
+                    connection = self.generation,
+                    "Status-Server reply after the health check timeout: the server works, \
+                     only this check counts as failed"
+                );
+            }
             Ok(LinkOutcome::PeerFault(reject)) => self.close_connection_after(reject),
             Ok(LinkOutcome::LinkLost) => debug!(
                 server = %self.server.name,
@@ -1462,6 +1581,51 @@ mod tests {
         server.health_stats().record_reply();
         HealthChecker::update_server_state(&server, 3, 2);
         assert_eq!(server.state(), HomeServerState::Up, "RFC 5997 §4.5");
+    }
+
+    /// A reply that comes while the server is being marked Down prevents that or
+    /// is remembered after it, whichever comes first.
+    #[test]
+    fn a_reply_during_the_mark_down_is_not_lost() {
+        for _ in 0..200 {
+            let servers: Vec<_> = (0..100).map(|_| udp_server()).collect();
+            for server in &servers {
+                answered_round(server);
+                failed_rounds(server, 2);
+                server.health_stats().record_failure();
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for server in &servers {
+                        server.health_stats().record_reply();
+                    }
+                });
+                start.wait();
+                for server in &servers {
+                    HealthChecker::update_server_state(server, 3, 2);
+                }
+            });
+            for server in &servers {
+                HealthChecker::update_server_state(server, 3, 2);
+                assert_eq!(server.state(), HomeServerState::Up, "the reply is lost");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_panics_counts_as_failed_and_names_the_server() {
+        use crate::log_escape::test_support::{capture_logs, lines_with};
+        let server = udp_server();
+        let ended = tokio::spawn(async { panic!("injected") }).await;
+        let (probe, log) = capture_logs(|| HealthChecker::finished_check(&server, ended));
+        assert!(probe.is_none());
+        assert_eq!(server.health_stats().total_failures(), 1);
+        assert_eq!(server.health_stats().consecutive_failures(), 1);
+        let lines = lines_with(&log, "A health check did not finish");
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains(&server.name), "{log}");
     }
 
     /// Every change of state is logged, the missing support only once, and both
@@ -2656,6 +2820,8 @@ mod tests {
             started: time::Instant,
             /// When each probe went out, from the start.
             probes: Vec<Duration>,
+            /// Frames on their way back to the proxy, kept from run to run.
+            due: Vec<(time::Instant, Vec<u8>)>,
             task: tokio::task::JoinHandle<()>,
             _checker: HealthChecker,
         }
@@ -2668,12 +2834,15 @@ mod tests {
 
         impl Watched {
             fn start() -> Self {
+                Self::start_with(HealthCheckConfig::default())
+            }
+
+            fn start_with(config: HealthCheckConfig) -> Self {
                 let paths = gen_chain().write_to_tempdir();
                 let server = radsec_home_server("127.0.0.1:12083".parse().unwrap(), &paths);
                 let (handle, link) = ManualLink::connected();
                 server.attach_link(handle);
-                let checker =
-                    HealthChecker::new(HealthCheckConfig::default(), PROBE_BIND.parse().unwrap());
+                let checker = HealthChecker::new(config, PROBE_BIND.parse().unwrap());
                 let started = time::Instant::now();
                 let task = checker.start(vec![Arc::clone(&server)]);
                 Self {
@@ -2681,6 +2850,7 @@ mod tests {
                     link,
                     started,
                     probes: Vec::new(),
+                    due: Vec::new(),
                     task,
                     _checker: checker,
                 }
@@ -2695,10 +2865,9 @@ mod tests {
                 answer: Answer,
             ) -> Option<(Duration, u64, String)> {
                 let end = time::Instant::now() + max;
-                let mut due: Vec<(time::Instant, Vec<u8>)> = Vec::new();
                 loop {
-                    due.sort_by_key(|(at, _)| *at);
-                    let next = due.first().map_or(end, |(at, _)| (*at).min(end));
+                    self.due.sort_by_key(|(at, _)| *at);
+                    let next = self.due.first().map_or(end, |(at, _)| (*at).min(end));
                     tokio::select! {
                         Some((generation, reason)) = self.link.reset.recv() => {
                             return Some((self.started.elapsed(), generation, reason));
@@ -2706,7 +2875,7 @@ mod tests {
                         Some(frame) = self.link.outbound.recv() => {
                             self.probes.push(self.started.elapsed());
                             let request = Packet::decode(&frame).unwrap();
-                            due.extend(answer(&request).into_iter().map(|(delay, frame)| {
+                            self.due.extend(answer(&request).into_iter().map(|(delay, frame)| {
                                 (time::Instant::now() + delay, frame)
                             }));
                         }
@@ -2714,7 +2883,7 @@ mod tests {
                             if next == end {
                                 return None;
                             }
-                            self.link.deliver(&due.remove(0).1);
+                            self.link.deliver(&self.due.remove(0).1);
                         }
                     }
                 }
@@ -2761,20 +2930,100 @@ mod tests {
             assert!(bounds.contains(&(at - last_reply)), "{at:?}");
         }
 
+        fn after_12_s(request: &Packet) -> Vec<(Duration, Vec<u8>)> {
+            vec![(Duration::from_secs(12), probe_reply(request))]
+        }
+
+        fn after_35_s(request: &Packet) -> Vec<(Duration, Vec<u8>)> {
+            vec![(Duration::from_secs(35), probe_reply(request))]
+        }
+
+        /// RFC 6613 §2.4: the server is not given up while its connection works.
+        /// 12 s: after the timeout of 10 s, before the next probe. 35 s: while
+        /// the next probe waits for its own reply.
         #[tokio::test(start_paused = true)]
-        async fn a_reply_after_the_timeout_keeps_the_connection_but_not_the_server_up() {
-            // 12 s: after the timeout of 10 s, before the next probe.
-            let mut watched = Watched::start();
-            let reset = watched
-                .run(10 * MINUTE, |request| {
-                    vec![(Duration::from_secs(12), probe_reply(request))]
-                })
-                .await;
-            assert_eq!(reset, None);
-            assert!(watched.probes.len() > 15);
-            let stats = watched.server.health_stats();
-            assert_eq!(stats.total_successes(), 0);
+        async fn a_server_that_answers_each_probe_late_stays_up_with_its_connection() {
+            for answer in [after_12_s as Answer, after_35_s] {
+                let mut watched = Watched::start();
+                for _ in 0..600 {
+                    let reset = watched.run(Duration::from_secs(1), answer).await;
+                    assert_eq!(reset, None);
+                    assert_eq!(watched.server.state(), HomeServerState::Up);
+                }
+                assert!(watched.probes.len() > 15);
+                let stats = watched.server.health_stats();
+                assert_eq!(stats.total_successes(), 0, "each check still failed");
+                assert!(stats.total_failures() > 15);
+                assert!(!stats.evidence().reply_seen, "no reply to a request");
+            }
+        }
+
+        /// A silent server goes Down at the timeout of its last allowed probe
+        /// (here the second, sent after 28 to 32 s).
+        #[tokio::test(start_paused = true)]
+        async fn a_silent_server_goes_down_and_comes_back_with_a_late_reply() {
+            // Two, so that the watchdog does not close the connection first.
+            let mut watched = Watched::start_with(HealthCheckConfig {
+                failures_before_down: 2,
+                ..Default::default()
+            });
+            let quiet = watched.run(Duration::from_secs(37), silent).await;
+            assert_eq!(quiet, None);
+            assert_eq!(watched.server.state(), HomeServerState::Up);
+            assert_eq!(watched.run(Duration::from_secs(6), silent).await, None);
             assert_eq!(watched.server.state(), HomeServerState::Down);
+
+            // The server recovers but needs 12 s: the reply is seen in one round
+            // and counts at the end of the next one.
+            watched.link.reconnect();
+            let reset = watched.run(Duration::from_secs(80), after_12_s).await;
+            assert_eq!(reset, None);
+            assert_eq!(watched.server.state(), HomeServerState::Up);
+            assert_eq!(watched.server.health_stats().total_successes(), 0);
+        }
+
+        /// One failed check is enough here, so the state changes in each round.
+        #[tokio::test(start_paused = true)]
+        async fn with_a_threshold_of_1_a_late_server_is_down_every_other_round() {
+            let mut watched = Watched::start_with(HealthCheckConfig {
+                failures_before_down: 1,
+                ..Default::default()
+            });
+            let mut states = Vec::new();
+            for _ in 0..6 {
+                let checks = watched.server.health_stats().total_checks();
+                while watched.server.health_stats().total_checks() == checks {
+                    let reset = watched.run(Duration::from_millis(500), after_12_s).await;
+                    assert_eq!(reset, None);
+                }
+                states.push(watched.server.state());
+            }
+            use HomeServerState::{Down, Up};
+            assert_eq!(states, [Down, Up, Down, Up, Down, Up]);
+        }
+
+        /// Neither a forged reply after the timeout nor one that comes while the
+        /// next probe waits is a sign of life. A new connection each time, so
+        /// that only the count for Down is looked at.
+        #[tokio::test(start_paused = true)]
+        async fn a_forged_late_reply_is_no_sign_of_life() {
+            fn forged(request: &Packet, seconds: u64) -> Vec<(Duration, Vec<u8>)> {
+                let reply = signed_reply(request, Code::AccessAccept, 0, b"other");
+                vec![(Duration::from_secs(seconds), reply)]
+            }
+            for answer in [(|r| forged(r, 12)) as Answer, |r| forged(r, 35)] {
+                let mut watched = Watched::start();
+                let end = time::Instant::now() + Duration::from_secs(76);
+                while time::Instant::now() < end {
+                    let left = end - time::Instant::now();
+                    if watched.run(left, answer).await.is_some() {
+                        watched.due.clear();
+                        watched.link.reconnect();
+                    }
+                }
+                assert_eq!(watched.server.state(), HomeServerState::Down);
+                assert!(!watched.server.health_stats().evidence().reply_since_down);
+            }
         }
 
         #[tokio::test(start_paused = true)]

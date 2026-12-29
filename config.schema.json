@@ -767,9 +767,10 @@
             },
             "timeout": {
               "type": "integer",
-              "description": "Seconds to wait for the answer to a probe",
+              "description": "Seconds until an unanswered probe counts as failed. The next round of probes waits for it, so with a value above 'interval' a silent home server makes the rounds that long",
               "default": 10,
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 60
             },
             "failures_before_down": {
               "type": "integer",
