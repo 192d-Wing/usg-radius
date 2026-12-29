@@ -23,7 +23,8 @@
 //! §2.6.1 lets a request go to another server of the pool while the first
 //! connection is up, and §2.6.6 applies its rules to EAP.
 //!
-//! The first server's late reply is dropped. Without another usable server the
+//! The first server's late reply is dropped; if it verifies, it still counts as a
+//! sign of life of that server (RFC 5997 §4.5). Without another usable server the
 //! request is resent to the same one, and the next timeout looks again.
 //!
 //! [`HomeServerPool::failover_target`]: crate::proxy::HomeServerPool
@@ -35,7 +36,7 @@
 //!   each request that has timed out, however late the scan runs
 
 use crate::eap_reply::{has_eap_message, reject_eap_message, remove_reply_message};
-use crate::proxy::cache::{ProxyCache, ProxyCacheEntry};
+use crate::proxy::cache::{FirstAttempt, ProxyCache, ProxyCacheEntry};
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::handler::{ProxyHandler, rekey_request};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
@@ -544,7 +545,10 @@ impl RetryManager {
             entry.sent_at = std::time::Instant::now();
             entry.home_server.stats().record_timeout();
             let first = std::mem::replace(&mut entry.home_server, Arc::clone(&home_server));
-            entry.moved_from = Some(first);
+            entry.moved_from = Some(FirstAttempt {
+                home_server: first,
+                identifier: entry.original_request.identifier,
+            });
             entry.original_request = request;
             // `snapshot` still holds the old lease, so it is not dropped here,
             // under the map's lock.
@@ -824,6 +828,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             moved_from: None,
+            nas_user_name: None,
             reject_failures: 0,
             proxy_state: [0x50; 16],
             client_secret: CLIENT_SECRET.to_vec().into(),
@@ -2249,7 +2254,8 @@ mod tests {
             s.time_out(&state).await;
             let entry = s.entry(&state);
             let first = entry.moved_from.as_ref().expect("moved");
-            assert!(Arc::ptr_eq(first, &s.servers[0]) && entry.sent_at >= before);
+            assert!(Arc::ptr_eq(&first.home_server, &s.servers[0]) && entry.sent_at >= before);
+            assert_eq!(first.identifier, at_first.identifier);
             assert_eq!(entry.retry_count, 2);
             assert!(Arc::ptr_eq(&entry.home_server, &s.servers[1]));
             assert_eq!(
@@ -2421,6 +2427,62 @@ mod tests {
                 assert_eq!(s.requests().await, [1, 1]);
                 s.assert_settled();
             }
+        }
+
+        /// RFC 5997 §4.5: the first server's late reply shows that this server
+        /// works, if it verifies under its own secret and Identifier. It is
+        /// never relayed, and it says nothing about the second server.
+        #[tokio::test]
+        async fn a_late_reply_after_the_move_is_a_sign_of_life_only_if_it_verifies() {
+            let mut s = Setup::new(2).await;
+            s.config.max_retries = 1;
+            // Different Identifiers on the two paths.
+            let taken = s.servers[1].identifiers().allocate().unwrap();
+            let state = s.login(&[]).await;
+            let first = s.entry(&state);
+            s.time_out(&state).await;
+            let second = s.entry(&state);
+            assert_ne!(
+                first.original_request.identifier,
+                second.original_request.identifier
+            );
+            for server in &s.servers {
+                server.health_stats().record_failure();
+            }
+            let failures = |index: usize| s.servers[index].health_stats().consecutive_failures();
+
+            let genuine = s.signed_reply(0, &first, 0);
+            let mut bad_authenticator = genuine.clone();
+            bad_authenticator.authenticator[0] ^= 1;
+            let mut unsigned = genuine.clone();
+            unsigned
+                .attributes
+                .retain(|a| a.attr_type != AttributeType::MessageAuthenticator as u8);
+            unsigned.authenticator =
+                calculate_response_authenticator(&unsigned, &REQUEST_AUTH, s.servers[0].secret());
+            let address = s.servers[0].address;
+            for (case, reply) in [
+                ("Response Authenticator", bad_authenticator),
+                ("no Message-Authenticator", unsigned),
+                ("the second server's secret", s.signed_reply(1, &first, 0)),
+                ("the second Identifier", s.signed_reply(0, &second, 0)),
+            ] {
+                assert!(
+                    s.handler.handle_response(reply, address).await.is_err(),
+                    "{case}"
+                );
+                assert_eq!((failures(0), failures(1)), (1, 1), "{case}");
+            }
+
+            assert!(s.handler.handle_response(genuine, address).await.is_err());
+            assert_eq!((failures(0), failures(1)), (0, 1));
+            assert!(s.answers().await.is_empty(), "never relayed");
+            assert_eq!((s.counters(0), s.counters(1)), ((1, 0, 1, 0), (1, 1, 0, 0)));
+
+            s.reply(1, &second).await.unwrap();
+            drop((first, second, taken));
+            assert_eq!(s.answers().await, [Code::AccessAccept]);
+            s.assert_settled();
         }
 
         /// RFC 2548 §2.4.2, RFC 2868 §3.5: the keys and the Tunnel-Password in
@@ -2993,6 +3055,39 @@ mod tests {
                 assert!(s.cache.is_empty());
                 assert_eq!(s.counters(1), (1, 0, 0, 1));
                 assert_eq!(s.servers[1].identifiers().available(), 256);
+            }
+
+            /// RFC 6613 §2.6.4: also after the move, a reply that fails an
+            /// authenticator check closes the connection it was read on. One
+            /// with another Identifier does not.
+            #[tokio::test]
+            async fn a_forged_late_reply_closes_the_connection_of_the_first_server() {
+                let (s, live) = live(0).await;
+                let state = s.login(&[]).await;
+                live.wait_for_requests(1).await;
+                let first = s.entry(&state);
+                s.time_out(&state).await;
+                s.time_out(&state).await;
+                s.servers[0].health_stats().record_failure();
+
+                let mut other = s.signed_reply(0, &first, 0);
+                other.identifier ^= 1;
+                let mut forged = s.signed_reply(0, &first, 0);
+                forged.authenticator[0] ^= 1;
+                for (reply, connections) in [(other, 1), (forged, 2)] {
+                    let server = Arc::clone(&s.servers[0]);
+                    let result = s.handler.handle_link_response(reply, server, 1).await;
+                    assert!(result.is_err());
+                    for _ in 0..if connections == 2 { 1000 } else { 20 } {
+                        if live.link.connections() == 2 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(live.link.connections(), connections);
+                }
+                assert_eq!(s.servers[0].health_stats().consecutive_failures(), 1);
+                assert_eq!(s.cache.len(), 1, "the second server still has it");
             }
 
             /// From UDP to a live link, which answers.

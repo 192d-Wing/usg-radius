@@ -2,7 +2,9 @@
 
 use crate::cache::ReplySlot;
 use crate::eap_reply::{has_eap_message, remove_reply_message};
-use crate::proxy::cache::{ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key};
+use crate::proxy::cache::{
+    FirstAttempt, ProxyCache, ProxyCacheEntry, ProxyStateKey, generate_proxy_state_key,
+};
 use crate::proxy::conversations::Conversations;
 use crate::proxy::error::{ProxyError, ProxyResult};
 use crate::proxy::home_server::{HomeServer, HomeServerTransport};
@@ -139,26 +141,31 @@ impl ProxyHandler {
         client_secret: impl Into<Zeroizing<Vec<u8>>>,
         reply_slot: ReplySlot,
     ) -> ProxyResult<ProxyStateKey> {
+        self.forward_renamed_request(
+            request,
+            source,
+            home_server,
+            client_secret,
+            reply_slot,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::forward_request`] for a `request` whose User-Name was replaced
+    /// because the realm is stripped. `nas_user_name` is the one the NAS sent;
+    /// see [`restore_user_name`].
+    pub(crate) async fn forward_renamed_request(
+        &self,
+        request: Packet,
+        source: SocketAddr,
+        home_server: Arc<HomeServer>,
+        client_secret: impl Into<Zeroizing<Vec<u8>>>,
+        reply_slot: ReplySlot,
+        nas_user_name: Option<Attribute>,
+    ) -> ProxyResult<ProxyStateKey> {
         let client_secret = client_secret.into();
-
-        // Check for proxy loops (RFC 2865 Section 5.33)
-        let proxy_state_count = request
-            .attributes
-            .iter()
-            .filter(|attr| attr.attr_type == AttributeType::ProxyState as u8)
-            .count();
-
-        if proxy_state_count >= MAX_PROXY_STATE_ATTRIBUTES {
-            warn!(
-                source = %source,
-                proxy_state_count = proxy_state_count,
-                "Proxy loop detected - too many Proxy-State attributes"
-            );
-            return Err(ProxyError::ProxyLoop(
-                proxy_state_count,
-                MAX_PROXY_STATE_ATTRIBUTES,
-            ));
-        }
+        check_proxy_loop(&request, source)?;
 
         // The NAS's Identifier is unique only among that NAS's requests, so
         // the forwarded request gets one of ours (RFC 2865 §2.3 step 2).
@@ -209,6 +216,7 @@ impl ProxyHandler {
             sent_at: Instant::now(),
             retry_count: 0,
             moved_from: None,
+            nas_user_name,
             reject_failures: 0,
             proxy_state,
             client_secret,
@@ -315,7 +323,9 @@ impl ProxyHandler {
     ///
     /// Steps 3–7 are [`rewrite_response_for_nas`]. A reply that passes them
     /// counts as a sign of life of the home server for its Up/Down state
-    /// (RFC 5997 §4.5), also if step 9 finds that the NAS has its answer.
+    /// (RFC 5997 §4.5), also if step 9 finds that the NAS has its answer. After a
+    /// failover the first server's late reply is verified the same way and counts
+    /// for that server, but is never relayed.
     ///
     /// Note: This method should be called from a background task that listens
     /// for responses on the proxy socket.
@@ -381,9 +391,9 @@ impl ProxyHandler {
 
         // Verify this response is from the expected home server: for UDP the
         // configured address of a UDP server; for a link, that very server.
-        // After a failover this drops the first server's late reply.
+        // After a failover the first server's late reply is dropped too.
         if !origin.is_from(&entry.home_server) {
-            log_unexpected_origin(&entry, &origin);
+            handle_unexpected_origin(&response, &entry, &origin);
             return Err(ProxyError::CorrelationFailed);
         }
 
@@ -501,6 +511,27 @@ impl ProxyHandler {
     }
 }
 
+/// Refuse a request with too many Proxy-State attributes (RFC 2865 §5.33).
+fn check_proxy_loop(request: &Packet, source: SocketAddr) -> ProxyResult<()> {
+    let proxy_state_count = request
+        .attributes
+        .iter()
+        .filter(|attr| attr.attr_type == AttributeType::ProxyState as u8)
+        .count();
+    if proxy_state_count < MAX_PROXY_STATE_ATTRIBUTES {
+        return Ok(());
+    }
+    warn!(
+        source = %source,
+        proxy_state_count = proxy_state_count,
+        "Proxy loop detected - too many Proxy-State attributes"
+    );
+    Err(ProxyError::ProxyLoop(
+        proxy_state_count,
+        MAX_PROXY_STATE_ATTRIBUTES,
+    ))
+}
+
 /// Where a home server response arrived from.
 enum ResponseOrigin {
     /// A datagram on the shared UDP socket, from this address.
@@ -564,23 +595,72 @@ impl ResponseOrigin {
     }
 }
 
-/// A reply that is not from the home server the request waits for. From the
-/// server that a failover left it is normal: that one was only slow.
-fn log_unexpected_origin(entry: &ProxyCacheEntry, origin: &ResponseOrigin) {
-    let late = |first: &Arc<HomeServer>| origin.is_from(first);
-    if entry.moved_from.as_ref().is_some_and(late) {
-        debug!(
-            expected = %entry.home_server.name,
-            origin = %origin,
-            "Reply for a request that another home server has now; dropping it"
-        );
-    } else {
+/// A reply that is not from the home server the request waits for; the caller
+/// drops it. From the server that a failover left it is normal: that one was only
+/// slow.
+fn handle_unexpected_origin(response: &Packet, entry: &ProxyCacheEntry, origin: &ResponseOrigin) {
+    if let Some(first) = &entry.moved_from
+        && origin.is_from(&first.home_server)
+    {
+        count_late_reply(response, entry, origin, first);
+        return;
+    }
+    warn!(
+        expected = %entry.home_server.name,
+        expected_transport = %entry.home_server.transport(),
+        origin = %origin,
+        "Response from unexpected home server"
+    );
+}
+
+/// RFC 5997 §4.5: a reply of `first`, the server that a failover left, shows that
+/// it works, once it has passed the same checks as any other reply. That server
+/// had the request with the same Request Authenticator. It is
+/// no answer for the NAS any more, because another server has the request.
+fn count_late_reply(
+    response: &Packet,
+    entry: &ProxyCacheEntry,
+    origin: &ResponseOrigin,
+    first: &FirstAttempt,
+) {
+    let FirstAttempt {
+        home_server,
+        identifier,
+    } = first;
+    let identifier = *identifier;
+    // As for the current server: another Identifier is no reason to close a
+    // RadSec connection (RFC 6613 §2.6.4).
+    if response.identifier != identifier {
         warn!(
-            expected = %entry.home_server.name,
-            expected_transport = %entry.home_server.transport(),
+            home_server = %home_server.name,
             origin = %origin,
-            "Response from unexpected home server"
+            expected = identifier,
+            identifier = response.identifier,
+            "Late response Identifier is not the forwarded request's; dropping response"
         );
+        return;
+    }
+    let request = &entry.original_request;
+    match authenticate_home_response(response, request, identifier, home_server) {
+        Ok(()) => {
+            origin.record_reply(home_server);
+            debug!(
+                expected = %entry.home_server.name,
+                origin = %origin,
+                "Reply for a request that another home server has now; it counts as a sign of \
+                 life only"
+            );
+        }
+        Err(e) => {
+            warn!(
+                home_server = %home_server.name,
+                origin = %origin,
+                identifier,
+                error = %e,
+                "Late response from home server not accepted; dropping it"
+            );
+            origin.close_connection_after(&e);
+        }
     }
 }
 
@@ -697,6 +777,8 @@ pub(crate) fn rekey_request(
 /// 2. Restore the NAS's Identifier, which both authenticators computed below
 ///    cover, and remove the Proxy-State we appended and the home server's
 ///    Message-Authenticator, which has done its work.
+///    If the proxy stripped the realm, the User-Name of an Access-Accept is
+///    restored too, see [`restore_user_name`].
 /// 3. MS-MPPE-Send-Key / MS-MPPE-Recv-Key (RFC 2548 §2.4.2, §2.4.3) are
 ///    encrypted with `MD5(secret || Request-Authenticator || Salt)`, so they are
 ///    opaque to the NAS unless re-encrypted: decrypt under the home server
@@ -723,7 +805,8 @@ pub(crate) fn rewrite_response_for_nas(
     let request_authenticator = &entry.original_request.authenticator;
 
     // 1. Authenticate the home server's reply.
-    authenticate_home_response(&response, entry)?;
+    let request = &entry.original_request;
+    authenticate_home_response(&response, request, request.identifier, &entry.home_server)?;
 
     // 2. The NAS's Identifier back, our Proxy-State and the verified
     // Message-Authenticator out.
@@ -733,6 +816,7 @@ pub(crate) fn rewrite_response_for_nas(
         !(attr.attr_type == AttributeType::ProxyState as u8 && attr.value == proxy_state)
             && attr.attr_type != AttributeType::MessageAuthenticator as u8
     });
+    restore_user_name(&mut response, entry);
 
     // 3. Re-key MS-MPPE attributes from the home server secret to the client secret.
     rekey_mppe_attributes(&mut response, entry);
@@ -754,8 +838,49 @@ pub(crate) fn rewrite_response_for_nas(
     Ok(response)
 }
 
-/// Check that `response`, as received, is the home server's answer to the
-/// forwarded request, under the home server's secret and the Request
+/// If the realm was stripped and the home server's Access-Accept returns exactly
+/// the User-Name that the proxy sent, put back the one the NAS sent. The NAS
+/// SHOULD use this name for accounting (RFC 2865 §5.1), and without the realm two
+/// users of different realms can have the same one. Any other User-Name is the
+/// home server's own choice and is relayed. RFC 2865 §2.3 lets a proxy change
+/// this attribute.
+///
+/// Before the reply is signed, and without a Message-Authenticator in it.
+fn restore_user_name(response: &mut Packet, entry: &ProxyCacheEntry) {
+    const USER_NAME: u8 = AttributeType::UserName as u8;
+    if response.code != Code::AccessAccept {
+        return;
+    }
+    let Some(nas_name) = &entry.nas_user_name else {
+        return;
+    };
+    let sent = entry.original_request.find_attribute(USER_NAME);
+
+    // The longer name must not make a reply unsendable that fits now, with the
+    // 18 octets of the Message-Authenticator that is still to come.
+    let length: usize = response.attributes.iter().map(|a| 2 + a.value.len()).sum();
+    let mut room = Packet::MAX_PACKET_SIZE.saturating_sub(Packet::MIN_PACKET_SIZE + 18 + length);
+    for attr in &mut response.attributes {
+        if attr.attr_type != USER_NAME || sent.is_none_or(|sent| sent.value != attr.value) {
+            continue;
+        }
+        let growth = nas_name.value.len().saturating_sub(attr.value.len());
+        if growth > room {
+            warn!(
+                nas = %entry.original_source,
+                identifier = entry.nas_identifier,
+                "No room in the Access-Accept for the User-Name with its realm; relaying the \
+                 stripped one"
+            );
+            return;
+        }
+        room -= growth;
+        attr.value.clone_from(&nas_name.value);
+    }
+}
+
+/// Check that `response`, as received, is the answer of `home_server` to the
+/// forwarded `request`, which it got as `identifier`, under the home server's secret and the Request
 /// Authenticator of that request:
 ///
 /// 1. Identifier and Response Authenticator (RFC 2865 §3).
@@ -778,11 +903,15 @@ pub(crate) fn rewrite_response_for_nas(
 /// Rules 2 to 4 are for replies to an Access-Request only. RFC 3579 §3.3
 /// excludes the attribute from Accounting-Requests, and no RFC asks for it in
 /// the Accounting-Response, which has no outcome to forge.
-fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> ProxyResult<()> {
-    let request = &entry.original_request;
-    let secret = entry.home_server.secret();
+fn authenticate_home_response(
+    response: &Packet,
+    request: &Packet,
+    identifier: u8,
+    home_server: &HomeServer,
+) -> ProxyResult<()> {
+    let secret = home_server.secret();
 
-    if response.identifier != request.identifier
+    if response.identifier != identifier
         || !verify_response_authenticator(response, &request.authenticator, secret)
     {
         return Err(ProxyError::InvalidResponseAuthenticator);
@@ -806,11 +935,11 @@ fn authenticate_home_response(response: &Packet, entry: &ProxyCacheEntry) -> Pro
         MessageAuthenticatorCheck::Valid => Ok(()),
         MessageAuthenticatorCheck::Invalid => Err(ProxyError::InvalidMessageAuthenticator),
         MessageAuthenticatorCheck::Absent => {
-            let forgeable_eap_login = entry.home_server.transport() == HomeServerTransport::Udp
-                && has_eap_message(request);
+            let forgeable_eap_login =
+                home_server.transport() == HomeServerTransport::Udp && has_eap_message(request);
             if has_eap_message(response)
                 || forgeable_eap_login
-                || entry.home_server.requires_message_authenticator()
+                || home_server.requires_message_authenticator()
             {
                 Err(ProxyError::MissingMessageAuthenticator)
             } else {
@@ -1117,6 +1246,7 @@ mod tests {
             sent_at: Instant::now(),
             retry_count: 0,
             moved_from: None,
+            nas_user_name: None,
             reject_failures: 0,
             proxy_state: PROXY_STATE,
             client_secret: CLIENT_SECRET.to_vec().into(),
@@ -1251,6 +1381,84 @@ mod tests {
                 .map(|k| k != Some(test_keys()))
                 .unwrap_or(true)
         );
+    }
+
+    /// With a stripped realm the NAS gets its own User-Name back, but only for
+    /// the one that was sent, only in an Access-Accept, and only if it fits.
+    #[test]
+    fn rewrite_restores_the_user_name_that_was_stripped() {
+        let name = |value: &str| attribute(AttributeType::UserName, value.as_bytes());
+        let relay = |entry: &ProxyCacheEntry, code, attributes: Vec<Attribute>| {
+            let mut reply = Packet::new(code, UPSTREAM_IDENTIFIER, [0u8; 16]);
+            reply.attributes = attributes;
+            let relayed = rewrite_response_for_nas(finalize_home_response(reply), entry).unwrap();
+            assert!(verify_response_authenticator(
+                &relayed,
+                &REQUEST_AUTH,
+                CLIENT_SECRET
+            ));
+            assert!(message_authenticator_valid(
+                &relayed,
+                &REQUEST_AUTH,
+                CLIENT_SECRET
+            ));
+            relayed
+        };
+        let names = |packet: &Packet| -> Vec<String> {
+            packet
+                .find_all_attributes(AttributeType::UserName as u8)
+                .iter()
+                .map(|a| a.as_string().unwrap())
+                .collect()
+        };
+        const ACCEPT: Code = Code::AccessAccept;
+        let not_stripped = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        let mut entry = create_test_entry("192.168.1.100:12345".parse().unwrap());
+        entry.nas_user_name = Some(name("testuser@a.example"));
+
+        for (case, entry, code, got, expected) in [
+            ("sent", &entry, ACCEPT, "testuser", "testuser@a.example"),
+            ("another", &entry, ACCEPT, "Testuser", "Testuser"),
+            ("longer", &entry, ACCEPT, "testuser2", "testuser2"),
+            (
+                "not stripped",
+                &not_stripped,
+                ACCEPT,
+                "testuser",
+                "testuser",
+            ),
+            ("reject", &entry, Code::AccessReject, "testuser", "testuser"),
+        ] {
+            assert_eq!(
+                names(&relay(entry, code, vec![name(got)])),
+                [expected],
+                "{case}"
+            );
+        }
+        assert!(names(&relay(&entry, ACCEPT, vec![])).is_empty());
+
+        // 4096 octets with the long name, then one more: header 20,
+        // Message-Authenticator 18, User-Name. The home server's reply has our
+        // Proxy-State too, so only a name that grows by more than 18 can matter.
+        let long = format!("testuser@{}.example", "a".repeat(100));
+        entry.nas_user_name = Some(name(&long));
+        for (room, expected) in [(0, long.as_str()), (1, "testuser")] {
+            let mut attributes = vec![name("testuser")];
+            attributes.extend((0..15).map(|_| attribute(AttributeType::Class, &[1; 253])));
+            let rest = 4096 - 20 - 18 - (2 + long.len()) - 15 * 255 - 2 + room;
+            attributes.push(attribute(AttributeType::Class, &vec![1; rest]));
+            let relayed = relay(&entry, ACCEPT, attributes);
+            assert_eq!(names(&relayed), [expected]);
+            let length = relayed.encode().unwrap().len();
+            assert_eq!(
+                length,
+                if room == 0 {
+                    4096
+                } else {
+                    4097 + 8 - long.len()
+                }
+            );
+        }
     }
 
     /// RFC 3579 §2.6.5: Reply-Message is not relayed beside EAP-Message, and

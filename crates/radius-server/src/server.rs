@@ -2067,8 +2067,12 @@ impl RadiusServer {
         debug!(home_server = %home_server.name, "Proxying request to home server");
 
         let mut forwarded_request = request.clone();
+        let mut nas_user_name = None;
         if let Some(stripped) = stripped_username {
             // Replace User-Name attribute with stripped version
+            nas_user_name = request
+                .find_attribute(AttributeType::UserName as u8)
+                .cloned();
             forwarded_request
                 .attributes
                 .retain(|attr| attr.attr_type != AttributeType::UserName as u8);
@@ -2083,12 +2087,13 @@ impl RadiusServer {
         // response is sent back to.
         let secret = Zeroizing::new(secret.to_vec());
         let forwarded = proxy_handler
-            .forward_request(
+            .forward_renamed_request(
                 forwarded_request,
                 source,
                 home_server,
                 secret,
                 reply_slot.clone(),
+                nas_user_name,
             )
             .await;
         match forwarded {
@@ -3694,6 +3699,55 @@ mod tests {
                 .await;
             let (reply, _) = Self::receive(nas).await;
             assert_eq!(reply[1], id, "an answer nobody should have got");
+        }
+    }
+
+    /// Two realms that are both stripped, with the same user part: the home
+    /// server sees the same name twice, and the NAS gets each login's own name
+    /// back for its accounting (RFC 2865 §5.1). Another name is the home
+    /// server's choice.
+    #[tokio::test]
+    async fn an_accept_after_strip_realm_has_the_user_name_of_the_nas() {
+        let p = ProxiedNas::new(|proxy| {
+            proxy.realms = ["a.example", "b.example"]
+                .map(|realm| {
+                    let mut config = proxy.realms[0].clone();
+                    config.name = realm.to_string();
+                    config.match_config.pattern = realm.to_string();
+                    config.strip_realm = true;
+                    config
+                })
+                .to_vec();
+        })
+        .await;
+        for (id, sent, returned, expected) in [
+            (1, "alice@a.example", "alice", "alice@a.example"),
+            (2, "alice@b.example", "alice", "alice@b.example"),
+            (3, "alice@b.example", "bob", "bob"),
+        ] {
+            let mut request = ProxiedNas::request(id);
+            request.attributes[0] = user_name_attr(sent);
+            p.nas
+                .send_to(&request.encode().unwrap(), p.proxy)
+                .await
+                .unwrap();
+            let forwarded = p.home_receives(&request).await;
+            assert_eq!(user_names(&forwarded.0), ["alice"]);
+            p.home_sends(
+                &forwarded,
+                Code::AccessAccept,
+                vec![user_name_attr(returned)],
+            )
+            .await;
+            let (reply, _) = ProxiedNas::receive(&p.nas).await;
+            let reply = Packet::decode(&reply).unwrap();
+            assert_eq!((reply.code, reply.identifier), (Code::AccessAccept, id));
+            assert_eq!(user_names(&reply), [expected]);
+            assert!(radius_proto::auth::verify_response_authenticator(
+                &reply,
+                &request.authenticator,
+                p.nas_secret.as_bytes()
+            ));
         }
     }
 
