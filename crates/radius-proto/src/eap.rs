@@ -2296,7 +2296,7 @@ pub mod eap_tls {
 
         /// End the conversation after a TLS error: drop the connection, and
         /// keep what rustls queued if it ends in a fatal alert.
-        fn abort(&mut self, queued: Option<Vec<u8>>) {
+        pub(super) fn abort(&mut self, queued: Option<Vec<u8>>) {
             self.connection = None;
             self.aborted = true;
             self.commitment_sent = false;

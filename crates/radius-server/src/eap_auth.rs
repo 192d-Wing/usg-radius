@@ -3178,6 +3178,7 @@ mod eap_tls_mppe_tests {
     mod invalid_responses;
     mod no_eap_message;
     mod slow_revocation;
+    mod teap_close_notify;
 
     /// The shared secret the fake NAS and the handler agree on: random bytes
     /// drawn once per process (never a literal, so CodeQL does not read it as

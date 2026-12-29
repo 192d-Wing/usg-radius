@@ -1888,7 +1888,7 @@ impl EapTeapServer {
     /// Feeds the TLS records to rustls in a loop (rustls bounds how much
     /// undecrypted data it buffers per call), decrypts them, and returns the
     /// plaintext application data (TLVs), which can hold the peer's password and
-    /// is wiped on drop.
+    /// is wiped on drop. A `close_notify` of the peer aborts the conversation.
     fn decrypt_tls_data(&mut self, encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>, EapError> {
         use std::io::{Cursor, Read};
 
@@ -1911,8 +1911,18 @@ impl EapTeapServer {
                 ));
             }
             // Process TLS records (decrypt)
-            conn.process_new_packets()
+            let state = conn
+                .process_new_packets()
                 .map_err(|e| EapError::TlsError(format!("Failed to process TLS packets: {}", e)))?;
+            // The same rule as for EAP-TLS and Phase 1: a peer that closes the
+            // tunnel gives up the login, whatever it sent in front of the
+            // alert. rustls reports `close_notify` as a state, not as an error.
+            if state.peer_has_closed() {
+                self.tls_server.abort(None);
+                return Err(EapError::TlsError(
+                    "the peer closed the TLS tunnel (close_notify)".to_string(),
+                ));
+            }
         }
 
         // Read decrypted application data into a buffer of exactly the size
