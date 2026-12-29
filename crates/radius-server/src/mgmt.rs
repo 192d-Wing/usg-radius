@@ -713,13 +713,24 @@ struct CoaBody {
     /// NAS identity — its RadSec client-cert Common Name.
     nas: String,
     action: CoaAction,
-    /// Session-identifying attributes (RFC 5176 §3); at least one is needed.
+    /// Session-identifying attributes (RFC 5176 §3); at least one is needed,
+    /// up to `user_name`, which alone matches every session of that user.
     #[serde(default, deserialize_with = "not_null")]
     acct_session_id: Option<String>,
     #[serde(default, deserialize_with = "not_null")]
     calling_station_id: Option<String>,
     #[serde(default, deserialize_with = "not_null")]
     nas_port_id: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    user_name: Option<String>,
+    /// NAS-identifying attributes (RFC 5176 §3), for a RadSec peer that serves
+    /// several NASes. They do not identify a session.
+    #[serde(default, deserialize_with = "not_null")]
+    nas_ip_address: Option<std::net::Ipv4Addr>,
+    #[serde(default, deserialize_with = "not_null")]
+    nas_ipv6_address: Option<std::net::Ipv6Addr>,
+    #[serde(default, deserialize_with = "not_null")]
+    nas_identifier: Option<String>,
     /// For `action = "coa"` only, which needs at least one: authorization
     /// changes to apply, named like policy reply attributes (e.g. `Filter-Id`,
     /// `Tunnel-Private-Group-ID`).
@@ -727,12 +738,16 @@ struct CoaBody {
     changes: Vec<CoaChange>,
 }
 
-/// An identifier that is present must be text. A `null`, from a caller whose
+/// An identifier that is present must have a value. A `null`, from a caller whose
 /// lookup found nothing, would otherwise count as left out and widen the match
 /// to more sessions, like a misspelled key.
 #[cfg(feature = "observability")]
-fn not_null<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(value).map(Some)
+fn not_null<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
 }
 
 /// One entry of [`CoaBody::changes`].
@@ -790,6 +805,10 @@ fn coa_request_of(body: &CoaBody) -> Result<crate::coa::DynAuthRequest, String> 
         acct_session_id: body.acct_session_id.clone(),
         calling_station_id: body.calling_station_id.clone(),
         nas_port_id: body.nas_port_id.clone(),
+        user_name: body.user_name.clone(),
+        nas_ip_address: body.nas_ip_address,
+        nas_ipv6_address: body.nas_ipv6_address,
+        nas_identifier: body.nas_identifier.clone(),
     };
     let request = match body.action {
         CoaAction::Disconnect if !body.changes.is_empty() => {
@@ -930,7 +949,10 @@ fn coa_answer(
                 CoaError::ConnectionClosed => StatusCode::BAD_GATEWAY,
                 CoaError::NoSessionIdentifier
                 | CoaError::InvalidIdentifier(_)
+                | CoaError::InvalidNasAddress(_)
                 | CoaError::RepeatedChange(_)
+                | CoaError::IdentifierAsChange(_)
+                | CoaError::AuthorizeOnly
                 | CoaError::Encode(_) => StatusCode::BAD_REQUEST,
             };
             (status, format!("{text}\n")).into_response()
@@ -2045,6 +2067,63 @@ mod tests {
                 "failed to encode it",
             ),
             (format!(r#""action":"reboot",{id}"#), "unknown variant"),
+            // NAS identification alone matches every session of the NAS.
+            (
+                r#""action":"disconnect","nas_ip_address":"192.0.2.7","nas_ipv6_address":"2001:db8::7","nas_identifier":"sw""#.into(),
+                no_identifier,
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":null"#),
+                "user_name: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":"""#),
+                "invalid user_name: expected text of 1 to 253 octets",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"user_name":"{long}""#),
+                "invalid user_name",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":null"#),
+                "nas_identifier: invalid type: null, expected a string",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":"""#),
+                "invalid nas_identifier",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_identifier":"{long}""#),
+                "invalid nas_identifier",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":null"#),
+                "nas_ip_address: invalid type: null",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"""#),
+                "nas_ip_address: invalid IPv4 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"2001:db8::7""#),
+                "nas_ip_address: invalid IPv4 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ip_address":"0.0.0.0""#),
+                "invalid nas_ip_address: expected the unicast address of the NAS",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":null"#),
+                "nas_ipv6_address: invalid type: null",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":"192.0.2.7""#),
+                "nas_ipv6_address: invalid IPv6 address",
+            ),
+            (
+                format!(r#""action":"disconnect",{id},"nas_ipv6_address":"ff02::1""#),
+                "invalid nas_ipv6_address: expected the unicast address of the NAS",
+            ),
         ] {
             let body = format!(r#"{{"nas":"nas",{rest}}}"#);
             let (status, text) = call(&app, Method::POST, "/api/v1/coa", body).await;
@@ -2070,6 +2149,10 @@ mod tests {
             "action": "coa",
             "acct_session_id": forged_value("8A01"),
             "nas_port_id": "e0",
+            "user_name": forged_value("bob"),
+            "nas_ip_address": "192.0.2.7",
+            "nas_ipv6_address": "2001:db8::7",
+            "nas_identifier": "sw",
             "changes": [{"name": "Filter-Id", "value": "quarantine-acl"}],
         });
         let mut request = Request::builder()
@@ -2090,6 +2173,12 @@ mod tests {
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         assert!(job.reply.is_closed());
+        // Every field reaches the request, in its own attribute.
+        let packet = job.request.into_packet();
+        let types: Vec<u8> = packet.attributes.iter().map(|a| a.attr_type).collect();
+        assert_eq!(types, [44, 87, 1, 4, 95, 32, 11]);
+        assert_eq!(packet.attributes[3].value, [192, 0, 2, 7]);
+        assert_eq!(packet.attributes[5].value, b"sw");
 
         let log = capture.text();
         let requested = "CoA/Disconnect requested";
@@ -2102,6 +2191,8 @@ mod tests {
             r#"forwarded_user="alice""#,
             r#"acct_session_id: "8A01\n{\"event\""#,
             r#"nas_port_id: "e0""#,
+            r#"user_name: "bob\n{\"event\""#,
+            r#"nas_identifier: "sw", nas_ip_address: 192.0.2.7, nas_ipv6_address: 2001:db8::7 }"#,
         ] {
             assert!(lines_with(&log, requested)[0].contains(field), "{log}");
         }

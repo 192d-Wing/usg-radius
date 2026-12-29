@@ -15,6 +15,7 @@
 //! valid answer by the connection task, whether or not a caller still waits.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,15 +51,25 @@ pub enum CoaError {
     #[error("NAS '{0}' is not connected over RadSec")]
     NasNotConnected(String),
     #[error(
-        "no session identifier: set at least one of acct_session_id, calling_station_id \
-         and nas_port_id"
+        "no session identifier: set at least one of acct_session_id, calling_station_id, \
+         nas_port_id and user_name (the NAS fields alone match every session of the NAS)"
     )]
     NoSessionIdentifier,
     /// The name of the [`SessionKey`] field, never its value.
     #[error("invalid {0}: expected text of 1 to 253 octets")]
     InvalidIdentifier(&'static str),
+    /// The name of the [`SessionKey`] field.
+    #[error("invalid {0}: expected the unicast address of the NAS")]
+    InvalidNasAddress(&'static str),
     #[error("{0} may appear only once in the changes")]
     RepeatedChange(&'static str),
+    /// The name of the [`SessionKey`] field that holds the attribute.
+    #[error("{0} identifies the session or the NAS and cannot be a change")]
+    IdentifierAsChange(&'static str),
+    #[error(
+        "Service-Type Authorize Only needs a State, and no change can be requested beside them"
+    )]
+    AuthorizeOnly,
     #[error(
         "request not sent: no free RADIUS Identifier on the connection (256 requests in flight)"
     )]
@@ -74,17 +85,27 @@ pub enum CoaError {
 }
 
 /// Identifying attributes that let the NAS match the target session (RFC 5176
-/// §3). At least one is needed; the NAS NAKs with Session-Context-Not-Found
-/// (503) if nothing matches.
+/// §3). At least one session identifier is needed; the NAS NAKs with
+/// Session-Context-Not-Found (503) if nothing matches.
+///
+/// Only `acct_session_id` names one session. The others can match several, and
+/// the NAS applies the request to all of them: `user_name` alone means every
+/// session of that user.
 #[derive(Default, Clone)]
 pub struct SessionKey {
     pub acct_session_id: Option<String>,
     pub calling_station_id: Option<String>,
     pub nas_port_id: Option<String>,
+    pub user_name: Option<String>,
+    /// Which NAS is meant, for a RadSec peer that serves several. This and the
+    /// next two are not session identifiers.
+    pub nas_ip_address: Option<Ipv4Addr>,
+    pub nas_ipv6_address: Option<Ipv6Addr>,
+    pub nas_identifier: Option<String>,
 }
 
-/// The identifiers that are set, escaped with [`LogEscaped`]: this is the form
-/// that goes into the log.
+/// The identifiers that are set, text escaped with [`LogEscaped`]: this is the
+/// form that goes into the log.
 impl fmt::Debug for SessionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("SessionKey");
@@ -92,56 +113,103 @@ impl fmt::Debug for SessionKey {
             ("acct_session_id", &self.acct_session_id),
             ("calling_station_id", &self.calling_station_id),
             ("nas_port_id", &self.nas_port_id),
+            ("user_name", &self.user_name),
+            ("nas_identifier", &self.nas_identifier),
         ] {
             if let Some(value) = value {
                 out.field(name, &LogEscaped(value));
             }
+        }
+        if let Some(address) = &self.nas_ip_address {
+            out.field("nas_ip_address", address);
+        }
+        if let Some(address) = &self.nas_ipv6_address {
+            out.field("nas_ipv6_address", address);
         }
         out.finish()
     }
 }
 
 impl SessionKey {
-    /// The identifiers as attributes, at least one.
+    /// The identifiers as attributes, at least one of them of the session.
     ///
     /// RFC 5176 §3: the NAS applies the request to every session that matches
     /// all identifiers, so one that is missing or left out widens the match, up
     /// to every session of the NAS. Anything unusable is therefore refused.
     ///
     /// # Errors
-    /// [`CoaError::NoSessionIdentifier`] if no field is set, and
-    /// [`CoaError::InvalidIdentifier`] for one that is empty or too long.
+    /// [`CoaError::InvalidIdentifier`] for text that is empty or too long,
+    /// [`CoaError::InvalidNasAddress`] for an address that no NAS can have, and
+    /// [`CoaError::NoSessionIdentifier`] if no session identifier is set.
     pub fn to_attributes(&self) -> Result<Vec<Attribute>, CoaError> {
-        let fields = [
-            (
+        use AttributeType as Type;
+
+        let session = [
+            text(
                 "acct_session_id",
-                AttributeType::AcctSessionId,
+                Type::AcctSessionId,
                 &self.acct_session_id,
-            ),
-            (
+            )?,
+            text(
                 "calling_station_id",
-                AttributeType::CallingStationId,
+                Type::CallingStationId,
                 &self.calling_station_id,
-            ),
-            ("nas_port_id", AttributeType::NasPortId, &self.nas_port_id),
+            )?,
+            text("nas_port_id", Type::NasPortId, &self.nas_port_id)?,
+            // RFC 5176 §3: SHOULD be present (or Chargeable-User-Identity).
+            text("user_name", Type::UserName, &self.user_name)?,
         ];
-        let mut attributes = Vec::with_capacity(fields.len());
-        for (name, kind, value) in fields {
-            let Some(value) = value else { continue };
-            // RFC 2865 §5: text of length zero MUST NOT be sent.
-            if value.is_empty() {
-                return Err(CoaError::InvalidIdentifier(name));
-            }
-            attributes.push(
-                Attribute::string(kind as u8, value.as_str())
-                    .map_err(|_| CoaError::InvalidIdentifier(name))?,
-            );
-        }
-        if attributes.is_empty() {
+        // RFC 5176 §3: the NAS identification attributes.
+        let nas = [
+            nas_address("nas_ip_address", self.nas_ip_address.map(IpAddr::V4))?,
+            nas_address("nas_ipv6_address", self.nas_ipv6_address.map(IpAddr::V6))?,
+            text("nas_identifier", Type::NasIdentifier, &self.nas_identifier)?,
+        ];
+        if session.iter().all(Option::is_none) {
             return Err(CoaError::NoSessionIdentifier);
         }
-        Ok(attributes)
+        Ok(session.into_iter().chain(nas).flatten().collect())
     }
+}
+
+/// The attribute for the text field `name`, if it is set.
+fn text(
+    name: &'static str,
+    kind: AttributeType,
+    value: &Option<String>,
+) -> Result<Option<Attribute>, CoaError> {
+    let Some(value) = value else { return Ok(None) };
+    // RFC 2865 §5: text of length zero MUST NOT be sent.
+    if value.is_empty() {
+        return Err(CoaError::InvalidIdentifier(name));
+    }
+    Attribute::string(kind as u8, value.as_str())
+        .map(Some)
+        .map_err(|_| CoaError::InvalidIdentifier(name))
+}
+
+/// NAS-IP-Address (RFC 2865 §5.4) or NAS-IPv6-Address (RFC 3162 §2.1) for the
+/// field `name`, if it is set. An IPv4-mapped address belongs in the former.
+fn nas_address(name: &'static str, value: Option<IpAddr>) -> Result<Option<Attribute>, CoaError> {
+    let Some(address) = value else {
+        return Ok(None);
+    };
+    let (kind, octets, unusable) = match address {
+        IpAddr::V4(ip) => (
+            AttributeType::NasIpAddress,
+            ip.octets().to_vec(),
+            ip.is_broadcast(),
+        ),
+        IpAddr::V6(ip) => (
+            AttributeType::NasIpv6Address,
+            ip.octets().to_vec(),
+            ip.to_ipv4_mapped().is_some(),
+        ),
+    };
+    if unusable || address.is_unspecified() || address.is_multicast() {
+        return Err(CoaError::InvalidNasAddress(name));
+    }
+    Ok(Some(Attribute::new(kind as u8, octets)?))
 }
 
 /// The number of the next request, see [`Origin::request_id`]. Shared by the
@@ -242,32 +310,93 @@ pub fn disconnect_request(session: &SessionKey) -> Result<DynAuthRequest, CoaErr
     DynAuthRequest::new(Code::DisconnectRequest, session, session.to_attributes()?)
 }
 
-/// Changes of which RFC 5176 §3.6 allows one instance in a CoA-Request, among
-/// those `policy_enforce::reply_attribute` can encode.
-const SINGLE_CHANGES: [(AttributeType, &str); 3] = [
-    (AttributeType::SessionTimeout, "Session-Timeout"),
-    (AttributeType::IdleTimeout, "Idle-Timeout"),
-    (AttributeType::TerminationAction, "Termination-Action"),
+const SERVICE_TYPE: u8 = AttributeType::ServiceType as u8;
+const STATE: u8 = AttributeType::State as u8;
+
+/// Service-Type "Authorize Only" (RFC 5176 §3.2, value from RFC 3576).
+const AUTHORIZE_ONLY: u32 = 17;
+
+/// What [`SessionKey`] can set, with the name of the field. RFC 5176 §3.6:
+/// each may appear once in a request, and for identification only (Note 1).
+const SESSION_KEY_TYPES: [(AttributeType, &str); 7] = [
+    (AttributeType::AcctSessionId, "acct_session_id"),
+    (AttributeType::CallingStationId, "calling_station_id"),
+    (AttributeType::NasPortId, "nas_port_id"),
+    (AttributeType::UserName, "user_name"),
+    (AttributeType::NasIpAddress, "nas_ip_address"),
+    (AttributeType::NasIpv6Address, "nas_ipv6_address"),
+    (AttributeType::NasIdentifier, "nas_identifier"),
 ];
+
+/// Other attributes of which RFC 5176 §3.6 allows one instance in a
+/// CoA-Request: those `policy_enforce::reply_attribute` can encode, those of
+/// §3.2, and the identification attributes [`SessionKey`] has no field for.
+const SINGLE_CHANGES: [(u8, &str); 11] = [
+    (AttributeType::SessionTimeout as u8, "Session-Timeout"),
+    (AttributeType::IdleTimeout as u8, "Idle-Timeout"),
+    (AttributeType::TerminationAction as u8, "Termination-Action"),
+    (SERVICE_TYPE, "Service-Type"),
+    (STATE, "State"),
+    (5, "NAS-Port"),
+    (8, "Framed-IP-Address"),
+    (30, "Called-Station-Id"),
+    (50, "Acct-Multi-Session-Id"),
+    (89, "Chargeable-User-Identity"),
+    (96, "Framed-Interface-Id"),
+];
+
+/// Identification attributes of RFC 5176 §3 that are allowed beside
+/// "Authorize Only" and that [`SessionKey`] cannot set.
+const OTHER_IDENTIFIERS: [u8; 8] = [5, 8, 26, 30, 50, 89, 96, 97];
+
+/// Refuse changes that RFC 5176 does not allow beside a [`SessionKey`]. Other
+/// attribute types, which the management API cannot produce, are up to the
+/// caller.
+fn check_changes(changes: &[Attribute]) -> Result<(), CoaError> {
+    for (kind, name) in SESSION_KEY_TYPES {
+        if changes.iter().any(|c| c.attr_type == kind as u8) {
+            return Err(CoaError::IdentifierAsChange(name));
+        }
+    }
+    for (kind, name) in SINGLE_CHANGES {
+        if changes.iter().filter(|c| c.attr_type == kind).count() > 1 {
+            return Err(CoaError::RepeatedChange(name));
+        }
+    }
+    let authorize_only = changes
+        .iter()
+        .any(|c| c.attr_type == SERVICE_TYPE && c.as_integer().is_ok_and(|v| v == AUTHORIZE_ONLY));
+    // RFC 5176 §3.2, §3.3: MUST contain a State, and nothing else but
+    // identification attributes.
+    if authorize_only {
+        let state = changes
+            .iter()
+            .any(|c| c.attr_type == STATE && !c.value.is_empty());
+        let alone = changes.iter().all(|c| {
+            [SERVICE_TYPE, STATE].contains(&c.attr_type) || OTHER_IDENTIFIERS.contains(&c.attr_type)
+        });
+        if !state || !alone {
+            return Err(CoaError::AuthorizeOnly);
+        }
+    }
+    Ok(())
+}
 
 /// Build a CoA-Request (RFC 5176): apply `changes` (e.g. a new Filter-Id or VLAN)
 /// to the matched session in place.
 ///
 /// # Errors
-/// As [`SessionKey::to_attributes`]; [`CoaError::RepeatedChange`] if an
-/// attribute that may appear once is repeated, and [`CoaError::Encode`] if the
-/// changes do not fit into a packet.
+/// As [`SessionKey::to_attributes`]; [`CoaError::IdentifierAsChange`] for a
+/// change that belongs in `session`, [`CoaError::RepeatedChange`] if an
+/// attribute that may appear once is repeated, [`CoaError::AuthorizeOnly`] for
+/// that Service-Type without a State or beside other changes, and
+/// [`CoaError::Encode`] if the changes do not fit into a packet.
 pub fn coa_request(
     session: &SessionKey,
     changes: Vec<Attribute>,
 ) -> Result<DynAuthRequest, CoaError> {
     let mut attributes = session.to_attributes()?;
-    for (kind, name) in SINGLE_CHANGES {
-        let kind = kind as u8;
-        if changes.iter().filter(|c| c.attr_type == kind).count() > 1 {
-            return Err(CoaError::RepeatedChange(name));
-        }
-    }
+    check_changes(&changes)?;
     attributes.extend(changes);
     DynAuthRequest::new(Code::CoaRequest, session, attributes)
 }
@@ -369,7 +498,7 @@ impl Drop for ConnGuard {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
     use super::*;
 
@@ -378,16 +507,27 @@ mod tests {
             acct_session_id: Some(id.to_string()),
             calling_station_id: station.map(str::to_string),
             nas_port_id: port.map(str::to_string),
+            ..SessionKey::default()
         }
     }
 
-    /// Octets written by hand from RFC 2866 §5.5, RFC 2865 §5.31 and RFC 2869
-    /// §5.17.
+    /// Octets written by hand from RFC 2866 §5.5, RFC 2865 §5.31, §5.1, §5.4
+    /// and §5.32, RFC 2869 §5.17 and RFC 3162 §2.1.
     #[test]
     fn requests_carry_every_identifier() {
-        let key = session("8A01", Some("AA"), Some("e0"));
+        let key = SessionKey {
+            user_name: Some("bob".to_string()),
+            nas_ip_address: Some(Ipv4Addr::new(192, 0, 2, 7)),
+            nas_ipv6_address: Some("2001:db8::7".parse().unwrap()),
+            nas_identifier: Some("sw".to_string()),
+            ..session("8A01", Some("AA"), Some("e0"))
+        };
+        #[rustfmt::skip]
         let identifiers = [
             44, 6, b'8', b'A', b'0', b'1', 31, 4, b'A', b'A', 87, 4, b'e', b'0',
+            1, 5, b'b', b'o', b'b', 4, 6, 192, 0, 2, 7,
+            95, 18, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
+            32, 4, b's', b'w',
         ];
         let octets = disconnect_request(&key)
             .unwrap()
@@ -403,8 +543,78 @@ mod tests {
             .encode()
             .unwrap();
         assert_eq!(octets[0], 43);
-        assert_eq!(octets[20..34], identifiers);
-        assert_eq!(octets[34..], [27, 6, 0, 0, 0, 60]);
+        let (sent, change) = octets[20..].split_at(identifiers.len());
+        assert_eq!(sent, identifiers);
+        assert_eq!(change, [27, 6, 0, 0, 0, 60]);
+    }
+
+    /// RFC 5176 §3: with NAS identification only, every session would match.
+    #[test]
+    fn a_user_is_a_session_identifier_and_a_nas_is_not() {
+        let user = SessionKey {
+            user_name: Some("bob".to_string()),
+            ..SessionKey::default()
+        };
+        assert!(disconnect_request(&user).is_ok());
+        let nas = SessionKey {
+            nas_ip_address: Some(Ipv4Addr::new(192, 0, 2, 7)),
+            nas_ipv6_address: Some("2001:db8::7".parse().unwrap()),
+            nas_identifier: Some("sw".to_string()),
+            ..SessionKey::default()
+        };
+        assert!(matches!(
+            disconnect_request(&nas),
+            Err(CoaError::NoSessionIdentifier)
+        ));
+    }
+
+    #[test]
+    fn an_address_that_no_nas_can_have_is_refused() {
+        for (address, ok) in [
+            ("192.0.2.7", true),
+            ("0.0.0.0", false),
+            ("224.0.0.1", false),
+            ("255.255.255.255", false),
+            ("2001:db8::7", true),
+            ("::", false),
+            ("ff02::1", false),
+            ("::ffff:192.0.2.7", false),
+        ] {
+            let mut key = session("s", None, None);
+            let name = match address.parse().unwrap() {
+                IpAddr::V4(ip) => {
+                    key.nas_ip_address = Some(ip);
+                    "nas_ip_address"
+                }
+                IpAddr::V6(ip) => {
+                    key.nas_ipv6_address = Some(ip);
+                    "nas_ipv6_address"
+                }
+            };
+            match disconnect_request(&key) {
+                Ok(_) => assert!(ok, "{address}"),
+                Err(CoaError::InvalidNasAddress(field)) => {
+                    assert!(!ok && field == name, "{address}: {field}");
+                }
+                Err(e) => panic!("{address}: {e}"),
+            }
+        }
+    }
+
+    /// The form that goes into the log: only what is set, text escaped.
+    #[test]
+    fn session_key_debug_is_escaped() {
+        let key = SessionKey {
+            user_name: Some("bob\nx".to_string()),
+            nas_ip_address: Some(Ipv4Addr::new(192, 0, 2, 7)),
+            nas_ipv6_address: Some("2001:db8::7".parse().unwrap()),
+            nas_identifier: Some("sw\"1".to_string()),
+            ..SessionKey::default()
+        };
+        assert_eq!(
+            format!("{key:?}"),
+            r#"SessionKey { user_name: "bob\nx", nas_identifier: "sw\"1", nas_ip_address: 192.0.2.7, nas_ipv6_address: 2001:db8::7 }"#
+        );
     }
 
     #[test]
@@ -423,6 +633,20 @@ mod tests {
                 (session(&bad, Some("AA"), None), "acct_session_id"),
                 (session("s", Some(&bad), None), "calling_station_id"),
                 (session("s", None, Some(&bad)), "nas_port_id"),
+                (
+                    SessionKey {
+                        user_name: Some(bad.clone()),
+                        ..session("s", None, None)
+                    },
+                    "user_name",
+                ),
+                (
+                    SessionKey {
+                        nas_identifier: Some(bad.clone()),
+                        ..session("s", None, None)
+                    },
+                    "nas_identifier",
+                ),
             ] {
                 assert_eq!(
                     refused(&key),
@@ -462,6 +686,65 @@ mod tests {
             coa_request(&key, vec![class; 16]),
             Err(CoaError::Encode(PacketError::PacketTooLarge(4103)))
         ));
+    }
+
+    /// RFC 5176 §3.6: each identification attribute 0-1, and never a change.
+    #[test]
+    fn coa_request_refuses_a_second_identifier() {
+        let key = session("s", None, None);
+        for (kind, name) in [
+            (44, "acct_session_id"),
+            (31, "calling_station_id"),
+            (87, "nas_port_id"),
+            (1, "user_name"),
+            (4, "nas_ip_address"),
+            (95, "nas_ipv6_address"),
+            (32, "nas_identifier"),
+        ] {
+            let change = Attribute::new(kind, vec![b'x'; 4]).unwrap();
+            match coa_request(&key, vec![change]) {
+                Err(CoaError::IdentifierAsChange(field)) => assert_eq!(field, name),
+                other => panic!("{kind}: {other:?}"),
+            }
+        }
+        for kind in [5, 6, 8, 24, 30, 50, 89, 96] {
+            let change = Attribute::integer(kind, 1).unwrap();
+            assert!(
+                coa_request(&key, vec![change.clone()]).is_ok(),
+                "{kind}: once"
+            );
+            let twice = coa_request(&key, vec![change.clone(), change]);
+            assert!(
+                matches!(twice, Err(CoaError::RepeatedChange(_))),
+                "{kind}: twice"
+            );
+        }
+    }
+
+    /// RFC 5176 §3.2, §3.3.
+    #[test]
+    fn authorize_only_needs_a_state_and_nothing_else() {
+        let key = session("s", None, None);
+        let only = Attribute::integer(6, 17).unwrap();
+        let state = Attribute::new(24, vec![1]).unwrap();
+        let empty = Attribute::new(24, vec![]).unwrap();
+        let port = Attribute::integer(5, 1).unwrap();
+        let timeout = Attribute::integer(27, 60).unwrap();
+        for (changes, ok) in [
+            (vec![only.clone()], false),
+            (vec![only.clone(), empty], false),
+            (vec![only.clone(), state.clone()], true),
+            (vec![state.clone(), only.clone(), port], true),
+            (vec![only, state.clone(), timeout.clone()], false),
+            // Framed, which is an ordinary change.
+            (vec![Attribute::integer(6, 2).unwrap(), timeout], true),
+        ] {
+            let refused = matches!(
+                coa_request(&key, changes.clone()),
+                Err(CoaError::AuthorizeOnly)
+            );
+            assert_eq!(refused, !ok, "{changes:?}");
+        }
     }
 
     #[tokio::test]

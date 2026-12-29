@@ -285,8 +285,12 @@ impl MetricsState {
                     &[("reason", "accounting_not_stored")],
                     load(&rl::RADSEC_CLOSED_ACCOUNTING_NOT_STORED),
                 ),
+                (
+                    &[("reason", "protocol_fault")],
+                    load(&rl::RADSEC_CLOSED_PROTOCOL_FAULT),
+                ),
             ],
-            "Established RadSec connections closed by the server (its limits, or an accounting record not stored), by reason",
+            "Established RadSec connections closed by the server (its limits, an accounting record not stored, or a malformed or unauthentic packet), by reason",
         );
         metrics.add_counter(
             "radius_radsec_frames_delayed_total",
@@ -473,6 +477,7 @@ mod tests {
             "idle_timeout",
             "write_timeout",
             "accounting_not_stored",
+            "protocol_fault",
         ] {
             assert!(c.contains(&format!(
                 "radius_radsec_connections_closed_total{{reason=\"{reason}\"}} "
