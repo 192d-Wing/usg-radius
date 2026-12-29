@@ -493,7 +493,7 @@ pub mod eap_md5 {
         response_hash: &[u8; 16],
     ) -> bool {
         let expected = compute_response_hash(identifier, password, challenge);
-        expected == *response_hash
+        crate::auth::constant_time_eq(&expected, response_hash)
     }
 }
 
@@ -687,6 +687,17 @@ pub mod eap_tls {
                 tls_message_length,
                 tls_data,
             })
+        }
+
+        /// Whether this is an acknowledgement: no TLS data, none announced,
+        /// and neither M nor S. RFC 5216 §2.1.5 (fragments) and RFC 9190
+        /// §2.1.1 (the last Response before EAP-Success) call it an
+        /// EAP-Response of the method's Type "with no data".
+        pub fn is_acknowledgement(&self) -> bool {
+            self.tls_data.is_empty()
+                && self.tls_message_length.unwrap_or(0) == 0
+                && !self.flags.more_fragments()
+                && !self.flags.start()
         }
 
         /// Convert to EAP packet data
@@ -2157,6 +2168,10 @@ pub mod eap_tls {
         /// # Returns
         /// * `Some(response_data)` - TLS response to send back
         /// * `None` - No response needed (waiting for more fragments)
+        ///
+        /// Once the handshake is complete the peer has nothing more to send:
+        /// a TLS alert, `close_notify` included, or any other data is an
+        /// error, and the conversation is aborted.
         pub fn process_client_message(
             &mut self,
             eap_tls_packet: &EapTlsPacket,
@@ -2179,47 +2194,21 @@ pub mod eap_tls {
                 None => return Ok(None), // Need more fragments
             };
 
-            // Get or create connection
-            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+            let after_handshake = self.is_handshake_complete();
 
-            // Feed the whole message to rustls, which takes at most 4096
-            // octets per `read_tls` call: a longer client flight (a
-            // certificate chain) needs several.
-            let mut unread = tls_data.as_slice();
-            loop {
-                let read = match conn.read_tls(&mut unread) {
-                    Ok(read) => read,
-                    Err(e) => {
-                        self.abort(None);
-                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
-                    }
-                };
+            self.read_tls_message(&tls_data)?;
 
-                // The identity verifier needs the negotiated version (RFC
-                // 9190 §2.1.8); the client's Certificate always arrives at
-                // least one round after the ServerHello, so it is known by
-                // then.
-                if let Some(verifier) = &self.binding_verifier {
-                    verifier.note_version(conn.protocol_version());
-                }
-
-                // Process TLS messages
-                if let Err(e) = conn.process_new_packets() {
-                    let alert = drain_tls(conn);
-                    self.abort(alert);
-                    return Err(tls_processing_error(&e));
-                }
-                if unread.is_empty() {
-                    break;
-                }
-                if read == 0 {
-                    // rustls reads nothing after a close_notify.
-                    self.abort(None);
-                    return Err(EapError::TlsError(
-                        "TLS data after the end of the connection".to_string(),
-                    ));
-                }
+            // RFC 9190 §2.1.1, RFC 5216 §2.1.1: after its Finished the peer
+            // only acknowledges. rustls accepts some records here without an
+            // error, for example a warning alert or a KeyUpdate.
+            if after_handshake && !tls_data.is_empty() {
+                self.abort(None);
+                return Err(EapError::TlsError(
+                    "TLS data after the end of the handshake".to_string(),
+                ));
             }
+
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
 
             // Update handshake state
             if conn.is_handshaking() {
@@ -2240,6 +2229,64 @@ pub mod eap_tls {
             } else {
                 Ok(Some(response_buffer))
             }
+        }
+
+        /// Give a reassembled TLS message to rustls. An error of rustls or a
+        /// `close_notify` of the peer aborts the conversation.
+        fn read_tls_message(&mut self, tls_data: &[u8]) -> Result<(), EapError> {
+            let conn = self.connection.as_mut().ok_or(EapError::InvalidState)?;
+
+            // Feed the whole message to rustls, which takes at most 4096
+            // octets per `read_tls` call: a longer client flight (a
+            // certificate chain) needs several.
+            let mut unread = tls_data;
+            loop {
+                let read = match conn.read_tls(&mut unread) {
+                    Ok(read) => read,
+                    Err(e) => {
+                        self.abort(None);
+                        return Err(EapError::TlsError(format!("Failed to read TLS: {}", e)));
+                    }
+                };
+
+                // The identity verifier needs the negotiated version (RFC
+                // 9190 §2.1.8); the client's Certificate always arrives at
+                // least one round after the ServerHello, so it is known by
+                // then.
+                if let Some(verifier) = &self.binding_verifier {
+                    verifier.note_version(conn.protocol_version());
+                }
+
+                // Process TLS messages
+                let peer_has_closed = match conn.process_new_packets() {
+                    Ok(state) => state.peer_has_closed(),
+                    Err(e) => {
+                        let alert = drain_tls(conn);
+                        self.abort(alert);
+                        return Err(tls_processing_error(&e));
+                    }
+                };
+                // RFC 9190 §2.5: only an EAP-Failure follows an alert of the
+                // peer. rustls reports `close_notify` as a state, not as an
+                // error, also when it came right behind the Finished.
+                if peer_has_closed {
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "the peer closed the TLS connection (close_notify)".to_string(),
+                    ));
+                }
+                if unread.is_empty() {
+                    break;
+                }
+                if read == 0 {
+                    // rustls reads nothing after a close_notify.
+                    self.abort(None);
+                    return Err(EapError::TlsError(
+                        "TLS data after the end of the connection".to_string(),
+                    ));
+                }
+            }
+            Ok(())
         }
 
         /// End the conversation after a TLS error: drop the connection, and
@@ -5547,6 +5594,27 @@ mod tests {
             // Should fail before handshake complete
             let result = server.extract_keys();
             assert!(matches!(result, Err(EapError::InvalidState)));
+        }
+
+        /// RFC 5216 §2.1.5: an acknowledgement has no data. L may be set if
+        /// the length is 0 (RFC 9190 §2.1.9); reserved flag bits are ignored.
+        #[test]
+        fn only_an_empty_packet_is_an_acknowledgement() {
+            let cases: [(&[u8], bool); 9] = [
+                (&[0x00], true),
+                (&[0x80, 0, 0, 0, 0], true),
+                (&[0x1F], true),
+                (&[0x00, 0x15], false),
+                (&[0x80, 0, 0, 0, 1, 0x15], false),
+                (&[0x80, 0, 0, 0, 1], false),
+                (&[0x40], false),
+                (&[0x20], false),
+                (&[0x80, 0, 0, 0, 0, 0x15], false),
+            ];
+            for (data, expected) in cases {
+                let packet = EapTlsPacket::from_eap_data(data).unwrap();
+                assert_eq!(packet.is_acknowledgement(), expected, "{data:02x?}");
+            }
         }
 
         /// A TLS 1.2 ClientHello record (RFC 5246 §7.4.1.2), with or without

@@ -1593,6 +1593,9 @@ impl EapAuthHandler {
 
         // 1) Peer-ACK path: still have queued fragments from a previous round.
         if tls_server.has_pending_fragments() {
+            if !Self::may_send_next_fragment(username, session_id, &tls_server, eap_response) {
+                return AuthResult::Reject;
+            }
             let Some(frag) = tls_server.next_outgoing_fragment() else {
                 error!(session_id, "continue_eap_tls: has_pending_fragments lied");
                 return AuthResult::Reject;
@@ -1622,9 +1625,12 @@ impl EapAuthHandler {
 
         // 1b) RFC 9190 Section 2.5 protected success: once we have sent the
         // commitment message (a TLS 1.3 application-data 0x00), the peer's next
-        // EAP-Response — an empty EAP-TLS ACK — is the cue to send EAP-Success.
-        // Its payload needs no processing, so finish without feeding rustls.
+        // EAP-Response, if it is an empty EAP-TLS ACK, is the cue to send
+        // EAP-Success; any other one ends the login.
         if tls_server.commitment_sent() && tls_server.is_handshake_complete() {
+            if !Self::commitment_acknowledged(username, session_id, &mut tls_server, eap_response) {
+                return AuthResult::Reject;
+            }
             return self.finish_eap_tls_success(
                 username,
                 session_id,
@@ -1746,46 +1752,130 @@ impl EapAuthHandler {
                 )
             }
 
-            Err(e) => {
-                let identity_reject = tls_server.identity_reject_reason();
-                if let Some(reason) = identity_reject {
-                    Self::log_identity_reject(session_id, reason, username);
-                } else if matches!(e, radius_proto::eap::EapError::ExtendedMasterSecretRequired) {
-                    Self::log_missing_ems(session_id, "EAP-TLS");
-                } else {
-                    error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&e.to_string()), "continue_eap_tls: TLS processing error");
-                }
-                // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: deliver the fatal alert
-                // rustls queued before the EAP-Failure. Without one (the
-                // peer sent the alert, or the EAP-TLS packet itself was
-                // invalid) reject at once.
-                let Some(alert) = tls_server.take_fatal_alert() else {
-                    return AuthResult::Reject;
-                };
-                tls_server.queue_outgoing_tls(alert, self.fragment_size(session_id));
-                let Some(frag) = tls_server.next_outgoing_fragment() else {
-                    error!(
-                        session_id,
-                        "continue_eap_tls: TLS alert produced no fragment"
-                    );
-                    return AuthResult::Reject;
-                };
-                // RFC 9190 §2.1.4, Figures 4 and 6: the peer's next Response, whatever it
-                // holds, gets Access-Reject with EAP-Failure (the
-                // `is_aborted` check above). A larger alert goes out through
-                // the pending-fragment path. No keys exist.
-                let Some(id) = next_id(tls_server) else {
-                    return AuthResult::Reject;
-                };
-                debug!(
-                    session_id,
-                    identifier = id,
-                    alert = alert_log_value(identity_reject.is_some()),
-                    "continue_eap_tls: sent TLS alert before EAP-Failure"
-                );
-                Self::tls_challenge(session_id, frag, id)
-            }
+            Err(e) => self.fail_eap_tls(username, session_id, tls_server, &e),
         }
+    }
+
+    /// End a login whose TLS processing failed with `error`: send the fatal
+    /// alert rustls queued, if there is one, or reject at once.
+    #[cfg(feature = "tls")]
+    fn fail_eap_tls(
+        &self,
+        username: &str,
+        session_id: &str,
+        mut tls_server: Box<EapTlsServer>,
+        error: &radius_proto::eap::EapError,
+    ) -> AuthResult {
+        let identity_reject = tls_server.identity_reject_reason();
+        if let Some(reason) = identity_reject {
+            Self::log_identity_reject(session_id, reason, username);
+        } else if matches!(
+            error,
+            radius_proto::eap::EapError::ExtendedMasterSecretRequired
+        ) {
+            Self::log_missing_ems(session_id, "EAP-TLS");
+        } else {
+            error!(username = ?LogEscaped(username), session_id, error = ?LogEscaped(&error.to_string()), "continue_eap_tls: TLS processing error");
+        }
+        // RFC 5216 §2.1.3 / RFC 9190 §2.1.4: deliver the fatal alert
+        // rustls queued before the EAP-Failure. Without one (the
+        // peer sent the alert, or the EAP-TLS packet itself was
+        // invalid) reject at once.
+        let Some(alert) = tls_server.take_fatal_alert() else {
+            return AuthResult::Reject;
+        };
+        tls_server.queue_outgoing_tls(alert, self.fragment_size(session_id));
+        let Some(frag) = tls_server.next_outgoing_fragment() else {
+            error!(
+                session_id,
+                "continue_eap_tls: TLS alert produced no fragment"
+            );
+            return AuthResult::Reject;
+        };
+        // RFC 9190 §2.1.4, Figures 4 and 6: the peer's next Response, whatever it
+        // holds, gets Access-Reject with EAP-Failure (the
+        // `is_aborted` check in `continue_eap_tls`). A larger alert goes out through
+        // the pending-fragment path. No keys exist.
+        let Some(id) = self.publish(&self.tls_sessions, session_id, tls_server) else {
+            return AuthResult::Reject;
+        };
+        debug!(
+            session_id,
+            identifier = id,
+            alert = alert_log_value(identity_reject.is_some()),
+            "continue_eap_tls: sent TLS alert before EAP-Failure"
+        );
+        Self::tls_challenge(session_id, frag, id)
+    }
+
+    /// Whether `eap_response` lets the next fragment of the server's message
+    /// go out. RFC 5216 §2.1.5: the peer acknowledges each fragment with an
+    /// EAP-Response of Type EAP-TLS and no data. Data here is out of order (a
+    /// TLS alert, for example) and ends the login, as in EAP-TEAP. If the
+    /// message is this server's own fatal alert, the login has already failed
+    /// and the peer gets all of it, whatever it answers.
+    #[cfg(feature = "tls")]
+    fn may_send_next_fragment(
+        username: &str,
+        session_id: &str,
+        tls_server: &EapTlsServer,
+        eap_response: &EapPacket,
+    ) -> bool {
+        if tls_server.is_aborted() {
+            return true;
+        }
+        match EapTlsPacket::from_eap_data(&eap_response.data) {
+            Ok(packet) if packet.is_acknowledgement() => return true,
+            // Not given to rustls: the peer cannot have read the message that
+            // this would answer. The first octet is the TLS content type
+            // (21 is a plaintext alert).
+            Ok(packet) => warn!(
+                username = ?LogEscaped(username),
+                session_id,
+                tls_data_len = packet.tls_data.len(),
+                tls_content_type = ?packet.tls_data.first(),
+                more_fragments = packet.flags.more_fragments(),
+                "continue_eap_tls: peer sent data while server fragments were pending; rejecting"
+            ),
+            Err(e) => warn!(
+                username = ?LogEscaped(username),
+                session_id,
+                error = ?LogEscaped(&e.to_string()),
+                "continue_eap_tls: malformed acknowledgement of a server fragment; rejecting"
+            ),
+        }
+        false
+    }
+
+    /// Whether the peer acknowledged the commitment message, so that
+    /// EAP-Success may follow. RFC 9190 §2.1.1: it does so with an
+    /// EAP-Response of Type EAP-TLS and no data. §2.5: after a TLS Error alert
+    /// "the EAP-TLS server may only send an EAP-Failure". Anything else than
+    /// the acknowledgement goes to rustls only to learn what it was, for the
+    /// log; no answer to it is sent, because no further EAP-Request may follow
+    /// the commitment.
+    #[cfg(feature = "tls")]
+    fn commitment_acknowledged(
+        username: &str,
+        session_id: &str,
+        tls_server: &mut EapTlsServer,
+        eap_response: &EapPacket,
+    ) -> bool {
+        let received = match EapTlsPacket::from_eap_data(&eap_response.data) {
+            Ok(packet) if packet.is_acknowledgement() => return true,
+            Ok(packet) => match tls_server.process_client_message(&packet) {
+                Ok(_) => "a fragment of a TLS message".to_string(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
+        warn!(
+            username = ?LogEscaped(username),
+            session_id,
+            received = ?LogEscaped(&received),
+            "continue_eap_tls: peer did not acknowledge the commitment message; rejecting"
+        );
+        false
     }
 
     /// Wrap one outgoing EAP-TLS fragment into an Access-Challenge, or
@@ -2939,6 +3029,7 @@ mod eap_tls_mppe_tests {
     use rustls::{AlertDescription, ClientConfig, ClientConnection, RootCertStore};
     use std::io::Write as _;
 
+    mod acknowledgements;
     mod extended_master_secret;
     mod framed_mtu;
     mod slow_revocation;
