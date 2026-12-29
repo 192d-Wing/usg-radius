@@ -313,7 +313,9 @@ impl ProxyHandler {
     ///    (`conversation_server`)
     /// 9. Store the result for retransmissions and forward it to original NAS
     ///
-    /// Steps 3–7 are [`rewrite_response_for_nas`].
+    /// Steps 3–7 are [`rewrite_response_for_nas`]. A reply that passes them
+    /// counts as a sign of life of the home server for its Up/Down state
+    /// (RFC 5997 §4.5), also if step 9 finds that the NAS has its answer.
     ///
     /// Note: This method should be called from a background task that listens
     /// for responses on the proxy socket.
@@ -413,26 +415,15 @@ impl ProxyHandler {
                 error = %e,
                 "Response from home server not accepted; dropping it"
             );
-            // RFC 6613 §2.6.4: "silently discard" means "silently discard and
-            // close the connection" on TCP, and a failed Response
-            // Authenticator or Message-Authenticator MUST close it — the
-            // connection the frame was read on; if the link has moved on
-            // since, the reset is dropped. The entry stays; the retry manager
-            // resends it on the next connection.
-            #[cfg(feature = "tls")]
-            if e.closes_connection()
-                && let ResponseOrigin::Link {
-                    home_server,
-                    generation,
-                } = &origin
-                && let Some(link) = home_server.link()
-            {
-                link.reset(
-                    *generation,
-                    "response failed authentication (RFC 6613 §2.6.4)",
-                );
-            }
+            origin.close_connection_after(e);
         })?;
+
+        // RFC 5997 §4.5: a server that answers requests is responsive, whatever
+        // it does with Status-Server. The reply is authenticated here. Before
+        // the claim, because a reply that comes too late to be relayed counts
+        // too.
+        entry.home_server.health_stats().record_reply();
+
         let response_data = response.encode()?;
 
         // `None`: another copy of this reply, or the retry manager's
@@ -534,6 +525,30 @@ impl ResponseOrigin {
             }
             Self::Link { home_server, .. } => Arc::ptr_eq(home_server, expected),
         }
+    }
+
+    /// RFC 6613 §2.6.4: "silently discard" means "silently discard and close
+    /// the connection" on TCP, and a failed Response Authenticator or
+    /// Message-Authenticator MUST close it: the connection the frame was read
+    /// on. If the link has moved on since, the reset is dropped. The entry
+    /// stays; the retry manager resends it on the next connection.
+    fn close_connection_after(&self, error: &ProxyError) {
+        #[cfg(feature = "tls")]
+        if error.closes_connection()
+            && let Self::Link {
+                home_server,
+                generation,
+            } = self
+            && let Some(link) = home_server.link()
+        {
+            link.reset(
+                *generation,
+                "response failed authentication (RFC 6613 §2.6.4)",
+            );
+        }
+        // Without `tls` there is no connection to close.
+        #[cfg(not(feature = "tls"))]
+        let _ = error;
     }
 }
 
@@ -3171,6 +3186,68 @@ mod tests {
         assert_eq!(home_server.stats().responses_received(), 1);
         receive(&nas).await;
         assert_nothing_received(&nas, "second copy").await;
+    }
+
+    /// Only a reply that passes every check resets the failed probes of the
+    /// home server. A forged one could otherwise keep a dead server Up.
+    #[tokio::test]
+    async fn only_a_verified_reply_is_a_sign_of_life() {
+        const CODE: Code = Code::AccessAccept;
+        let handler = test_handler().await;
+        let nas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let entry = create_test_entry(nas.local_addr().unwrap());
+        let home_server = Arc::clone(&entry.home_server);
+        handler.cache().insert(entry).unwrap();
+        home_server.health_stats().record_failure();
+        let failures = || home_server.health_stats().consecutive_failures();
+        assert_eq!(failures(), 1);
+
+        let good = reply_mac(CODE, false, HOME_SECRET);
+        let mut flipped = good.clone();
+        flipped[0] ^= 1;
+        let genuine = reply_with(CODE, false, &[&good]);
+        let mut other_identifier = genuine.clone();
+        other_identifier.identifier ^= 1;
+        let other_code = sign_as_is(
+            Packet {
+                code: Code::AccountingResponse,
+                ..genuine.clone()
+            },
+            HOME_SECRET,
+        );
+        let elsewhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for (case, reply, from) in [
+            (
+                "Response Authenticator",
+                sign_as_is(genuine.clone(), CLIENT_SECRET),
+                home_server.address,
+            ),
+            (
+                "Message-Authenticator",
+                reply_with(CODE, false, &[&flipped]),
+                home_server.address,
+            ),
+            (
+                "no Message-Authenticator",
+                unsigned_reply(CODE, false),
+                home_server.address,
+            ),
+            ("Identifier", other_identifier, home_server.address),
+            ("code", other_code, home_server.address),
+            ("address", genuine.clone(), elsewhere),
+        ] {
+            assert!(
+                handler.handle_response(reply, from).await.is_err(),
+                "{case}"
+            );
+            assert_eq!(failures(), 1, "{case}");
+        }
+
+        handler
+            .handle_response(genuine, home_server.address)
+            .await
+            .unwrap();
+        assert_eq!(failures(), 0);
     }
 
     #[tokio::test]

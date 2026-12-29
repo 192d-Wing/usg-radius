@@ -26,6 +26,22 @@
 //! 3539 §3.4: not before that connection's watchdog timer has expired twice),
 //! after which the link reconnects with backoff. Config validation therefore
 //! refuses a RadSec home server with `health_check.enabled = false`.
+//!
+//! Probes are not the only evidence. A verified reply to a proxied request
+//! shows that the server works (RFC 5997 §4.5: it MUST then be marked
+//! "responsive"), and a server without Status-Server support discards every
+//! probe silently (§4.2). So, see [`HealthChecker::update_server_state`]:
+//!
+//! - a reply ends a row of failed probes and brings a Down server back;
+//! - a UDP server that answers requests, but has never answered a probe, is
+//!   not marked Down;
+//! - a Down UDP server that has never answered a probe is Up again for a trial
+//!   after `failures_before_down` more failed probes. No request goes to a
+//!   Down server, so without the trial it could not show that it works.
+//!
+//! Probes are on by default, where RFC 5997 §4.1 says they SHOULD be off:
+//! without them a dead server is not detected. `status_server = false` turns
+//! them off for one UDP server, which is then always Up.
 
 use crate::proxy::error::ProxyResult;
 use crate::proxy::home_server::{HomeServer, HomeServerState, HomeServerTransport};
@@ -116,6 +132,18 @@ pub struct HealthCheckStats {
     consecutive_failures: AtomicU64,
     /// Consecutive successes
     consecutive_successes: AtomicU64,
+    /// Failed probes in a row since the state last changed or the server last
+    /// showed a sign of life. Up/Down is decided on this one:
+    /// `consecutive_failures` goes on across a change of state.
+    failures_in_state: AtomicU64,
+    /// Whether a verified probe reply has ever arrived.
+    probe_answered: AtomicBool,
+    /// Whether a verified reply to a proxied request has ever arrived.
+    reply_seen: AtomicBool,
+    /// Whether one has arrived since the server was last marked Down.
+    reply_since_down: AtomicBool,
+    /// Whether the warning about missing Status-Server support was logged.
+    no_status_server_logged: AtomicBool,
     /// Watchdog misses on the RadSec link, counted per connection — RFC 3539
     /// §3.4 closes a connection only once *its own* timer has expired twice:
     /// `(connection generation of the last miss, misses in a row on it)`.
@@ -130,6 +158,11 @@ impl HealthCheckStats {
             total_failures: AtomicU64::new(0),
             consecutive_failures: AtomicU64::new(0),
             consecutive_successes: AtomicU64::new(0),
+            failures_in_state: AtomicU64::new(0),
+            probe_answered: AtomicBool::new(false),
+            reply_seen: AtomicBool::new(false),
+            reply_since_down: AtomicBool::new(false),
+            no_status_server_logged: AtomicBool::new(false),
             watchdog_misses: std::sync::Mutex::new((0, 0)),
         }
     }
@@ -140,11 +173,24 @@ impl HealthCheckStats {
         self.total_successes.fetch_add(1, Ordering::Relaxed);
         self.consecutive_successes.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.failures_in_state.store(0, Ordering::Relaxed);
+        self.probe_answered.store(true, Ordering::Relaxed);
         // A verified reply restarts the watchdog: misses must be consecutive.
         self.watchdog_misses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .1 = 0;
+    }
+
+    /// Record a reply to a proxied request (RFC 5997 §4.5). Only for a reply
+    /// that has passed every authenticator check: anything less would let a
+    /// forged datagram keep a dead server Up. It is not a health check, so the
+    /// totals and `consecutive_successes` stay as they are.
+    pub(super) fn record_reply(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.failures_in_state.store(0, Ordering::Relaxed);
+        self.reply_seen.store(true, Ordering::Relaxed);
+        self.reply_since_down.store(true, Ordering::Relaxed);
     }
 
     /// Record an unanswered Status-Server probe on link connection
@@ -168,10 +214,11 @@ impl HealthCheckStats {
     }
 
     /// Record a failed health check
-    fn record_failure(&self) {
+    pub(super) fn record_failure(&self) {
         self.total_checks.fetch_add(1, Ordering::Relaxed);
         self.total_failures.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+        self.failures_in_state.fetch_add(1, Ordering::Relaxed);
         self.consecutive_successes.store(0, Ordering::Relaxed);
     }
 
@@ -252,6 +299,7 @@ impl HealthChecker {
                 server_count = servers.len(),
                 "Health checker started"
             );
+            let servers = Self::servers_to_probe(servers);
 
             while running.load(Ordering::Relaxed) {
                 interval.tick().await;
@@ -286,6 +334,20 @@ impl HealthChecker {
 
             info!("Health checker stopped");
         })
+    }
+
+    /// The servers that get probes: all but those with `status_server = false`.
+    fn servers_to_probe(mut servers: Vec<Arc<HomeServer>>) -> Vec<Arc<HomeServer>> {
+        servers.retain(|server| {
+            if !server.status_server() {
+                info!(
+                    server = %server.name,
+                    "status_server is false: no health checks, the server always counts as Up"
+                );
+            }
+            server.status_server()
+        });
+        servers
     }
 
     /// Stop the background health checking task
@@ -632,43 +694,32 @@ impl HealthChecker {
         verify_probe_packet(server, &response, identifier, request_auth).ok()
     }
 
-    /// Update server state based on consecutive failures/successes
+    /// Update the server's state after a round of probes:
+    ///
+    /// | State | Condition | New state |
+    /// |-------|-----------|-----------|
+    /// | Up | `failures_before_down` failures, UDP, answers requests but never a probe | Up |
+    /// | Up | `failures_before_down` failures, any other server | Down |
+    /// | Down, Dead | `successes_before_up` answered probes | Up |
+    /// | Down | a verified reply since it went Down | Up |
+    /// | Down | `failures_before_down` more failures, UDP, never answered a probe | Up (trial) |
+    ///
+    /// Failures count from the last change of state or sign of life, so the
+    /// state changes at most once in `failures_before_down` failed probes.
     fn update_server_state(
         server: &Arc<HomeServer>,
         failures_before_down: u8,
         successes_before_up: u8,
     ) {
-        let stats = server.health_stats();
-        let consecutive_failures = stats.consecutive_failures();
-        let consecutive_successes = stats.consecutive_successes();
-        let current_state = server.state();
-
-        match current_state {
-            HomeServerState::Up => {
-                // Mark down if too many consecutive failures
-                if consecutive_failures >= failures_before_down as u64 {
-                    warn!(
-                        server = %server.name,
-                        consecutive_failures = consecutive_failures,
-                        "Marking server as DOWN due to health check failures"
-                    );
-                    server.mark_down();
-                }
-            }
+        match server.state() {
+            HomeServerState::Up => Self::update_up_server(server, failures_before_down),
             HomeServerState::Down => {
-                // Mark up if enough consecutive successes
-                if consecutive_successes >= successes_before_up as u64 {
-                    info!(
-                        server = %server.name,
-                        consecutive_successes = consecutive_successes,
-                        "Marking server as UP - health checks successful"
-                    );
-                    server.mark_up();
-                }
+                Self::update_down_server(server, failures_before_down, successes_before_up);
             }
             HomeServerState::Dead => {
                 // Dead servers can recover too
-                if consecutive_successes >= successes_before_up as u64 {
+                let consecutive_successes = server.health_stats().consecutive_successes();
+                if consecutive_successes >= u64::from(successes_before_up) {
                     info!(
                         server = %server.name,
                         consecutive_successes = consecutive_successes,
@@ -678,6 +729,79 @@ impl HealthChecker {
                 }
             }
         }
+    }
+
+    /// [`Self::update_server_state`] for a server that is Up.
+    fn update_up_server(server: &HomeServer, failures_before_down: u8) {
+        let stats = server.health_stats();
+        if stats.failures_in_state.load(Ordering::Relaxed) < u64::from(failures_before_down) {
+            return;
+        }
+
+        let never_answered = !stats.probe_answered.load(Ordering::Relaxed);
+        // RFC 5997 §4.2: a server without Status-Server support is silent. Not
+        // over RadSec, where the probe is the connection's watchdog.
+        if server.transport() == HomeServerTransport::Udp
+            && never_answered
+            && stats.reply_seen.load(Ordering::Relaxed)
+        {
+            if !stats.no_status_server_logged.swap(true, Ordering::Relaxed) {
+                warn!(
+                    server = %server.name,
+                    "Home server answers requests but has never answered Status-Server; it \
+                     stays Up, and an outage will not be detected. If it does not support \
+                     Status-Server (RFC 5997), set \"status_server\": false on it"
+                );
+            }
+            return;
+        }
+
+        warn!(
+            server = %server.name,
+            consecutive_failures = stats.consecutive_failures(),
+            ever_answered_status_server = !never_answered,
+            "Marking server as DOWN due to health check failures"
+        );
+        stats.failures_in_state.store(0, Ordering::Relaxed);
+        stats.reply_since_down.store(false, Ordering::Relaxed);
+        server.mark_down();
+    }
+
+    /// [`Self::update_server_state`] for a server that is Down.
+    fn update_down_server(server: &HomeServer, failures_before_down: u8, successes_before_up: u8) {
+        let stats = server.health_stats();
+        let consecutive_successes = stats.consecutive_successes();
+        let trial_due = server.transport() == HomeServerTransport::Udp
+            && !stats.probe_answered.load(Ordering::Relaxed)
+            && stats.failures_in_state.load(Ordering::Relaxed)
+                >= u64::from(failures_before_down.max(1));
+
+        if consecutive_successes >= u64::from(successes_before_up) {
+            info!(
+                server = %server.name,
+                consecutive_successes = consecutive_successes,
+                "Marking server as UP - health checks successful"
+            );
+        } else if stats.reply_since_down.load(Ordering::Relaxed) {
+            // RFC 5997 §4.5: a server that has responded recently MUST be
+            // marked "responsive". The reply is to a request sent before.
+            info!(
+                server = %server.name,
+                "Marking server as UP - it answered a proxied request"
+            );
+        } else if trial_due {
+            warn!(
+                server = %server.name,
+                consecutive_failures = stats.consecutive_failures(),
+                "Marking server as UP for a trial: it has never answered Status-Server, so \
+                 only a request can show whether it works. If it does not support \
+                 Status-Server (RFC 5997), set \"status_server\": false on it"
+            );
+        } else {
+            return;
+        }
+        stats.failures_in_state.store(0, Ordering::Relaxed);
+        server.mark_up();
     }
 }
 
@@ -959,6 +1083,230 @@ mod tests {
         // Update state - should mark up
         HealthChecker::update_server_state(&server, 2, 2);
         assert_eq!(server.state(), HomeServerState::Up);
+    }
+
+    // --- Up/Down from probes and from verified replies (RFC 5997 §4.5) ---
+
+    fn udp_server() -> Arc<HomeServer> {
+        home_server_at("127.0.0.1:1812".parse().unwrap(), &home_secret())
+    }
+
+    /// Failed rounds of probes, with the default thresholds.
+    fn failed_rounds(server: &Arc<HomeServer>, rounds: usize) {
+        for _ in 0..rounds {
+            server.health_stats().record_failure();
+            HealthChecker::update_server_state(server, 3, 2);
+        }
+    }
+
+    fn answered_round(server: &Arc<HomeServer>) {
+        server.health_stats().record_success();
+        HealthChecker::update_server_state(server, 3, 2);
+    }
+
+    /// The state after each number of failed rounds, for a server that has or
+    /// has not answered a probe or a request before.
+    #[test]
+    fn state_table_for_probe_answered_reply_seen_and_failures() {
+        use HomeServerState::{Down, Up};
+        for (probe_answered, reply_seen, expected) in [
+            // Without Status-Server support, as far as anyone knows: trials.
+            (false, false, [Up, Up, Down, Down, Down, Up, Up, Up, Down]),
+            // Answers requests only: the probes say nothing.
+            (false, true, [Up; 9]),
+            // Answers probes: silence means Down until it answers again.
+            (
+                true,
+                false,
+                [Up, Up, Down, Down, Down, Down, Down, Down, Down],
+            ),
+            (
+                true,
+                true,
+                [Up, Up, Down, Down, Down, Down, Down, Down, Down],
+            ),
+        ] {
+            let server = udp_server();
+            if probe_answered {
+                answered_round(&server);
+            }
+            if reply_seen {
+                server.health_stats().record_reply();
+            }
+            for (round, state) in (1..).zip(expected) {
+                failed_rounds(&server, 1);
+                assert_eq!(
+                    server.state(),
+                    state,
+                    "probe answered {probe_answered}, reply seen {reply_seen}, round {round}"
+                );
+            }
+        }
+    }
+
+    /// Also for a server that does answer probes, but not under load.
+    #[test]
+    fn a_reply_between_failed_probes_starts_the_count_again() {
+        let server = udp_server();
+        answered_round(&server);
+        for _ in 0..5 {
+            failed_rounds(&server, 2);
+            assert_eq!(server.health_stats().consecutive_failures(), 2);
+            server.health_stats().record_reply();
+            assert_eq!(server.health_stats().consecutive_failures(), 0);
+        }
+        assert_eq!(server.state(), HomeServerState::Up);
+        assert_eq!(server.health_stats().consecutive_successes(), 0);
+        failed_rounds(&server, 3);
+        assert_eq!(server.state(), HomeServerState::Down);
+    }
+
+    /// A restart without traffic: the server goes Down, gets its trial, answers
+    /// a request in it and then stays Up through any number of failed probes.
+    #[test]
+    fn a_server_without_status_server_recovers_after_a_quiet_restart() {
+        let server = udp_server();
+        failed_rounds(&server, 3);
+        assert_eq!(server.state(), HomeServerState::Down);
+        failed_rounds(&server, 3);
+        assert_eq!(server.state(), HomeServerState::Up, "trial");
+        server.health_stats().record_reply();
+        failed_rounds(&server, 50);
+        assert_eq!(server.state(), HomeServerState::Up);
+    }
+
+    /// The reply to a request sent before the server went Down.
+    #[test]
+    fn a_reply_brings_a_down_server_back() {
+        for probe_answered in [false, true] {
+            let server = udp_server();
+            if probe_answered {
+                answered_round(&server);
+                // From before it went Down: does not count.
+                server.health_stats().record_reply();
+            }
+            failed_rounds(&server, 4);
+            assert_eq!(server.state(), HomeServerState::Down, "{probe_answered}");
+            server.health_stats().record_reply();
+            HealthChecker::update_server_state(&server, 3, 2);
+            assert_eq!(server.state(), HomeServerState::Up, "{probe_answered}");
+        }
+    }
+
+    /// The first answered probe ends the special treatment.
+    #[test]
+    fn a_server_that_starts_to_answer_probes_is_judged_by_them() {
+        let server = udp_server();
+        server.health_stats().record_reply();
+        failed_rounds(&server, 10);
+        assert_eq!(server.state(), HomeServerState::Up);
+        answered_round(&server);
+        failed_rounds(&server, 3);
+        assert_eq!(server.state(), HomeServerState::Down);
+        failed_rounds(&server, 10);
+        assert_eq!(server.state(), HomeServerState::Down, "no trial");
+        answered_round(&server);
+        answered_round(&server);
+        assert_eq!(server.state(), HomeServerState::Up);
+    }
+
+    /// With a threshold of 0 there is still a failed probe before a trial.
+    #[test]
+    fn a_trial_needs_a_failed_probe() {
+        let server = udp_server();
+        server.mark_down();
+        HealthChecker::update_server_state(&server, 0, 2);
+        assert_eq!(server.state(), HomeServerState::Down);
+        server.health_stats().record_failure();
+        HealthChecker::update_server_state(&server, 0, 2);
+        assert_eq!(server.state(), HomeServerState::Up);
+    }
+
+    /// Over RadSec the probe is the watchdog, which the server must answer.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_radsec_server_gets_no_trial_and_no_exception() {
+        let tls = crate::proxy::home_server::HomeServerTlsConfig {
+            ca_path: "ca.pem".into(),
+            cert_path: "cert.pem".into(),
+            key_path: "key.pem".into(),
+            server_name: "home.example".into(),
+            revocation: None,
+        };
+        let config = HomeServerConfig::radsec("127.0.0.1:2083", tls);
+        let server = Arc::new(HomeServer::new(config).unwrap());
+        server.health_stats().record_reply();
+        failed_rounds(&server, 3);
+        assert_eq!(server.state(), HomeServerState::Down);
+        failed_rounds(&server, 10);
+        assert_eq!(server.state(), HomeServerState::Down);
+        server.health_stats().record_reply();
+        HealthChecker::update_server_state(&server, 3, 2);
+        assert_eq!(server.state(), HomeServerState::Up, "RFC 5997 §4.5");
+    }
+
+    /// Every change of state is logged, the missing support only once, and both
+    /// messages for the operator name the setting.
+    #[test]
+    fn state_changes_are_logged_and_name_the_setting() {
+        use crate::log_escape::test_support::{capture_logs, lines_with};
+        let server = udp_server();
+        let ((), log) = capture_logs(|| failed_rounds(&server, 6));
+        assert_eq!(lines_with(&log, "Marking server as DOWN").len(), 1, "{log}");
+        let trial = lines_with(&log, "Marking server as UP for a trial");
+        assert_eq!(trial.len(), 1, "{log}");
+        assert!(trial[0].contains("status_server"), "{log}");
+
+        server.health_stats().record_reply();
+        let ((), log) = capture_logs(|| failed_rounds(&server, 10));
+        let warnings = lines_with(&log, "WARN");
+        assert_eq!(warnings.len(), 1, "{log}");
+        assert!(
+            warnings[0].contains("has never answered Status-Server")
+                && warnings[0].contains("status_server"),
+            "{log}"
+        );
+    }
+
+    /// The background task sends nothing to a server with
+    /// `status_server = false`, which stays Up; the one next to it is probed.
+    #[tokio::test]
+    async fn a_server_with_status_server_false_gets_no_probe_and_stays_up() {
+        let secret = home_secret();
+        let unprobed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = |socket: &UdpSocket, status_server| {
+            let config = HomeServerConfig {
+                status_server,
+                ..HomeServerConfig::udp(socket.local_addr().unwrap().to_string(), secret.as_str())
+            };
+            Arc::new(HomeServer::new(config).unwrap())
+        };
+        let (off, on) = (server(&unprobed, false), server(&probed, true));
+        let config = HealthCheckConfig {
+            timeout: 0,
+            failures_before_down: 1,
+            ..create_test_config()
+        };
+        let checker = HealthChecker::new(config, PROBE_BIND.parse().unwrap());
+        let task = checker.start(vec![Arc::clone(&off), Arc::clone(&on)]);
+
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), probed.recv_from(&mut buf))
+                .await
+                .expect("the other server is probed")
+                .unwrap();
+        }
+        checker.stop();
+        assert!(unprobed.try_recv_from(&mut buf).is_err(), "no probe");
+        assert_eq!(off.health_stats().total_checks(), 0);
+        assert_eq!(off.state(), HomeServerState::Up);
+        assert!(on.health_stats().total_checks() > 0);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ends")
+            .unwrap();
     }
 
     #[tokio::test]

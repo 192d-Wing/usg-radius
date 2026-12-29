@@ -134,6 +134,19 @@ pub struct HomeServerConfig {
     /// it on replies to EAP logins (more than RFC 3579 §3.1 asks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_message_authenticator: Option<bool>,
+
+    /// Whether the health checker sends this server Status-Server probes
+    /// (RFC 5997 §4.1 asks for a setting per server). Default `true`. With
+    /// `false` the server always counts as Up, so only the timeout of each
+    /// request shows an outage: for a UDP server without Status-Server
+    /// support. Refused with `radsec`, where the probe is the connection's
+    /// watchdog (RFC 6613 §2.6).
+    #[serde(default = "default_status_server")]
+    pub status_server: bool,
+}
+
+fn default_status_server() -> bool {
+    true
 }
 
 fn default_timeout() -> u64 {
@@ -155,6 +168,7 @@ impl Default for HomeServerConfig {
             transport: HomeServerTransport::Udp,
             tls: None,
             require_message_authenticator: None,
+            status_server: default_status_server(),
         }
     }
 }
@@ -213,57 +227,69 @@ impl HomeServerConfig {
                     )));
                 }
             }
-            HomeServerTransport::Radsec => {
-                // RFC 6613 §2.6.5: no more than 256 requests outstanding on
-                // one TCP connection, and RFC 6613 §2.6 reserves one
-                // Identifier of the connection's 256 for the watchdog
-                // (Status-Server), so at most 255 forwarded requests may be
-                // in flight on the link. `max_outstanding` is also the depth
-                // of the link's outbound queue.
-                if self.max_outstanding > 255 {
-                    return Err(ProxyError::Configuration(format!(
-                        "Home server '{label}': max_outstanding {} exceeds 255; one RadSec \
-                         connection carries at most 256 outstanding requests with one \
-                         Identifier reserved for the Status-Server watchdog \
-                         (RFC 6613 §2.6, §2.6.5)",
-                        self.max_outstanding
-                    )));
-                }
-                // Fail closed: a config that asks for RadSec must not start a
-                // binary that would have to reach the home server some other way.
-                if !cfg!(feature = "tls") {
-                    return Err(ProxyError::Configuration(format!(
-                        "Home server '{label}': transport = \"radsec\" requires a binary built \
-                         with the `tls` feature"
-                    )));
-                }
-                // RFC 6614 §2.3: the shared secret on a RadSec hop is the fixed
-                // string "radsec"; a configured one would be silently ignored,
-                // so it is an error instead.
-                if !self.secret.is_empty() {
-                    return Err(ProxyError::Configuration(format!(
-                        "Home server '{label}': secret must not be set with transport = \
-                         \"radsec\" (RFC 6614 §2.3 fixes the hop secret to \"radsec\")"
-                    )));
-                }
-                // TLS protects the replies, so the setting would do nothing.
-                if self.require_message_authenticator.is_some() {
-                    return Err(ProxyError::Configuration(format!(
-                        "Home server '{label}': require_message_authenticator is only used with \
-                         transport = \"udp\""
-                    )));
-                }
-                let tls = self.tls.as_ref().ok_or_else(|| {
-                    ProxyError::Configuration(format!(
-                        "Home server '{label}': transport = \"radsec\" requires a tls block \
-                         (ca_path, cert_path, key_path, server_name)"
-                    ))
-                })?;
-                tls.validate(&format!("Home server '{label}' tls"))?;
-            }
+            HomeServerTransport::Radsec => self.validate_radsec(label)?,
         }
 
         Ok(())
+    }
+
+    /// The part of [`Self::validate`] for `transport = "radsec"`; `label`
+    /// names the server in errors.
+    fn validate_radsec(&self, label: &str) -> ProxyResult<()> {
+        // RFC 6613 §2.6.5: no more than 256 requests outstanding on
+        // one TCP connection, and RFC 6613 §2.6 reserves one
+        // Identifier of the connection's 256 for the watchdog
+        // (Status-Server), so at most 255 forwarded requests may be
+        // in flight on the link. `max_outstanding` is also the depth
+        // of the link's outbound queue.
+        if self.max_outstanding > 255 {
+            return Err(ProxyError::Configuration(format!(
+                "Home server '{label}': max_outstanding {} exceeds 255; one RadSec \
+                 connection carries at most 256 outstanding requests with one \
+                 Identifier reserved for the Status-Server watchdog \
+                 (RFC 6613 §2.6, §2.6.5)",
+                self.max_outstanding
+            )));
+        }
+        // Fail closed: a config that asks for RadSec must not start a
+        // binary that would have to reach the home server some other way.
+        if !cfg!(feature = "tls") {
+            return Err(ProxyError::Configuration(format!(
+                "Home server '{label}': transport = \"radsec\" requires a binary built \
+                 with the `tls` feature"
+            )));
+        }
+        // RFC 6614 §2.3: the shared secret on a RadSec hop is the fixed
+        // string "radsec"; a configured one would be silently ignored,
+        // so it is an error instead.
+        if !self.secret.is_empty() {
+            return Err(ProxyError::Configuration(format!(
+                "Home server '{label}': secret must not be set with transport = \
+                 \"radsec\" (RFC 6614 §2.3 fixes the hop secret to \"radsec\")"
+            )));
+        }
+        // TLS protects the replies, so the setting would do nothing.
+        if self.require_message_authenticator.is_some() {
+            return Err(ProxyError::Configuration(format!(
+                "Home server '{label}': require_message_authenticator is only used with \
+                 transport = \"udp\""
+            )));
+        }
+        // RFC 6613 §2.6: a RADIUS/TCP connection MUST have a watchdog.
+        if !self.status_server {
+            return Err(ProxyError::Configuration(format!(
+                "Home server '{label}': status_server = false is only allowed with \
+                 transport = \"udp\"; over RadSec the Status-Server probe is the \
+                 watchdog of the connection (RFC 6613 §2.6)"
+            )));
+        }
+        let tls = self.tls.as_ref().ok_or_else(|| {
+            ProxyError::Configuration(format!(
+                "Home server '{label}': transport = \"radsec\" requires a tls block \
+                 (ca_path, cert_path, key_path, server_name)"
+            ))
+        })?;
+        tls.validate(&format!("Home server '{label}' tls"))
     }
 }
 
@@ -398,6 +424,8 @@ pub struct HomeServer {
     tls: Option<HomeServerTlsConfig>,
     /// See [`HomeServer::requires_message_authenticator`].
     require_message_authenticator: bool,
+    /// See [`HomeServer::status_server`].
+    status_server: bool,
     /// The proxy's Identifiers on the path to this server.
     identifiers: Arc<IdentifierSpace>,
     /// The RadSec link once the server has started it (RadSec only).
@@ -434,6 +462,7 @@ impl HomeServer {
             tls: config.tls,
             require_message_authenticator: config.transport == HomeServerTransport::Udp
                 && config.require_message_authenticator.unwrap_or(true),
+            status_server: config.status_server,
             identifiers: match config.transport {
                 HomeServerTransport::Udp => IdentifierSpace::udp(),
                 HomeServerTransport::Radsec => IdentifierSpace::radsec(),
@@ -500,6 +529,11 @@ impl HomeServer {
     /// unless `require_message_authenticator` is `false`, never over RadSec.
     pub fn requires_message_authenticator(&self) -> bool {
         self.require_message_authenticator
+    }
+
+    /// Whether the health checker probes this server. If not, it is always Up.
+    pub fn status_server(&self) -> bool {
+        self.status_server
     }
 
     /// TLS client settings (RadSec servers only).
@@ -886,6 +920,39 @@ mod tests {
             .to_string();
             assert!(err.contains("require_message_authenticator"), "{err}");
         }
+    }
+
+    /// Existing configurations, which do not have the key, are probed.
+    #[test]
+    fn status_server_defaults_to_true_and_can_be_turned_off_over_udp() {
+        for (json, probed) in [
+            ("", true),
+            (r#", "status_server": true"#, true),
+            (r#", "status_server": false"#, false),
+        ] {
+            let secret = "x".repeat(16);
+            let config: HomeServerConfig = serde_json::from_str(&format!(
+                r#"{{"address": "192.168.1.1:1812", "secret": "{secret}"{json}}}"#
+            ))
+            .unwrap();
+            assert_eq!(HomeServer::new(config).unwrap().status_server(), probed);
+        }
+        assert!(HomeServerConfig::default().status_server);
+    }
+
+    /// RFC 6613 §2.6: the probe is the watchdog of the connection.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn radsec_rejects_status_server_false() {
+        let config = radsec_config();
+        assert!(config.status_server);
+        config.validate().unwrap();
+        let config = HomeServerConfig {
+            status_server: false,
+            ..config
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("status_server = false"), "{err}");
     }
 
     #[test]
