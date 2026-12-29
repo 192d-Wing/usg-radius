@@ -20,6 +20,7 @@ LOGDIR=${LOGDIR:-/tmp/interop}
 
 # Log lines and identities that several scenarios assert on.
 TLS13_NEGOTIATED='Using TLS version TLSv1.3'
+TLS12_NEGOTIATED='Using TLS version TLSv1.2'
 # sed script that indents the log lines shown under a scenario.
 SED_INDENT='s/^/    /'
 ANON_IDENTITY_SENT='EAP: using anonymous identity'
@@ -387,15 +388,20 @@ check "FreeRADIUS did not answer (no misroute Reply-Message)" \
     sh -c "! grep -q 'label-boundary misroute' '$LOG'"
 
 # ---------------------------------------------------------------------------
-section "4. EAP-TLS: eapol_test -> usg-radius as home server (no proxy, TLS 1.3, CRL-checked)"
+section "4. EAP-TLS: eapol_test -> usg-radius as home server (no proxy, TLS 1.3, strict OCSP stapling and client CRL)"
 LOG=$LOGDIR/eap-tls-usg-home.log
-eapol_test -c /etc/eapol_test/eap-tls-usg.conf -a "$USG_HOME" -p 1812 \
+# wpa_supplicant's ocsp=2 requires a valid server staple.
+REQUIRE_STAPLE="$LOGDIR/eap-tls-usg-require-staple.conf"
+awk '/^[[:space:]]*domain_match=/ { print "    ocsp=2" } 1' /etc/eapol_test/eap-tls-usg.conf >"$REQUIRE_STAPLE"
+eapol_test -c "$REQUIRE_STAPLE" -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 0 -t 15 -e >"$LOG" 2>&1
 rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
 check "TLS 1.3 negotiated" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check "peer verified the OCSP staple and reports Good status" sh -c \
+    "grep -qF 'OCSP response verification succeeded' '$LOG' && grep -qF 'OCSP status for server certificate: good' '$LOG'"
 check "MS-MPPE keys from usg-radius match the supplicant MSK (RFC 9190 exporter)" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-Id exporter)" \
@@ -404,11 +410,11 @@ check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-
 # success logs the commitment ACK.
 check "peer ACKed the RFC 9190 commitment (control for the rejected scenarios)" \
     grep -qF "$PAT_COMMITMENT_ACK" "$LOG"
-# This server's messages fit in one EAP packet each; scenario 45 makes it fragment.
+# The certificate flight includes the staple and spans multiple EAP packets.
 check "the Access-Accept carries the User-Name of the request, eaptls@usg.test (RFC 3579 3)" \
     all_user_names_are "$LOG" 2 'eaptls@usg.test'
 check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
-check_l_bit "$LOG" whole
+check_l_bit "$LOG" fragmented
 check "peer received no TLS alert on success" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$LOG'"
 # usg-home enforces certs/ca.crl (fail-closed), so this success also shows the
 # unrevoked certificate passes the CRL check; scenario 5 shows the revoked one fails.
@@ -482,7 +488,7 @@ check "MS-MPPE keys re-keyed by the proxy match the supplicant MSK" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 
 # ---------------------------------------------------------------------------
-section "10. EAP-TEAP (RFC 9930): eapol_test -> usg-radius home server (TLS 1.3, Basic-Password-Auth, SHA-384)"
+section "10. EAP-TEAP (RFC 9930): eapol_test -> usg-radius home server (TLS 1.2, Basic-Password-Auth)"
 LOG=$LOGDIR/eap-teap-usg-home.log
 eapol_test -c /etc/eapol_test/eap-teap-usg.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 0 -t 15 >"$LOG" 2>&1
@@ -490,12 +496,12 @@ rc=$?
 summarize_eapol "$LOG"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated for the TEAP tunnel" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check "TLS 1.2 negotiated for the TEAP tunnel" grep -q "$TLS12_NEGOTIATED" "$LOG"
 check "TEAP version 1 negotiated (RFC 9930 3.1)" grep -q 'EAP-TEAP: Using TEAP version 1' "$LOG"
 check "server Crypto-Binding TLV accepted: Version 1, Received Version 1, Flags 2 (MSK), Sub-Type 0 (RFC 9930 4.2.13)" \
     grep -q 'EAP-TEAP: Crypto-Binding TLV: Version 1 Received Version 1 Flags 2 Sub-Type 0' "$LOG"
-check "Compound MAC computed with HMAC-SHA384 for TLS_AES_256_GCM_SHA384 (RFC 9930 6.3)" \
-    grep -q 'EAP-TEAP: MAC algorithm: HMAC-SHA384' "$LOG"
+check "Compound MAC uses the negotiated HMAC (RFC 9930 6.3)" \
+    grep -Eq 'EAP-TEAP: MAC algorithm: HMAC-SHA(256|384)' "$LOG"
 check "no Compound MAC mismatch" sh -c "! grep -q 'Compound MAC did not match' '$LOG'"
 check "peer completed Phase 2 (Result and Intermediate-Result Success after a verified Crypto-Binding)" \
     grep -q 'EAP-TEAP: Authentication completed successfully' "$LOG"
@@ -794,7 +800,7 @@ check_access_denied_alert "$LOG"
 # ---------------------------------------------------------------------------
 section "24a. EAP-TEAP: anonymous outer identity @usg.test + Phase 1 client certificate -> usg-radius (RFC 9930 2, 3.7)"
 # The outer identity (User-Name) is "@usg.test"; the certificate
-# (rfc822Name sanuser@usg.test) travels in the TLS 1.3 handshake and the inner
+# (rfc822Name sanuser@usg.test) travels in the TLS 1.2 handshake and the inner
 # identity sanuser@usg.test inside the tunnel. usg-home-teapcert binds the
 # certificate to the inner identity and authorizes the inner identity, which
 # it returns as User-Name in the Access-Accept. run.sh checks
@@ -808,7 +814,7 @@ echo "    Access-Request User-Name(s): $(radius_user_names "$LOG" 1 | sort -u | 
 echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
 check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
-check "TLS 1.3 negotiated for the TEAP tunnel" grep -q "$TLS13_NEGOTIATED" "$LOG"
+check "TLS 1.2 negotiated for the TEAP tunnel" grep -q "$TLS12_NEGOTIATED" "$LOG"
 check "$ANON_IDENTITY_CHECK" grep -q "$ANON_IDENTITY_SENT" "$LOG"
 check "peer completed Phase 2 after the certificate was bound to the inner identity" \
     grep -q 'EAP-TEAP: Authentication completed successfully' "$LOG"
@@ -1052,7 +1058,7 @@ check "the server sent no NewSessionTicket (TLS 1.2 resumes by session ID)" \
 check_resumed_reauth "$LOG"
 
 # ---------------------------------------------------------------------------
-section "35d. EAP-TEAP reauthentication, TLS 1.3 -> usg-radius home server (the peer offers no session: full Phase 1 handshake)"
+section "35d. EAP-TEAP reauthentication, TLS 1.2 -> usg-radius home server (the peer offers no session: full Phase 1 handshake)"
 LOG=$LOGDIR/eap-teap-reauth-usg-home.log
 eapol_test -c /etc/eapol_test/eap-teap-usg.conf -a "$USG_HOME" -p 1812 \
     -s "$NAS_USGHOME_SECRET" -r 1 -t 20 >"$LOG" 2>&1
@@ -1103,8 +1109,7 @@ check_policy_accept() { # check_policy_accept <log> <rc> <VLAN> <hex of tag 1 an
 check_policy_reject() { # check_policy_reject <log> <rc>
     _cpr_log=$1 _cpr_rc=$2
     check_anon_rejected "$_cpr_log" "$_cpr_rc"
-    check "control: EAP-TLS itself succeeded (the peer ACKed the RFC 9190 commitment)" \
-        grep -qF "$PAT_COMMITMENT_ACK" "$_cpr_log"
+    check_access_denied_alert "$_cpr_log"
     radius_attr_values "$_cpr_log" 3 $ATTR_EAP_MESSAGE >"$_cpr_log.reject-eap"
     check "the Access-Reject carries one EAP-Message" attr_count_is "$_cpr_log" 3 $ATTR_EAP_MESSAGE 1
     check "the Access-Reject carries an EAP-Failure (RFC 3579 2.6.3)" \

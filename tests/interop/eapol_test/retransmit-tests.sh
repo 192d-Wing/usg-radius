@@ -115,10 +115,11 @@ kill "$relay" 2>/dev/null
 wait "$relay" 2>/dev/null
 forged=$(find "$WORK" -name 'forged.*.reply' | wc -l)
 check "control: a forged Nak was sent before three Responses of the genuine peer ($((forged)))" [ "$((forged))" -eq 3 ]
-for n in 1 2 3; do
+for n in 1 2; do
     wrong_type_ignored "forged Nak $n beside a login" "$(cat "$WORK/forged.$n.reply")" "$(cat "$WORK/forged.$n.auth")" \
         "$(cat "$WORK/forged.$n.state")" "$(cat "$WORK/forged.$n.outstanding")"
 done
+check "wrong EAP type after commitment is silently discarded (RFC 9190 2.5)" [ ! -s "$WORK/forged.3.reply" ]
 check "the genuine login still succeeds: eapol_test exit status 0 and SUCCESS (rc=$rc)" sh -c "[ $rc -eq 0 ] && grep -qx SUCCESS '$LOG'"
 check "its MS-MPPE keys match the supplicant MSK" grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
 

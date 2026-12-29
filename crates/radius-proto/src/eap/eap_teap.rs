@@ -1219,6 +1219,10 @@ impl CryptoBinding {
     /// [`Self::new`] with a caller-supplied request nonce (known-answer tests).
     pub fn with_nonce(hash: TeapHash, prev_s_imck: &[u8], imsk: &[u8], nonce: [u8; 32]) -> Self {
         let imck = Self::derive_imck(hash, prev_s_imck, imsk);
+        Self::from_imck(hash, imck, nonce)
+    }
+
+    fn from_imck(hash: TeapHash, imck: Zeroizing<Vec<u8>>, nonce: [u8; 32]) -> Self {
         let cmk = Self::derive_cmk(&imck);
         Self {
             hash,
@@ -1228,6 +1232,38 @@ impl CryptoBinding {
             client_nonce: None,
         }
     }
+}
+
+/// Run the RFC 9427 §2.2 derivation using the outer TLS 1.3 session exporter.
+/// The implemented inner methods only supply the all-zero IMSK.
+fn tls13_keys(
+    mut export: impl FnMut(&[u8], &[u8], usize) -> Result<Zeroizing<Vec<u8>>, EapError>,
+) -> Result<(Zeroizing<Vec<u8>>, TeapKeyMaterial), EapError> {
+    let seed = export(
+        CryptoBinding::SESSION_KEY_SEED_LABEL,
+        &[TEAP_EAP_TYPE],
+        CryptoBinding::SESSION_KEY_SEED_LENGTH,
+    )?;
+    let mut compound_context = seed;
+    compound_context.resize(CryptoBinding::S_IMCK_LENGTH + CryptoBinding::IMSK_LENGTH, 0);
+    let imck = export(
+        b"EXPORTER: Inner Methods Compound Keys",
+        &compound_context,
+        CryptoBinding::IMCK_LENGTH,
+    )?;
+    let context = &imck[..CryptoBinding::S_IMCK_LENGTH];
+    let msk = export(b"EXPORTER: Session Key Generating Function", context, 64)?;
+    let emsk = export(
+        b"EXPORTER: Extended Session Key Generating Function",
+        context,
+        64,
+    )?;
+    Ok((imck, TeapKeyMaterial { msk, emsk }))
+}
+
+struct TeapKeyMaterial {
+    msk: Zeroizing<Vec<u8>>,
+    emsk: Zeroizing<Vec<u8>>,
 }
 
 /// TEAP authentication phase
@@ -1276,6 +1312,9 @@ pub struct EapTeapServer {
     /// Cryptographic binding context of the current round (set when the
     /// Binding Request is built)
     crypto_binding: Option<CryptoBinding>,
+    tls13_key_material: Option<TeapKeyMaterial>,
+    defer_result: bool,
+    result_needs_authorization: bool,
 
     /// Set once the peer's Crypto-Binding Response verified, i.e. the inner
     /// method succeeded *and* is bound to this tunnel. Gates `get_msk`.
@@ -1416,6 +1455,9 @@ impl EapTeapServer {
             phase: TeapPhase::Phase1TlsHandshake,
             inner_method,
             crypto_binding: None,
+            tls13_key_material: None,
+            defer_result: false,
+            result_needs_authorization: false,
             crypto_binding_verified: false,
             phase2_started: false,
             phase2_rounds: 0,
@@ -1494,7 +1536,28 @@ impl EapTeapServer {
         if !self.authenticated() {
             return None;
         }
+        if self.tls_server.is_tls13() {
+            return self
+                .tls13_key_material
+                .as_ref()
+                .map(|keys| keys.msk.clone());
+        }
         self.crypto_binding.as_ref().map(CryptoBinding::derive_msk)
+    }
+
+    /// EMSK is available only after the same protected result and binding
+    /// checks as the MSK. It stays with the EAP method.
+    pub fn get_emsk(&self) -> Option<Zeroizing<Vec<u8>>> {
+        if !self.authenticated() {
+            return None;
+        }
+        if self.tls_server.is_tls13() {
+            return self
+                .tls13_key_material
+                .as_ref()
+                .map(|keys| keys.emsk.clone());
+        }
+        self.crypto_binding.as_ref().map(CryptoBinding::derive_emsk)
     }
 
     /// Whether the conversation authenticated the peer, i.e. whether
@@ -1656,26 +1719,7 @@ impl EapTeapServer {
             .ok_or(EapError::InvalidState)
     }
 
-    /// Derive `session_key_seed` = S-IMCK[0] (RFC 9930 §6.1): the RFC 5705
-    /// exporter with label `"EXPORTER: teap session key seed"`, no context,
-    /// 40 octets.
-    ///
-    /// TODO(gap): this and the derivations of [`CryptoBinding`] are the TLS 1.2
-    /// key schedule, for every TLS version. RFC 9930 §1: "When TLS 1.3 is used,
-    /// the definitions of cryptographic derivations in \[RFC9427\] MUST be used
-    /// instead". RFC 9427 §2.2 exports this seed with the Type (0x37) as
-    /// context, and takes IMCK, MSK and EMSK from the TLS exporter instead of
-    /// the TLS 1.2 PRF. Changing the function alone is not enough: the labels
-    /// of those three start with `"EXPORTER: "`, and the context of IMCK\[j\]
-    /// is S-IMCK\[j-1\] || IMSK\[j\], where the PRF has S-IMCK\[j-1\] as its
-    /// secret and IMSK\[j\] in its seed; MSK and EMSK have S-IMCK\[n\] as
-    /// context. The section also redefines IMSK for inner methods with an
-    /// EMSK; this server has none.
-    ///
-    /// A TLS 1.3 peer that follows RFC 9427 finds the server's Compound MAC
-    /// wrong, and the login fails. wpa_supplicant 2.12, the only TLS 1.3 peer
-    /// tested, uses the schedule implemented here. Accepted by the project
-    /// owner (CRYPTO-011).
+    /// TLS 1.2 session key seed (RFC 9930 §6.1).
     fn derive_session_key_seed(&mut self) -> Result<Zeroizing<Vec<u8>>, EapError> {
         #[cfg(test)]
         if let Some(ref seed) = self.test_session_key_seed {
@@ -1705,9 +1749,28 @@ impl EapTeapServer {
     /// EMSK, so there is no S-IMCK_EMSK / CMK_EMSK (§6.2.2).
     fn build_crypto_binding_request_tlv(&mut self) -> Result<TeapTlv, EapError> {
         let hash = self.teap_hash()?;
-        let session_key_seed = self.derive_session_key_seed()?;
-        let imsk = self.get_inner_imsk();
-        let crypto_binding = CryptoBinding::new(hash, &session_key_seed, &imsk);
+        let crypto_binding = if self.tls_server.is_tls13() {
+            if self
+                .inner_method
+                .as_ref()
+                .and_then(|method| method.get_imsk())
+                .is_some()
+            {
+                // The current TLS 1.3 profile only supports non-key-deriving
+                // inner methods. A keyed method needs separate MSK/EMSK binding.
+                return Err(EapError::InvalidState);
+            }
+            let (imck, keys) = tls13_keys(|label, context, length| {
+                self.tls_server
+                    .export_keying_material(label, Some(context), length)
+            })?;
+            self.tls13_key_material = Some(keys);
+            CryptoBinding::from_imck(hash, imck, CryptoBinding::generate_nonce())
+        } else {
+            let session_key_seed = self.derive_session_key_seed()?;
+            let imsk = self.get_inner_imsk();
+            CryptoBinding::new(hash, &session_key_seed, &imsk)
+        };
         let received_version = self.peer_version.unwrap_or(TEAP_VERSION);
 
         let mut cb = CryptoBindingTlv::new(
@@ -1851,6 +1914,31 @@ impl EapTeapServer {
                 self.process_phase2_packet(tls_packet)
             }
             TeapPhase::Complete => Err(EapError::InvalidState),
+        }
+    }
+
+    /// Like `process_client_message`, but authorize the verified inner identity
+    /// before the protected Result=Success is sent.
+    pub fn process_client_message_authorized(
+        &mut self,
+        packet: &TeapPacket,
+        authorize: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<Vec<u8>>, EapError> {
+        self.defer_result = true;
+        let reply = self.process_client_message(packet);
+        self.defer_result = false;
+        if !std::mem::take(&mut self.result_needs_authorization) {
+            return reply;
+        }
+        reply?;
+        let identity = self
+            .inner_method
+            .as_ref()
+            .and_then(|method| method.get_identity());
+        if identity.as_deref().is_some_and(authorize) {
+            self.send_binding_and_result()
+        } else {
+            self.send_failure_result()
         }
     }
 
@@ -2032,6 +2120,7 @@ impl EapTeapServer {
         self.sent_result = Some(TeapResult::Failure);
         self.phase = TeapPhase::Phase2ResultSent;
         self.crypto_binding = None;
+        self.tls13_key_material = None;
         self.crypto_binding_verified = false;
         self.send_tlvs(tlvs)
     }
@@ -2062,13 +2151,7 @@ impl EapTeapServer {
     /// message (RFC 9930 §3.6.6, Appendix C.1) and wait for the peer's
     /// binding and results.
     ///
-    /// TODO(gap): the caller's authorization (attribute lookup and policy)
-    /// belongs before this message, but runs after the conversation is
-    /// complete. A login that is denied then ends in EAP-Failure although both
-    /// sides have sent Result=Success. RFC 9930 §3.1: the cleartext result
-    /// "MUST match that received in the Result TLV"; RFC 3748 §4.2: the peer
-    /// discards such a Failure. Accepted by the project owner until a later
-    /// release (RFC-EAP-003).
+    /// The caller has authorized the authenticated identity before this runs.
     fn send_binding_and_result(&mut self) -> Result<Option<Vec<u8>>, EapError> {
         let cb_tlv = self.build_crypto_binding_request_tlv()?;
         self.sent_result = Some(TeapResult::Success);
@@ -2094,7 +2177,12 @@ impl EapTeapServer {
     ) -> Result<Option<Vec<u8>>, EapError> {
         let bound = self.bind_phase1_certificate();
         if (inner_result == TeapResult::Success) & bound {
-            self.send_binding_and_result()
+            if self.defer_result {
+                self.result_needs_authorization = true;
+                Ok(None)
+            } else {
+                self.send_binding_and_result()
+            }
         } else {
             self.send_failure_result()
         }
@@ -2912,6 +3000,69 @@ impl InnerMethodHandler for EapPayloadHandler {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rfc9427_tls13_known_answers() {
+        use rustls::SupportedCipherSuite;
+        use rustls::crypto::{aws_lc_rs::cipher_suite, tls13::OkmBlock};
+
+        let vectors = include_str!("../../testdata/teap-tls13-exporter.txt");
+        for line in vectors.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let (suite, hash) = match fields[0] {
+                "sha256" => (cipher_suite::TLS13_AES_128_GCM_SHA256, TeapHash::Sha256),
+                "sha384" => (cipher_suite::TLS13_AES_256_GCM_SHA384, TeapHash::Sha384),
+                other => panic!("unexpected test vector {other}"),
+            };
+            let SupportedCipherSuite::Tls13(suite) = suite else {
+                unreachable!()
+            };
+            let digest = suite.common.hash_provider;
+            let empty_hash = digest.hash(&[]);
+            let secret: Vec<u8> = (0..empty_hash.as_ref().len()).map(|n| n as u8).collect();
+            let hkdf = suite.hkdf_provider;
+            let expand = |secret: &OkmBlock, label: &[u8], context: &[u8], len: usize| {
+                let len_bytes = (len as u16).to_be_bytes();
+                let mut out = Zeroizing::new(vec![0; len]);
+                hkdf.expander_for_okm(secret)
+                    .expand_slice(
+                        &[
+                            &len_bytes,
+                            &[(6 + label.len()) as u8],
+                            b"tls13 ",
+                            label,
+                            &[context.len() as u8],
+                            context,
+                        ],
+                        &mut out,
+                    )
+                    .unwrap();
+                out
+            };
+            let (imck, keys) = tls13_keys(|label, context, len| {
+                let root = OkmBlock::new(&secret);
+                let derived = expand(&root, label, empty_hash.as_ref(), secret.len());
+                let exported = expand(
+                    &OkmBlock::new(&derived),
+                    b"exporter",
+                    digest.hash(context).as_ref(),
+                    len,
+                );
+                if label == CryptoBinding::SESSION_KEY_SEED_LABEL {
+                    assert_eq!(hex::encode(&*exported), fields[1]);
+                }
+                Ok(exported)
+            })
+            .unwrap();
+            assert_eq!(hex::encode(&*imck), fields[2]);
+            assert_eq!(hex::encode(&*keys.msk), fields[3]);
+            assert_eq!(hex::encode(&*keys.emsk), fields[4]);
+            let cmk = CryptoBinding::derive_cmk(&imck);
+            assert_eq!(
+                hex::encode(CryptoBinding::compound_mac(hash, &cmk, b"TEAP test buffer")),
+                fields[5]
+            );
+        }
+    }
     use super::*;
 
     #[test]
@@ -3586,8 +3737,7 @@ mod tests {
 
     // ===== Key schedule and Compound-MAC known-answer vectors (RFC 9930 §6) =====
     //
-    // This is the TLS 1.2 schedule. The server also uses it with TLS 1.3, where
-    // RFC 9427 §2.2 applies: see the TODO(gap) at `derive_session_key_seed`.
+    // These vectors cover the TLS 1.2 schedule. TLS 1.3 uses RFC 9427 §2.2.
     //
     // Generated by tests/vectors/teap_rfc9930_vectors.py, an independent
     // implementation written from the RFC text (Python standard library only,

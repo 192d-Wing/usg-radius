@@ -1072,7 +1072,8 @@ mod tests {
 
         let deny = r#"{"statements":[{"effect":"Deny","action":["*"],"resource":["*"],
             "condition":[{"operator":"StringEquals","key":"identity:Group","values":["x"]}]}]}"#;
-        assert!(AccessPolicy::from_json(deny, CERTIFICATE).is_ok());
+        assert!(AccessPolicy::from_json(deny, CERTIFICATE).is_err());
+        assert!(AccessPolicy::from_json(deny, HEADERS).is_ok());
         let err = AccessPolicy::from_json(deny, NEITHER).unwrap_err();
         assert!(err.contains("cannot single out"), "{err}");
     }

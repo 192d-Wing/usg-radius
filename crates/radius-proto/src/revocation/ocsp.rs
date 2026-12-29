@@ -970,6 +970,19 @@ pub enum ResponderAuthorization {
 }
 
 impl OcspResponse {
+    /// Whether this DER response identifies its responder by name.
+    /// The caller must still verify the name and signature with parse_verified.
+    pub(crate) fn uses_named_responder(der_bytes: &[u8]) -> Result<bool, RevocationError> {
+        let (_, basic) = parse_outer(der_bytes)?;
+        let Some(basic) = basic else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            BasicOcspResponse::parse(basic)?.responder_id,
+            ResponderId::ByName(_)
+        ))
+    }
+
     /// Parse an OCSP response from DER-encoded bytes **without** verifying
     /// its signature or matching it to a request.
     ///

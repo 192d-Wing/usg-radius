@@ -111,8 +111,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     println!("Starting EAP-TLS RADIUS Server...");
-    println!("Listening on: 0.0.0.0:1812");
-    println!("Shared secret: testing123");
+    println!("Listening on: 127.0.0.1:1812");
+    println!("Shared secret: use RADIUS_EXAMPLE_SECRET");
     println!();
 
     #[cfg(not(feature = "tls"))]
@@ -191,8 +191,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Create server configuration
         let config = ServerConfig::new(
-            "0.0.0.0:1812".parse()?,
-            b"testing123",
+            "127.0.0.1:1812".parse()?,
+            std::env::var("RADIUS_EXAMPLE_SECRET")?.into_bytes(),
             Arc::new(eap_handler),
         );
 

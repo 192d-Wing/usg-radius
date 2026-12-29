@@ -16,8 +16,7 @@ pub struct ContextSources {
     /// Client certificates are required and verified
     /// (`mgmt.tls.client_ca_path`).
     pub client_certificate: bool,
-    /// `X-Auth-Request-*` headers are trusted without a client certificate
-    /// (`mgmt.trust_forwarded_identity`).
+    /// Forwarded identities are available from a designated proxy.
     pub trust_forwarded_identity: bool,
 }
 
@@ -27,9 +26,7 @@ impl ContextSources {
         match key_kind(key) {
             None => false,
             Some(KeyKind::Route | KeyKind::SourceIp) => true,
-            Some(KeyKind::Identity | KeyKind::Group) => {
-                self.client_certificate || self.trust_forwarded_identity
-            }
+            Some(KeyKind::Identity | KeyKind::Group) => self.trust_forwarded_identity,
             Some(
                 KeyKind::CertName | KeyKind::CertUnit | KeyKind::CertSan | KeyKind::Fingerprint,
             ) => self.client_certificate,
@@ -448,7 +445,7 @@ mod tests {
 
     const CERTIFICATE: ContextSources = ContextSources {
         client_certificate: true,
-        trust_forwarded_identity: false,
+        trust_forwarded_identity: true,
     };
     const STRINGS: [ConditionOp; 4] = [StringEquals, StringNotEquals, StringLike, StringNotLike];
     const GLOBS: [ConditionOp; 2] = [StringLike, StringNotLike];

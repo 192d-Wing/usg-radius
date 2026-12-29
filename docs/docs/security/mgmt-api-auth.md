@@ -6,10 +6,9 @@ Access-Accept. This page describes how to lock it down with **mutual TLS** for
 transport authentication and an **AWS-IAM-style, attribute-based (ABAC) access
 policy** for fine-grained authorization.
 
-> **Opt-in.** With no `mgmt` config block the management API stays open (and logs a
-> prominent startup warning). Authorization is enforced only once you configure
-> `mgmt.access_policy_file`; mTLS is enforced once you configure `mgmt.tls` with
-> `client_ca_path`.
+> Omit `mgmt` to keep the listener disabled. To enable it, configure a
+> client CA, server certificate, server key, and access policy. Health and
+> metrics remain available independently.
 
 ## How it fits together
 
@@ -25,9 +24,8 @@ Browser ──OIDC──> oauth2-proxy ──X-Forwarded-* + secret──> BFF �
   BFF) presents a client certificate verified against a configured CA.
 * The BFF takes the **oauth2-proxy / Keycloak identity** from oauth2-proxy
   ([setup](#the-signed-in-user-of-the-ui)) and sends it to the mgmt API as
-  `X-Auth-Request-User`, `-Email` and `-Groups`. These headers are honored over a verified mTLS channel.
-  **Without a client certificate they are ignored**, because any caller that reaches
-  the listener could set them, unless you set `trust_forwarded_identity` (below).
+  `X-Auth-Request-User`, `-Email` and `-Groups`. The server honors these
+  headers only from the verified client certificate pinned as the forwarding proxy.
 * The mgmt API maps the request to a granular **action + resource**, builds an ABAC
   **context** from the cert and identity, and evaluates the **access policy**.
 
@@ -48,24 +46,16 @@ Add an `mgmt` block to `config.json`:
 }
 ```
 
-* `tls.client_ca_path` **present** ⇒ client certificates are **required** and
-  verified (true mTLS). Absent ⇒ server-only TLS.
-* `tls` needs a binary with the `tls` feature (the default). A binary built with
-  `observability` but without `tls` **refuses to start** when `mgmt.tls` is set
-  *(v0.14.0)*; it used to serve plain HTTP.
-* With `tls`, the listener keeps at most 128 connections open and closes one that
-  does not finish the TLS handshake in 10 seconds or does not send the head of a
-  request in 30 seconds *(v0.15.0)*. It speaks HTTP/1.1 only. Without `tls`
-  there are no such limits.
-* `access_policy_file` set ⇒ **authorization is enforced** (default deny).
-* `trust_forwarded_identity` (default `false` *(v0.14.0; `true` in 0.13.0 and
-  earlier)*): also honor the forwarded OIDC headers **when no client certificate
-  authenticated the peer**. With `client_ca_path` set, leave it out: the headers are
-  honored over the verified certificate whatever this says. (A certificate that passes
-  TLS verification but that the server cannot parse counts as no certificate.) Set it to `true` only if
-  something in front of the listener (for example a service mesh) authenticates every
-  caller, so that only the UI's BFF can reach the listener or send these headers.
-  Otherwise anyone who can reach the listener can claim to be any user or group.
+* The listener requires verified client certificates and an access policy.
+  The binary needs both the `tls` and `observability` features.
+* The listener speaks HTTP/1.1 and caps concurrent connections at 128. It
+  allows 10 seconds for a TLS handshake and 30 seconds for request headers.
+* For the BFF, use an mTLS-enabled build and provision its client cert, key, and
+  server CA. Set `trust_forwarded_identity` to `true` and set
+  `forwarded_identity_proxy_fingerprint` to the BFF client leaf certificate's
+  SHA-256 fingerprint as 64 hex digits without separators. Update the pin when
+  rotating the leaf. Direct management clients use certificate-based policy
+  conditions and cannot assert a forwarded role.
 
 **Whatever connects to the listener must not pass on `X-Auth-Request-*` headers that a
 client sent.** The server cannot tell them apart, and it adds up the groups of all
@@ -73,19 +63,10 @@ client sent.** The server cannot tell them apart, and it adds up the groups of a
 an `Allow` names. The UI's BFF never copies a header of the client *(v0.14.0)*. If you
 use something else in front of the listener, check this for it.
 
-### Access policy without client certificates
+### Requests without forwarded claims
 
-Without `client_ca_path` no request has a `tls:*` key. Without `trust_forwarded_identity`
-as well, none has an `identity:*` key. What happens at startup depends on the policy
-*(v0.14.0)*:
-
-| `trust_forwarded_identity` | Policy | At startup |
-|---|---|---|
-| any | a statement on `tls:*` that cannot work (below) | **The server refuses to start** and names the statement |
-| `false` or left out | a statement on `identity:*` that cannot work (below) | **The server refuses to start** and names the statement |
-| `false` or left out | other `identity:*` conditions | Warning: the headers are ignored |
-| `false` or left out | no `identity:*` condition | Starts, no warning |
-| `true` | any other | Warning: any caller that reaches the listener can set the headers |
+A verified client certificate supplies the `tls:*` keys. Only the pinned
+forwarding proxy supplies the `identity:*` keys.
 
 A condition on a key that is absent [counts against the caller](#a-key-that-the-request-does-not-have),
 so with a key that is always absent:
@@ -307,7 +288,7 @@ statement by its `sid`, or by its position, and says what to change. Before an u
 | value that the key can never have | `10.0.0.0/8` under `StringEquals`; a fingerprint with colons; the method `PATCH`; two groups in one value; an empty value |
 | `*` under `StringEquals` or `StringNotEquals`, except a leading `*.` in a CN or SAN | `bff.*` |
 | invalid CIDR range | `10.0.0.0/33` |
-| `tls:*` or `identity:*` condition that cannot work on this listener | see [above](#access-policy-without-client-certificates) |
+| `tls:*` or `identity:*` condition that cannot work on this listener | see [above](#requests-without-forwarded-claims) |
 
 This includes an action that only a newer version has, so check the policy with the old
 binary before you roll back.
@@ -324,8 +305,7 @@ Programs that embed `create_mgmt_server` must call `AccessPolicy::validate` them
 ### The caller's IP address
 
 `request:SourceIp` and `client_ip` in the audit record are the address of the TCP
-connection, on the plain HTTP and the TLS listener alike *(v0.14.0; 0.13.0 and
-earlier do not have it over plain HTTP)*.
+connection, on the TLS listener.
 
 * **Behind a proxy, load balancer or service mesh it is the address of that hop**, not
   of the user. Requests that come through the UI have the address of the BFF, or of the
@@ -340,7 +320,7 @@ earlier do not have it over plain HTTP)*.
   `:` and `.`) could never match and is refused when the policy is loaded.
 * An IP address is not an identity: it does not make the `X-Auth-Request-*` headers
   trusted.
-* Both listeners always set it. Only a program that serves the router from
+* The TLS listener always sets it. Only a program that serves the router from
   `create_mgmt_server` itself can lack it.
 
 ## The signed-in user of the UI
@@ -435,31 +415,14 @@ the `X-Forwarded-*` headers and `Authorization: Basic base64(<user>:<secret>)` i
 
 ## BFF: presenting a client certificate
 
-By default the BFF talks plain HTTP to the mgmt API (no TLS backend, to keep the
-musl image small) and relies on the service mesh for transport security. To have the
-BFF present a client certificate itself, build it with the `mtls` feature and set:
+The release image builds the BFF with mTLS. In Kubernetes, provision
+`radius-ui-management-client` with `tls.crt` (the BFF certificate chain),
+`tls.key` (its private key), and `ca.crt` (the issuer trusted for the management
+server). The management server certificate must cover
+`usg-radius-internal.radius.svc`. Configure the server's `mgmt` block and pin
+the BFF leaf before switching the UI deployment to a build containing this change.
+The base server configuration leaves management disabled.
 
-```
-RADIUS_API_CLIENT_CERT=/etc/bff/client.pem
-RADIUS_API_CLIENT_KEY=/etc/bff/client-key.pem
-RADIUS_API_CA=/etc/bff/mgmt-ca.pem   # optional: trust the mgmt server cert
-RADIUS_API_URL=https://usg-radius-internal.radius.svc:4812   # https, not the default http
-```
-
-```sh
-cargo build -p radius-ui-bff --features mtls
-```
-
-Alternatively, terminate mTLS at a service mesh (e.g. Cilium) and leave the BFF on
-plain HTTP. The server then sees no client certificate, so a policy with `identity:*`
-conditions needs `"trust_forwarded_identity": true`. Set it only if the mesh lets no
-workload but the BFF reach the management port.
-
-In this setup the `tls:*` keys are absent, so an `Allow` that names a certificate grants
-nothing, and a `Deny` that names one is refused. `request:SourceIp` is the address of whatever opened the
-connection to the server, the BFF pod or the mesh proxy. The statement
-`DenyPolicyEditsOutsideInternalNetwork` in the example policy then checks that address,
-so it does not restrict where the user is.
 
 ## Auditing
 
@@ -601,7 +564,7 @@ Each request is logged at `info` with `request_id`, `nas`, `action`, the caller
 
 ## Verify
 
-1. With no `mgmt` block, the server logs `management API is UNAUTHENTICATED …`.
+1. With no `mgmt` block, the management port has no listener.
 2. With `mgmt.tls.client_ca_path` set, a request **without** a client cert is refused
    at the TLS layer.
 3. With a valid client cert and `X-Auth-Request-Groups: operators`,

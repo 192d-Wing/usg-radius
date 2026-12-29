@@ -30,7 +30,7 @@ pub struct AppState {
     /// `http://usg-radius-internal.radius.svc:2812`.
     pub radius_health_url: String,
     /// Base URL of the RADIUS server management API, e.g.
-    /// `http://usg-radius-internal.radius.svc:4812`.
+    /// `https://usg-radius-internal.radius.svc:4812`.
     pub radius_api_url: String,
 }
 
@@ -141,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
         ),
         radius_api_url: env_or(
             "RADIUS_API_URL",
-            "http://usg-radius-internal.radius.svc:4812",
+            "https://usg-radius-internal.radius.svc:4812",
         ),
     };
     let listen: SocketAddr = env_or("BFF_LISTEN", "0.0.0.0:8088").parse()?;

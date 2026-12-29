@@ -28,11 +28,11 @@
 //!     let mut handler = SimpleAuthHandler::new();
 //!     handler.add_user("alice", "password");
 //!
-//!     // Create server (supports both IPv4 and IPv6)
-//!     // Use "0.0.0.0:1812" for IPv4 or "[::]:1812" for IPv6
+//!     // The convenience constructor is for loopback. Use a configured NAS
+//!     // client list for listeners reachable from other hosts.
 //!     let config = ServerConfig::new(
-//!         "0.0.0.0:1812".parse()?,
-//!         b"secret",
+//!         "127.0.0.1:1812".parse()?,
+//!         std::env::var("RADIUS_EXAMPLE_SECRET")?.into_bytes(),
 //!         Arc::new(handler)
 //!     );
 //!

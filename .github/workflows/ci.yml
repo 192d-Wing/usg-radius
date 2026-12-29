@@ -245,7 +245,25 @@ jobs:
         run: cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Run cargo-audit
-        run: cargo audit
+        run: |
+          set -o pipefail
+          # RustSec skips path dependencies. Audit the vendored rustls
+          # against the crates.io release it was extracted from.
+          python3 - <<'PY' | cargo audit --file -
+          from pathlib import Path
+
+          lock = Path("Cargo.lock").read_text()
+          local = 'name = "rustls"\nversion = "0.23.46"\ndependencies = ['
+          if lock.count(local) != 1:
+              raise SystemExit("update the rustls audit source with the vendor pin")
+          registry = local.replace(
+              'dependencies = [',
+              'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+              'checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"\n'
+              'dependencies = [',
+          )
+          print(lock.replace(local, registry), end="")
+          PY
 
       # ui/bff is its own crate with its own Cargo.lock (not a workspace
       # member), so the step above never sees it: four advisories sat in that
@@ -358,7 +376,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      # The published image is built without the `mtls` feature.
+      # Also exercise the standalone BFF without the optional mTLS feature.
       - name: Run tests
         run: cargo test --locked
 

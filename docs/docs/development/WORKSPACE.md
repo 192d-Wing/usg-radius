@@ -144,7 +144,12 @@ cargo doc -p radius-proto --open
 
 ## Publishing (Future)
 
-When ready to publish to crates.io:
+The workspace currently patches rustls for the RFC 9190 authorization alert.
+Consumers building these libraries in a separate workspace need the same
+`[patch.crates-io]` override so TLS types stay unified. Publishing depends on
+an upstream alert API or a separately published compatible dependency.
+
+When that dependency is available and the project is ready to publish:
 
 ```bash
 # Publish protocol library first (no dependencies on other workspace crates)

@@ -1558,10 +1558,27 @@ pub mod eap_tls {
         private_key: pki_types::PrivateKeyDer<'static>,
         client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     ) -> Result<rustls::ServerConfig, EapError> {
+        server_config_for_profile(
+            certs,
+            private_key,
+            client_verifier,
+            eap_tls_protocol_versions(),
+            None,
+        )
+    }
+
+    #[cfg(feature = "tls")]
+    fn server_config_for_profile(
+        certs: Vec<pki_types::CertificateDer<'static>>,
+        private_key: pki_types::PrivateKeyDer<'static>,
+        client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+        status: Option<Vec<u8>>,
+    ) -> Result<rustls::ServerConfig, EapError> {
         use rustls::ServerConfig;
 
         // Build ServerConfig (equivalent to `ServerConfig::builder()`).
-        let config = ServerConfig::builder_with_protocol_versions(eap_tls_protocol_versions());
+        let config = ServerConfig::builder_with_protocol_versions(versions);
 
         // Configure client certificate requirements
         let config = match client_verifier {
@@ -1569,15 +1586,9 @@ pub mod eap_tls {
             None => config.with_no_client_auth(),
         };
 
-        // Set server certificate and key.
-        // TODO(gap): no OCSP stapling. RFC 9190 §5.4: "EAP-TLS servers
-        // supporting TLS 1.3 MUST implement Certificate Status Requests (OCSP
-        // stapling)". `with_single_cert` carries no OCSP response, so the
-        // `status_request` of a peer stays unanswered, and a peer that insists
-        // on a status aborts the handshake. Accepted by the project owner
-        // (RFC-EAP-004, CRYPTO-003).
+        // Rustls sends this response when the peer requests certificate status.
         let mut server_config = config
-            .with_single_cert(certs, private_key)
+            .with_single_cert_with_ocsp(certs, private_key, status.unwrap_or_default())
             .map_err(|e| EapError::TlsError(format!("Failed to configure server: {}", e)))?;
 
         // Enable TLS 1.2 and 1.3
@@ -1686,6 +1697,7 @@ pub mod eap_tls {
     #[derive(Clone)]
     pub struct EapTlsConfigTemplate {
         base: std::sync::Arc<rustls::ServerConfig>,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
         inner_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
         /// RFC 9427 §4: a session is never resumed across EAP types, so each
         /// type has its own cache (RFC 9190 §5.11).
@@ -1754,13 +1766,84 @@ pub mod eap_tls {
             client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
         ) -> Result<Self, EapError> {
             let base = server_config_with_identity(certs, private_key, client_verifier.clone())?;
-            Ok(Self {
+            Ok(Self::with_base(
+                base,
+                client_verifier,
+                eap_tls_protocol_versions(),
+            ))
+        }
+
+        fn with_base(
+            base: rustls::ServerConfig,
+            client_verifier: Option<std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+            versions: &'static [&'static rustls::SupportedProtocolVersion],
+        ) -> Self {
+            Self {
                 base: std::sync::Arc::new(base),
+                versions,
                 inner_verifier: client_verifier,
                 tls_sessions: std::sync::Arc::new(EapSessionCache::new()),
                 teap_sessions: std::sync::Arc::new(EapSessionCache::new()),
                 session_resumption: true,
-            })
+            }
+        }
+
+        /// Build the RFC 5216 TLS 1.2 profile. Use the status profile to offer
+        /// TLS 1.3 on a configured EAP-TLS listener.
+        pub fn new_tls12(
+            cert_config: &TlsCertificateConfig,
+            verifier: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+        ) -> Result<Self, EapError> {
+            let (certs, key) = load_server_identity(cert_config)?;
+            const VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+            let versions = VERSIONS;
+            let base =
+                server_config_for_profile(certs, key, Some(verifier.clone()), versions, None)?;
+            Ok(Self::with_base(base, Some(verifier), versions))
+        }
+
+        /// Offer TLS 1.3 with verified server certificate status. The TLS
+        /// provider staples the leaf only, so the configured trust anchor
+        /// must sign the leaf directly and is omitted from the sent chain.
+        #[cfg(feature = "revocation")]
+        pub fn new_with_server_status(
+            cert_config: &TlsCertificateConfig,
+            verifier: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+            issuer_path: &str,
+            response_path: &str,
+        ) -> Result<Self, EapError> {
+            let (certs, key) = load_server_identity(cert_config)?;
+            let issuer = crate::pem::load_certificates(issuer_path)
+                .map_err(|error| EapError::CertificateError(error.to_string()))?;
+            if certs.len() != 1 || issuer.len() != 1 {
+                return Err(EapError::CertificateError(
+                    "EAP-TLS stapling requires a single leaf and a separate direct trust anchor"
+                        .into(),
+                ));
+            }
+            let response = read_staple(response_path)?;
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .ok_or_else(|| EapError::TlsError("no process TLS provider".into()))?;
+            let expires = verify_leaf_status(
+                certs[0].as_ref(),
+                issuer[0].as_ref(),
+                &response,
+                &provider.signature_verification_algorithms,
+                std::time::SystemTime::now(),
+            )?;
+            let versions = eap_tls_protocol_versions();
+            let mut base = server_config_for_profile(
+                certs,
+                key,
+                Some(verifier.clone()),
+                versions,
+                Some(response),
+            )?;
+            base.cert_resolver = std::sync::Arc::new(CurrentStaple {
+                inner: base.cert_resolver.clone(),
+                expires,
+            });
+            Ok(Self::with_base(base, Some(verifier), versions))
         }
 
         /// Whether conversations of this template may resume TLS sessions,
@@ -1874,7 +1957,7 @@ pub mod eap_tls {
             // versions the base was built with (no widening).
             let mut config =
                 rustls::ServerConfig::builder_with_provider(Arc::clone(base.crypto_provider()))
-                    .with_protocol_versions(eap_tls_protocol_versions())
+                    .with_protocol_versions(self.versions)
                     .map_err(|e| {
                         EapError::TlsError(format!("Failed to build session TLS config: {}", e))
                     })?
@@ -1895,6 +1978,285 @@ pub mod eap_tls {
             config.cert_decompressors = base.cert_decompressors.clone();
             disable_resumption(&mut config);
             Ok(Arc::new(config))
+        }
+    }
+
+    #[cfg(feature = "revocation")]
+    fn read_staple(path: &str) -> Result<Vec<u8>, EapError> {
+        use std::io::Read as _;
+        let mut response = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(65_536).read_to_end(&mut response))
+            .map_err(|error| {
+                EapError::CertificateError(format!("cannot read EAP-TLS OCSP response: {error}"))
+            })?;
+        if response.is_empty() || response.len() >= 65_536 {
+            return Err(EapError::CertificateError(
+                "invalid EAP-TLS OCSP response size".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    #[cfg(feature = "revocation")]
+    fn verify_leaf_status(
+        leaf: &[u8],
+        issuer: &[u8],
+        response: &[u8],
+        algorithms: &rustls::crypto::WebPkiSupportedAlgorithms,
+        now: std::time::SystemTime,
+    ) -> Result<std::time::SystemTime, EapError> {
+        use crate::revocation::ocsp::{
+            CertificateStatus, OcspRequestBuilder, OcspResponse, ResponderAuthorization,
+        };
+        use crate::revocation::signature::{split_signed, verify_signed_data};
+        use x509_parser::prelude::parse_x509_certificate;
+        let refuse = || {
+            EapError::CertificateError(
+                "EAP-TLS server certificate status cannot be verified".into(),
+            )
+        };
+        let (_, leaf_cert) = parse_x509_certificate(leaf).map_err(|_| refuse())?;
+        let (_, ca_cert) = parse_x509_certificate(issuer).map_err(|_| refuse())?;
+        if !ca_cert.is_ca()
+            || ca_cert.issuer() != ca_cert.subject()
+            || leaf_cert.issuer() != ca_cert.subject()
+        {
+            return Err(refuse());
+        }
+        for certificate in [issuer, leaf] {
+            let signed = split_signed(certificate).map_err(|_| refuse())?;
+            verify_signed_data(algorithms, ca_cert.public_key().raw, &signed)
+                .map_err(|_| refuse())?;
+        }
+        let id = OcspRequestBuilder::new(leaf, issuer)
+            .map_err(|_| refuse())?
+            .cert_id();
+        if !OcspResponse::uses_named_responder(response).map_err(|_| refuse())? {
+            return Err(refuse());
+        }
+        let (status, authorization) = OcspResponse::parse_verified(
+            response,
+            &id,
+            issuer,
+            algorithms,
+            now,
+            std::time::Duration::from_secs(3600),
+        )
+        .map_err(|_| refuse())?;
+        if status.cert_status != Some(CertificateStatus::Good)
+            || !matches!(authorization, ResponderAuthorization::Issuer)
+        {
+            return Err(refuse());
+        }
+        // Require an explicit expiration so the listener never serves a
+        // stale response. Provision a refreshed staple and restart.
+        status.next_update.ok_or_else(refuse)
+    }
+
+    #[cfg(feature = "revocation")]
+    #[derive(Debug)]
+    struct CurrentStaple {
+        inner: std::sync::Arc<dyn rustls::server::ResolvesServerCert>,
+        expires: std::time::SystemTime,
+    }
+
+    #[cfg(feature = "revocation")]
+    impl rustls::server::ResolvesServerCert for CurrentStaple {
+        fn resolve(
+            &self,
+            hello: rustls::server::ClientHello<'_>,
+        ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+            if std::time::SystemTime::now() >= self.expires {
+                return None;
+            }
+            self.inner.resolve(hello)
+        }
+    }
+
+    #[cfg(all(test, feature = "revocation"))]
+    mod server_status_tests {
+        use super::*;
+        use crate::revocation::{
+            ocsp::OcspRequestBuilder,
+            test_pki::{Ca, OcspAnswer, OcspResponseSpec, subject_of},
+        };
+        use std::time::{Duration, SystemTime};
+
+        #[derive(Debug)]
+        struct StatusDemandingPeer {
+            verifier: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
+            expected: Vec<u8>,
+        }
+
+        impl rustls::client::danger::ServerCertVerifier for StatusDemandingPeer {
+            fn verify_server_cert(
+                &self,
+                end_entity: &pki_types::CertificateDer<'_>,
+                intermediates: &[pki_types::CertificateDer<'_>],
+                server_name: &pki_types::ServerName<'_>,
+                ocsp_response: &[u8],
+                now: pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                if ocsp_response != self.expected || !intermediates.is_empty() {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::InvalidOcspResponse,
+                    ));
+                }
+                self.verifier.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &pki_types::CertificateDer<'_>,
+                signature: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                self.verifier
+                    .verify_tls12_signature(message, cert, signature)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &pki_types::CertificateDer<'_>,
+                signature: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                self.verifier
+                    .verify_tls13_signature(message, cert, signature)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.verifier.supported_verify_schemes()
+            }
+        }
+
+        #[test]
+        fn tls13_peer_observes_the_staple_and_refuses_missing_or_expired_status() {
+            use std::{io::Cursor, sync::Arc};
+
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let ca = Ca::root("status root");
+            let key = rcgen::KeyPair::generate().unwrap();
+            let leaf = rcgen::CertificateParams::new(vec!["radius.test".into()])
+                .unwrap()
+                .signed_by(&key, &ca.issuer())
+                .unwrap();
+            let id = OcspRequestBuilder::new(leaf.der().as_ref(), &ca.der)
+                .unwrap()
+                .cert_id();
+            let der = OcspResponseSpec::good(&id, subject_of(&ca.der), &ca.key).build();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.der.clone().into()).unwrap();
+            let client_verifier = StatusDemandingPeer {
+                verifier: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                    .build()
+                    .unwrap(),
+                expected: der.clone(),
+            };
+            let client = Arc::new(
+                rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(client_verifier))
+                    .with_no_client_auth(),
+            );
+            for (with_status, expired, succeeds) in [
+                (true, false, true),
+                (false, false, false),
+                (true, true, false),
+            ] {
+                let mut server = server_config_for_profile(
+                    vec![leaf.der().clone()],
+                    pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                    None,
+                    eap_tls_protocol_versions(),
+                    with_status.then(|| der.clone()),
+                )
+                .unwrap();
+                let now = SystemTime::now();
+                server.cert_resolver = Arc::new(CurrentStaple {
+                    inner: server.cert_resolver.clone(),
+                    expires: if expired {
+                        now
+                    } else {
+                        now + Duration::from_secs(60)
+                    },
+                });
+                let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+                let mut client = rustls::ClientConnection::new(
+                    client.clone(),
+                    pki_types::ServerName::try_from("radius.test").unwrap(),
+                )
+                .unwrap();
+                let handshake = (|| -> Result<bool, rustls::Error> {
+                    for _ in 0..8 {
+                        let mut flight = Vec::new();
+                        client.write_tls(&mut flight).unwrap();
+                        if !flight.is_empty() {
+                            server.read_tls(&mut Cursor::new(&flight)).unwrap();
+                            server.process_new_packets()?;
+                        }
+                        flight.clear();
+                        server.write_tls(&mut flight).unwrap();
+                        if !flight.is_empty() {
+                            client.read_tls(&mut Cursor::new(&flight)).unwrap();
+                            client.process_new_packets()?;
+                        }
+                        if !client.is_handshaking() && !server.is_handshaking() {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })();
+                if succeeds {
+                    assert_eq!(
+                        handshake,
+                        Ok(true),
+                        "positive status handshake must complete"
+                    );
+                } else {
+                    assert!(handshake.is_err(), "missing or expired status must fail");
+                }
+            }
+        }
+
+        #[test]
+        fn staple_requires_current_good_status_signed_for_the_direct_leaf() {
+            let ca = Ca::root("status root");
+            let leaf = ca.leaf("radius.test", &[4]);
+            let wrong_leaf = ca.leaf("other", &[5]);
+            let intermediate = Ca::intermediate("issuing CA", &ca);
+            let id = OcspRequestBuilder::new(&leaf, &ca.der).unwrap().cert_id();
+            let mut spec = OcspResponseSpec::good(&id, subject_of(&ca.der), &ca.key);
+            let now = SystemTime::now();
+            let algorithms =
+                rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+            let verify = |leaf: &[u8], issuer: &[u8], staple: &[u8], instant| {
+                verify_leaf_status(leaf, issuer, staple, &algorithms, instant)
+            };
+            let good = spec.build();
+            assert!(verify(&leaf, &ca.der, &good, now).is_ok());
+            assert!(verify(&leaf, &ca.der, &good, now + Duration::from_secs(172_800)).is_err());
+            assert!(verify(&wrong_leaf, &ca.der, &good, now).is_err());
+            assert!(verify(&leaf, &intermediate.der, &good, now).is_err());
+            let mut tampered = good.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(verify(&leaf, &ca.der, &tampered, now).is_err());
+            spec.answer = OcspAnswer::Revoked;
+            assert!(verify(&leaf, &ca.der, &spec.build(), now).is_err());
+            spec.answer = OcspAnswer::Unknown;
+            assert!(verify(&leaf, &ca.der, &spec.build(), now).is_err());
+            spec.answer = OcspAnswer::Good;
+            spec.next_update = None;
+            assert!(verify(&leaf, &ca.der, &spec.build(), now).is_err());
         }
     }
 
@@ -2512,6 +2874,22 @@ pub mod eap_tls {
         /// Whether the RFC 9190 Section 2.5 commitment message has been sent.
         pub fn commitment_sent(&self) -> bool {
             self.commitment_sent
+        }
+
+        /// Abort a completed TLS 1.3 handshake after an authorization denial.
+        /// The encrypted alert is available through `take_fatal_alert`.
+        pub fn deny_authorization(&mut self) {
+            if self.commitment_sent || !self.is_handshake_complete() || !self.is_tls13() {
+                return;
+            }
+            let mut record = Vec::new();
+            let queued = self.connection.as_mut().is_some_and(|conn| {
+                conn.send_access_denied()
+                    && conn.write_tls(&mut record).is_ok()
+                    && !record.is_empty()
+            });
+            self.abort(None);
+            self.fatal_alert = queued.then_some(record);
         }
 
         /// Emit the RFC 9190 Section 2.5 "protected success indication": a TLS

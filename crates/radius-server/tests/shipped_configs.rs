@@ -67,43 +67,82 @@ fn is_coa_body(object: &serde_json::Map<String, Value>) -> bool {
 /// `Some(reason)` if `POST /api/v1/coa` refuses `json`: an unknown or missing key,
 /// or a value that it does not accept. The management API itself judges the body.
 /// No NAS is connected, so the answer to a good one is that the NAS is not.
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", feature = "tls"))]
+#[path = "support/management.rs"]
+mod management;
+
+#[cfg(all(feature = "observability", feature = "tls"))]
 fn refused_coa_body(json: &str) -> Option<String> {
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode, header};
     use radius_server::coa::NasRegistry;
     use radius_server::state::{MemoryStateBackend, SharedSessionManager};
-    use std::sync::{Arc, RwLock};
-    use tower::ServiceExt;
+    use std::{
+        net::TcpListener,
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
-    let app = radius_server::create_mgmt_server(
-        Arc::new(Config::default()),
-        Arc::new(SharedSessionManager::new(Arc::new(
-            MemoryStateBackend::new(),
-        ))),
-        Arc::new(RwLock::new(PolicyConfig::default())),
-        None,
-        radius_server::MgmtSecurity::default(),
-        None,
-        Arc::new(NasRegistry::default()),
-    );
-    let request = Request::post("/api/v1/coa")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json.to_owned()))
-        .unwrap();
-    let (status, answer) = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let response = app.oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+    let dir = tempfile::tempdir().unwrap();
+    let pki = management::ManagementPki::new(dir.path());
+    let path = dir.path().join("policy.json");
+    let config = Config {
+        mgmt: Some(serde_json::from_value(pki.config(&path, false)).unwrap()),
+        ..Config::default()
+    };
+    let policy = AccessPolicy::from_json(
+        r#"{"statements":[{"effect":"Allow","action":["radius:SendCoA"],"resource":["*"]}]}"#,
+        ContextSources {
+            client_certificate: true,
+            trust_forwarded_identity: false,
+        },
+    )
+    .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.spawn(async move {
+        radius_server::start_mgmt_server(
+            Arc::new(config),
+            Arc::new(SharedSessionManager::new(Arc::new(
+                MemoryStateBackend::new(),
+            ))),
+            Arc::new(RwLock::new(PolicyConfig::default())),
+            None,
+            radius_server::MgmtSecurity {
+                access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                ..Default::default()
+            },
+            None,
+            Arc::new(NasRegistry::default()),
+            ([127, 0, 0, 1], port).into(),
+        )
+        .await
+        .map_err(|error| error.to_string())
     });
-    // The text too: an unknown route is also a 404.
-    let accepted = status == StatusCode::NOT_FOUND && answer.contains("is not connected");
-    (!accepted).then(|| format!("{status}: {}", answer.trim_end()))
+    let request = format!(
+        "POST /api/v1/coa HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        json.len()
+    );
+    let response = (0..40)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            pki.request(port, &request)
+        })
+        .expect("management fixture did not respond");
+    listener.abort();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = headers
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("HTTP/1.1 ");
+    let accepted = status.starts_with("404") && body.contains("is not connected");
+    (!accepted).then(|| format!("{status}: {}", body.trim_end()))
 }
 
-/// A build without `observability` has no management API to judge the body.
-#[cfg(not(feature = "observability"))]
+#[cfg(not(all(feature = "observability", feature = "tls")))]
 fn refused_coa_body(_json: &str) -> Option<String> {
     None
 }
@@ -392,7 +431,7 @@ fn documented_json_has_only_known_keys() {
 }
 
 /// The check of the documented CoA bodies notices each kind of mistake.
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[test]
 fn a_wrong_coa_body_is_noticed() {
     let good = r#"{"nas": "n", "action": "coa", "user_name": "u",

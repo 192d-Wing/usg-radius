@@ -264,6 +264,31 @@ const HANDLER_REJECT_DETAIL: &str =
 /// Access-Challenge. The Access-Reject follows only if the peer answers.
 const FAILED_IN_TUNNEL_DETAIL: &str = "authentication failed: failure sent in the EAP tunnel, access-reject follows the peer's answer";
 
+/// The final authorization attributes and the maximum change in reply size
+/// allowed on the acknowledgment. Neither includes any EAP key material.
+pub struct PreparedEapReply {
+    attributes: Vec<Attribute>,
+    proxy_state_budget: usize,
+}
+
+pub type EapReplyAuthorizer<'a> =
+    dyn Fn(&str, Option<&str>, Option<Vec<u8>>) -> Option<PreparedEapReply> + 'a;
+
+impl PreparedEapReply {
+    pub(crate) fn fits(&self, request: &Packet) -> bool {
+        proxy_state_len(request) <= self.proxy_state_budget
+    }
+}
+
+fn proxy_state_len(request: &Packet) -> usize {
+    request
+        .attributes
+        .iter()
+        .filter(|attr| attr.attr_type == AttributeType::ProxyState as u8)
+        .map(Attribute::encoded_length)
+        .sum()
+}
+
 /// The User-Name of an Access-Accept. Call it after policy and before signing.
 ///
 /// RFC 2865 §5.1: the NAS SHOULD use it in its Accounting-Requests. If the
@@ -296,6 +321,61 @@ fn add_policy_reply_attribute(response: &mut Packet, attr: Attribute) {
             .retain(|a| a.attr_type != attr.attr_type);
     }
     response.add_attribute(attr);
+}
+
+fn prepare_eap_reply(
+    config: &ServerConfig,
+    request: &Packet,
+    identity: &str,
+    peer_id: Option<&str>,
+    key_name: Option<Vec<u8>>,
+) -> Option<PreparedEapReply> {
+    let allowed = config.auth_handler.try_accept_attributes(identity).ok()?;
+    let mut packet = Packet::new(Code::AccessAccept, request.identifier, [0; 16]);
+    packet.attributes = allowed;
+    if let Some(policy) = &config.policy {
+        let ctx = crate::policy_enforce::request_context(request, identity);
+        let outcome = crate::policy_enforce::enforce(
+            &policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &ctx,
+        );
+        if outcome.decision.effect == crate::policy::Effect::Reject {
+            warn!(username = ?LogEscaped(identity), reason = ?LogEscaped(&outcome.decision.reason), "Authorization policy denied access");
+            return None;
+        }
+        for attr in outcome.attributes {
+            add_policy_reply_attribute(&mut packet, attr);
+        }
+    }
+    let authorized = match peer_id {
+        Some(peer_id) => Some(Attribute::string(AttributeType::UserName as u8, peer_id).ok()?),
+        None => None,
+    };
+    set_accept_user_name(request, &mut packet, authorized);
+    remove_reply_message(&mut packet, true);
+    // Reserve the actual EAP attribute encodings plus the two fixed-size
+    // MS-MPPE attributes for 32-octet keys (RFC 2548 §2.4) and the authenticator.
+    let base_len = packet.encode().ok()?.len();
+    let key_name_len = if let Some(name) = key_name {
+        Attribute::new(AttributeType::EapKeyName as u8, name)
+            .ok()?
+            .encoded_length()
+    } else {
+        0
+    };
+    const EAP_SUCCESS_LEN: usize = 6;
+    const MS_MPPE_KEY_LEN: usize = 2 + 4 + 2 + 2 + 48;
+    const MESSAGE_AUTHENTICATOR_LEN: usize = 18;
+    let proxy_state_budget = Packet::MAX_PACKET_SIZE.checked_sub(
+        base_len + key_name_len + EAP_SUCCESS_LEN + 2 * MS_MPPE_KEY_LEN + MESSAGE_AUTHENTICATOR_LEN,
+    )?;
+    let prepared = PreparedEapReply {
+        attributes: packet.attributes,
+        proxy_state_budget,
+    };
+    prepared.fits(request).then_some(prepared)
 }
 
 #[derive(Error, Debug)]
@@ -589,6 +669,21 @@ pub trait AuthHandler: Send + Sync {
     ) -> AuthResult {
         let _ = client;
         self.authenticate_request(request, secret)
+    }
+
+    /// Allow an EAP method to prepare its authorization before protected success.
+    /// The normal request path remains available to handlers without that step.
+    fn authenticate_request_with_authorization(
+        &self,
+        request: &Packet,
+        secret: &[u8],
+        client: std::net::IpAddr,
+        _authorize: &EapReplyAuthorizer<'_>,
+    ) -> (AuthResult, Option<PreparedEapReply>) {
+        (
+            self.authenticate_request_from(request, secret, client),
+            None,
+        )
     }
 
     /// Get additional attributes to include in Access-Accept response
@@ -886,15 +981,6 @@ impl ServerConfig {
         })
     }
 
-    /// Get the appropriate shared secret for a client IP address
-    fn get_secret_for_client(&self, source_ip: std::net::IpAddr) -> &[u8] {
-        if let Some(ref config) = self.config {
-            config.get_secret_for_client(source_ip)
-        } else {
-            &self.secret
-        }
-    }
-
     /// How strictly packets are validated (`strict_rfc_compliance`).
     pub(crate) fn validation_mode(&self) -> ValidationMode {
         match &self.config {
@@ -903,18 +989,14 @@ impl ServerConfig {
         }
     }
 
-    /// Check if a client is authorized
-    fn is_client_authorized(&self, source_ip: std::net::IpAddr) -> bool {
-        // If no config is provided, allow all clients (backward compatibility)
+    /// A secret exists only for an admitted source.
+    fn udp_client_secret(&self, source_ip: std::net::IpAddr) -> Option<&[u8]> {
         if let Some(ref config) = self.config {
-            // If clients list is empty, allow all (backward compatibility)
-            if config.clients.is_empty() {
-                return true;
-            }
-            // Check if client is in the authorized list
-            config.find_client(source_ip).is_some()
+            config
+                .find_client(source_ip)
+                .map(crate::config::Client::get_secret)
         } else {
-            true
+            source_ip.is_loopback().then_some(&self.secret)
         }
     }
 }
@@ -1155,6 +1237,24 @@ struct ProxyComponents {
 impl RadiusServer {
     /// Create a new RADIUS server
     pub async fn new(mut config: ServerConfig) -> Result<Self, ServerError> {
+        let invalid_config = |reason: String| {
+            ServerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                reason,
+            ))
+        };
+        if let Some(full_config) = &config.config {
+            full_config
+                .validate_udp_clients()
+                .map_err(|error| invalid_config(error.to_string()))?;
+        } else if !config.bind_addr.ip().to_canonical().is_loopback()
+            || !crate::config::usable_udp_secret(&config.secret)
+        {
+            return Err(invalid_config(
+                "UDP requires a client list, or loopback and an explicit non-placeholder secret"
+                    .into(),
+            ));
+        }
         let socket = UdpSocket::bind(config.bind_addr).await?;
         let socket = Arc::new(socket);
         info!("RADIUS server listening on {}", config.bind_addr);
@@ -1722,10 +1822,10 @@ impl RadiusServer {
         // secret MUST be silently discarded. Checked first, so an unknown or
         // spoofed source allocates no rate-limiter state and takes no global
         // token from configured NASes.
-        if !config.is_client_authorized(ip) {
+        let Some(secret) = config.udp_client_secret(ip) else {
             record_drop(&config, DropReason::Unauthorized, ip, request_id).await;
             return Err(ServerError::InvalidClient);
-        }
+        };
 
         // Rate limit before any decode or authenticator work. A limited
         // request is silently discarded (RFC 2865 §1.2 semantics): an
@@ -1750,9 +1850,8 @@ impl RadiusServer {
         // transport-agnostic processing pipeline, then send any response back over
         // UDP. RadSec calls `process_request` directly with the fixed "radsec"
         // secret and writes the response over its TLS stream.
-        let secret = Zeroizing::new(config.get_secret_for_client(ip).to_vec());
         if let Some(response_data) =
-            Self::process_request(&data, addr, &secret, role, &config).await?
+            Self::process_request(&data, addr, secret, role, &config).await?
         {
             socket.send_to(&response_data, addr).await?;
         }
@@ -2211,6 +2310,8 @@ impl RadiusServer {
             .await;
 
         // Determine authentication method and get result
+        let mut prepared = None;
+        let mut denied_identity = None;
         let auth_result = if let Some(chap_password_attr) =
             request.find_attribute(AttributeType::ChapPassword as u8)
         {
@@ -2252,9 +2353,22 @@ impl RadiusServer {
                 "Using authenticate_request for flexible authentication"
             );
 
-            config
-                .auth_handler
-                .authenticate_request_from(request, secret, source_ip)
+            let refused = std::cell::RefCell::new(None);
+            let (result, decision) = config.auth_handler.authenticate_request_with_authorization(
+                request,
+                secret,
+                source_ip,
+                &|identity, peer_id, key_name| {
+                    let result = prepare_eap_reply(config, request, identity, peer_id, key_name);
+                    if result.is_none() {
+                        refused.replace(Some(identity.to_string()));
+                    }
+                    result
+                },
+            );
+            denied_identity = refused.into_inner();
+            prepared = decision;
+            result
         };
 
         // Handle authentication result
@@ -2284,6 +2398,39 @@ impl RadiusServer {
                 let failure_entry = |detail: &str| {
                     Self::auth_failure_entry(request, config, source_ip, auth_user, detail)
                 };
+
+                if let Some(prepared) = prepared {
+                    let mut response = Packet::new(Code::AccessAccept, request.identifier, [0; 16]);
+                    response.attributes = prepared.attributes;
+                    response.attributes.extend(extra_attrs);
+                    let keys = msk.as_ref().ok_or(ServerError::Discarded).and_then(|msk| {
+                        MppeKeys::from_msk(msk)
+                            .and_then(|keys| keys.to_attributes(secret, &request.authenticator))
+                            .map_err(|_| ServerError::Discarded)
+                    })?;
+                    response.attributes.extend(keys);
+                    sign_access_reply(request, &mut response, secret)
+                        .map_err(|_| ServerError::Discarded)?;
+                    Self::log_authentication_success(
+                        request,
+                        source_ip,
+                        &username,
+                        authorized_identity.as_deref(),
+                    );
+                    let mut success = AuditEntry::new(AuditEventType::AuthSuccess)
+                        .with_username(auth_user)
+                        .with_client_ip(source_ip)
+                        .with_request_id(request.identifier)
+                        .with_client_name(client_name.unwrap_or_else(|| "unknown".into()));
+                    if authorized_identity.is_some() {
+                        success = success.with_details(
+                            "anonymous outer identity; authorized as the authenticated Peer-Id",
+                        );
+                    }
+                    config.audit_logger.log(success).await;
+                    accept_decision.accept();
+                    return Ok(response);
+                }
 
                 // Everything that can still withhold the Accept comes before
                 // the AuthSuccess record (NIST SP 800-53 AU-3). RFC 2865 §4.1:
@@ -2367,22 +2514,12 @@ impl RadiusServer {
                     }
                 };
 
-                if let Some(peer_id) = authorized_identity.as_deref() {
-                    info!(
-                        username = ?LogEscaped(&username),
-                        authorized_identity = ?LogEscaped(peer_id),
-                        client_ip = %source_ip,
-                        request_id = request.identifier,
-                        "Authentication successful"
-                    );
-                } else {
-                    info!(
-                        username = ?LogEscaped(&username),
-                        client_ip = %source_ip,
-                        request_id = request.identifier,
-                        "Authentication successful"
-                    );
-                }
+                Self::log_authentication_success(
+                    request,
+                    source_ip,
+                    &username,
+                    authorized_identity.as_deref(),
+                );
 
                 // Create Access-Accept response
                 let mut response = Packet::new(Code::AccessAccept, request.identifier, [0u8; 16]);
@@ -2513,8 +2650,14 @@ impl RadiusServer {
                 );
                 match built {
                     Ok(response) => {
-                        Self::audit_failed_login(request, config, source_ip, &username, &state)
-                            .await;
+                        Self::audit_failed_login(
+                            request,
+                            config,
+                            source_ip,
+                            denied_identity.as_deref().unwrap_or(&username),
+                            &state,
+                        )
+                        .await;
                         info!(
                             username = ?LogEscaped(&username),
                             client_ip = %source_ip,
@@ -2560,8 +2703,15 @@ impl RadiusServer {
                 );
 
                 let detail = HANDLER_REJECT_DETAIL;
-                Self::reject_once_audited(request, config, source_ip, &username, secret, detail)
-                    .await
+                Self::reject_once_audited(
+                    request,
+                    config,
+                    source_ip,
+                    denied_identity.as_deref().unwrap_or(&username),
+                    secret,
+                    detail,
+                )
+                .await
             }
         }
     }
@@ -2659,6 +2809,30 @@ impl RadiusServer {
     ) -> Result<Packet, ServerError> {
         config.audit_logger.log(failure).await;
         Self::build_access_reject(request, config, username, secret)
+    }
+
+    fn log_authentication_success(
+        request: &Packet,
+        source_ip: IpAddr,
+        username: &str,
+        authorized_identity: Option<&str>,
+    ) {
+        if let Some(peer_id) = authorized_identity {
+            info!(
+                username = ?LogEscaped(username),
+                authorized_identity = ?LogEscaped(peer_id),
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                "Authentication successful"
+            );
+        } else {
+            info!(
+                username = ?LogEscaped(username),
+                client_ip = %source_ip,
+                request_id = request.identifier,
+                "Authentication successful"
+            );
+        }
     }
 
     /// The Access-Reject for `request`, signed with `secret` (RFC 2865 §4.3).
@@ -2998,6 +3172,41 @@ impl RadiusServer {
             calculate_response_authenticator(&response, &request.authenticator, secret);
 
         Ok(Some(response))
+    }
+}
+
+#[cfg(test)]
+mod secure_defaults_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secure_defaults_udp_requires_an_explicit_enabled_nas() {
+        for clients in [
+            vec![],
+            vec![("udp-test-secret", false)],
+            vec![("", true)],
+            vec![("testing123", true)],
+        ] {
+            let config = Config {
+                listen_address: "127.0.0.1".into(),
+                clients: clients
+                    .into_iter()
+                    .map(|(secret, enabled)| crate::config::Client {
+                        address: "127.0.0.1".into(),
+                        secret: secret.into(),
+                        name: None,
+                        enabled,
+                        nas_identifier: None,
+                        require_message_authenticator: Some(true),
+                    })
+                    .collect(),
+                ..Config::default()
+            };
+            assert!(config.validate_listener_security().is_err());
+            let config =
+                ServerConfig::from_config(config, Arc::new(SimpleAuthHandler::new())).unwrap();
+            assert!(RadiusServer::new(config).await.is_err());
+        }
     }
 }
 

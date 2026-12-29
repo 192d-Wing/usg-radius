@@ -412,43 +412,12 @@ authentication socket.
 
 ### secret
 
-The default shared secret for client authentication.
+The top-level `secret` field is retained for configuration compatibility.
+The UDP listener requires at least one enabled entry in `clients` and uses
+the secret of the first matching enabled entry. Scope each entry to the NAS
+address or CIDR and set its secret explicitly, for example through `${NAS_SECRET}`.
+RadSec authenticates NAS connections using TLS certificates.
 
-- **Type**: String
-- **Default**: `"testing123"`
-- **Minimum length**: 1 character
-- **Recommended length**: 16+ characters
-- **Environment Variables**: Supported via `${VAR_NAME}` syntax
-
-**Example:**
-
-```json
-{
-  "secret": "MyVerySecureSecret2024!"
-}
-```
-
-**Environment Variable Example:**
-
-```json
-{
-  "secret": "${RADIUS_SECRET}"
-}
-```
-
-```bash
-# Set environment variable
-export RADIUS_SECRET="MyVerySecureSecret2024!"
-usg_radius
-```
-
-!!! danger "Security Critical"
-    - Use a strong, random secret (16+ characters)
-    - Include uppercase, lowercase, numbers, and symbols
-    - Never use default secrets in production
-    - Rotate secrets regularly
-    - Use different secrets per client (see Clients configuration)
-    - Store secrets in environment variables for containerized deployments
 
 ### verbose
 
@@ -1012,9 +981,9 @@ TLS material for EAP-TLS, and for the EAP-TEAP tunnel (Phase 1) when
 | `cert_path` | String | required | PEM server certificate chain presented to supplicants |
 | `key_path` | String | required | PEM private key for `cert_path` |
 | `ca_path` | String | none | PEM CA bundle used to verify supplicant certificates |
-| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate (mutual TLS) and bind it to the User-Name. EAP-TLS deployments set this to `true`: with `false` the server asks for no certificate and accepts any User-Name, server-authenticated only. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(v0.14.0)* |
+| `require_client_cert` | Boolean | `false` | Require and verify a supplicant certificate and bind it to the User-Name. Required for EAP-TLS. TEAP can use a server-authenticated tunnel and authenticate the peer in Phase 2. When `eap.teap_tls` is absent this also applies to the EAP-TEAP tunnel, where the certificate must name the inner identity *(v0.14.0)* |
 | `revocation` | Object | none | CRL/OCSP checking of supplicant certificates; requires `require_client_cert: true` and `ca_path`, and a binary built with the `revocation` feature. Fields as in `examples/configs/eap-tls-revocation.json`. Behaviour when a CRL server or responder is slow: [below](#slow-crl-servers-and-ocsp-responders) |
-| `allow_anonymous_identity` | Boolean | `false` | *(v0.14.0)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
+| `allow_anonymous_identity` | Boolean | `false` | *(v0.14.0)* Accept an anonymous outer identity (`@realm`, `anonymous@realm`) on TLS 1.3 EAP-TLS, RFC 9190 §2.1.8, and authorize the certificate's single rfc822Name/UPN mailbox in that realm instead (returned as User-Name in the Access-Accept). Requires `eap.server_status`, `require_client_cert: true` and `ca_path`. EAP-TLS only: EAP-TEAP never inherits it, even when `eap.teap_tls` is absent. Under `eap.teap_tls` the key has the EAP-TEAP meaning described there |
 
 The TLS stack is rustls with aws-lc-rs: TLS 1.2 and 1.3, no DTLS. A TLS 1.2
 supplicant must offer Extended Master Secret *(v0.14.0)*; no setting turns
@@ -1053,6 +1022,26 @@ travels in the Access-Accept in clear on UDP hops. Do not set `strip_realm`
 on a proxy realm that carries anonymous NAIs. The startup line
 `EAP-TLS enabled` states whether anonymous NAI is allowed.
 
+### eap.server_status
+
+Configured EAP-TLS offers TLS 1.2 by default. To also offer TLS 1.3, set
+`eap.server_status.issuer_path` to the PEM file for the self-signed trust anchor
+that directly issued the server leaf. Supply only the leaf in `eap.tls.cert_path`.
+Set `eap.server_status.response_path` to a DER OCSP response signed by that
+issuer. The response must name the issuer as responder by name, use a SHA-256
+CertID for the configured leaf, report Good status, and include a current
+`nextUpdate`. The TLS provider staples status for the leaf, so this profile
+accepts a chain with one non-anchor certificate.
+
+This profile requires a build with `revocation` and fail-closed
+`eap.tls.revocation` for the supplicant chain. It rechecks peer status on
+resumption. Provision a fresh server staple and restart before `nextUpdate`.
+The process refuses to start with invalid status and refuses new or resumed
+handshakes once the loaded staple expires. If the configuration enables
+anonymous EAP-TLS identities, it must also set `eap.server_status`.
+Embedders supplying their own TLS template or raw configuration are responsible
+for configuring certificate status and revocation for their TLS profile.
+
 ### eap.teap_tls
 
 Optional TLS material for the EAP-TEAP tunnel, with the same keys as
@@ -1064,6 +1053,11 @@ including its `require_client_cert` but never its `allow_anonymous_identity`
 (a startup `info!` line says so when that key is on). The same validation
 applies (a `revocation` block needs `require_client_cert: true` and
 `ca_path`).
+
+TEAP selects its key derivation from the negotiated TLS version. Peers that
+implement RFC 9427 can use TLS 1.3. The bundled wpa_supplicant 2.12 interop
+fixtures select TLS 1.2 for TEAP because that peer uses the earlier key
+schedule. TLS 1.2 exposes a Phase 1 client certificate on the access link.
 
 **Identity** *(v0.14.0)*. EAP-TEAP authorizes the identity that
 authenticated inside the tunnel (the Basic-Password-Auth username), not the

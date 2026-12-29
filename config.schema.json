@@ -49,14 +49,12 @@
     },
     "secret": {
       "type": "string",
-      "description": "Default shared secret for transport udp-insecure, used for every source when clients is empty. The default testing123 is a public value: when both keys are omitted, anyone can send valid requests. Always set it with udp-insecure, to a random value of 16 or more characters",
-      "minLength": 1,
-      "default": "testing123",
-      "examples": ["MyVerySecureSecret2024!"]
+      "default": "",
+      "description": "Legacy field retained for configuration compatibility. The UDP listener selects a secret from its explicit client list."
     },
     "clients": {
       "type": "array",
-      "description": "List of authorized RADIUS clients (NAS devices, VPN gateways, etc.). With transport udp-insecure, an empty or omitted list accepts requests from every address with the default secret; otherwise a request from a source that matches no enabled entry is dropped. With transport radsec the client certificate decides who may connect, not this list; only name and nas_identifier are used",
+      "description": "List of authorized RADIUS clients (NAS devices, VPN gateways, etc.). With transport udp-insecure, at least one enabled entry with an explicit secret is required. Sources without a matching enabled entry are dropped. With transport radsec the client certificate decides who may connect, not this list; only name and nas_identifier are used",
       "default": [],
       "items": {
         "type": "object",
@@ -830,9 +828,20 @@
           "description": "TLS settings of the EAP-TEAP tunnel when they differ from tls, typically the same certificate without require_client_cert. When omitted, EAP-TEAP uses tls, except allow_anonymous_identity, which it never inherits",
           "anyOf": [{ "$ref": "#/definitions/eapTls" }, { "type": "null" }]
         },
+        "server_status": {
+          "type": ["object", "null"],
+          "description": "Opt in to the EAP-TLS 1.3 certificate status profile. Requires fail-closed client revocation. Omit for EAP-TLS 1.2.",
+          "required": ["issuer_path", "response_path"],
+          "properties": {
+            "issuer_path": {"type": "string", "minLength": 1},
+            "response_path": {"type": "string", "minLength": 1}
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        },
         "enable_tls": {
           "type": "boolean",
-          "description": "Enable EAP-TLS (type 13). Set tls.require_client_cert to true with it: otherwise EAP-TLS accepts any supplicant",
+          "description": "Enable EAP-TLS (type 13) with verified client certificates. TLS 1.3 requires server_status.",
           "default": false
         },
         "enable_teap": {
@@ -863,11 +872,11 @@
     },
     "mgmt": {
       "type": ["object", "null"],
-      "description": "Security of the management API. Without this block, or without access_policy_file in it, every caller that can connect can read the state, replace the authorization policy and disconnect sessions; a warning is logged. Without tls it is plain HTTP",
+      "description": "Management API configuration. Omit the block to disable the listener. Requires mutual TLS and an access policy.",
       "properties": {
         "tls": {
           "type": ["object", "null"],
-          "description": "TLS of the management listener. When omitted the listener is plain HTTP: callers have no certificate, and anyone on the path can read and change requests. Needs a build with the tls feature",
+          "description": "Mutual TLS for the management listener. Requires a build with the tls and observability features.",
           "required": ["cert_path", "key_path"],
           "properties": {
             "cert_path": {
@@ -882,7 +891,7 @@
             },
             "client_ca_path": {
               "type": ["string", "null"],
-              "description": "CA bundle (PEM) for client certificates. When set, every client must present a certificate that chains to it (mTLS). When omitted no client certificate is requested, so TLS does not identify the caller",
+              "description": "CA bundle (PEM) that verifies the management client certificates.",
               "default": null
             }
           },
@@ -891,14 +900,20 @@
         },
         "access_policy_file": {
           "type": ["string", "null"],
-          "description": "Path to the access policy (JSON). When set, every request is authorized against it and denied by default. When omitted no request is checked: every caller that can connect has full access, and with mgmt.tls.client_ca_path that is every holder of a certificate from that CA. Reloaded on SIGHUP",
+          "description": "Required access policy (JSON). Requests are denied by default. Reloaded on SIGHUP.",
           "default": null,
           "examples": ["/etc/radius/access-policy.json"]
         },
         "trust_forwarded_identity": {
           "type": "boolean",
-          "description": "Trust X-Auth-Request-* identity headers from a caller without a verified client certificate. With true and no mTLS any caller can claim any identity: use it only behind something that authenticates every caller",
+          "description": "Honor X-Auth-Request-* headers from the verified proxy certificate pinned by forwarded_identity_proxy_fingerprint.",
           "default": false
+        },
+        "forwarded_identity_proxy_fingerprint": {
+          "type": ["string", "null"],
+          "default": null,
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "SHA-256 fingerprint of the verified forwarding proxy leaf in hex without separators."
         }
       },
       "patternProperties": { "^_": {} },

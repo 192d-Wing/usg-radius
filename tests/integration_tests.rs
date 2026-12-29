@@ -121,6 +121,14 @@ fn create_chap_access_request(
 fn test_config() -> Config {
     let mut config = Config::default();
     config.accounting_port = AccountingPort::Dedicated(0);
+    config.clients = vec![radius_server::config::Client {
+        address: "127.0.0.1".into(),
+        secret: "local-radius-test-fixture".into(),
+        name: None,
+        enabled: true,
+        nas_identifier: None,
+        require_message_authenticator: None,
+    }];
     config
 }
 
@@ -159,7 +167,7 @@ async fn test_successful_authentication() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0; // Let OS assign port
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     // Create authentication handler
     let mut handler = SimpleAuthHandler::new();
@@ -184,7 +192,7 @@ async fn test_successful_authentication() {
     sleep(Duration::from_millis(500)).await;
 
     // Create and send Access-Request
-    let packet = create_access_request("testuser", "testpass", b"testing123", 1);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 1);
 
     let response = send_radius_request(&packet, server_addr)
         .await
@@ -195,13 +203,13 @@ async fn test_successful_authentication() {
     assert_eq!(response.identifier, 1);
 }
 
-/// Build + run a server (user testuser/testpass, secret testing123) with the given
+/// Build + run a server (user testuser/testpass, secret local-radius-test-fixture) with the given
 /// authorization policy enforced, and return its address.
 async fn spawn_server_with_policy(policy: PolicyConfig) -> SocketAddr {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
     let server_config = ServerConfig::from_config(config, Arc::new(handler))
@@ -249,7 +257,7 @@ async fn test_policy_denies_authenticated_user() {
         policy_sets: one_set("deny"),
     };
     let addr = spawn_server_with_policy(policy).await;
-    let packet = create_access_request("testuser", "testpass", b"testing123", 7);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 7);
     let response = send_radius_request(&packet, addr).await.expect("send");
     assert_eq!(response.code, Code::AccessReject);
     assert_eq!(response.identifier, 7);
@@ -273,7 +281,7 @@ async fn test_policy_injects_reply_attributes() {
         policy_sets: one_set("permit"),
     };
     let addr = spawn_server_with_policy(policy).await;
-    let packet = create_access_request("testuser", "testpass", b"testing123", 8);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 8);
     let response = send_radius_request(&packet, addr).await.expect("send");
     assert_eq!(response.code, Code::AccessAccept);
     let filter_id = response
@@ -286,7 +294,7 @@ async fn test_policy_injects_reply_attributes() {
 async fn test_empty_policy_does_not_change_accept() {
     // An empty policy (no sets) must not affect the normal Access-Accept.
     let addr = spawn_server_with_policy(PolicyConfig::default()).await;
-    let packet = create_access_request("testuser", "testpass", b"testing123", 9);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 9);
     let response = send_radius_request(&packet, addr).await.expect("send");
     assert_eq!(response.code, Code::AccessAccept);
 }
@@ -296,7 +304,7 @@ async fn test_failed_authentication_wrong_password() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "correctpass");
@@ -315,7 +323,7 @@ async fn test_failed_authentication_wrong_password() {
     sleep(Duration::from_millis(500)).await;
 
     // Send request with wrong password
-    let packet = create_access_request("testuser", "wrongpass", b"testing123", 2);
+    let packet = create_access_request("testuser", "wrongpass", b"local-radius-test-fixture", 2);
 
     let response = send_radius_request(&packet, server_addr)
         .await
@@ -331,7 +339,7 @@ async fn test_failed_authentication_unknown_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("realuser", "password");
@@ -350,7 +358,7 @@ async fn test_failed_authentication_unknown_user() {
     sleep(Duration::from_millis(500)).await;
 
     // Send request for unknown user
-    let packet = create_access_request("unknownuser", "password", b"testing123", 3);
+    let packet = create_access_request("unknownuser", "password", b"local-radius-test-fixture", 3);
 
     let response = send_radius_request(&packet, server_addr)
         .await
@@ -366,7 +374,7 @@ async fn test_multiple_sequential_authentications() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("user1", "pass1");
@@ -391,7 +399,12 @@ async fn test_multiple_sequential_authentications() {
         .iter()
         .enumerate()
     {
-        let packet = create_access_request(username, password, b"testing123", (i + 1) as u8);
+        let packet = create_access_request(
+            username,
+            password,
+            b"local-radius-test-fixture",
+            (i + 1) as u8,
+        );
 
         let response = send_radius_request(&packet, server_addr)
             .await
@@ -479,7 +492,7 @@ async fn test_rate_limiting() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     // Set very low rate limits for testing
     config.rate_limit_per_client_rps = Some(2);
@@ -507,7 +520,7 @@ async fn test_rate_limiting() {
     let mut rate_limited = false;
 
     for i in 0..10 {
-        let packet = create_access_request("testuser", "testpass", b"testing123", i);
+        let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", i);
 
         // Try to send request with short timeout
         let result = tokio::time::timeout(
@@ -547,12 +560,12 @@ async fn test_client_ip_validation() {
         r#"{{
         "listen_address": "127.0.0.1",
         "listen_port": 1812,
-        "secret": "testing123",
+        "secret": "local-radius-test-fixture",
         "clients": [
             {{
                 "name": "Test Client",
                 "address": "127.0.0.1",
-                "secret": "testing123"
+                "secret": "local-radius-test-fixture"
             }}
         ],
         "users": [
@@ -588,7 +601,7 @@ async fn test_client_ip_validation() {
     sleep(Duration::from_millis(500)).await;
 
     // Send request from authorized IP (127.0.0.1)
-    let packet = create_access_request("testuser", "testpass", b"testing123", 1);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 1);
 
     let response = send_radius_request(&packet, server_addr)
         .await
@@ -612,12 +625,12 @@ async fn test_nas_identifier_validation() {
         r#"{{
         "listen_address": "127.0.0.1",
         "listen_port": 1812,
-        "secret": "testing123",
+        "secret": "local-radius-test-fixture",
         "clients": [
             {{
                 "name": "Test Switch",
                 "address": "127.0.0.1",
-                "secret": "testing123",
+                "secret": "local-radius-test-fixture",
                 "nas_identifier": "switch01.example.com"
             }}
         ],
@@ -658,7 +671,8 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd1 = encrypt_user_password(&password, b"testing123", &req_auth1).unwrap();
+    let encrypted_pwd1 =
+        encrypt_user_password(&password, b"local-radius-test-fixture", &req_auth1).unwrap();
     packet1.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd1)
             .expect("Failed to create User-Password attribute"),
@@ -682,7 +696,8 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd2 = encrypt_user_password(&password, b"testing123", &req_auth2).unwrap();
+    let encrypted_pwd2 =
+        encrypt_user_password(&password, b"local-radius-test-fixture", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd2)
             .expect("Failed to create User-Password attribute"),
@@ -704,7 +719,7 @@ async fn test_nas_identifier_validation() {
     assert!(verify_response_authenticator(
         &response2,
         &req_auth2,
-        b"testing123"
+        b"local-radius-test-fixture"
     ));
 
     // Test 3: Request without NAS-Identifier (when required)
@@ -714,7 +729,8 @@ async fn test_nas_identifier_validation() {
         Attribute::string(AttributeType::UserName as u8, "testuser")
             .expect("Failed to create User-Name attribute"),
     );
-    let encrypted_pwd3 = encrypt_user_password(&password, b"testing123", &req_auth3).unwrap();
+    let encrypted_pwd3 =
+        encrypt_user_password(&password, b"local-radius-test-fixture", &req_auth3).unwrap();
     packet3.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pwd3)
             .expect("Failed to create User-Password attribute"),
@@ -733,7 +749,7 @@ async fn test_nas_identifier_validation() {
     assert!(verify_response_authenticator(
         &response3,
         &req_auth3,
-        b"testing123"
+        b"local-radius-test-fixture"
     ));
 }
 
@@ -753,7 +769,7 @@ async fn test_ipv6_support() {
     let mut config = test_config();
     config.listen_address = "::1".to_string(); // IPv6 loopback
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -778,7 +794,7 @@ async fn test_ipv6_support() {
     sleep(Duration::from_millis(500)).await;
 
     // Send request over IPv6
-    let packet = create_access_request("testuser", "testpass", b"testing123", 1);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 1);
 
     // Try to send request over IPv6
     let result = send_radius_request(&packet, server_addr).await;
@@ -808,7 +824,7 @@ async fn test_duplicate_request_detection() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
     config.request_cache_ttl = Some(10); // 10 second TTL
 
     let mut handler = SimpleAuthHandler::new();
@@ -831,7 +847,7 @@ async fn test_duplicate_request_detection() {
     let packet = create_access_request(
         "testuser",
         "testpass",
-        b"testing123",
+        b"local-radius-test-fixture",
         42, // Use specific ID
     );
 
@@ -888,7 +904,7 @@ async fn test_chap_successful_authentication() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     // Create authentication handler
     let mut handler = SimpleAuthHandler::new();
@@ -924,7 +940,7 @@ async fn test_chap_failed_authentication_wrong_password() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("chapuser", "correctpass");
@@ -959,7 +975,7 @@ async fn test_chap_failed_authentication_unknown_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("realuser", "password");
@@ -995,7 +1011,7 @@ async fn test_chap_and_pap_interleaved() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("user1", "pass1");
@@ -1015,7 +1031,7 @@ async fn test_chap_and_pap_interleaved() {
     sleep(Duration::from_millis(500)).await;
 
     // Test PAP request
-    let pap_packet = create_access_request("user1", "pass1", b"testing123", 1);
+    let pap_packet = create_access_request("user1", "pass1", b"local-radius-test-fixture", 1);
     let response = send_radius_request(&pap_packet, server_addr)
         .await
         .expect("Failed to send PAP request");
@@ -1029,7 +1045,7 @@ async fn test_chap_and_pap_interleaved() {
     assert_eq!(response.code, Code::AccessAccept);
 
     // Test another PAP request
-    let pap_packet2 = create_access_request("user1", "pass1", b"testing123", 3);
+    let pap_packet2 = create_access_request("user1", "pass1", b"local-radius-test-fixture", 3);
     let response = send_radius_request(&pap_packet2, server_addr)
         .await
         .expect("Failed to send second PAP request");
@@ -1042,7 +1058,7 @@ async fn test_chap_different_identifiers() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("chapuser", "chappass");
@@ -1147,7 +1163,7 @@ async fn test_access_challenge() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
@@ -1169,7 +1185,8 @@ async fn test_access_challenge() {
     sleep(Duration::from_millis(500)).await;
 
     // First request - should get Access-Challenge
-    let packet1 = create_access_request("challengeuser", &password, b"testing123", 1);
+    let packet1 =
+        create_access_request("challengeuser", &password, b"local-radius-test-fixture", 1);
     let response1 = send_radius_request(&packet1, server_addr)
         .await
         .expect("Failed to send first request");
@@ -1199,7 +1216,8 @@ async fn test_access_challenge() {
     );
 
     // Add encrypted PIN as User-Password
-    let encrypted_pin = encrypt_user_password(&pin, b"testing123", &req_auth2).unwrap();
+    let encrypted_pin =
+        encrypt_user_password(&pin, b"local-radius-test-fixture", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1235,7 +1253,7 @@ async fn test_access_challenge_wrong_pin() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     // Create challenge authentication handler
     let mut handler = ChallengeAuthHandler::new();
@@ -1259,7 +1277,8 @@ async fn test_access_challenge_wrong_pin() {
     sleep(Duration::from_millis(500)).await;
 
     // First request - should get Access-Challenge
-    let packet1 = create_access_request("challengeuser", &password, b"testing123", 1);
+    let packet1 =
+        create_access_request("challengeuser", &password, b"local-radius-test-fixture", 1);
     let response1 = send_radius_request(&packet1, server_addr)
         .await
         .expect("Failed to send first request");
@@ -1281,7 +1300,8 @@ async fn test_access_challenge_wrong_pin() {
     );
 
     // Add wrong PIN
-    let encrypted_pin = encrypt_user_password(&wrong_pin, b"testing123", &req_auth2).unwrap();
+    let encrypted_pin =
+        encrypt_user_password(&wrong_pin, b"local-radius-test-fixture", &req_auth2).unwrap();
     packet2.add_attribute(
         Attribute::new(AttributeType::UserPassword as u8, encrypted_pin)
             .expect("Failed to create User-Password attribute"),
@@ -1386,7 +1406,7 @@ async fn test_accounting_session_lifecycle() {
     // Give server time to start
     sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let session_id = "session-12345";
 
     // Test 1: Accounting Start
@@ -1535,7 +1555,7 @@ async fn test_accounting_nas_events() {
     // Give server time to start
     sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Test Accounting-On
     let on_packet = create_accounting_request(AcctStatusType::AccountingOn, "", "", 1, secret);
@@ -1604,7 +1624,7 @@ async fn test_accounting_without_handler() {
     // Give server time to start
     sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Try to send accounting request
     let start_packet =
@@ -1628,7 +1648,7 @@ async fn test_message_authenticator_valid() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     let password = random_password(8);
@@ -1648,7 +1668,7 @@ async fn test_message_authenticator_valid() {
     sleep(Duration::from_millis(500)).await;
 
     // Create Access-Request with Message-Authenticator
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let req_auth = generate_request_authenticator();
     let mut packet = Packet::new(Code::AccessRequest, 1, req_auth);
 
@@ -1716,7 +1736,7 @@ async fn test_message_authenticator_invalid() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     let password = random_password(8);
@@ -1736,7 +1756,7 @@ async fn test_message_authenticator_invalid() {
     sleep(Duration::from_millis(500)).await;
 
     // Create Access-Request with invalid Message-Authenticator
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let req_auth = generate_request_authenticator();
     let mut packet = Packet::new(Code::AccessRequest, 2, req_auth);
 
@@ -1783,7 +1803,7 @@ async fn test_message_authenticator_optional() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("testuser", "testpass");
@@ -1802,7 +1822,7 @@ async fn test_message_authenticator_optional() {
     sleep(Duration::from_millis(500)).await;
 
     // Create normal Access-Request WITHOUT Message-Authenticator
-    let packet = create_access_request("testuser", "testpass", b"testing123", 3);
+    let packet = create_access_request("testuser", "testpass", b"local-radius-test-fixture", 3);
 
     // Send request
     let response = send_radius_request(&packet, server_addr)
@@ -1820,7 +1840,7 @@ async fn test_accounting_session_timeout() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("testuser", "testpass");
@@ -1844,7 +1864,7 @@ async fn test_accounting_session_timeout() {
 
     sleep(Duration::from_millis(500)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Start a session
     let session_id = "timeout-session-123";
@@ -1892,7 +1912,7 @@ async fn test_accounting_concurrent_session_limit() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("testuser", "testpass");
@@ -1916,7 +1936,7 @@ async fn test_accounting_concurrent_session_limit() {
 
     sleep(Duration::from_millis(500)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Start first session - should succeed
     let start1 =
@@ -1997,7 +2017,7 @@ async fn test_accounting_query_by_user() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("user1", "pass1");
@@ -2021,7 +2041,7 @@ async fn test_accounting_query_by_user() {
 
     sleep(Duration::from_millis(500)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Start 2 sessions for user1
     send_radius_request(
@@ -2071,7 +2091,7 @@ async fn test_file_accounting_handler() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut auth_handler = SimpleAuthHandler::new();
     auth_handler.add_user("fileuser", "testpass");
@@ -2102,7 +2122,7 @@ async fn test_file_accounting_handler() {
     // Give server time to start
     sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
 
     // Send accounting start with framed IP
     let mut start_packet = create_accounting_request(
@@ -2269,7 +2289,7 @@ async fn test_proxy_state_echoed_on_access_accept() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "pspass");
@@ -2284,7 +2304,7 @@ async fn test_proxy_state_echoed_on_access_accept() {
     });
     sleep(Duration::from_millis(500)).await;
 
-    let mut packet = create_access_request("psuser", "pspass", b"testing123", 1);
+    let mut packet = create_access_request("psuser", "pspass", b"local-radius-test-fixture", 1);
     let expected = add_three_proxy_states(&mut packet);
 
     let response = send_radius_request(&packet, server_addr)
@@ -2300,7 +2320,7 @@ async fn test_proxy_state_echoed_on_access_reject() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "rightpass");
@@ -2316,7 +2336,7 @@ async fn test_proxy_state_echoed_on_access_reject() {
     sleep(Duration::from_millis(500)).await;
 
     // Wrong password forces Access-Reject.
-    let mut packet = create_access_request("psuser", "wrongpass", b"testing123", 2);
+    let mut packet = create_access_request("psuser", "wrongpass", b"local-radius-test-fixture", 2);
     let expected = add_three_proxy_states(&mut packet);
 
     let response = send_radius_request(&packet, server_addr)
@@ -2332,7 +2352,7 @@ async fn test_proxy_state_echoed_on_access_challenge() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = ChallengeAuthHandler::new();
     handler.add_user("challengeuser", "password");
@@ -2347,7 +2367,8 @@ async fn test_proxy_state_echoed_on_access_challenge() {
     });
     sleep(Duration::from_millis(500)).await;
 
-    let mut packet = create_access_request("challengeuser", "password", b"testing123", 3);
+    let mut packet =
+        create_access_request("challengeuser", "password", b"local-radius-test-fixture", 3);
     let expected = add_three_proxy_states(&mut packet);
 
     let response = send_radius_request(&packet, server_addr)
@@ -2379,7 +2400,7 @@ async fn test_proxy_state_echoed_on_accounting_response() {
     });
     sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let mut packet = create_accounting_request(
         AcctStatusType::Start,
         "session-proxy-1",
@@ -2409,7 +2430,7 @@ async fn test_proxy_state_order_preserved_with_many_values() {
     let mut config = test_config();
     config.listen_address = "127.0.0.1".to_string();
     config.listen_port = 0;
-    config.secret = "testing123".into();
+    config.secret = "local-radius-test-fixture".into();
 
     let mut handler = SimpleAuthHandler::new();
     handler.add_user("psuser", "pspass");
@@ -2430,7 +2451,7 @@ async fn test_proxy_state_order_preserved_with_many_values() {
         .map(|i| vec![0xC0, 0xFF, 0xEE, i, i.wrapping_mul(3)])
         .collect();
 
-    let mut packet = create_access_request("psuser", "pspass", b"testing123", 5);
+    let mut packet = create_access_request("psuser", "pspass", b"local-radius-test-fixture", 5);
     for v in &values {
         packet.add_attribute(
             Attribute::new(AttributeType::ProxyState as u8, v.clone())

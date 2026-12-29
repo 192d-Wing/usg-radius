@@ -78,7 +78,7 @@ async fn benchmark_worker(
     user_id: usize,
     num_requests: usize,
 ) -> Result<Duration, Box<dyn std::error::Error + Send + Sync>> {
-    let secret = b"testing123";
+    let secret = b"local-radius-benchmark-fixture";
     let username = format!("user{}", user_id);
     let password = "testpass";
 
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Create minimal config
     let config = ServerConfig::new(
         "127.0.0.1:0".parse()?,
-        b"testing123",
+        b"local-radius-benchmark-fixture",
         Arc::new(auth_handler),
     );
 

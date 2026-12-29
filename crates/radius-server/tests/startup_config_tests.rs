@@ -7,6 +7,20 @@
 use radius_server::config::{Config, ConfigError, PLACEHOLDER_PREFIX};
 use std::process::{Command, Output};
 
+#[cfg(all(feature = "observability", feature = "tls"))]
+#[path = "support/management.rs"]
+mod management;
+#[cfg(all(feature = "observability", feature = "tls"))]
+use management::ManagementPki;
+
+fn loopback_clients() -> serde_json::Value {
+    serde_json::json!([{
+        "address": "127.0.0.1",
+        "secret": runtime_secret("nas"),
+        "require_message_authenticator": true
+    }])
+}
+
 fn run(path: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_usg-radius"))
         .arg(path)
@@ -340,115 +354,33 @@ fn proxy_realms_differing_only_in_case_are_refused() {
     assert!(!all.contains(&home_secret), "output echoes the home secret");
 }
 
-/// The log of a server started with this `mgmt` block and an access policy
-/// that requires a group, up to the line that says the management API starts.
-#[cfg(feature = "observability")]
-fn mgmt_startup_log(trust_forwarded_identity: Option<bool>) -> String {
-    // The RADIUS port is free when chosen, but another process can take it
-    // before the server binds it, which stops the server.
-    let mut log = String::new();
-    for _ in 0..3 {
-        let started;
-        (started, log) = try_mgmt_startup_log(trust_forwarded_identity);
-        if started {
-            return log;
-        }
-    }
-    panic!("the management API did not start:\n{log}");
-}
-
-#[cfg(feature = "observability")]
-fn try_mgmt_startup_log(trust_forwarded_identity: Option<bool>) -> (bool, String) {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    use std::time::Duration;
-
-    let dir = tempfile::tempdir().unwrap();
-    let policy = dir.path().join("access-policy.json");
-    std::fs::write(
-        &policy,
-        serde_json::json!({"statements": [{
-            "effect": "Allow", "action": ["radius:*"], "resource": ["*"],
-            "condition": [
-                {"operator": "StringEquals", "key": "identity:Group", "values": ["operators"]}
-            ],
-        }]})
-        .to_string(),
-    )
-    .unwrap();
-    let mut mgmt = serde_json::json!({"access_policy_file": policy});
-    if let Some(trust) = trust_forwarded_identity {
-        mgmt["trust_forwarded_identity"] = trust.into();
-    }
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .unwrap()
-        .port();
-    let config = dir.path().join("config.json");
-    std::fs::write(
-        &config,
-        serde_json::json!({
-            "secret": runtime_secret("mgmt"), "transport": "udp-insecure",
-            "listen_address": "127.0.0.1", "listen_port": port, "accounting_port": "disabled",
-            "mgmt": mgmt,
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Port 0: the test needs the log, not a known address.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
-        .arg(&config)
-        .env("RUST_LOG", "info")
-        .env_remove("POLICY_FILE")
-        .env("HEALTH_PORT", "0")
-        .env("METRICS_PORT", "0")
-        .env("MGMT_PORT", "0")
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("run usg-radius");
-    let stdout = BufReader::new(child.stdout.take().unwrap());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in stdout.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let mut log = String::new();
-    let mut started = false;
-    while !started && let Ok(line) = rx.recv_timeout(Duration::from_secs(30)) {
-        started = line.contains("Starting management API on");
-        log.push_str(&line);
-        log.push('\n');
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    (started, log)
-}
-
-/// The warnings about forwarded identity headers reach the log of the binary,
-/// which loads its configuration before it sets up logging.
-#[cfg(feature = "observability")]
+/// A configured listener without mTLS is refused before binding.
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[test]
-fn mgmt_forwarded_identity_warning_is_logged_at_startup() {
-    const SPOOFABLE: &str = "be any user or group to the access policy";
-    const IGNORED: &str = "headers are ignored";
-    for (trust, expected, other) in [
-        (None, IGNORED, SPOOFABLE),
-        (Some(false), IGNORED, SPOOFABLE),
-        (Some(true), SPOOFABLE, IGNORED),
-    ] {
-        let log = mgmt_startup_log(trust);
-        assert_eq!(log.matches(expected).count(), 1, "{trust:?}:\n{log}");
-        assert!(!log.contains(other), "{trust:?}:\n{log}");
+fn management_requires_mtls_at_startup_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let policy = dir.path().join("access.json");
+    std::fs::write(&policy, r#"{"statements":[]}"#).unwrap();
+    let contents = serde_json::json!({
+        "transport": "udp-insecure",
+        "clients": loopback_clients(),
+        "mgmt": {"access_policy_file": policy},
+    });
+    std::fs::write(&config, contents.to_string()).unwrap();
+    for extra in [None, Some("--validate")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
+            .arg(&config)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_refused(&output, "management requires mgmt.tls");
     }
 }
 
 /// The binary exits 1 and names the statement when the policy denies a group
 /// and no request can carry one, for an omitted and an explicit `false`.
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[test]
 fn mgmt_policy_that_needs_an_identity_stops_the_start_without_one() {
     let deny = serde_json::json!({
@@ -468,7 +400,7 @@ fn mgmt_policy_that_needs_an_identity_stops_the_start_without_one() {
             serde_json::json!({"statements": [deny]}).to_string(),
         )
         .unwrap();
-        let mut mgmt = serde_json::json!({"access_policy_file": policy});
+        let mut mgmt = ManagementPki::new(dir.path()).config(&policy, false);
         if let Some(trust) = trust {
             mgmt["trust_forwarded_identity"] = trust.into();
         }
@@ -476,7 +408,7 @@ fn mgmt_policy_that_needs_an_identity_stops_the_start_without_one() {
         std::fs::write(
             &config,
             serde_json::json!({
-                "secret": runtime_secret("refuse"), "transport": "udp-insecure",
+                "clients": loopback_clients(), "transport": "udp-insecure",
                 "listen_address": "127.0.0.1", "listen_port": port,
                 "accounting_port": "disabled", "mgmt": mgmt,
             })
@@ -492,7 +424,7 @@ fn mgmt_policy_that_needs_an_identity_stops_the_start_without_one() {
             .env("MGMT_PORT", "0")
             .output()
             .expect("run usg-radius");
-        let log = String::from_utf8_lossy(&out.stdout);
+        let log = all_output(&out);
         assert_eq!(out.status.code(), Some(1), "{trust:?}:\n{log}");
         assert!(log.contains("NoContractors"), "{trust:?}:\n{log}");
         assert!(!log.contains("Starting management API on"), "{log}");
@@ -546,9 +478,17 @@ fn validate_with(
     policy: Option<&std::path::Path>,
 ) -> Output {
     let path = dir.join("config.json");
-    let mut config = serde_json::json!({"secret": runtime_secret("validate")});
+    let mut config =
+        serde_json::json!({"transport": "udp-insecure", "clients": loopback_clients()});
     if let Some(file) = access_policy {
-        config["mgmt"] = serde_json::json!({"access_policy_file": file});
+        #[cfg(all(feature = "observability", feature = "tls"))]
+        {
+            config["mgmt"] = ManagementPki::new(dir).config(file, false);
+        }
+        #[cfg(not(all(feature = "observability", feature = "tls")))]
+        {
+            config["mgmt"] = serde_json::json!({"access_policy_file": file});
+        }
     }
     std::fs::write(&path, config.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_usg-radius"));
@@ -563,6 +503,7 @@ fn validate_with(
 }
 
 /// `--validate` reads both policy files with the functions startup uses.
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[test]
 fn validate_checks_the_contents_of_the_policy_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -635,6 +576,7 @@ fn validate_checks_the_contents_of_the_policy_files() {
     }
 }
 
+#[cfg(all(feature = "observability", feature = "tls"))]
 fn assert_refused(out: &Output, expected: &str) {
     assert_eq!(out.status.code(), Some(1), "{expected}: exit status");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -671,7 +613,7 @@ fn start_warns_about_a_policy_that_is_not_applied() {
     std::fs::write(
         &config,
         serde_json::json!({
-            "secret": runtime_secret("not-applied"), "transport": "udp-insecure",
+            "clients": loopback_clients(), "transport": "udp-insecure",
             "listen_address": "127.0.0.1", "listen_port": taken.local_addr().unwrap().port(),
             "accounting_port": "disabled",
         })
@@ -753,24 +695,21 @@ fn clients_without_required_message_authenticator_are_named_once() {
     }
 }
 
-/// A policy file that cannot be read here may exist on the server, so
-/// `--validate` says that it was not checked and does not fail.
 #[test]
-fn validate_warns_about_policy_files_it_cannot_read() {
+fn validate_warns_about_an_unreadable_authorization_policy() {
     let dir = tempfile::tempdir().unwrap();
-    let access = dir.path().join("no-access.json");
     let policy = dir.path().join("no-policy.json");
-    let out = validate_with(dir.path(), Some(&access), Some(&policy));
+    let out = validate_with(dir.path(), None, Some(&policy));
     assert_eq!(out.status.code(), Some(0));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for (what, file) in [
-        ("mgmt.access_policy_file", &access),
-        ("POLICY_FILE", &policy),
-    ] {
-        let line = format!("{what} {} was not checked", file.display());
-        assert!(stderr.contains(&line), "{what}: no warning");
-    }
-    assert!(stderr.contains("would start with an empty policy"));
+    assert!(all_output(&out).contains("would start with an empty policy"));
+}
+
+#[cfg(all(feature = "observability", feature = "tls"))]
+#[test]
+fn validate_rejects_an_unreadable_management_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = validate_with(dir.path(), Some(&dir.path().join("no-access.json")), None);
+    assert_refused(&out, "mgmt.access_policy_file");
 }
 
 /// An `eap` block that validates, for the certificate files in `dir`, with
@@ -778,12 +717,12 @@ fn validate_warns_about_policy_files_it_cannot_read() {
 fn eap_config(dir: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
     let mut eap = serde_json::json!({
         "enable_tls": true,
-        "tls": {"cert_path": dir.join("s.crt"), "key_path": dir.join("s.key")},
+        "tls": {"cert_path": dir.join("s.crt"), "key_path": dir.join("s.key"), "ca_path": dir.join("s.crt"), "require_client_cert": true},
     });
     let block = eap.as_object_mut().unwrap();
     block.extend(extra.as_object().unwrap().clone());
     serde_json::json!({
-        "secret": runtime_secret("eap"), "transport": "udp-insecure",
+        "clients": loopback_clients(), "transport": "udp-insecure",
         "listen_address": "127.0.0.1", "accounting_port": "disabled", "eap": eap,
     })
 }
@@ -911,7 +850,7 @@ fn eap_session_resumption_is_logged_at_startup() {
 
 /// A policy file that `--validate` refuses stops the start too, for the same
 /// stated reason, and the value of an unknown key is in neither output.
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[test]
 fn policy_files_are_refused_alike_at_start_and_by_validate() {
     let dir = tempfile::tempdir().unwrap();
@@ -973,9 +912,9 @@ fn policy_files_are_refused_alike_at_start_and_by_validate() {
             "statement 'Dead': unknown condition key 'identity:group'",
         ),
         (
-            dead("*", "StringEquals", "tls:ClientCN", "x"),
+            dead("*", "StringEquals", "identity:Group", "x"),
             serde_json::json!({}),
-            "statement 'Dead' has a condition on tls:ClientCN, but no request carries it",
+            "statement 'Dead' has a condition on identity:Group, but no request carries it",
         ),
         (
             dead(
@@ -999,9 +938,9 @@ fn policy_files_are_refused_alike_at_start_and_by_validate() {
         std::fs::write(
             &config,
             serde_json::json!({
-                "secret": runtime_secret("alike"), "transport": "udp-insecure",
+                "clients": loopback_clients(), "transport": "udp-insecure",
                 "listen_address": "127.0.0.1", "listen_port": port,
-                "accounting_port": "disabled", "mgmt": {"access_policy_file": access},
+                "accounting_port": "disabled", "mgmt": ManagementPki::new(dir.path()).config(&access, false),
             })
             .to_string(),
         )
@@ -1026,13 +965,14 @@ fn policy_files_are_refused_alike_at_start_and_by_validate() {
 }
 
 /// A running server, stopped when dropped.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 struct Running {
     child: std::process::Child,
     log: std::sync::mpsc::Receiver<String>,
+    pki: ManagementPki,
 }
 
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1040,9 +980,9 @@ impl Drop for Running {
     }
 }
 
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 impl Running {
-    fn start(config: &std::path::Path, mgmt_port: u16) -> Self {
+    fn start(config: &std::path::Path, mgmt_port: u16, pki: ManagementPki) -> Self {
         use std::io::{BufRead, BufReader};
         let mut child = Command::new(env!("CARGO_BIN_EXE_usg-radius"))
             .arg(config)
@@ -1063,7 +1003,7 @@ impl Running {
                 }
             }
         });
-        Running { child, log }
+        Running { child, log, pki }
     }
 
     /// The next log line that has `text`; `None` if the server stops or 30
@@ -1087,25 +1027,53 @@ impl Running {
 }
 
 /// The status code of `GET path` on the management API.
-#[cfg(all(feature = "observability", unix))]
-fn mgmt_get(port: u16, path: &str) -> Option<u16> {
-    use std::io::{Read, Write};
-    let timeout = Some(std::time::Duration::from_secs(10));
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(timeout).ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+#[cfg(all(feature = "observability", feature = "tls", unix))]
+fn mgmt_get(server: &Running, port: u16, path: &str) -> Option<u16> {
+    server
+        .pki
+        .request(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        )?
+        .split(' ')
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[cfg(all(feature = "observability", feature = "tls", unix))]
+#[test]
+fn secure_defaults_radius_listener_starts_without_management() {
+    let dir = tempfile::tempdir().unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let management = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let management_port = management.local_addr().unwrap().port();
+    let config_path = dir.path().join("radius.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "transport": "udp-insecure", "clients": loopback_clients(),
+            "listen_address": "127.0.0.1", "listen_port": port,
+            "accounting_port": "disabled",
+        })
+        .to_string(),
     )
-    .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    response.split(' ').nth(1)?.parse().ok()
+    .unwrap();
+    drop((udp, management));
+    let server = Running::start(
+        &config_path,
+        management_port,
+        ManagementPki::new(dir.path()),
+    );
+    assert!(server.line_with("RADIUS server listening").is_some());
+    let rebound = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, management_port));
+    assert!(rebound.is_ok());
 }
 
 /// A server whose policy lets a loopback caller only read the status, and its
 /// management port. `trust` is `mgmt.trust_forwarded_identity`.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn start_with_status_only(dir: &std::path::Path, trust: bool) -> (Running, u16) {
     let access = dir.join("access.json");
     let config = dir.join("config.json");
@@ -1119,19 +1087,18 @@ fn start_with_status_only(dir: &std::path::Path, trust: bool) -> (Running, u16) 
             tcp.local_addr().unwrap().port(),
         );
         drop((udp, tcp));
+        let pki = ManagementPki::new(dir);
         std::fs::write(
             &config,
             serde_json::json!({
-                "secret": runtime_secret("hup"), "transport": "udp-insecure",
+                "clients": loopback_clients(), "transport": "udp-insecure",
                 "listen_address": "127.0.0.1", "listen_port": port,
-                "accounting_port": "disabled", "mgmt": {
-                    "access_policy_file": access, "trust_forwarded_identity": trust,
-                },
+                "accounting_port": "disabled", "mgmt": pki.config(&access, trust),
             })
             .to_string(),
         )
         .unwrap();
-        let server = Running::start(&config, mgmt_port);
+        let server = Running::start(&config, mgmt_port, pki);
         // The handler is installed before this line; a SIGHUP before it
         // would end the process.
         if server.line_with("SIGHUP will reload").is_none() {
@@ -1139,10 +1106,10 @@ fn start_with_status_only(dir: &std::path::Path, trust: bool) -> (Running, u16) 
         }
         let up = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            mgmt_get(mgmt_port, "/api/v1/status") == Some(200)
+            mgmt_get(&server, mgmt_port, "/api/v1/status") == Some(200)
         });
         if up {
-            assert_eq!(mgmt_get(mgmt_port, "/api/v1/policy"), Some(403));
+            assert_eq!(mgmt_get(&server, mgmt_port, "/api/v1/policy"), Some(403));
             return (server, mgmt_port);
         }
     }
@@ -1151,7 +1118,7 @@ fn start_with_status_only(dir: &std::path::Path, trust: bool) -> (Running, u16) 
 
 /// Write an `Allow` of `action` for loopback callers, with its condition
 /// under `condition_key`.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn write_allow(access: &std::path::Path, action: &str, condition_key: &str) {
     let policy = serde_json::json!({"statements": [{
         "effect": "Allow", "action": [action], "resource": ["*"],
@@ -1164,21 +1131,21 @@ fn write_allow(access: &std::path::Path, action: &str, condition_key: &str) {
 
 /// Reload with SIGHUP: refused with `reason`, and the policy of
 /// [`start_with_status_only`] still decides.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn assert_reload_refused(server: &Running, port: u16, reason: &str) {
     server.hang_up();
     let line = server.line_with("access-policy reload").expect("no result");
     assert!(line.contains("keeping current"), "{line}");
     assert!(line.contains(reason), "{line}");
-    assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(403));
-    assert_eq!(mgmt_get(port, "/api/v1/status"), Some(200));
+    assert_eq!(mgmt_get(server, port, "/api/v1/policy"), Some(403));
+    assert_eq!(mgmt_get(server, port, "/api/v1/status"), Some(200));
 }
 
 /// SIGHUP to the running server with a misspelled `condition` on an `Allow`:
 /// the policy in force stays, and requests are decided by it. Without the
 /// refusal the new policy would allow every caller. The corrected file is
 /// then taken.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 #[test]
 fn sighup_with_an_unknown_key_keeps_the_policy_in_force() {
     let dir = tempfile::tempdir().unwrap();
@@ -1195,12 +1162,12 @@ fn sighup_with_an_unknown_key_keeps_the_policy_in_force() {
             .line_with("reloaded management access policy")
             .is_some()
     );
-    assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(200));
+    assert_eq!(mgmt_get(&server, port, "/api/v1/policy"), Some(200));
 }
 
 /// SIGHUP with an `Allow` for everyone and a `Deny` that cannot do what it says:
 /// the policy in force stays.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 #[test]
 fn sighup_with_a_dead_statement_keeps_the_policy_in_force() {
     let dir = tempfile::tempdir().unwrap();
@@ -1209,7 +1176,7 @@ fn sighup_with_a_dead_statement_keeps_the_policy_in_force() {
     for (key, value, reason) in [
         ("request:SourceIP", "127.0.0.1", "unknown condition key"),
         ("request:SourceIp", "127.0.0.0/8", "never matches"),
-        ("tls:ClientCN", "x", "client_ca_path is not set"),
+        ("identity:Group", "x", "headers are ignored"),
     ] {
         let policy = serde_json::json!({"statements": [
             {"effect": "Allow", "action": ["*"], "resource": ["*"]},
@@ -1226,7 +1193,7 @@ fn sighup_with_a_dead_statement_keeps_the_policy_in_force() {
 /// The policies of `start_validate_and_reload_agree`: a name, the condition of a
 /// `Deny` (operator, key, value) and whether it is accepted without and with
 /// `mgmt.trust_forwarded_identity`.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 #[rustfmt::skip]
 const DENY_CONDITIONS: [(&str, [&str; 3], [bool; 2]); 14] = [
     ("range", ["NotIpAddress", "request:SourceIp", "127.0.0.0/8"], [true, true]),
@@ -1234,7 +1201,7 @@ const DENY_CONDITIONS: [(&str, [&str; 3], [bool; 2]); 14] = [
     ("method", ["StringEquals", "request:Method", "PUT"], [true, true]),
     ("everyone but a CN", ["StringNotEquals", "tls:ClientCN", "x"], [true, true]),
     ("group", ["StringEquals", "identity:Group", "x"], [false, true]),
-    ("CN", ["StringEquals", "tls:ClientCN", "x"], [false, false]),
+    ("CN", ["StringEquals", "tls:ClientCN", "x"], [true, true]),
     ("unknown key", ["StringEquals", "identity:group", "x"], [false, false]),
     ("Bool", ["Bool", "request:Method", "true"], [false, false]),
     ("operator for the key", ["IpAddress", "request:Method", "10.0.0.0/8"], [false, false]),
@@ -1247,7 +1214,7 @@ const DENY_CONDITIONS: [(&str, [&str; 3], [bool; 2]); 14] = [
 
 /// The refusal in the output of a start, `--validate` or a reload: the text after
 /// the path of the policy file.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn refusal(output: &str, access: &std::path::Path) -> Option<String> {
     let path = access.to_str().unwrap();
     output.lines().find_map(|line| {
@@ -1262,7 +1229,7 @@ fn refusal(output: &str, access: &std::path::Path) -> Option<String> {
 
 /// Write a configuration that uses `access`. A start that does not refuse the
 /// policy stops at `taken`.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn write_config_at_taken_port(
     dir: &std::path::Path,
     access: &std::path::Path,
@@ -1270,18 +1237,19 @@ fn write_config_at_taken_port(
     taken: &std::net::UdpSocket,
 ) -> std::path::PathBuf {
     let config = dir.join("second.json");
+    std::fs::create_dir_all(dir.join("validation-pki")).unwrap();
     let json = serde_json::json!({
-        "secret": runtime_secret("agree"), "transport": "udp-insecure",
+        "clients": loopback_clients(), "transport": "udp-insecure",
         "listen_address": "127.0.0.1", "listen_port": taken.local_addr().unwrap().port(),
         "accounting_port": "disabled",
-        "mgmt": {"access_policy_file": access, "trust_forwarded_identity": trust},
+        "mgmt": ManagementPki::new(&dir.join("validation-pki")).config(access, trust),
     });
     std::fs::write(&config, json.to_string()).unwrap();
     config
 }
 
 /// Exit status and refusal of a run that ends by itself.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn run_to_the_end(
     config: &std::path::Path,
     extra: Option<&str>,
@@ -1303,7 +1271,7 @@ fn run_to_the_end(
 /// One set of policies through the three ways into the server: each policy is
 /// accepted by all or refused by all with the same words. An accepted reload is
 /// in force and a refused one leaves the policy as it was.
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 fn check_start_validate_and_reload(trust: bool) {
     let dir = tempfile::tempdir().unwrap();
     let access = dir.path().join("access.json");
@@ -1335,27 +1303,39 @@ fn check_start_validate_and_reload(trust: bool) {
             assert!(line.contains("reloaded management access policy"), "{line}");
             // The new policy decides: a CN or group that the caller lacks
             // counts against it.
-            let denied = key.starts_with("tls:") || key.starts_with("identity:");
+            let denied = key.starts_with("identity:") || operator == "StringNotEquals";
             let expected = if denied { 403 } else { 200 };
-            assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(expected), "{what}");
+            assert_eq!(
+                mgmt_get(&server, port, "/api/v1/policy"),
+                Some(expected),
+                "{what}"
+            );
             write_allow(&access, "radius:GetStatus", "condition");
             server.hang_up();
             assert!(server.line_with("reloaded management").is_some(), "{what}");
         } else {
             assert!(line.contains("keeping current"), "{line}");
         }
-        assert_eq!(mgmt_get(port, "/api/v1/policy"), Some(403), "{what}");
-        assert_eq!(mgmt_get(port, "/api/v1/status"), Some(200), "{what}");
+        assert_eq!(
+            mgmt_get(&server, port, "/api/v1/policy"),
+            Some(403),
+            "{what}"
+        );
+        assert_eq!(
+            mgmt_get(&server, port, "/api/v1/status"),
+            Some(200),
+            "{what}"
+        );
     }
 }
 
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 #[test]
 fn start_validate_and_reload_agree() {
     check_start_validate_and_reload(false);
 }
 
-#[cfg(all(feature = "observability", unix))]
+#[cfg(all(feature = "observability", feature = "tls", unix))]
 #[test]
 fn start_validate_and_reload_agree_with_trusted_headers() {
     check_start_validate_and_reload(true);

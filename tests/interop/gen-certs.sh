@@ -39,7 +39,7 @@ days=${INTEROP_CERT_DAYS:-30}
 if [ -s "$out/ca.crt" ] && [ -s "$out/usg-proxy.crt" ] && [ -s "$out/ca-wrongkey.crl" ] \
     && [ -s "$out/pg-server.crt" ] && [ -s "$out/client-usg-upn.crt" ] \
     && [ -s "$out/ldap-server.crt" ] && [ -s "$out/client-usg-untrusted.crt" ] \
-    && [ -s "$out/client-roundrobin.crt" ] \
+    && [ -s "$out/client-roundrobin.crt" ] && [ -s "$out/usg-home-server.ocsp" ] \
     && [ -z "${INTEROP_REGEN_CERTS:-}" ]; then
     echo "gen-certs: reusing $out (set INTEROP_REGEN_CERTS=1 to regenerate)"
     exit 0
@@ -216,6 +216,11 @@ CNF
 : > index.txt
 echo 01 > crlnumber
 openssl ca -config crl.cnf -revoke client-usg-revoked.crt -crl_reason keyCompromise 2>/dev/null
+# Staple a current SHA-256 CertID response for the directly issued server leaf.
+openssl ca -config crl.cnf -valid usg-home-server.crt 2>/dev/null
+openssl ocsp -index index.txt -rsigner ca.crt -rkey ca.key -CA ca.crt \
+    -sha256 -issuer ca.crt -cert usg-home-server.crt -no_nonce \
+    -respout usg-home-server.ocsp -ndays "$days" >/dev/null 2>&1
 openssl ca -config crl.cnf -gencrl -out ca.crl 2>/dev/null
 openssl crl -in ca.crl -noout -text | grep -q "Serial Number: $(openssl x509 -in client-usg-revoked.crt -noout -serial | cut -d= -f2)" \
     || { echo "gen-certs: CRL does not list client-usg-revoked" >&2; exit 1; }

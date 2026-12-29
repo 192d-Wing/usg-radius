@@ -1,6 +1,11 @@
 [workspace]
 members = ["crates/radius-proto", "crates/radius-server"]
+exclude = ["third_party/rustls-0.23.46"]
 resolver = "2"
+
+[patch.crates-io]
+# Adds the protected TLS 1.3 authorization alert required by RFC 9190.
+rustls = { path = "third_party/rustls-0.23.46" }
 
 [workspace.package]
 version = "0.15.0"

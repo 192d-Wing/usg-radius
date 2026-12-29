@@ -1,6 +1,6 @@
 //! What the peer may answer once it has nothing more to send: only the empty
 //! EAP-TLS Response of RFC 5216 §2.1.5 and RFC 9190 §2.1.1. A TLS alert or
-//! any other data ends the login without keys.
+//! other data fails a handshake or is discarded after TLS 1.3 commitment.
 
 use super::framed_mtu::{converse, large_cert_pki};
 use super::*;
@@ -111,7 +111,8 @@ const NOT_ACKNOWLEDGEMENTS: [(&str, Answer, &str); 9] = [
 fn setup(pki: &TestPki, stage: Stage) -> (EapAuthHandler, Supplicant) {
     let versions = [stage.version()];
     if stage != Stage::Ticket {
-        let config = Supplicant::client_config(pki, None, &versions);
+        let config =
+            Supplicant::client_config(pki, Some(client_cert(pki, "alice", Vec::new())), &versions);
         return (eap_handler(pki), Supplicant::from_config(config));
     }
     let template = EapTlsConfigTemplate::new(
@@ -145,6 +146,10 @@ fn login(stage: Stage, answer: Answer) -> (AuthResult, Supplicant, String) {
     };
     let ((result, _), log) = capture_logs(|| converse(&handler, respond, |_| vec![]));
     assert!(answered, "{stage:?} was not reached");
+    if result == AuthResult::Discard {
+        assert_eq!(handler.active_session_count(), 1);
+        handler.reap_idle_at(EapAuthHandler::now_secs() + 3600);
+    }
     assert_eq!(handler.active_session_count(), 0);
     assert!(handler.tls_sessions.read().unwrap().is_empty());
     (result, peer, log)
@@ -173,32 +178,21 @@ fn an_empty_response_completes_the_login() {
     }
 }
 
-/// RFC 9190 §2.5: "After sending or receiving a TLS Error alert, the EAP-TLS
-/// server may only send an EAP-Failure." Nothing else that is not the
-/// acknowledgement gets EAP-Success or keys either, and the log says why.
+/// Before commitment these inputs fail the handshake. After commitment
+/// they leave the outstanding acknowledgment intact and release no keys.
 #[test]
-fn anything_but_the_acknowledgement_ends_the_login() {
-    const REFUSED: &str = "did not acknowledge the commitment message";
+fn anything_but_the_acknowledgement_releases_no_keys() {
     for stage in [Stage::Commitment, Stage::Ticket, Stage::ServerFinished] {
         for (what, answer, reason) in NOT_ACKNOWLEDGEMENTS {
             let (result, _, log) = login(stage, answer);
-            assert_eq!(result, AuthResult::Reject, "{stage:?}, {what}");
-            assert!(
-                lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty(),
-                "{stage:?}, {what}"
-            );
-            assert!(log.contains(reason), "{stage:?}, {what}");
-            let refused = lines_with(&log, REFUSED);
             if stage == Stage::Commitment {
-                assert_eq!(refused.len(), 1, "{what}");
-                assert!(refused[0].contains(reason), "{what}");
+                assert_eq!(result, AuthResult::Discard, "{what}");
             } else {
-                assert!(refused.is_empty(), "{stage:?}, {what}");
-                assert!(
-                    lines_with(&log, "sending RFC 9190 commitment message").is_empty(),
-                    "{stage:?}, {what}: no success indication after it"
-                );
+                assert_eq!(result, AuthResult::Reject, "{stage:?}, {what}");
+                assert!(log.contains(reason), "{stage:?}, {what}");
+                assert!(lines_with(&log, "sending RFC 9190 commitment message").is_empty());
             }
+            assert!(lines_with(&log, "MSK + EAP-Key-Name emitted").is_empty());
         }
     }
 }
@@ -213,8 +207,12 @@ fn a_key_update_is_no_acknowledgement() {
     };
     for stage in [Stage::Commitment, Stage::Ticket] {
         let (result, _, log) = login(stage, key_update);
-        assert_eq!(result, AuthResult::Reject, "{stage:?}");
-        assert!(log.contains("after the end of the handshake"), "{stage:?}");
+        if stage == Stage::Commitment {
+            assert_eq!(result, AuthResult::Discard);
+        } else {
+            assert_eq!(result, AuthResult::Reject);
+            assert!(log.contains("after the end of the handshake"));
+        }
     }
 }
 
@@ -225,7 +223,11 @@ fn close_notify_behind_the_finished_ends_the_login() {
     for version in BOTH_TLS_VERSIONS {
         let pki = gen_pki();
         let handler = eap_handler(&pki);
-        let config = Supplicant::client_config(&pki, None, &[version]);
+        let config = Supplicant::client_config(
+            &pki,
+            Some(client_cert(&pki, "alice", Vec::new())),
+            &[version],
+        );
         let mut peer = Supplicant::from_config(config);
         let mut responses = 0;
         let respond = |request: &EapPacket| {
@@ -266,7 +268,7 @@ fn data_while_server_fragments_are_pending_ends_the_login() {
     let pki = large_cert_pki();
     for (what, answer, reason) in answers {
         let handler = eap_handler(&pki);
-        let mut peer = Supplicant::new(&pki);
+        let mut peer = Supplicant::alice(&pki);
         let mut answered = false;
         let respond = |request: &EapPacket| {
             assert!(!answered, "{what}: the server went on");
@@ -472,7 +474,11 @@ fn login_with_alert(
     description: u8,
 ) -> (AuthResult, usize, String) {
     let pki = gen_pki();
-    let config = Supplicant::client_config(&pki, None, &[version]);
+    let config = Supplicant::client_config(
+        &pki,
+        Some(client_cert(&pki, "alice", Vec::new())),
+        &[version],
+    );
     let alert = vec![0x15, 3, 3, 0, 2, level, description];
     let mut responses = 0;
     let ((result, _), log) = if method == EapType::Teap {

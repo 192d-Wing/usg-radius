@@ -69,6 +69,17 @@ fn load_policy() -> (
 /// readable here may be readable on the server (like the certificates, which
 /// `--validate` does not open either), so that is a warning.
 fn check_policy_files(config: &Config) -> bool {
+    if let Some(mgmt) = &config.mgmt
+        && let Some(path) = &mgmt.access_policy_file
+    {
+        let result = std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| radius_server::AccessPolicy::from_json(&text, mgmt.context_sources()));
+        if let Err(error) = result {
+            eprintln!("mgmt.access_policy_file {path} is invalid: {error}");
+            return false;
+        }
+    }
     let mut ok = true;
     let mut check =
         |what: &str, path: &str, missing: &str, parse: &dyn Fn(&str) -> Result<(), String>| {
@@ -91,13 +102,6 @@ fn check_policy_files(config: &Config) -> bool {
                 ok = false;
             }
         };
-    if let Some(mgmt) = &config.mgmt
-        && let Some(path) = &mgmt.access_policy_file
-    {
-        check("mgmt.access_policy_file", path, "", &|text| {
-            radius_server::AccessPolicy::from_json(text, mgmt.context_sources()).map(|_| ())
-        });
-    }
     if let Ok(path) = std::env::var("POLICY_FILE") {
         check(
             "POLICY_FILE",
@@ -156,6 +160,10 @@ async fn start_observability(
         Arc::clone(&session_manager),
         radius_server::start_metrics_server,
     );
+
+    if config.mgmt.is_none() {
+        return;
+    }
 
     // Management API + policy editing for the operator UI. The `policy` cell is
     // shared with the request path (enforcement), so PUT edits take effect live
@@ -349,6 +357,11 @@ fn log_eap_methods(eap_cfg: &radius_server::config::EapConfig) {
         );
     }
     if eap_cfg.enable_tls {
+        if eap_cfg.server_status.is_some() {
+            info!("EAP-TLS offers TLS 1.2 and TLS 1.3 with verified server certificate status");
+        } else {
+            info!("EAP-TLS offers TLS 1.2 only; eap.server_status is absent");
+        }
         info!(
             "EAP-TLS enabled (cert: {}, anonymous NAI {})",
             eap_cfg.tls.cert_path,
@@ -457,6 +470,18 @@ async fn main() {
             process::exit(1);
         }
     };
+
+    if let Err(error) = config.validate_listener_security() {
+        eprintln!("Configuration validation failed: {error}");
+        process::exit(1);
+    }
+    #[cfg(all(feature = "observability", feature = "tls"))]
+    if let Some(tls) = config.mgmt.as_ref().and_then(|mgmt| mgmt.tls.as_ref())
+        && let Err(error) = radius_server::mgmt::validate_mgmt_tls(tls)
+    {
+        eprintln!("Management TLS configuration failed: {error}");
+        process::exit(1);
+    }
 
     // If validate-only mode, validate and exit
     if cli.validate {

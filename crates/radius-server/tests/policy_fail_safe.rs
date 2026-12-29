@@ -27,7 +27,14 @@ async fn login(policy: &str, attributes: Vec<Attribute>) -> Packet {
         accounting_port: AccountingPort::Dedicated(0),
         listen_address: "127.0.0.1".into(),
         listen_port: 0,
-        secret: secret.as_str().into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: secret.as_str().into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Config::default()
     };
     let mut handler = SimpleAuthHandler::new();

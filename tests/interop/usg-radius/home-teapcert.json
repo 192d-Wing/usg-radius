@@ -17,6 +17,10 @@
   "log_level": "debug",
   "strict_rfc_compliance": true,
   "eap": {
+    "server_status": {
+      "issuer_path": "/certs/ca.crt",
+      "response_path": "/certs/usg-home-server.ocsp"
+    },
     "enable_tls": true,
     "enable_teap": true,
     "tls_session_resumption": false,
@@ -24,6 +28,7 @@
       "cert_path": "/certs/usg-home-server.crt",
       "key_path": "/certs/usg-home-server.key",
       "ca_path": "/certs/ca.crt",
+      "revocation": {"mode": "crl_only", "on_error": "fail_closed", "crl": {"static_files": ["/certs/ca.crl"], "fetch": false}},
       "require_client_cert": true
     },
     "teap_tls": {

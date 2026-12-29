@@ -414,8 +414,8 @@ pub struct Config {
     #[serde(default)]
     pub accounting_port: AccountingPort,
 
-    /// Default shared secret (used if client doesn't specify one)
-    #[serde(default = "default_secret")]
+    /// Legacy configuration field. UDP clients have explicit per-client secrets.
+    #[serde(default)]
     pub secret: SecretString,
 
     /// List of authorized clients
@@ -698,29 +698,66 @@ pub struct RadSecConfig {
     pub revocation: Option<RevocationConfig>,
 }
 
-/// Management API security configuration. Enforcement is *opt-in*: when an
-/// `access_policy_file` is configured the IAM-style policy is applied (default
-/// deny); when `tls` is configured the listener serves HTTPS and, if
-/// `client_ca_path` is present, requires + verifies client certificates (mTLS).
+/// An explicit management listener configuration. Startup requires mTLS and
+/// an IAM-style access policy.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MgmtConfig {
-    /// TLS for the management listener. When omitted the listener is plain HTTP.
+    /// TLS settings for the management listener.
     #[serde(default)]
     pub tls: Option<MgmtTlsConfig>,
-    /// Path to the IAM-style access policy JSON. When set, authorization is enforced.
+    /// Path to the IAM-style access policy JSON.
     #[serde(default)]
     pub access_policy_file: Option<String>,
-    /// Trust `X-Auth-Request-*` identity headers (forwarded by oauth2-proxy via the
-    /// BFF) when building the ABAC principal, even when no client certificate
-    /// authenticated the peer. Defaults to false: the headers are honored only
-    /// over a verified client certificate (CWE-290, CWE-1188). With true and no
-    /// mTLS, any caller that reaches the listener can claim any identity, so set
-    /// it only behind something that authenticates every caller.
+    /// Accept forwarded identity from the specifically pinned mTLS peer.
     #[serde(default)]
     pub trust_forwarded_identity: bool,
+    /// SHA-256 fingerprint (64 hex digits) of the verified forwarding proxy leaf.
+    #[serde(default)]
+    pub forwarded_identity_proxy_fingerprint: Option<String>,
 }
 
 impl MgmtConfig {
+    pub(crate) fn validate_listener(&self) -> Result<(), ConfigError> {
+        #[cfg(not(all(feature = "observability", feature = "tls")))]
+        return Err(ConfigError::Invalid(
+            "mgmt.tls requires a build with the observability and tls features".into(),
+        ));
+        #[cfg(all(feature = "observability", feature = "tls"))]
+        {
+            if self.trust_forwarded_identity
+                && self
+                    .forwarded_identity_proxy_fingerprint
+                    .as_deref()
+                    .is_none_or(|value| {
+                        value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            {
+                return Err(ConfigError::Invalid(
+                    "mgmt.trust_forwarded_identity requires mgmt.forwarded_identity_proxy_fingerprint"
+                        .into(),
+                ));
+            }
+            if self.access_policy_file.as_deref().is_none_or(str::is_empty) {
+                return Err(ConfigError::Invalid(
+                    "mgmt.access_policy_file is required".into(),
+                ));
+            }
+            if !self.tls.as_ref().is_some_and(|tls| {
+                !tls.cert_path.is_empty()
+                    && !tls.key_path.is_empty()
+                    && tls
+                        .client_ca_path
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty())
+            }) {
+                return Err(ConfigError::Invalid(
+                    "management requires mgmt.tls cert_path, key_path and client_ca_path".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
     /// What the access policy can learn about a caller of this listener.
     pub fn context_sources(&self) -> crate::ContextSources {
         crate::ContextSources {
@@ -737,7 +774,7 @@ impl MgmtConfig {
 /// refuses `mgmt.tls`: ignoring it would serve plain HTTP.
 #[cfg(all(feature = "observability", not(feature = "tls")))]
 pub(crate) const MGMT_TLS_NEEDS_FEATURE: &str = "mgmt.tls is set but this binary was built \
-    without the `tls` feature, so the management API would be served over plain HTTP: use a \
+    without the `tls` feature: use a \
     build with the `tls` feature, or remove mgmt.tls";
 
 /// TLS certificate paths for the management API listener.
@@ -771,6 +808,9 @@ pub struct EapConfig {
     /// require client certificates and requires `enable_teap`.
     #[serde(default)]
     pub teap_tls: Option<EapTlsConfig>,
+    /// Enable EAP-TLS over TLS 1.3 with a verified OCSP staple.
+    #[serde(default)]
+    pub server_status: Option<EapServerStatus>,
     /// Enable EAP-TLS (Type 13). Default: false.
     #[serde(default)]
     pub enable_tls: bool,
@@ -803,6 +843,14 @@ pub struct EapConfig {
     pub tls_session_resumption: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EapServerStatus {
+    /// PEM trust anchor that directly issued the EAP-TLS server leaf.
+    pub issuer_path: String,
+    /// DER OCSP response with nextUpdate for that leaf.
+    pub response_path: String,
+}
+
 /// Name `eap.tls_session_resumption` if it is why `json` was refused.
 /// [`ParseErrorInfo`] carries only a position.
 ///
@@ -826,6 +874,44 @@ fn eap_resumption_type_error(json: &str) -> Option<ConfigError> {
 
 fn default_eap_tls_session_resumption() -> bool {
     true
+}
+
+impl EapConfig {
+    pub(crate) fn validate_tls_peer_authentication(&self) -> Result<(), ConfigError> {
+        if self.enable_tls
+            && (!self.tls.require_client_cert
+                || self.tls.ca_path.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(ConfigError::Invalid(
+                "eap.enable_tls requires eap.tls.require_client_cert = true and eap.tls.ca_path"
+                    .into(),
+            ));
+        }
+        if self.enable_tls && self.tls.allow_anonymous_identity && self.server_status.is_none() {
+            return Err(ConfigError::Invalid(
+                "eap.tls.allow_anonymous_identity requires a TLS 1.3 eap.server_status profile"
+                    .into(),
+            ));
+        }
+        if let Some(status) = &self.server_status {
+            if !self.enable_tls || status.issuer_path.is_empty() || status.response_path.is_empty()
+            {
+                return Err(ConfigError::Invalid(
+                    "eap.server_status requires EAP-TLS and both status paths".into(),
+                ));
+            }
+            if !cfg!(feature = "revocation")
+                || !self.tls.revocation.as_ref().is_some_and(|revocation| {
+                    revocation.on_error == RevocationFailurePolicy::FailClosed
+                })
+            {
+                return Err(ConfigError::Invalid(
+                    "eap.server_status requires the revocation feature and fail-closed eap.tls.revocation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_eap_session_idle_timeout_secs() -> u64 {
@@ -1142,8 +1228,10 @@ fn default_radsec_port() -> u16 {
     2083 // RadSec (RADIUS over TLS), IANA-assigned
 }
 
-fn default_secret() -> SecretString {
-    "testing123".into()
+pub(crate) fn usable_udp_secret(secret: &[u8]) -> bool {
+    !secret.is_empty()
+        && secret != b"testing123"
+        && !secret.starts_with(PLACEHOLDER_PREFIX.as_bytes())
 }
 
 fn default_strict_rfc_compliance() -> bool {
@@ -1156,7 +1244,7 @@ impl Default for Config {
             listen_address: default_listen_address(),
             listen_port: default_listen_port(),
             accounting_port: AccountingPort::default(),
-            secret: default_secret(),
+            secret: SecretString::default(),
             clients: vec![],
             users: vec![],
             auth_backend: AuthBackend::Users,
@@ -1358,6 +1446,38 @@ impl Config {
             .unwrap_or_else(|| self.secret.expose().as_bytes())
     }
 
+    /// Validate security prerequisites before opening any configured listeners.
+    pub fn validate_listener_security(&self) -> Result<(), ConfigError> {
+        if self.transport == Transport::UdpInsecure {
+            self.validate_udp_clients()?;
+        }
+        if let Some(mgmt) = &self.mgmt {
+            mgmt.validate_listener()?;
+        }
+        if let Some(eap) = &self.eap {
+            eap.validate_tls_peer_authentication()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_udp_clients(&self) -> Result<(), ConfigError> {
+        if !self.clients.iter().any(|client| client.enabled) {
+            return Err(ConfigError::Invalid(
+                "UDP requires at least one enabled client".into(),
+            ));
+        }
+        for client in self.clients.iter().filter(|client| client.enabled) {
+            client.parse_network()?;
+            if !usable_udp_secret(client.get_secret()) {
+                return Err(ConfigError::Invalid(format!(
+                    "UDP client {} requires a non-placeholder secret",
+                    client.address
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate configuration
     fn validate(&self) -> Result<(), ConfigError> {
         // Validate listen address
@@ -1393,10 +1513,6 @@ impl Config {
             ));
         }
 
-        // Validate secret is not empty
-        if self.secret.is_empty() {
-            return Err(ConfigError::Invalid("Secret cannot be empty".to_string()));
-        }
         self.validate_no_placeholder_credentials()?;
 
         // Validate clients
@@ -2428,16 +2544,14 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.listen_port, 1812);
-        assert!(!config.secret.is_empty());
+        assert!(config.secret.is_empty());
     }
 
     #[test]
     fn test_config_validation() {
-        let mut config = Config::default();
+        let config = Config::default();
         assert!(config.validate().is_ok());
-
-        config.secret = "".into();
-        assert!(config.validate().is_err());
+        assert!(config.validate_listener_security().is_err());
     }
 
     // --- accounting_port (RFC 2866 §2) ---

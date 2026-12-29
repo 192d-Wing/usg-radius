@@ -86,7 +86,7 @@ fn logins(
 ) -> [(&'static str, Vec<EapPacket>); 2] {
     let mut handler = eap_handler(pki);
     configure(&mut handler);
-    let mut peer = Supplicant::new(pki);
+    let mut peer = Supplicant::alice(pki);
     let (result, tls) = converse(&handler, |eap| peer.respond(eap), &framed_mtu);
     let AuthResult::Accept { msk, .. } = result else {
         panic!("EAP-TLS: expected Accept");
@@ -269,7 +269,7 @@ async fn a_malformed_framed_mtu_is_refused_before_the_conversation() {
     assert_eq!(limit_of(&handler, &state), 1020);
 
     let start = eap_from_radius_packet(&challenge).unwrap().unwrap();
-    let hello = Supplicant::new(&pki).respond(&start);
+    let hello = Supplicant::alice(&pki).respond(&start);
     let next = |id: u8, value: Vec<u8>| {
         with_framed_mtu(access_request(id, &hello, Some(&state)), &[value])
     };
@@ -368,7 +368,7 @@ fn ack_with_l_bit_and_length_zero_completes_tls12() {
     let handler = eap_handler(&pki);
     let mut peer = Supplicant::from_config(Supplicant::client_config(
         &pki,
-        None,
+        Some(client_cert(&pki, "alice", Vec::new())),
         &[&rustls::version::TLS12],
     ));
     let mut acks = 0;

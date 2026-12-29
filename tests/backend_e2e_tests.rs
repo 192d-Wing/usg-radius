@@ -112,8 +112,15 @@ async fn test_e2e_simple_auth_pap_success() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,                                // Random port
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -135,7 +142,7 @@ async fn test_e2e_simple_auth_pap_success() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Create and send PAP request
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let request = create_pap_request("testuser", "testpass", secret, 1);
     let response = send_and_receive(request, server_addr)
         .await
@@ -154,8 +161,15 @@ async fn test_e2e_simple_auth_pap_failure() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -174,7 +188,7 @@ async fn test_e2e_simple_auth_pap_failure() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Wrong password
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let request = create_pap_request("testuser", "wrongpass", secret, 1);
     let response = send_and_receive(request, server_addr)
         .await
@@ -193,8 +207,15 @@ async fn test_e2e_simple_auth_chap_success() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -213,7 +234,7 @@ async fn test_e2e_simple_auth_chap_success() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Create and send CHAP request
-    let _secret = b"testing123";
+    let _secret = b"local-radius-test-fixture";
     let request = create_chap_request("testuser", "testpass", 1, 42);
     let response = send_and_receive(request, server_addr)
         .await
@@ -232,8 +253,15 @@ async fn test_e2e_simple_auth_chap_failure() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -252,7 +280,7 @@ async fn test_e2e_simple_auth_chap_failure() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Wrong password
-    let _secret = b"testing123";
+    let _secret = b"local-radius-test-fixture";
     let request = create_chap_request("testuser", "wrongpass", 1, 42);
     let response = send_and_receive(request, server_addr)
         .await
@@ -271,8 +299,15 @@ async fn test_e2e_simple_auth_unknown_user() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -290,7 +325,7 @@ async fn test_e2e_simple_auth_unknown_user() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let request = create_pap_request("nonexistent", "anypass", secret, 1);
     let response = send_and_receive(request, server_addr)
         .await
@@ -330,8 +365,15 @@ async fn test_e2e_simple_auth_accept_attributes() {
         listen_address: "127.0.0.1".to_string(),
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0), // ephemeral accounting socket
-        secret: "testing123".into(),
-        clients: vec![],
+        secret: "local-radius-test-fixture".into(),
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: "local-radius-test-fixture".into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     };
 
@@ -349,7 +391,7 @@ async fn test_e2e_simple_auth_accept_attributes() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let secret = b"testing123";
+    let secret = b"local-radius-test-fixture";
     let request = create_pap_request("testuser", "testpass", secret, 1);
     let response = send_and_receive(request, server_addr)
         .await

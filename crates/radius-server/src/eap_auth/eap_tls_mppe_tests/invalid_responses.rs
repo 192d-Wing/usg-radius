@@ -102,7 +102,11 @@ fn an_injected_response_does_not_end_the_login() {
         for (max_fragment, first_attack) in [(1015, 1), (400, 1), (400, 3)] {
             let mut handler = eap_handler(&pki);
             handler.set_max_fragment_size(max_fragment);
-            let config = Supplicant::client_config(&pki, None, &[version]);
+            let config = Supplicant::client_config(
+                &pki,
+                Some(client_cert(&pki, "alice", Vec::new())),
+                &[version],
+            );
             let mut peer = Supplicant::from_config(config);
             peer.fragment_size = 100;
             let result = attacked_login(&handler, &mut peer, first_attack);
@@ -135,7 +139,7 @@ fn an_injected_response_does_not_end_the_login() {
 fn an_injected_response_after_the_commitment_gets_no_success() {
     let pki = gen_pki();
     let handler = eap_handler(&pki);
-    let mut peer = Supplicant::new(&pki);
+    let mut peer = Supplicant::alice(&pki);
     let mut request = identity_request();
     let (state, commitment) = loop {
         let (state, eap, _) = split(handler.authenticate_request(&request, secret()));
@@ -154,11 +158,16 @@ fn an_injected_response_after_the_commitment_gets_no_success() {
     ] {
         let attack = wrong_type(200, id, &state, eap_type);
         let result = handler.authenticate_request(&attack, secret());
-        assert_sent_again(result, &state, &commitment, "after the commitment");
+        assert_eq!(result, AuthResult::Discard);
     }
+    assert_eq!(handler.active_session_count(), 1);
     let ack = access_request(201, &Supplicant::ack(id), Some(&state));
     let result = handler.authenticate_request(&ack, secret());
     assert!(matches!(result, AuthResult::Accept { .. }));
+    assert_eq!(
+        handler.authenticate_request(&ack, secret()),
+        AuthResult::Discard
+    );
 }
 
 /// A handler for both methods, which proposes EAP-TEAP first.
@@ -203,7 +212,7 @@ fn a_nak_behind_the_first_fragment_does_not_switch_the_method() {
 fn the_sixth_invalid_response_ends_the_conversation() {
     let pki = gen_pki();
     let handler = eap_handler(&pki);
-    let mut peer = Supplicant::new(&pki);
+    let mut peer = Supplicant::alice(&pki);
     let (state, start, _) = split(handler.authenticate_request(&identity_request(), secret()));
     let ((), log) = capture_logs(|| {
         for n in 1..=5 {
@@ -231,7 +240,7 @@ fn the_sixth_invalid_response_ends_the_conversation() {
 fn strangers_cannot_count_against_a_conversation() {
     let pki = gen_pki();
     let handler = eap_handler(&pki);
-    let mut peer = Supplicant::new(&pki);
+    let mut peer = Supplicant::alice(&pki);
     let nas: IpAddr = "192.0.2.10".parse().unwrap();
     let stranger: IpAddr = "192.0.2.11".parse().unwrap();
     let (state, hello) = start_tls(&handler, &mut peer, nas);
@@ -277,7 +286,7 @@ fn injected_responses_race_the_peer() {
         for _ in 0..8 {
             let (handler, pki) = (&handler, &pki);
             scope.spawn(move || {
-                let mut peer = Supplicant::new(pki);
+                let mut peer = Supplicant::alice(pki);
                 let mut request = identity_request();
                 loop {
                     let result = handler.authenticate_request(&request, secret());
@@ -421,7 +430,7 @@ fn an_identity_that_fits_the_conversation_does_not_replace_it() {
 fn an_identity_that_does_not_fit_starts_a_new_conversation() {
     let pki = gen_pki();
     let handler = eap_handler(&pki);
-    let mut peer = Supplicant::new(&pki);
+    let mut peer = Supplicant::alice(&pki);
     let nas: IpAddr = "192.0.2.10".parse().unwrap();
     let other_nas: IpAddr = "192.0.2.11".parse().unwrap();
     let (state, hello) = start_tls(&handler, &mut peer, nas);

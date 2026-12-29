@@ -50,7 +50,14 @@ fn base_config(secret: &str) -> Config {
         listen_port: 0,
         accounting_port: AccountingPort::Dedicated(0),
         secret: secret.into(),
-        clients: vec![],
+        clients: vec![radius_server::config::Client {
+            address: "127.0.0.1".into(),
+            secret: secret.into(),
+            name: None,
+            enabled: true,
+            nas_identifier: None,
+            require_message_authenticator: None,
+        }],
         ..Default::default()
     }
 }

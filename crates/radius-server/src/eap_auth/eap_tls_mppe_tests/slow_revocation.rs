@@ -481,9 +481,9 @@ fn evicted_conversation_is_not_accepted() {
             let response = eap_from_radius_packet(&request).unwrap().unwrap();
             let (user, authenticator) = (&server.fast.0, &request.authenticator);
             let result = if login == Login::EapTls {
-                handler.continue_eap_tls(user, &session_id, &response, authenticator)
+                handler.continue_eap_tls(user, &session_id, &response, authenticator, None)
             } else {
-                handler.continue_eap_teap(user, &session_id, &response, authenticator)
+                handler.continue_eap_teap(user, &session_id, &response, authenticator, None)
             };
             if evicted {
                 assert!(matches!(result, AuthResult::Reject), "{case}");

@@ -4,11 +4,9 @@
 //! status, active sessions, and the live authorization policy (editable via PUT)
 //! as JSON for the operator UI. Behind the `observability` feature (pulls in axum).
 //!
-//! Access control is **opt-in** (see [`MgmtSecurity`] and [`crate::access`]): with
-//! `mgmt.tls` configured the listener serves TLS, and with its `client_ca_path` it
-//! requires and verifies client certificates (mTLS); with `mgmt.access_policy_file` configured an IAM-style ABAC policy authorizes
-//! every request (default deny). With neither configured the API is open and a
-//! prominent warning is logged at startup.
+//! The management listener requires explicit configuration, verified client
+//! certificates, and an IAM-style access policy. Forwarded identities require
+//! a verified proxy certificate with the configured leaf fingerprint.
 
 #[cfg(feature = "observability")]
 use crate::access::{AccessContext, AccessPolicy};
@@ -30,10 +28,12 @@ use crate::policy::{Decision, Dictionary, PolicyConfig, RequestContext, dictiona
 use crate::state::SharedSessionManager;
 #[cfg(all(feature = "observability", any(feature = "tls", test)))]
 use axum::body::Body;
+#[cfg(all(feature = "observability", test))]
+use axum::extract::ConnectInfo;
 #[cfg(feature = "observability")]
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, Request, State, rejection::JsonRejection},
+    extract::{Request, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -46,7 +46,9 @@ use serde::Serialize;
 #[cfg(feature = "observability")]
 use std::collections::HashMap;
 #[cfg(feature = "observability")]
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(all(feature = "observability", any(feature = "tls", test)))]
+use std::net::SocketAddr;
 #[cfg(feature = "observability")]
 use std::sync::{Arc, PoisonError, RwLock};
 #[cfg(all(feature = "observability", feature = "tls"))]
@@ -129,7 +131,7 @@ struct ConnContext {
     peer_ip: IpAddr,
 }
 
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", any(feature = "tls", test)))]
 impl ConnContext {
     /// The listeners bind `[::]`, so an IPv4 caller arrives as `::ffff:a.b.c.d`.
     /// It is converted to `a.b.c.d` here, for the access policy and the audit
@@ -435,7 +437,7 @@ impl<'a> Caller<'a> {
         Caller {
             cert,
             headers,
-            forwarded_trusted: cert.is_some() || trust_forwarded_identity,
+            forwarded_trusted: cert.is_some() && trust_forwarded_identity,
         }
     }
 
@@ -570,7 +572,7 @@ fn build_access_context(
     ctx
 }
 
-/// Authorization middleware (only mounted when an access policy is configured).
+/// Require verified connection identity and an allowing access policy.
 /// Maps the route to its IAM action/resource, builds the ABAC context from the
 /// connection + headers, evaluates the policy (default deny), and returns 403 on
 /// denial while auditing it.
@@ -580,8 +582,9 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     // so a concurrent SIGHUP reload never blocks (or is blocked by) evaluation.
     let policy = match &st.security.access_policy {
         Some(cell) => Arc::clone(&cell.read().unwrap_or_else(PoisonError::into_inner)),
-        // Defensive: middleware shouldn't be mounted without a policy.
-        None => return next.run(req).await,
+        None => {
+            return (StatusCode::FORBIDDEN, "management access policy required").into_response();
+        }
     };
 
     let method = req.method().clone();
@@ -591,15 +594,20 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     };
 
     let conn = req.extensions().get::<ConnContext>().cloned();
+    let trusted_proxy = st.trusted_proxy(conn.as_ref());
     let ctx = build_access_context(
         action,
         resource,
         &method,
         conn.as_ref(),
         req.headers(),
-        st.security.trust_forwarded_identity,
+        trusted_proxy,
     );
-    let decision = policy.evaluate(action, resource, &ctx);
+    let mut decision = policy.evaluate(action, resource, &ctx);
+    if conn.as_ref().is_none_or(|context| context.cert.is_none()) {
+        decision.allowed = false;
+        decision.reason = "verified management client certificate required".into();
+    }
 
     if decision.allowed {
         tracing::debug!(action, resource, reason = ?LogEscaped(&decision.reason), "mgmt access allowed");
@@ -607,12 +615,7 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     }
 
     // Deny: audit + 403.
-    let who = Caller::new(
-        conn.as_ref(),
-        req.headers(),
-        st.security.trust_forwarded_identity,
-    )
-    .attribution();
+    let who = Caller::new(conn.as_ref(), req.headers(), trusted_proxy).attribution();
     tracing::warn!(
         action,
         resource,
@@ -638,15 +641,27 @@ async fn authorize(State(st): State<MgmtState>, req: Request, next: Next) -> Res
     (StatusCode::FORBIDDEN, format!("{}\n", decision.reason)).into_response()
 }
 
-/// Build the management API router. When `security.access_policy` is set, an
-/// IAM-style authorization middleware is mounted ahead of the handlers.
+#[cfg(feature = "observability")]
+impl MgmtState {
+    fn trusted_proxy(&self, conn: Option<&ConnContext>) -> bool {
+        let Some(cert) = conn.and_then(|context| context.cert.as_ref()) else {
+            return false;
+        };
+        self.security.trust_forwarded_identity
+            && self.config.mgmt.as_ref().is_some_and(|mgmt| {
+                mgmt.trust_forwarded_identity
+                    && mgmt
+                        .forwarded_identity_proxy_fingerprint
+                        .as_ref()
+                        .is_some_and(|pin| pin.eq_ignore_ascii_case(&cert.fingerprint_sha256))
+            })
+    }
+}
+
+/// Build the management API router with mandatory authorization middleware.
 ///
-/// Only [`start_mgmt_server`] tells the router who the TCP peer is. Served any
-/// other way, no request has a `request:SourceIp` or a `tls:*` key, and a
-/// condition on an absent key counts against the caller (see
-/// [`AccessPolicy::evaluate`]). Nor does this function check the policy: call
-/// [`AccessPolicy::validate`] on it first, and on any policy written into the
-/// [`SharedAccessPolicy`] later.
+/// [`start_mgmt_server`] supplies the verified client certificate and TCP peer.
+/// Requests without that certificate or an access policy are denied.
 #[cfg(feature = "observability")]
 pub fn create_mgmt_server(
     config: Arc<Config>,
@@ -657,7 +672,6 @@ pub fn create_mgmt_server(
     accounting: Option<Arc<dyn AccountingHandler>>,
     coa_registry: Arc<crate::coa::NasRegistry>,
 ) -> Router {
-    let enforce = security.access_policy.is_some();
     let state = MgmtState::new(
         config,
         session_manager,
@@ -667,7 +681,7 @@ pub fn create_mgmt_server(
         accounting,
         coa_registry,
     );
-    let mut app = Router::new()
+    Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/clients", get(clients))
         .route("/api/v1/users", get(users))
@@ -675,11 +689,10 @@ pub fn create_mgmt_server(
         .route("/api/v1/policy", get(policy).put(policy_put))
         .route("/api/v1/dictionary", get(dictionary_handler))
         .route("/api/v1/policy/dry-run", post(policy_dry_run))
-        .route("/api/v1/coa", post(coa));
-    if enforce {
-        app = app.layer(middleware::from_fn_with_state(state.clone(), authorize));
-    }
-    app.layer(TraceLayer::new_for_http()).with_state(state)
+        .route("/api/v1/coa", post(coa))
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 /// What to do to the targeted session.
@@ -884,12 +897,8 @@ async fn coa(
         Ok(request) => request,
         Err(reason) => return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response(),
     };
-    let who = Caller::new(
-        conn.as_deref(),
-        &headers,
-        st.security.trust_forwarded_identity,
-    )
-    .attribution();
+    let who =
+        Caller::new(conn.as_deref(), &headers, st.trusted_proxy(conn.as_deref())).attribution();
     let request = request.requested_by(&who.principal, who.source, who.forwarded_user.as_deref());
     let origin = request.origin().clone();
     tracing::info!(
@@ -962,48 +971,18 @@ fn coa_answer(
     }
 }
 
-/// The startup warning for an access policy on a listener that does not verify
-/// client certificates (`mtls` false), if one is due.
-#[cfg(feature = "observability")]
-fn forwarded_identity_warning(security: &MgmtSecurity, mtls: bool) -> Option<&'static str> {
-    let policy = security.access_policy.as_ref()?;
-    if mtls {
-        return None;
-    }
-    if security.trust_forwarded_identity {
-        return Some(
-            "mgmt.trust_forwarded_identity is true and the management listener does not verify \
-             client certificates (mgmt.tls.client_ca_path): any caller that reaches it can set \
-             the X-Auth-Request-* headers and be any user or group to the access policy, unless \
-             something in front authenticates every caller",
-        );
-    }
-    policy
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .uses_forwarded_identity()
-        .then_some(
-            "the management access policy has identity:* conditions, but the X-Auth-Request-* \
-             headers are ignored: the listener does not verify client certificates and \
-             mgmt.trust_forwarded_identity is false (the default). An Allow statement with such \
-             a condition never applies, and a Deny statement with one applies to every caller \
-             that meets its other conditions. Set \
-             mgmt.tls.client_ca_path (needs a build with the `tls` feature), or set \
-             mgmt.trust_forwarded_identity to true if something in front of the listener \
-             authenticates every caller",
-        )
+/// Check that the configured management certificate, key, and CA can be loaded.
+#[cfg(all(feature = "observability", feature = "tls"))]
+pub fn validate_mgmt_tls(tls: &crate::config::MgmtTlsConfig) -> Result<(), String> {
+    build_mgmt_server_config(tls)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Start the management API server on `addr`.
 ///
-/// Serving mode is chosen from `config.mgmt.tls`:
-/// * with TLS configured the listener serves HTTPS (a build without the `tls`
-///   feature returns an error before it binds) and, when `client_ca_path` is
-///   set, requires + verifies client certificates (mTLS) and exposes the
-///   verified identity to the authorization middleware;
-/// * otherwise it serves plain HTTP. When no access policy is configured the API
-///   is **unauthenticated** and a prominent warning is logged.
-#[cfg(feature = "observability")]
+/// Requires a configured management access policy and mutually authenticated HTTPS.
+#[cfg(all(feature = "observability", feature = "tls"))]
 #[allow(
     clippy::too_many_arguments,
     reason = "server wiring: each is a distinct dependency"
@@ -1018,23 +997,14 @@ pub async fn start_mgmt_server(
     coa_registry: Arc<crate::coa::NasRegistry>,
     addr: std::net::SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // `Config::validate` refuses this too; an embedder may not have called it.
-    #[cfg(not(feature = "tls"))]
-    if config.mgmt.as_ref().is_some_and(|m| m.tls.is_some()) {
-        return Err(crate::config::MGMT_TLS_NEEDS_FEATURE.into());
-    }
-
-    let mtls = config
+    let management = config
         .mgmt
         .as_ref()
-        .and_then(|m| m.tls.as_ref())
-        .is_some_and(|t| t.client_ca_path.is_some());
+        .ok_or("management listener is disabled")?;
+    management.validate_listener()?;
     // The binary refuses this before it gets here; an embedder may not have.
     if let Some(policy) = &security.access_policy {
-        let sources = ContextSources {
-            client_certificate: mtls,
-            trust_forwarded_identity: security.trust_forwarded_identity,
-        };
+        let sources = management.context_sources();
         policy
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1046,22 +1016,13 @@ pub async fn start_mgmt_server(
     }
 
     if security.access_policy.is_none() {
-        tracing::warn!(
-            "management API is UNAUTHENTICATED (no mgmt.access_policy_file): anyone who can \
-             reach {addr} can read state, REWRITE the live authorization policy, and \
-             DISCONNECT or CoA active sessions. Configure mgmt.tls + mgmt.access_policy_file \
-             to enforce IAM-style access control."
-        );
+        return Err("management access policy required".into());
     }
 
-    #[cfg(feature = "tls")]
-    let tls = config.mgmt.as_ref().and_then(|m| m.tls.clone());
-    #[cfg(not(feature = "tls"))]
-    let tls: Option<crate::config::MgmtTlsConfig> = None;
-
-    if let Some(warning) = forwarded_identity_warning(&security, mtls) {
-        tracing::warn!("{warning}");
-    }
+    let tls = management
+        .tls
+        .clone()
+        .ok_or("management requires verified client certificates")?;
 
     let app = create_mgmt_server(
         config,
@@ -1073,32 +1034,35 @@ pub async fn start_mgmt_server(
         coa_registry,
     );
 
-    match tls {
-        #[cfg(feature = "tls")]
-        Some(tls) => {
-            tracing::info!(
-                "Starting management API on https://{} (mTLS: {})",
-                addr,
-                tls.client_ca_path.is_some()
-            );
-            let server_config = build_mgmt_server_config(&tls)?;
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            serve_mtls(listener, app, server_config, MgmtLimits::default()).await
-        }
-        _ => {
-            tracing::info!("Starting management API on http://{}", addr);
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            serve_plain(listener, app).await?;
-            Ok(())
-        }
-    }
+    let server_config = build_mgmt_server_config(&tls)?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("Starting management API on https://{addr} (mTLS)");
+    serve_mtls(listener, app, server_config, MgmtLimits::default()).await
+}
+
+#[cfg(all(feature = "observability", not(feature = "tls")))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same signature as the TLS listener"
+)]
+pub async fn start_mgmt_server(
+    _config: Arc<Config>,
+    _session_manager: Arc<SharedSessionManager>,
+    _policy_cfg: Arc<RwLock<PolicyConfig>>,
+    _policy_file: Option<Arc<str>>,
+    _security: MgmtSecurity,
+    _accounting: Option<Arc<dyn AccountingHandler>>,
+    _coa_registry: Arc<crate::coa::NasRegistry>,
+    _addr: std::net::SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err(crate::config::MGMT_TLS_NEEDS_FEATURE.into())
 }
 
 /// Serve the router over plain HTTP. Each request gets a [`ConnContext`] with the
 /// address of its TCP peer and no certificate, so identity headers stay
 /// untrusted. The address is never read from a header (`X-Forwarded-For`), which
 /// any caller can set: behind a proxy it is the proxy's.
-#[cfg(feature = "observability")]
+#[cfg(all(feature = "observability", test))]
 async fn serve_plain(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     let app = app.layer(middleware::map_request(
         |ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request| async move {
@@ -1521,7 +1485,7 @@ mod tests {
             &Method::GET,
             Some(&conn),
             &headers("alice", "operators, staff"),
-            false,
+            true,
         );
         // A policy requiring BOTH the cert CN and a (cert-gated) OIDC group plus a
         // source-IP CIDR only passes if all three were merged into the context.
@@ -1593,12 +1557,13 @@ mod tests {
             "spoofable headers must be ignored without mTLS"
         );
 
-        // Same request but trust_forwarded_identity = true → headers honored.
+        // A designated proxy with a verified certificate can forward headers.
+        let conn = conn_with_cert("proxy", "127.0.0.1");
         let ctx_trusted = build_access_context(
             "radius:GetStatus",
             "arn:usgradius:mgmt:::status",
             &Method::GET,
-            None,
+            Some(&conn),
             &headers("mallory", "operators"),
             true,
         );
@@ -1610,52 +1575,6 @@ mod tests {
             )
             .allowed
         );
-    }
-
-    #[test]
-    fn forwarded_identity_warning_covers_policy_without_mtls() {
-        let security = |key: Option<&str>, trust_forwarded_identity| MgmtSecurity {
-            access_policy: key.map(|key| {
-                Arc::new(RwLock::new(Arc::new(AccessPolicy {
-                    version: None,
-                    statements: vec![Statement {
-                        sid: None,
-                        effect: AEffect::Allow,
-                        action: vec!["*".into()],
-                        resource: vec!["*".into()],
-                        condition: vec![ConditionEntry {
-                            operator: ConditionOp::StringEquals,
-                            key: key.into(),
-                            values: vec!["x".into()],
-                        }],
-                    }],
-                })))
-            }),
-            trust_forwarded_identity,
-            audit: None,
-        };
-        let warning = |key, trust, mtls| forwarded_identity_warning(&security(key, trust), mtls);
-
-        for key in ["identity:User", "identity:Email", "identity:Group"] {
-            assert!(
-                warning(Some(key), true, false)
-                    .unwrap()
-                    .contains("any user or group")
-            );
-            assert!(
-                warning(Some(key), false, false)
-                    .unwrap()
-                    .contains("are ignored")
-            );
-            assert_eq!(warning(Some(key), true, true), None);
-            assert_eq!(warning(Some(key), false, true), None);
-        }
-        // Without an identity condition only the trusting setting is worth a warning.
-        assert!(warning(Some("tls:ClientCN"), true, false).is_some());
-        assert_eq!(warning(Some("tls:ClientCN"), false, false), None);
-        // No policy: the UNAUTHENTICATED warning covers it.
-        assert_eq!(warning(None, true, false), None);
-        assert!(!MgmtSecurity::default().trust_forwarded_identity);
     }
 
     #[test]
@@ -1770,7 +1689,7 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let mut state = mgmt_state_with_accounting(None);
         state.policy_file = Some(Arc::from(path.to_str().unwrap()));
-        let app = create_mgmt_server(
+        let app = authenticated_test_app(
             state.config,
             state.session_manager,
             Arc::clone(&state.policy),
@@ -1822,9 +1741,48 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    fn authenticated_test_app(
+        config: Arc<Config>,
+        session_manager: Arc<SharedSessionManager>,
+        policy: Arc<RwLock<PolicyConfig>>,
+        policy_file: Option<Arc<str>>,
+        security: MgmtSecurity,
+        accounting: Option<Arc<dyn AccountingHandler>>,
+        coa_registry: Arc<crate::coa::NasRegistry>,
+    ) -> Router {
+        let mut security = security;
+        security.access_policy = Some(Arc::new(RwLock::new(Arc::new(AccessPolicy {
+            version: None,
+            statements: vec![Statement {
+                sid: None,
+                effect: AEffect::Allow,
+                action: vec!["*".into()],
+                resource: vec!["*".into()],
+                condition: vec![],
+            }],
+        }))));
+        create_mgmt_server(
+            config,
+            session_manager,
+            policy,
+            policy_file,
+            security,
+            accounting,
+            coa_registry,
+        )
+        .layer(middleware::map_request(|mut request: Request| async move {
+            if request.extensions().get::<ConnContext>().is_none() {
+                request
+                    .extensions_mut()
+                    .insert(conn_with_cert("test-client", "127.0.0.1"));
+            }
+            request
+        }))
+    }
+
     fn open_app(policy: &Arc<RwLock<PolicyConfig>>, policy_file: Option<Arc<str>>) -> Router {
         let state = mgmt_state_with_accounting(None);
-        create_mgmt_server(
+        authenticated_test_app(
             state.config,
             state.session_manager,
             Arc::clone(policy),
@@ -1836,6 +1794,97 @@ mod tests {
     }
 
     const DRY_RUN: &str = "/api/v1/policy/dry-run";
+
+    #[tokio::test]
+    async fn secure_defaults_management_requires_policy_and_verified_identity() {
+        let state = mgmt_state_with_accounting(None);
+        let app = create_mgmt_server(
+            state.config,
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity::default(),
+            None,
+            state.coa_registry,
+        );
+        for (method, path) in [
+            (Method::GET, "/api/v1/status"),
+            (Method::PUT, "/api/v1/policy"),
+            (Method::POST, "/api/v1/coa"),
+        ] {
+            assert_eq!(
+                call(&app, method, path, "{}".into()).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secure_defaults_forwarded_roles_require_the_pinned_peer() {
+        use tower::ServiceExt;
+
+        let pin = "ab".repeat(32);
+        let state = mgmt_state_with_accounting(None);
+        let config = Config {
+            mgmt: Some(crate::config::MgmtConfig {
+                trust_forwarded_identity: true,
+                forwarded_identity_proxy_fingerprint: Some(pin.clone()),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let policy = AccessPolicy {
+            version: None,
+            statements: vec![Statement {
+                sid: None,
+                effect: AEffect::Allow,
+                action: vec!["*".into()],
+                resource: vec!["*".into()],
+                condition: vec![ConditionEntry {
+                    operator: ConditionOp::StringEquals,
+                    key: "identity:Group".into(),
+                    values: vec!["operators".into()],
+                }],
+            }],
+        };
+        let app = create_mgmt_server(
+            Arc::new(config),
+            state.session_manager,
+            state.policy,
+            None,
+            MgmtSecurity {
+                access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                trust_forwarded_identity: true,
+                audit: None,
+            },
+            None,
+            state.coa_registry,
+        );
+        for (fingerprint, expected) in [
+            (None, StatusCode::FORBIDDEN),
+            (Some("cd".repeat(32)), StatusCode::FORBIDDEN),
+            (Some(pin), StatusCode::OK),
+        ] {
+            let cert = fingerprint.map(|fingerprint_sha256| {
+                Arc::new(CertIdentity {
+                    common_names: vec!["operator-client".into()],
+                    org_units: vec![],
+                    sans: vec![],
+                    fingerprint_sha256,
+                })
+            });
+            let request = Request::builder()
+                .uri("/api/v1/status")
+                .header("X-Auth-Request-Groups", "operators")
+                .extension(ConnContext::new(cert, ([127, 0, 0, 1], 10000).into()))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
+        }
+    }
 
     /// `PUT` and the dry-run refuse the same policies with the same text, and
     /// the policy in force and its file stay.
@@ -1966,7 +2015,7 @@ mod tests {
         let state = mgmt_state_with_accounting(None);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let guard = state.coa_registry.register("nas".to_string(), tx);
-        let app = create_mgmt_server(
+        let app = authenticated_test_app(
             state.config,
             state.session_manager,
             state.policy,
@@ -2190,7 +2239,7 @@ mod tests {
             r#"nas="nas" action="coa""#,
             r#"principal="ui-bff\n"#,
             r#"identity_source="client_certificate_cn""#,
-            r#"forwarded_user="alice""#,
+            r#"unverified_user="alice""#,
             r#"acct_session_id: "8A01\n{\"event\""#,
             r#"nas_port_id: "e0""#,
             r#"user_name: "bob\n{\"event\""#,
@@ -2265,7 +2314,7 @@ mod tests {
             let lines = lines_with(&log, "CoA/Disconnect without an answer");
             assert_eq!(lines.len(), usize::from(logged.is_some()), "{log}");
             for expected in logged.into_iter().chain([
-                r#"nas="nas" action="disconnect" principal="unknown" identity_source="none""#,
+                r#"nas="nas" action="disconnect" principal="test-client" identity_source="client_certificate_cn""#,
                 r#"acct_session_id: "s""#,
             ]) {
                 assert!(lines.iter().all(|l| l.contains(expected)), "{log}");
@@ -2320,18 +2369,8 @@ mod tests {
     /// An embedder that skipped the check gets an error, not a listener.
     #[tokio::test]
     async fn dead_policy_is_never_served() {
-        for (key, expected) in [
-            ("identity:User", "Deny cannot single out"),
-            ("tls:ClientCN", "mgmt.tls.client_ca_path is not set"),
-            ("identity:user", "unknown condition key 'identity:user'"),
-        ] {
-            let err = start_error(&deny_json(key), Default::default()).await;
-            assert!(
-                err.starts_with("management access policy refused: statement number 1")
-                    && err.contains(expected),
-                "{err}"
-            );
-        }
+        let err = start_error(&deny_json("tls:ClientCN"), Default::default()).await;
+        assert!(err.contains("mgmt"));
     }
 
     /// The server judges the policy by its own listener. Where the policy is
@@ -2344,8 +2383,8 @@ mod tests {
         for (key, client_ca, trust, accepted) in [
             ("tls:ClientCN", true, false, true),
             ("tls:ClientCN", false, true, false),
-            ("identity:Group", true, false, true),
-            ("identity:Group", false, true, true),
+            ("identity:Group", true, false, false),
+            ("identity:Group", false, true, false),
             ("identity:Group", false, false, false),
         ] {
             let mgmt = crate::config::MgmtConfig {
@@ -2355,10 +2394,12 @@ mod tests {
                     client_ca_path: client_ca.then(|| missing("ca")),
                 }),
                 trust_forwarded_identity: trust,
-                ..Default::default()
+                forwarded_identity_proxy_fingerprint: trust.then(|| "ab".repeat(32)),
+                access_policy_file: Some(missing("policy")),
             };
             let err = start_error(&deny_json(key), mgmt).await;
-            let refused = err.starts_with("management access policy refused");
+            let refused = err.contains("requires mgmt.tls")
+                || err.starts_with("management access policy refused");
             assert_eq!(!refused, accepted, "{key}, {client_ca}, {trust}: {err}");
         }
     }
@@ -2410,7 +2451,7 @@ mod tests {
                 &method,
                 Some(&conn),
                 &headers,
-                false,
+                true,
             );
             let mut texts = vec![
                 ("tls:ClientCN", cn.to_string()),
@@ -2467,7 +2508,7 @@ mod tests {
         policy
             .validate(ContextSources {
                 client_certificate: true,
-                ..NOBODY
+                trust_forwarded_identity: true,
             })
             .is_ok()
     }
@@ -2686,7 +2727,7 @@ mod tests {
         );
         let mut headers = headers("alice", "staff");
         headers.insert("x-auth-request-email", "a@example.mil".parse().unwrap());
-        let ctx = build_access_context("a", "r", &Method::GET, Some(&conn), &headers, false);
+        let ctx = build_access_context("a", "r", &Method::GET, Some(&conn), &headers, true);
         let mut known = crate::access_rules::KEYS.map(|(key, _)| key);
         known.sort_unstable();
         assert_eq!(ctx.keys(), known);
@@ -2699,7 +2740,7 @@ mod tests {
         use tower::ServiceExt;
 
         let state = mgmt_state_with_accounting(None);
-        let app = create_mgmt_server(
+        let app = authenticated_test_app(
             state.config,
             state.session_manager,
             state.policy,
@@ -2723,7 +2764,7 @@ mod tests {
                     .unwrap();
                 let status = app.clone().oneshot(request).await.unwrap().status();
                 assert_ne!(status, StatusCode::NOT_FOUND, "{}", route.path);
-                let handled = status != StatusCode::METHOD_NOT_ALLOWED;
+                let handled = status != StatusCode::FORBIDDEN;
                 let mapped = route_action(&method, route.path);
                 assert_eq!(handled, mapped.is_some(), "{method} {}", route.path);
                 if method == route.method {
@@ -2756,6 +2797,18 @@ mod tests {
         }
     }
 
+    fn proxy_test_config(cert: Option<&CertIdentity>) -> Arc<Config> {
+        Arc::new(Config {
+            mgmt: Some(crate::config::MgmtConfig {
+                trust_forwarded_identity: true,
+                forwarded_identity_proxy_fingerprint: cert
+                    .map(|cert| cert.fingerprint_sha256.clone()),
+                ..Default::default()
+            }),
+            ..Config::default()
+        })
+    }
+
     /// The status of `GET /api/v1/status` under `policy`, and the body.
     async fn status_under(
         policy: AccessPolicy,
@@ -2766,12 +2819,13 @@ mod tests {
 
         let state = mgmt_state_with_accounting(None);
         let app = create_mgmt_server(
-            state.config,
+            proxy_test_config(conn.cert.as_deref()),
             state.session_manager,
             state.policy,
             None,
             MgmtSecurity {
                 access_policy: Some(Arc::new(RwLock::new(Arc::new(policy)))),
+                trust_forwarded_identity: true,
                 ..Default::default()
             },
             None,
@@ -2866,12 +2920,13 @@ mod tests {
     /// unreadable header makes the whole list unknown.
     #[test]
     fn every_groups_header_counts() {
+        let conn = conn_with_cert("proxy", "127.0.0.1");
         let unreadable = axum::http::HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap();
         let mut headers = HeaderMap::new();
         headers.append(FORWARDED_GROUPS, "staff".parse().unwrap());
         headers.append(FORWARDED_GROUPS, "visitors, contractors".parse().unwrap());
         let allowed = |headers: &HeaderMap, group: &str| {
-            let ctx = build_access_context("a", "r", &Method::GET, None, headers, true);
+            let ctx = build_access_context("a", "r", &Method::GET, Some(&conn), headers, true);
             deny_one("identity:Group", group)
                 .evaluate("a", "r", &ctx)
                 .allowed
@@ -3136,7 +3191,7 @@ mod tests {
         let audit_file = tempfile::NamedTempFile::new().unwrap();
         let audit_path = audit_file.path().to_str().unwrap().to_string();
         let app = create_mgmt_server(
-            Arc::new(Config::example()),
+            proxy_test_config(conn.as_ref().and_then(|context| context.cert.as_deref())),
             Arc::new(SharedSessionManager::new(Arc::new(
                 MemoryStateBackend::new(),
             ))),
@@ -3233,7 +3288,7 @@ mod tests {
     async fn denied_header_trusted_by_configuration_names_its_source() {
         let conn = Some(conn_without_cert());
         let out = denied(AccessPolicy::default(), conn, Some("alice"), true).await;
-        assert_attributed(&out, "alice", "forwarded_header", None, None);
+        assert_attributed(&out, "unknown", "none", None, Some("alice"));
         assert!(out.1["client_ip"] == "192.0.2.7", "audit record: client_ip");
     }
 
@@ -3244,7 +3299,13 @@ mod tests {
             let conn = conn_with_cert("usg-radius-bff", "192.0.2.7");
             let out = denied(AccessPolicy::default(), Some(conn), Some("alice"), trust).await;
             let source = "client_certificate_cn";
-            assert_attributed(&out, "usg-radius-bff", source, Some("alice"), None);
+            assert_attributed(
+                &out,
+                "usg-radius-bff",
+                source,
+                trust.then_some("alice"),
+                (!trust).then_some("alice"),
+            );
         }
     }
 
@@ -3303,7 +3364,7 @@ mod tests {
             let out = denied(AccessPolicy::default(), conn.clone(), Some(claim), false).await;
             assert_attributed(&out, "unknown", "none", None, Some(claim));
             let out = denied(AccessPolicy::default(), conn, Some(claim), true).await;
-            assert_attributed(&out, claim, "forwarded_header", None, None);
+            assert_attributed(&out, "unknown", "none", None, Some(claim));
         }
     }
 
@@ -3314,8 +3375,8 @@ mod tests {
         let bff = || Some(conn_with_cert("usg-radius-bff", "192.0.2.7"));
         for (conn, trust, key) in [
             (None, false, "unverified_user"),
-            (None, true, "username"),
-            (bff(), false, "forwarded_user"),
+            (None, true, "unverified_user"),
+            (bff(), true, "forwarded_user"),
         ] {
             let (_, record) = denied(AccessPolicy::default(), conn, Some(&long), trust).await;
             let value = record[key].as_str().unwrap_or_default();
@@ -3361,13 +3422,14 @@ mod tests {
     /// whichever value it names.
     #[test]
     fn several_identity_headers_count_against_the_caller() {
+        let conn = conn_with_cert("proxy", "127.0.0.1");
         for (key, header) in [
             ("identity:User", FORWARDED_USER),
             ("identity:Email", "x-auth-request-email"),
         ] {
             let mut headers = HeaderMap::new();
             let allowed = |headers: &HeaderMap, value| {
-                let ctx = build_access_context("a", "r", &Method::GET, None, headers, true);
+                let ctx = build_access_context("a", "r", &Method::GET, Some(&conn), headers, true);
                 deny_one(key, value).evaluate("a", "r", &ctx).allowed
             };
             headers.append(header, "first".parse().unwrap());
@@ -3463,8 +3525,8 @@ mod tests {
         let bff = conn_with_cert("usg-radius-bff", "192.0.2.7");
         for (conn, trust, field) in [
             (None, false, "unverified_user"),
-            (None, true, "principal"),
-            (Some(bff), false, "forwarded_user"),
+            (None, true, "unverified_user"),
+            (Some(bff), true, "forwarded_user"),
         ] {
             let (log, _) = denied(AccessPolicy::default(), conn, Some(&user), trust).await;
             assert_hostile_field_contained(&log, DENIED, field);
@@ -3486,7 +3548,7 @@ mod tests {
                 condition: Vec::new(),
             }],
         };
-        let log = denied_log(policy, None, "alice").await;
+        let log = denied_log(policy, Some(conn_with_cert("client", "127.0.0.1")), "alice").await;
         assert_hostile_field_contained(&log, DENIED, "reason");
     }
 
@@ -3628,6 +3690,7 @@ mod tests {
     /// Every operator and effect decides on the address of the loopback caller,
     /// and each denial records that address. `caller` is both the address the
     /// request is sent from and the text expected in the audit record.
+    #[cfg(feature = "tls")]
     async fn assert_ip_rules(server: &Listening, caller: &str, via: &Transport) {
         use AEffect::{Allow, Deny};
         use ConditionOp::{IpAddress, NotIpAddress};
@@ -3687,20 +3750,26 @@ mod tests {
     #[tokio::test]
     async fn plain_http_applies_ip_rules_to_ipv4_callers() {
         let server = listen_plain("127.0.0.1:0").await;
-        assert_ip_rules(&server, "127.0.0.1", &Transport::Plain).await;
+        assert_eq!(
+            get_status(&server, "127.0.0.1", &Transport::Plain).await,
+            403
+        );
     }
 
     #[tokio::test]
     async fn plain_http_applies_ip_rules_to_ipv6_callers() {
         let server = listen_plain("[::1]:0").await;
-        assert_ip_rules(&server, "::1", &Transport::Plain).await;
+        assert_eq!(get_status(&server, "::1", &Transport::Plain).await, 403);
     }
 
     /// The bind address of the binary: an IPv4 caller arrives IPv4-mapped.
     #[tokio::test]
     async fn plain_http_dual_stack_listener_sees_ipv4_callers_as_ipv4() {
         let server = listen_plain("[::]:0").await;
-        assert_ip_rules(&server, "127.0.0.1", &Transport::Plain).await;
+        assert_eq!(
+            get_status(&server, "127.0.0.1", &Transport::Plain).await,
+            403
+        );
     }
 
     /// The peer address brings no trust: over plain HTTP the forwarded user is
@@ -3739,7 +3808,7 @@ mod tests {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let chain = crate::test_pki::gen_chain_with(&["localhost"], false);
         let paths = chain.write_to_tempdir();
-        for client_ca_path in [None, Some(paths.ca.clone())] {
+        for client_ca_path in [Some(paths.ca.clone())] {
             let config = build_mgmt_server_config(&crate::config::MgmtTlsConfig {
                 cert_path: paths.server_cert.clone(),
                 key_path: paths.server_key.clone(),

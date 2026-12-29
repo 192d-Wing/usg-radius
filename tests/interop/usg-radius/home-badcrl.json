@@ -12,6 +12,10 @@
   "log_level": "debug",
   "strict_rfc_compliance": true,
   "eap": {
+    "server_status": {
+      "issuer_path": "/certs/ca.crt",
+      "response_path": "/certs/usg-home-server.ocsp"
+    },
     "enable_tls": true,
     "tls": {
       "cert_path": "/certs/usg-home-server.crt",

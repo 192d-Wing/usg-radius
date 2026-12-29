@@ -11,14 +11,12 @@ RUN npm install --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: build the BFF (musl, native target). reqwest is HTTP-only so no
-# TLS/native deps are required. Pinned modern toolchain (Alpine's apk rust is too
-# old for the dependency tree).
-FROM rust:1.92-alpine AS bff
-RUN apk add --no-cache musl-dev
+# Stage 2: build the BFF and the native rustls provider for management mTLS.
+FROM rust:1.94-alpine AS bff
+RUN apk add --no-cache build-base musl-dev cmake perl
 WORKDIR /bff
 COPY bff/ ./
-RUN cargo build --release
+RUN cargo build --release --locked --features mtls
 
 # Stage 3: minimal Iron Bank runtime.
 FROM ${IB_ALPINE} AS runtime

@@ -38,7 +38,13 @@ spec:
             - name: RADIUS_HEALTH_URL
               value: "http://usg-radius-internal.radius.svc:2812"
             - name: RADIUS_API_URL
-              value: "http://usg-radius-internal.radius.svc:4812"
+              value: "https://usg-radius-internal.radius.svc:4812"
+            - name: RADIUS_API_CLIENT_CERT
+              value: /etc/radius-management/tls.crt
+            - name: RADIUS_API_CLIENT_KEY
+              value: /etc/radius-management/tls.key
+            - name: RADIUS_API_CA
+              value: /etc/radius-management/ca.crt
             # Shared with oauth2-proxy (oauth2-proxy.yaml). Without it the BFF
             # ignores who is signed in. With it, API requests that do not come
             # from oauth2-proxy get 401. Restart both Deployments to change it.
@@ -48,6 +54,10 @@ spec:
                   name: radius-ui-oidc
                   key: proxy-secret
                   optional: true
+          volumeMounts:
+            - name: management-client
+              mountPath: /etc/radius-management
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -72,3 +82,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: management-client
+          secret:
+            secretName: radius-ui-management-client

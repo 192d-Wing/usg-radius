@@ -623,8 +623,8 @@ denied_by_default_profile() { # <log>: the denial names the default profile and 
         seen && index($0, denied) && index($0, "default profile") { found = 1 }
         END { exit !found }' <<<"$1"
 }
-host_check "usg-home-policy authenticated five logins and its policy denied three (scenarios 36a-36e)" \
-    authenticated_and_denied "$policy_log" 5 3
+host_check "usg-home-policy accepted two logins and its policy denied three (scenarios 36a-36e)" \
+    authenticated_and_denied "$policy_log" 2 3
 host_check "usg-home-policy denied one login because Called-Station-Id was missing (scenario 36c)" \
     denied_undecided_once "$policy_log" "$RULE_BLOCKED (Called-Station-Id missing)"
 host_check "usg-home-policy denied one login because Called-Station-Id was repeated (scenario 36d)" \
