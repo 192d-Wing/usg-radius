@@ -256,8 +256,9 @@ all_user_names_are() { # all_user_names_are <log> <code> <value>
     [ -n "$names" ] && ! printf '%s\n' "$names" | grep -qvxF -- "$_aun_value"
 }
 # Every <code> message in <log> carries exactly one User-Name, and there is at
-# least one such message (RFC 2865 5.1: the Access-Accept carries one
-# User-Name, the Peer-Id, never an extra copy of the outer identity).
+# least one such message (RFC 2865 5.1, RFC 3579 3: the Access-Accept carries one
+# User-Name: the Peer-Id if another identity than the outer one was authorized,
+# without a copy of the outer one, else the User-Name of the request).
 one_user_name_per_message() { # one_user_name_per_message <log> <code>
     _oun_log=$1 _oun_code=$2
     awk -v want="$_oun_code" '
@@ -404,6 +405,9 @@ check "EAP-Key-Name from usg-radius matches the supplicant's Session-Id (Method-
 check "peer ACKed the RFC 9190 commitment (control for the rejected scenarios)" \
     grep -qF "$PAT_COMMITMENT_ACK" "$LOG"
 # This server's messages fit in one EAP packet each; scenario 45 makes it fragment.
+check "the Access-Accept carries the User-Name of the request, eaptls@usg.test (RFC 3579 3)" \
+    all_user_names_are "$LOG" 2 'eaptls@usg.test'
+check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 check_l_bit "$LOG" whole
 check "peer received no TLS alert on success" sh -c "! grep -qF '$PAT_REMOTE_ALERT' '$LOG'"
 # usg-home enforces certs/ca.crl (fail-closed), so this success also shows the
@@ -432,6 +436,9 @@ check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
 check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
 check "MS-MPPE keys re-keyed by the proxy match the supplicant MSK (MPPE keys OK: 1  mismatch: 0)" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "the Access-Accept relayed by the proxy carries the User-Name of the request, eaptls@usg.test (RFC 3579 3)" \
+    all_user_names_are "$LOG" 2 'eaptls@usg.test'
+check "the relayed Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 # ---------------------------------------------------------------------------
 section "7. EAP-TLS: revoked supplicant certificate -> usg-radius proxy -> usg-radius home server"
@@ -495,6 +502,9 @@ check "peer completed Phase 2 (Result and Intermediate-Result Success after a ve
 check "EAP-Success received" grep -q 'EAP: Status notification: completion (param=success)' "$LOG"
 check "MS-MPPE keys from usg-radius match the supplicant TEAP MSK (RFC 9930 6.4, S-IMCK[1] from the zero IMSK)" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "the Access-Accept carries the User-Name of the request, teapuser@usg.test (RFC 3579 3)" \
+    all_user_names_are "$LOG" 2 'teapuser@usg.test'
+check "the Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 check_l_bit "$LOG" whole
 
@@ -510,6 +520,9 @@ check "eapol_test printed SUCCESS" grep -qx 'SUCCESS' "$LOG"
 check "peer completed Phase 2 through the proxy" grep -q 'EAP-TEAP: Authentication completed successfully' "$LOG"
 check "MS-MPPE keys re-keyed by the proxy match the supplicant TEAP MSK" \
     grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "the Access-Accept relayed by the proxy carries the User-Name of the request, teapuser@usg.test (RFC 3579 3)" \
+    all_user_names_are "$LOG" 2 'teapuser@usg.test'
+check "the relayed Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 # ---------------------------------------------------------------------------
 section "12. EAP-TEAP: TLS 1.2 with AES-128-GCM-SHA256 -> usg-radius home server (SHA-256 key schedule)"
@@ -585,7 +598,8 @@ check "Accounting-Request to the authentication port with a dedicated accounting
 section "15. Retransmitted Access-Requests get the cached reply (RFC 5080 2.2.2): bash NAS -> usg-radius home server"
 # retransmit-tests.sh builds, signs and sends each request twice from one
 # socket (radclient and eapol_test never resend an answered request) and
-# exits with its number of failed checks.
+# exits with its number of failed checks. It also forges Naks in conversations
+# whose method has begun, in one of them beside a real login of eapol_test.
 USG_HOME=$USG_HOME NAS_USGHOME_SECRET=$NAS_USGHOME_SECRET retransmit-tests.sh
 failures=$((failures + $?))
 
@@ -1294,6 +1308,28 @@ framed_mtu_login "$LOGDIR/eap-teap-mtu-badpass-usg-home.log" eap-teap-usg-badpas
 check "eapol_test exit status non-zero (rc=$rc)" test "$rc" -ne 0
 check_teap_failure "$LOG"
 check "$MSG_EAP_FAILURE" grep -q "$PAT_EAP_FAILURE" "$LOG"
+
+# ---------------------------------------------------------------------------
+section "46. EAP-TEAP: a realm with strip_realm, stripuser@strip.test -> usg-radius proxy -> usg-radius home server"
+# The proxy forwards User-Name "stripuser". usg-home admits only an inner identity
+# equal to the User-Name it got, and the inner one here has no realm, so the login
+# succeeds only if the realm was removed. usg-home returns that User-Name (RFC
+# 3579 3), and the proxy gives the NAS its own one back.
+LOG=$LOGDIR/eap-teap-strip-realm-via-proxy.log
+eapol_test -c /etc/eapol_test/eap-teap-usg-strip.conf -a "$PROXY" -p 1812 \
+    -s "$NAS_PROXY_SECRET" -r 0 -t 15 >"$LOG" 2>&1
+rc=$?
+summarize_eapol "$LOG"
+echo "    Access-Accept User-Name(s): $(radius_user_names "$LOG" 2 | tr '\n' ' ')"
+check "eapol_test exit status 0 (rc=$rc)" test "$rc" -eq 0
+check "eapol_test printed SUCCESS (usg-home got the User-Name without its realm)" grep -qx 'SUCCESS' "$LOG"
+check "MS-MPPE keys re-keyed by the proxy match the supplicant TEAP MSK" \
+    grep -q 'MPPE keys OK: 1  mismatch: 0' "$LOG"
+check "control: every Access-Request of the NAS carries User-Name stripuser@strip.test" \
+    all_user_names_are "$LOG" 1 'stripuser@strip.test'
+check "the Access-Accept carries the User-Name that the NAS sent, stripuser@strip.test" \
+    all_user_names_are "$LOG" 2 'stripuser@strip.test'
+check "the relayed Access-Accept carries exactly one User-Name" one_user_name_per_message "$LOG" 2
 
 # ---------------------------------------------------------------------------
 section "result"

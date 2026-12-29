@@ -54,6 +54,17 @@ find_attr() {
     return 1
 }
 
+# eap_packet <reply hex>: its EAP packet, the values of all EAP-Message attributes
+# joined (RFC 3579 §3.1).
+eap_packet() {
+    local r=$1 i=40 l
+    while [ "$i" -lt "${#r}" ]; do
+        l=$((16#${r:$((i + 2)):2}))
+        if [ "${r:$i:2}" = 4f ]; then printf '%s' "${r:$((i + 4)):$((l * 2 - 4))}"; fi
+        i=$((i + l * 2))
+    done
+}
+
 # response_auth_ok <reply hex> <request authenticator hex>: RFC 2865 §3 /
 # RFC 2866 §3 Response Authenticator =
 # MD5(Code+ID+Length+RequestAuth+Attributes+Secret).
@@ -115,6 +126,12 @@ user_password() {
         out+=$previous
     done
     attr 2 "$out"
+}
+
+# chap_password <CHAP Identifier hex> <password hex> <CHAP-Challenge hex>: the
+# CHAP-Password attribute (RFC 2865 §5.3; RFC 1994 §4.1: MD5(Identifier + secret + challenge)).
+chap_password() {
+    attr 3 "$1$(unhex "$1$2$3" | openssl dgst -md5 | awk '{print $NF}')"  # NOSONAR(S4790): RFC 1994 §4.1 mandates MD5 for CHAP; interop test only
 }
 
 # accounting_request <id> <attributes hex>: an Accounting-Request (code 4)
