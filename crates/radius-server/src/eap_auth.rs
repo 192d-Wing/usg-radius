@@ -7,7 +7,8 @@
 //! multi-round EAP authentication sessions.
 
 use radius_proto::eap::{
-    EapCode, EapPacket, EapSessionManager, EapState, EapType, EvictionReason, ResponseClaim,
+    EapCode, EapPacket, EapSession, EapSessionManager, EapState, EapType, EvictionReason,
+    ResponseClaim,
 };
 use radius_proto::{Attribute, AttributeType, Code, Packet};
 #[cfg(feature = "tls")]
@@ -52,9 +53,20 @@ pub static EAP_SESSIONS_EVICTED_CAPACITY: AtomicU64 = AtomicU64::new(0);
 pub const STATE_LEN: usize = 16;
 
 /// Largest EAP-TLS / EAP-TEAP fragment the server sends, in bytes of
-/// EAP-TLS Type-Data (RFC 5216 §2.1.5 / RFC 9930 §3.3). 1020 keeps a fragment
-/// plus the EAP and RADIUS framing inside a 1500-byte Ethernet MTU.
-pub const DEFAULT_MAX_FRAGMENT_SIZE: usize = 1020;
+/// EAP-TLS Type-Data (RFC 5216 §2.1.5 / RFC 9930 §3.3), unless the NAS asks
+/// for less with Framed-MTU. With the EAP header a full fragment is an EAP
+/// packet of 1020 octets, the EAP MTU of RFC 3748 §3.1.
+pub const DEFAULT_MAX_FRAGMENT_SIZE: usize =
+    EapSession::DEFAULT_MAX_EAP_PACKET - EapSession::REQUEST_HEADER_LEN;
+
+/// Smallest and largest Framed-MTU (RFC 2865 §5.12).
+const FRAMED_MTU_RANGE: std::ops::RangeInclusive<u32> = 64..=65535;
+
+/// What the IEEE 802.1X header takes of the Framed-MTU on IEEE 802.11 (RFC
+/// 3580 §3.10): the EAP packet may be "as large as Framed-MTU minus four (4)
+/// octets" (RFC 3579 §2.4). Subtracted for every NAS-Port-Type; that only
+/// makes a packet smaller than it has to be.
+const FRAMED_MTU_LINK_OVERHEAD: usize = 4;
 
 /// A registered EAP-TLS / EAP-TEAP TLS configuration.
 #[cfg(feature = "tls")]
@@ -342,7 +354,8 @@ impl EapAuthHandler {
 
     /// Largest outbound EAP-TLS / EAP-TEAP fragment in bytes of Type-Data.
     /// Values below 16 are raised to 16 so a fragment can carry at least the
-    /// flags, the TLS Message Length and some data.
+    /// flags, the TLS Message Length and some data. Applies to conversations
+    /// that start later; a Framed-MTU from the NAS can only lower it.
     pub fn set_max_fragment_size(&mut self, size: usize) {
         self.max_fragment_size = size.max(16);
     }
@@ -1097,8 +1110,48 @@ impl EapAuthHandler {
             error!("EAP: new State collides with a live conversation; refusing");
             return None;
         }
-        manager.create_session(session_id.clone()).peer_binding = binding;
+        let session = manager.create_session(session_id.clone());
+        session.peer_binding = binding;
+        session.max_eap_packet = self
+            .max_fragment_size
+            .saturating_add(EapSession::REQUEST_HEADER_LEN);
         Some(session_id)
+    }
+
+    /// Keep the EAP packets of the conversation within the Framed-MTU of
+    /// `request`, if it has one. RFC 3579 §2.4: the server "MUST NOT send any
+    /// subsequent packet in this EAP conversation containing EAP-Message
+    /// attributes whose values, when concatenated, exceed the length
+    /// specified by the Framed-MTU value".
+    ///
+    /// Call only once the conversation is known to belong to the sender.
+    fn apply_framed_mtu(&self, request: &Packet, session_id: &str) {
+        // TODO(gap): fragments that are already queued are not split again, so
+        // a NAS that first sends (or lowers) Framed-MTU in the middle of a
+        // server message gets the rest of that message in the old size.
+        let Some(framed_mtu) = framed_mtu(request) else {
+            return;
+        };
+        if let Some(session) = self
+            .session_manager
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_session_mut(session_id)
+        {
+            session.limit_eap_packet(framed_mtu.saturating_sub(FRAMED_MTU_LINK_OVERHEAD));
+        }
+    }
+
+    /// Largest EAP-TLS / EAP-TEAP Type-Data for the next message of the
+    /// conversation. If the conversation has ended meanwhile the value does
+    /// not matter: [`Self::publish`] then sends nothing.
+    #[cfg(feature = "tls")]
+    fn fragment_size(&self, session_id: &str) -> usize {
+        self.session_manager
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_session(session_id)
+            .map_or(self.max_fragment_size, EapSession::max_type_data)
     }
 
     /// Handle EAP-Identity exchange.
@@ -1595,7 +1648,7 @@ impl EapAuthHandler {
             // Rustls produced outbound TLS data — queue it as fragments and
             // send the first one. Subsequent rounds will hit the ACK path.
             Ok(Some(response_data)) => {
-                tls_server.queue_outgoing_tls(response_data, self.max_fragment_size);
+                tls_server.queue_outgoing_tls(response_data, self.fragment_size(session_id));
                 let Some(frag) = tls_server.next_outgoing_fragment() else {
                     error!(session_id, "continue_eap_tls: queue produced no fragments");
                     return AuthResult::Reject;
@@ -1664,7 +1717,7 @@ impl EapAuthHandler {
                             return AuthResult::Reject;
                         }
                     };
-                    tls_server.queue_outgoing_tls(record, self.max_fragment_size);
+                    tls_server.queue_outgoing_tls(record, self.fragment_size(session_id));
                     let Some(frag) = tls_server.next_outgoing_fragment() else {
                         error!(
                             session_id,
@@ -1708,7 +1761,7 @@ impl EapAuthHandler {
                 let Some(alert) = tls_server.take_fatal_alert() else {
                     return AuthResult::Reject;
                 };
-                tls_server.queue_outgoing_tls(alert, self.max_fragment_size);
+                tls_server.queue_outgoing_tls(alert, self.fragment_size(session_id));
                 let Some(frag) = tls_server.next_outgoing_fragment() else {
                     error!(
                         session_id,
@@ -2126,7 +2179,7 @@ impl EapAuthHandler {
         Self::log_resumption_refusal(session_id, teap_server.resumption_refusal());
         match processed {
             Ok(Some(response_data)) => {
-                teap_server.queue_outgoing_tls(response_data, self.max_fragment_size);
+                teap_server.queue_outgoing_tls(response_data, self.fragment_size(session_id));
                 let Some(frag) = teap_server.next_outgoing_fragment() else {
                     error!(session_id, "continue_eap_teap: queue produced no fragments");
                     return AuthResult::Reject;
@@ -2192,7 +2245,7 @@ impl EapAuthHandler {
                 let Some(alert) = teap_server.take_fatal_alert() else {
                     return AuthResult::Reject;
                 };
-                teap_server.queue_outgoing_tls(alert, self.max_fragment_size);
+                teap_server.queue_outgoing_tls(alert, self.fragment_size(session_id));
                 let Some(frag) = teap_server.next_outgoing_fragment() else {
                     error!(
                         session_id,
@@ -2519,6 +2572,30 @@ fn conversation_binding(request: &Packet, client: Option<IpAddr>) -> Vec<u8> {
     out
 }
 
+/// The Framed-MTU of `request`: the smallest one if there are several, `None`
+/// without a usable one. A value that is not four octets long or is outside
+/// RFC 2865 §5.12 is a mistake of the NAS and says nothing about the link, so
+/// it is ignored and the default EAP packet size applies.
+fn framed_mtu(request: &Packet) -> Option<usize> {
+    let valid = |attr: &Attribute| {
+        let mtu = <[u8; 4]>::try_from(attr.value.as_slice())
+            .ok()
+            .map(u32::from_be_bytes);
+        let usable = mtu.filter(|mtu| FRAMED_MTU_RANGE.contains(mtu));
+        if usable.is_none() {
+            debug!(framed_mtu = ?mtu, "ignoring Framed-MTU outside RFC 2865 §5.12");
+        }
+        usable
+    };
+    request
+        .attributes
+        .iter()
+        .filter(|attr| attr.attr_type == AttributeType::FramedMtu as u8)
+        .filter_map(valid)
+        .min()
+        .and_then(|mtu| usize::try_from(mtu).ok())
+}
+
 impl EapAuthHandler {
     /// [`AuthHandler::authenticate_request_from`] body; `client` is `None`
     /// when entered through [`AuthHandler::authenticate_request`].
@@ -2534,13 +2611,6 @@ impl EapAuthHandler {
             .find_attribute(24) // State
             .map(|attr| attr.value.as_slice());
 
-        // Extract EAP-Message attributes
-        let eap_messages: Vec<&Attribute> = request
-            .attributes
-            .iter()
-            .filter(|attr| attr.attr_type == 79) // EAP-Message
-            .collect();
-
         // Enforce the idle timeout on every packet, before State is resolved:
         // an idle conversation is gone whether or not anything new starts,
         // and a late packet for it fails closed instead of reviving it.
@@ -2549,10 +2619,12 @@ impl EapAuthHandler {
         let binding = conversation_binding(request, client);
 
         // Reassemble EAP packet from EAP-Message attributes
-        let mut eap_data = Vec::new();
-        for msg in &eap_messages {
-            eap_data.extend_from_slice(&msg.value);
-        }
+        let eap_data: Vec<u8> = request
+            .attributes
+            .iter()
+            .filter(|attr| attr.attr_type == 79) // EAP-Message
+            .flat_map(|attr| attr.value.iter().copied())
+            .collect();
 
         if eap_data.is_empty() {
             // No EAP-Message, or RFC 3579 §2.1 EAP-Start (one EAP-Message of
@@ -2563,6 +2635,7 @@ impl EapAuthHandler {
                 return AuthResult::Reject;
             };
             let conversation = ActiveConversation::new(self, session_id);
+            self.apply_framed_mtu(request, &conversation.session_id);
             let result = self.handle_identity(&username, &conversation.session_id);
             return conversation.conclude(result);
         }
@@ -2667,8 +2740,8 @@ impl EapAuthHandler {
             }
         };
 
-        #[cfg(feature = "tls")]
         let session_id = conversation.session_id.as_str();
+        self.apply_framed_mtu(request, session_id);
 
         // Route to appropriate EAP method handler based on type
         #[cfg(feature = "tls")]
@@ -2840,6 +2913,7 @@ mod eap_tls_mppe_tests {
     use std::io::Write as _;
 
     mod extended_master_secret;
+    mod framed_mtu;
     mod slow_revocation;
 
     /// The shared secret the fake NAS and the handler agree on: random bytes
